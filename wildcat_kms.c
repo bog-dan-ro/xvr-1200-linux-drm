@@ -108,29 +108,34 @@ static void wildcat_load_332_clut(struct wildcat_device *wc)
 	}
 }
 
-/* Convert the whole XRGB8888 source frame to RGB332 and mirror it into both
- * physical overlay buffers. Full-frame every time: simple and provably correct
- * for bring-up; damage-clipped copies are a later optimisation. */
-static void wildcat_flush_full(struct wildcat_device *wc,
-			       struct drm_plane_state *state)
+/* Convert the damaged region of the XRGB8888 source to RGB332 into the matching
+ * position of the persistent full-frame scratch buffer, then copy the affected
+ * rows into BOTH physical overlay buffers. drm_fb_xrgb8888_to_rgb332() writes
+ * the clip compactly from dst[0] with dst_pitch stride, so we point dst at the
+ * clip's offset in scratch to land it at the right screen position. Row-granular
+ * (whole stride rows) keeps the copy simple; the win over full-frame is only
+ * touching the dirty rows — a console line (~16 rows), not all 1024. */
+static void wildcat_flush_rect(struct wildcat_device *wc,
+			       struct drm_plane_state *state,
+			       const struct drm_rect *rect)
 {
 	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
 	struct drm_framebuffer *fb = state->fb;
 	struct drm_format_conv_state fmt = DRM_FORMAT_CONV_STATE_INIT;
-	struct drm_rect rect = { 0, 0, wc->width, wc->height };
-	unsigned int dst_pitch = wc->stride_px;	/* RGB332 = 1 byte/pixel */
-	struct iosys_map dst = IOSYS_MAP_INIT_VADDR(wc->scratch);
-	size_t bytes = (size_t)wc->stride_px * wc->height;
+	unsigned int pitch = wc->stride_px;	/* RGB332 = 1 byte/pixel */
+	size_t dst_off = (size_t)rect->y1 * pitch + rect->x1;
+	struct iosys_map dst = IOSYS_MAP_INIT_VADDR(wc->scratch + dst_off);
+	size_t row_off = (size_t)rect->y1 * pitch;
+	size_t row_len = (size_t)drm_rect_height(rect) * pitch;
 
 	if (!fb)
 		return;
 
-	drm_fb_xrgb8888_to_rgb332(&dst, &dst_pitch, &shadow->data[0], fb,
-				  &rect, &fmt);
+	drm_fb_xrgb8888_to_rgb332(&dst, &pitch, &shadow->data[0], fb, rect, &fmt);
 	drm_format_conv_state_release(&fmt);
 
-	memcpy_toio(wc->fb + wc->buf0, wc->scratch, bytes);
-	memcpy_toio(wc->fb + wc->buf1, wc->scratch, bytes);
+	memcpy_toio(wc->fb + wc->buf0 + row_off, wc->scratch + row_off, row_len);
+	memcpy_toio(wc->fb + wc->buf1 + row_off, wc->scratch + row_off, row_len);
 }
 
 static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -138,10 +143,11 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 				struct drm_plane_state *plane_state)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	struct drm_rect full = { 0, 0, wc->width, wc->height };
 
 	wildcat_load_332_clut(wc);
 	writel(WC_DPMS_ON, wc->regs + WC_DPMS_STATE);	/* already on from OBP */
-	wildcat_flush_full(wc, plane_state);
+	wildcat_flush_rect(wc, plane_state, &full);
 }
 
 static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
@@ -161,7 +167,7 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (!pipe->crtc.state->active)
 		return;
 	if (drm_atomic_helper_damage_merged(old_state, state, &rect))
-		wildcat_flush_full(wc, state);
+		wildcat_flush_rect(wc, state, &rect);
 }
 
 static const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
@@ -308,6 +314,10 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 					   &wc->connector);
 	if (ret)
 		return ret;
+
+	/* expose FB_DAMAGE_CLIPS so fbdev/clients send fine-grained damage
+	 * (else every update reports full-frame and we repaint the whole screen) */
+	drm_plane_enable_fb_damage_clips(&wc->pipe.plane);
 
 	drm_mode_config_reset(dev);
 
