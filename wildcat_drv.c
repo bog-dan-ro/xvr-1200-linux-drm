@@ -2,6 +2,14 @@
 /*
  * wildcat — 3DLabs Wildcat 4 / Sun XVR-1200 framebuffer driver.
  *
+ * v0.9: restored the M3 hardware 2D acceleration for the 8bpp console
+ * (accel=1, DEFAULT) — engine fillrect/copyarea (one op updates both WID
+ * buffers) + soft dual-buffer imageblit, drawing straight into VRAM with no
+ * shadow. Fast console again. In this mode a RAW mmap client writes only
+ * buffer 0 and checkerboards; use accel=0 for the deferred-io shadow path
+ * (v0.7, correct for every client but slow). The real fast+correct path is
+ * the M6 DRM/KMS driver (wildcat_kms.ko), which scans out via the engine.
+ *
  * Milestone 5 (v0.8): 32bpp truecolor scanout — EXPERIMENTAL, KNOWN BROKEN.
  * The RAMDAC's per-pixel mode index (0..3) selects one of four
  * COLOR_MODE_CTRL registers (0x809c..0x80a8). The OBP console programs
@@ -53,6 +61,10 @@ static int param_bpp = 8;
 module_param_named(bpp, param_bpp, int, 0444);
 MODULE_PARM_DESC(bpp, "framebuffer depth: 8 (default, works) or 32 (EXPERIMENTAL, broken: multisample garbage)");
 
+static int param_accel = 1;
+module_param_named(accel, param_accel, int, 0444);
+MODULE_PARM_DESC(accel, "8bpp only: 1=hardware 2D console (fast, default; raw mmap checkerboards), 0=deferred-io shadow (correct for all clients, slow)");
+
 /* Display-engine registers, offsets within the register BAR (fn0 = BAR1). */
 #define WC_JFB_ENGINE	0x6000	/* Cougar/JFB 2D command FIFO (PIO) */
 #define WC_STATUS	0x8044
@@ -89,6 +101,7 @@ struct wildcat_par {
 	u32 fb_size;			/* one screen: line * height */
 	u32 line;
 	bool truecolor;			/* 32bpp IMAGE mode (else 8bpp overlay) */
+	bool accel;			/* 8bpp: hardware 2D console, no shadow */
 	u32 saved_cmc[4];		/* OBP color modes, restored on unload */
 	u8 *shadow;			/* system-RAM render target (screen_buffer) */
 	struct fb_deferred_io defio;
@@ -225,9 +238,9 @@ static const struct fb_ops wildcat_fbops = {
 	.fb_setcolreg	= wildcat_setcolreg,
 };
 
-/* ---- JFB 2D command engine (retained for the future DRM driver) ---------- */
+/* ---- JFB 2D command engine (also drives the accel=1 fast console) -------- */
 
-static __maybe_unused int wc_rop_wait(struct wildcat_par *par)
+static int wc_rop_wait(struct wildcat_par *par)
 {
 	int i;
 
@@ -239,9 +252,9 @@ static __maybe_unused int wc_rop_wait(struct wildcat_par *par)
 	return i;
 }
 
-static __maybe_unused void wc_rop_jfb(struct wildcat_par *par, int sx, int sy,
-				      int dx, int dy, int w, int h,
-				      u32 rop, u32 planemask)
+static void wc_rop_jfb(struct wildcat_par *par, int sx, int sy,
+		       int dx, int dy, int w, int h,
+		       u32 rop, u32 planemask)
 {
 	const u32 spr = 0x54ff0303, splr = 0x5c0000ff;
 	void __iomem *reg = par->regs + WC_JFB_ENGINE;
@@ -261,6 +274,81 @@ static __maybe_unused void wc_rop_jfb(struct wildcat_par *par, int sx, int sy,
 	writel(0x5a000001, reg); writel(0x5b000001, reg);
 }
 
+/* ---- accelerated 8bpp console (accel=1) ---------------------------------- */
+
+/* One engine ROP updates BOTH WID buffers, so fills/copies are a single call.
+ * imageblit (glyph data) has no engine path here, so it is mirrored into both
+ * buffers by hand via cfb_imageblit (screen_base swap, as e3d does). fbcon is
+ * serialised under console_lock, so the temporary screen_base swap is safe. */
+
+static void wildcat_accel_fillrect(struct fb_info *info,
+				   const struct fb_fillrect *rect)
+{
+	struct wildcat_par *par = info->par;
+
+	/* cursor invert (ROP_XOR) can't use the clear+set trick — soft it */
+	if (rect->rop == ROP_XOR || !wc_rop_wait(par)) {
+		char __iomem *b = info->screen_base;
+
+		cfb_fillrect(info, rect);
+		info->screen_base = b + (par->buf1 - par->buf0);
+		cfb_fillrect(info, rect);
+		info->screen_base = b;
+		return;
+	}
+	/* solid fill = clear all 8 planes, then set the planes in the colour */
+	wc_rop_jfb(par, rect->dx, rect->dy, rect->dx, rect->dy,
+		   rect->width, rect->height, WC_ROP_CLEAR, 0xff);
+	wc_rop_wait(par);
+	if (rect->color & 0xff) {
+		wc_rop_jfb(par, rect->dx, rect->dy, rect->dx, rect->dy,
+			   rect->width, rect->height, WC_ROP_SET,
+			   rect->color & 0xff);
+		wc_rop_wait(par);
+	}
+}
+
+static void wildcat_accel_copyarea(struct fb_info *info,
+				   const struct fb_copyarea *area)
+{
+	struct wildcat_par *par = info->par;
+
+	if (!wc_rop_wait(par)) {
+		char __iomem *b = info->screen_base;
+
+		cfb_copyarea(info, area);
+		info->screen_base = b + (par->buf1 - par->buf0);
+		cfb_copyarea(info, area);
+		info->screen_base = b;
+		return;
+	}
+	wc_rop_jfb(par, area->sx, area->sy, area->dx, area->dy,
+		   area->width, area->height, WC_ROP_COPY, 0xff);
+	wc_rop_wait(par);
+}
+
+static void wildcat_accel_imageblit(struct fb_info *info,
+				    const struct fb_image *image)
+{
+	struct wildcat_par *par = info->par;
+	char __iomem *b = info->screen_base;
+
+	cfb_imageblit(info, image);
+	info->screen_base = b + (par->buf1 - par->buf0);
+	cfb_imageblit(info, image);
+	info->screen_base = b;
+}
+
+static const struct fb_ops wildcat_fbops_accel = {
+	.owner		= THIS_MODULE,
+	__FB_DEFAULT_IOMEM_OPS_RDWR,
+	.fb_setcolreg	= wildcat_setcolreg,
+	.fb_fillrect	= wildcat_accel_fillrect,
+	.fb_copyarea	= wildcat_accel_copyarea,
+	.fb_imageblit	= wildcat_accel_imageblit,
+	__FB_DEFAULT_IOMEM_OPS_MMAP,
+};
+
 /* ---- setup --------------------------------------------------------------- */
 
 static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
@@ -268,6 +356,7 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 	struct fb_info *info;
 	struct wildcat_par *par;
 	bool truecolor = param_bpp != 8;
+	bool accel = param_accel && !truecolor;
 	u32 res = readl(regs + WC_RESOLUTION);
 	u32 cfg = readl(regs + WC_CONFIG);
 	u32 barlow = (u32)(pci_resource_start(pdev, 0) & 0xffffffff);
@@ -299,6 +388,7 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 	par->pdev = pdev;
 	par->regs = regs;
 	par->truecolor = truecolor;
+	par->accel = accel;
 	par->buf0 = buf0;
 	par->buf1 = buf1;
 	par->fb_size = fb_size;
@@ -311,25 +401,37 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 		goto err_release;
 	}
 
-	par->shadow = vzalloc(fb_size);
-	if (!par->shadow) {
-		err = -ENOMEM;
-		goto err_release;
-	}
-
 	/* wipe stale content from both physical buffers up front */
 	memset_io(par->fb + buf0, 0, fb_size);
 	memset_io(par->fb + buf1, 0, fb_size);
 
-	info->screen_buffer = par->shadow;
-	info->screen_size = fb_size;
-	info->fbops = &wildcat_fbops;
 	info->pseudo_palette = par->pseudo_palette;
-	info->flags = FBINFO_VIRTFB;
+	info->screen_size = fb_size;
 
-	par->defio.delay = max_t(unsigned long, HZ / 30, 1);
-	par->defio.deferred_io = wildcat_deferred_io;
-	info->fbdefio = &par->defio;
+	if (accel) {
+		/* fast console: draw straight into VRAM buffer 0. fillrect and
+		 * copyarea go through the JFB 2D engine (one op updates BOTH
+		 * WID buffers); imageblit is soft dual-buffer. No shadow, so a
+		 * raw mmap client writes only buffer 0 and will checkerboard. */
+		info->screen_base = par->fb + buf0;
+		info->fbops = &wildcat_fbops_accel;
+		info->flags = FBINFO_HWACCEL_COPYAREA | FBINFO_HWACCEL_FILLRECT;
+		info->fix.smem_start = pci_resource_start(pdev, 0) + buf0;
+	} else {
+		/* correct for every client: render into a RAM shadow, deferred
+		 * I/O mirrors dirty rows into both VRAM buffers. Slow console. */
+		par->shadow = vzalloc(fb_size);
+		if (!par->shadow) {
+			err = -ENOMEM;
+			goto err_release;
+		}
+		info->screen_buffer = par->shadow;
+		info->fbops = &wildcat_fbops;
+		info->flags = FBINFO_VIRTFB;
+		par->defio.delay = max_t(unsigned long, HZ / 30, 1);
+		par->defio.deferred_io = wildcat_deferred_io;
+		info->fbdefio = &par->defio;
+	}
 
 	strscpy(info->fix.id, "wildcat", sizeof(info->fix.id));
 	info->fix.smem_len = fb_size;
@@ -357,7 +459,8 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 		goto err_release;
 	}
 
-	fb_deferred_io_init(info);
+	if (!accel)
+		fb_deferred_io_init(info);
 
 	err = register_framebuffer(info);
 	if (err < 0) {
@@ -377,13 +480,14 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 
 	pci_set_drvdata(pdev, info);
 	dev_info(&pdev->dev,
-		 "fb%d: wildcat %ux%u-%ubpp line=%u, deferred-io mirror to buffers +0x%x/+0x%x\n",
+		 "fb%d: wildcat %ux%u-%ubpp line=%u %s, buffers +0x%x/+0x%x\n",
 		 info->node, width, height, info->var.bits_per_pixel, line,
-		 buf0, buf1);
+		 accel ? "hw-2D-accel" : "deferred-io mirror", buf0, buf1);
 	return 0;
 
 err_defio:
-	fb_deferred_io_cleanup(info);
+	if (info->fbdefio)
+		fb_deferred_io_cleanup(info);
 	fb_dealloc_cmap(&info->cmap);
 err_release:
 	if (par->shadow)
@@ -433,9 +537,11 @@ static void wildcat_remove(struct pci_dev *pdev)
 		unregister_framebuffer(info);
 		if (par->truecolor)	/* bring the 8bpp OBP console back */
 			wildcat_cmc_write(par, par->saved_cmc);
-		fb_deferred_io_cleanup(info);
+		if (!par->accel) {
+			fb_deferred_io_cleanup(info);
+			vfree(par->shadow);
+		}
 		fb_dealloc_cmap(&info->cmap);
-		vfree(par->shadow);
 		framebuffer_release(info);
 	}
 	dev_info(&pdev->dev, "wildcat unbound\n");
