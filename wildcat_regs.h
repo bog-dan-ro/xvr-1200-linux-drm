@@ -107,6 +107,12 @@ static inline void wc_rop_jfb(void __iomem *regs, int sx, int sy,
 	writel(0x5a000001, reg); writel(0x5b000001, reg);
 }
 
+/* The 8bpp overlay treats pixel value 0xff as a TRANSPARENCY KEY — the RAMDAC
+ * shows the image plane beneath instead of CLUT[0xff]. Proven on XVR-1200 hw
+ * (only 0xff is transparent; 0xfe renders opaque). So the highest opaque RGB332
+ * index is 0xfe; a straight-through 8bpp index path must avoid emitting 0xff. */
+#define WC_RGB332_OPAQUE_MAX	0xfe
+
 /* ---- CLUT ---------------------------------------------------------------- */
 
 /* Pack a CLUT entry from 10-bit channels: (B<<20)|(G<<10)|R. Matches the

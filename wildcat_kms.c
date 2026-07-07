@@ -14,8 +14,8 @@
  *    fixed mode at the detected resolution.
  *  - It ADVERTISES XRGB8888 to userspace (so the Xorg `modesetting` DDX,
  *    Wayland compositors and Qt eglfs/kms actually bind — the whole point of
- *    KMS on this non-VGA card). Each frame is converted to 8bpp RGB332 with
- *    drm_fb_xrgb8888_to_rgb332() and mirror-copied to BOTH physical overlay
+ *    KMS on this non-VGA card). Each frame is converted to 8bpp RGB332
+ *    (host-endian, see wc_convert_rect) and put into BOTH physical overlay
  *    buffers (WC_FB8_ADDR0/1). That is the *proven-clean* 8bpp overlay path
  *    from the fbdev driver (M2/M4): the RAMDAC picks buffer 0 or 1 per tile,
  *    and both hold identical pixels, so there is never a stale/checkerboard
@@ -50,8 +50,8 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_shmem.h>
-#include <drm/drm_format_helper.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
@@ -95,13 +95,58 @@ struct wildcat_device {
 
 /* The fixed RGB 3-3-2 CLUT ramp (wc_load_332_clut) lives in wildcat_regs.h. */
 
-/* Convert the damaged region of the XRGB8888 source to RGB332 into the matching
- * position of the persistent full-frame scratch buffer, then get the affected
- * rows into BOTH physical overlay buffers. drm_fb_xrgb8888_to_rgb332() writes
- * the clip compactly from dst[0] with dst_pitch stride, so we point dst at the
- * clip's offset in scratch to land it at the right screen position. Row-granular
- * (whole stride rows) keeps the copy simple; the win over full-frame is only
- * touching the dirty rows — a console line (~16 rows), not all 1024.
+/* Convert an XRGB8888 clip to RGB332, reading the source as a CPU-NATIVE u32.
+ *
+ * We deliberately do NOT use drm_fb_xrgb8888_to_rgb332(): it does le32_to_cpu()
+ * on every source word, i.e. it assumes the framebuffer holds XRGB8888 in
+ * little-endian byte order. But the fbdev-emulation console (our only consumer)
+ * fills its 16-colour palette with NATIVE u32 words — setcmap_pseudo_palette()
+ * packs (r<<16)|(g<<8)|b with no endian conversion — and fbcon stores those
+ * native words into the shadow. On this big-endian sparc64 the two disagree, so
+ * the LE helper byte-swaps every pixel: e.g. console cyan 0x0000AAAA becomes
+ * RGB332 index 0xA0 (pure red). Reading the word natively here matches exactly
+ * what fbcon wrote, so the colours come out right (green→green, cyan→cyan,
+ * white→yellowish from the 2-bit blue). On a little-endian host this native read
+ * is identical to the le32 path, so the driver stays portable.
+ *
+ * RGB332 layout matches the kernel helper and wc_load_332_clut(): 7:5=R 4:2=G
+ * 1:0=B. The persistent full-frame scratch is the RGB332 shadow. */
+static void wc_convert_rect(struct wildcat_device *wc, const void *src,
+			    unsigned int src_pitch, const struct drm_rect *rect)
+{
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
+
+	for (y = 0; y < h; y++) {
+		const u32 *s = (const u32 *)((const u8 *)src +
+			(size_t)(rect->y1 + y) * src_pitch + (size_t)rect->x1 * 4);
+		u8 *d = wc->scratch +
+			(size_t)(rect->y1 + y) * wc->stride_px + rect->x1;
+
+		for (x = 0; x < w; x++) {
+			u32 pix = s[x];		/* CPU-native, as fbcon stored it */
+			u8 v = ((pix >> 16) & 0xe0) |	/* R 23:21 -> 7:5 */
+			       ((pix >> 11) & 0x1c) |	/* G 15:13 -> 4:2 */
+			       ((pix >>  6) & 0x03);	/* B  7:6  -> 1:0 */
+
+			/* RGB332 index 0xff is the 8bpp overlay's TRANSPARENCY KEY:
+			 * the RAMDAC shows the (unused, garbage) image plane beneath
+			 * instead of a colour, so 0xff pixels render as static noise.
+			 * Proven on hardware: only 0xff, not 0xfe. Bold-white text
+			 * (e.g. htop's meter [ ] brackets) is the only thing that
+			 * lands on it, so nudge 0xff -> 0xfe to keep it opaque
+			 * (imperceptible: blue level 3->2, and whites already skew
+			 * yellow from the 2-bit blue). */
+			d[x] = (v == 0xff) ? WC_RGB332_OPAQUE_MAX : v;
+		}
+	}
+}
+
+/* Convert the damaged region of the XRGB8888 source to RGB332 (wc_convert_rect)
+ * into the matching position of the persistent full-frame scratch buffer, then
+ * get the affected rows into BOTH physical overlay buffers. wc_convert_rect
+ * writes each clip pixel at its true (x,y) in scratch. Row-granular (whole
+ * stride rows) keeps the copy simple; the win over full-frame is only touching
+ * the dirty rows — a console line (~16 rows), not all 1024.
  *
  * The RAMDAC picks buffer 0/1 per tile, so both must hold identical pixels or
  * the screen checkerboards (buffer-alias FB8_ADDR1:=FB8_ADDR0 was tested and
@@ -119,18 +164,16 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 {
 	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
 	struct drm_framebuffer *fb = state->fb;
-	struct drm_format_conv_state fmt = DRM_FORMAT_CONV_STATE_INIT;
 	unsigned int pitch = wc->stride_px;	/* RGB332 = 1 byte/pixel */
-	size_t dst_off = (size_t)rect->y1 * pitch + rect->x1;
-	struct iosys_map dst = IOSYS_MAP_INIT_VADDR(wc->scratch + dst_off);
 	size_t row_off = (size_t)rect->y1 * pitch;
 	size_t row_len = (size_t)drm_rect_height(rect) * pitch;
 
 	if (!fb)
 		return;
 
-	drm_fb_xrgb8888_to_rgb332(&dst, &pitch, &shadow->data[0], fb, rect, &fmt);
-	drm_format_conv_state_release(&fmt);
+	/* XRGB8888 -> RGB332, host-endian (see wc_convert_rect: the LE-only
+	 * kernel helper byte-swaps colours on this big-endian sparc64). */
+	wc_convert_rect(wc, shadow->data[0].vaddr, fb->pitches[0], rect);
 
 	/* buffer 0 always gets a full-width row copy (scratch is a correct
 	 * persistent full-frame RGB332 shadow, so whole rows are valid). */
