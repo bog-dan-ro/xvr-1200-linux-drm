@@ -35,5 +35,24 @@ load: deploy
 unload:
 	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat && dmesg | tail -5'
 
-.PHONY: all clean deploy load unload
+# --- M6 DRM/KMS module (wildcat_kms.ko) --------------------------------------
+# NOTE: needs the DRM-enabled kernel (boot image #4). Deploy it ONCE first:
+#   make image BLADE=root@<ip>   # then reboot the blade into it
+kms-deploy: all
+	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat'
+	scp $(SSH_OPTS) wildcat_kms.ko $(BLADE):/root/wildcat/
+
+kms-load: kms-deploy
+	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat 2>/dev/null; rmmod wildcat_kms 2>/dev/null; \
+		insmod /root/wildcat/wildcat_kms.ko && sleep 1 && \
+		dmesg | tail -40 && echo "--- /dev/dri ---" && ls -l /dev/dri/ 2>&1'
+
+kms-unload:
+	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat_kms && dmesg | tail -5'
+
+# Deploy the DRM-enabled kernel image (#4). One-time; reboot the blade after.
+image:
+	scp $(SSH_OPTS) $(KDIR)/arch/sparc/boot/image $(BLADE):/boot/vmlinux-6.12.95-blade
+
+.PHONY: all clean deploy load unload kms-deploy kms-load kms-unload image
 endif
