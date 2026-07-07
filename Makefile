@@ -5,14 +5,17 @@
 # blade — NEVER into /lib/modules, so it can only be loaded manually.
 
 ifneq ($(KERNELRELEASE),)
-obj-m := wildcat.o
+# wildcat.ko    = M0-M5 fbdev bring-up/reference driver (8bpp, deferred-io)
+# wildcat_kms.ko = M6 DRM/KMS driver (needs CONFIG_DRM* in the kernel)
+# Both match the same PCI ID; load only ONE at a time.
+obj-m := wildcat.o wildcat_kms.o
 wildcat-y := wildcat_drv.o
 else
 
 KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-sparc64
 ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
-BLADE         ?= root@192.168.0.198
+BLADE         ?= root@192.168.0.195
 SSH_OPTS      ?= -i $(HOME)/.ssh/claude_netblade -o IdentitiesOnly=yes -o PKCS11Provider=none -o BatchMode=yes
 
 all:
