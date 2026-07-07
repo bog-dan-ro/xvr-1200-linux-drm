@@ -62,15 +62,19 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 
-/* Display-engine registers, offsets within the register BAR (fn0 = BAR1). */
-#define WC_RESOLUTION	0x8070	/* (h-1)<<16 | (w-1) */
-#define WC_CONFIG	0x8074	/* bits 23:16 = log2(stride in px) */
-#define WC_FB8_ADDR0	0x8080	/* 8bpp overlay scanout buffer 0 (bus addr) */
-#define WC_FB8_ADDR1	0x8084	/* 8bpp overlay scanout buffer 1 (bus addr) */
-#define WC_DPMS_STATE	0x80e4	/* 0=off 1=suspend 2=standby 3=on */
-#define WC_DPMS_ON	3
-#define WC_CMAP_INDEX	0x80bc
-#define WC_CMAP_DATA	0x80c0	/* 10 bits/channel, packed B:G:R */
+#include "wildcat_regs.h"
+
+/* heal=1 (default): after writing the converted rows to physical buffer 0,
+ * broadcast them into buffer 1 with ONE JFB engine copy instead of a second
+ * CPU memcpy_toio. This is EXPERIMENTAL — it tests the open hardware question
+ * "does the 2D engine's screen->screen copy read from buffer 0?" (M3 never
+ * resolved this because both buffers were always identical). If it works it
+ * halves the slow uncached PIO for every update (including full-screen scroll)
+ * and stays correct for all clients. heal=0 = the proven CPU mirror to both
+ * buffers (M2/M4). See findings/phase6_kms/phase6_m6_kms_bringup.md. */
+static int param_heal = 1;
+module_param_named(heal, param_heal, int, 0444);
+MODULE_PARM_DESC(heal, "1=engine identity-copy heals buf1 from buf0 (halves PIO; EXPERIMENTAL), 0=CPU mirror to both buffers (proven)");
 
 struct wildcat_device {
 	struct drm_device drm;
@@ -82,39 +86,33 @@ struct wildcat_device {
 	u32 buf0, buf1;			/* byte offsets of the 8bpp buffer pair */
 	u32 width, height;
 	u32 stride_px;			/* hw scanout stride (== bytes/line at 8bpp) */
+	bool heal;			/* engine broadcasts buf0->buf1 (else CPU mirror) */
 	u8 *scratch;			/* RGB332 conversion target, one screen */
 	struct drm_display_mode mode;	/* the single reported mode */
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
 
-/* Program the hardware CLUT with a fixed RGB 3-3-2 ramp so that an 8bpp index
- * produced by drm_fb_xrgb8888_to_rgb332() (bits 7:5=R, 4:2=G, 1:0=B) shows the
- * right colour. CLUT entry = 10-bit channels packed (B<<20)|(G<<10)|R, matching
- * the e3d/fbdev encoding. */
-static void wildcat_load_332_clut(struct wildcat_device *wc)
-{
-	int i;
-
-	for (i = 0; i < 256; i++) {
-		u32 r3 = (i >> 5) & 7, g3 = (i >> 2) & 7, b2 = i & 3;
-		u32 r10 = r3 * 1023 / 7;
-		u32 g10 = g3 * 1023 / 7;
-		u32 b10 = b2 * 1023 / 3;
-		u32 val = (b10 << 20) | (g10 << 10) | r10;
-
-		writel(i, wc->regs + WC_CMAP_INDEX);
-		writel(val, wc->regs + WC_CMAP_DATA);
-	}
-}
+/* The fixed RGB 3-3-2 CLUT ramp (wc_load_332_clut) lives in wildcat_regs.h. */
 
 /* Convert the damaged region of the XRGB8888 source to RGB332 into the matching
- * position of the persistent full-frame scratch buffer, then copy the affected
+ * position of the persistent full-frame scratch buffer, then get the affected
  * rows into BOTH physical overlay buffers. drm_fb_xrgb8888_to_rgb332() writes
  * the clip compactly from dst[0] with dst_pitch stride, so we point dst at the
  * clip's offset in scratch to land it at the right screen position. Row-granular
  * (whole stride rows) keeps the copy simple; the win over full-frame is only
- * touching the dirty rows — a console line (~16 rows), not all 1024. */
+ * touching the dirty rows — a console line (~16 rows), not all 1024.
+ *
+ * The RAMDAC picks buffer 0/1 per tile, so both must hold identical pixels or
+ * the screen checkerboards (buffer-alias FB8_ADDR1:=FB8_ADDR0 was tested and
+ * FAILED — see findings). Two ways to satisfy that:
+ *  - heal=1: write the rows to buffer 0 (one PIO pass), then broadcast into
+ *    buffer 1 with a single JFB engine screen->screen copy of the same rows.
+ *    The engine writes BOTH WID buffers from one source read (M3-proven), so an
+ *    identity copy heals buffer 1 from the freshly-written buffer 0 *iff* the
+ *    engine reads buffer 0. That is the hardware question this path tests.
+ *  - heal=0: the proven CPU mirror — memcpy_toio the rows to both buffers.
+ */
 static void wildcat_flush_rect(struct wildcat_device *wc,
 			       struct drm_plane_state *state,
 			       const struct drm_rect *rect)
@@ -134,8 +132,24 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 	drm_fb_xrgb8888_to_rgb332(&dst, &pitch, &shadow->data[0], fb, rect, &fmt);
 	drm_format_conv_state_release(&fmt);
 
+	/* buffer 0 always gets a full-width row copy (scratch is a correct
+	 * persistent full-frame RGB332 shadow, so whole rows are valid). */
 	memcpy_toio(wc->fb + wc->buf0 + row_off, wc->scratch + row_off, row_len);
-	memcpy_toio(wc->fb + wc->buf1 + row_off, wc->scratch + row_off, row_len);
+
+	if (wc->heal) {
+		/* fence buffer-0's posted PCI writes (read back one dword from the
+		 * region we just wrote) so the engine reads the new VRAM, not stale
+		 * bytes still in flight, then broadcast buf0 -> buf1. */
+		readl(wc->fb + wc->buf0 + row_off);
+		wc_rop_wait(wc->regs);
+		wc_rop_jfb(wc->regs, 0, rect->y1, 0, rect->y1,
+			   wc->width, drm_rect_height(rect),
+			   WC_ROP_COPY, 0xff);
+		wc_rop_wait(wc->regs);
+	} else {
+		memcpy_toio(wc->fb + wc->buf1 + row_off,
+			    wc->scratch + row_off, row_len);
+	}
 }
 
 static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -145,7 +159,7 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
 	struct drm_rect full = { 0, 0, wc->width, wc->height };
 
-	wildcat_load_332_clut(wc);
+	wc_load_332_clut(wc->regs);
 	writel(WC_DPMS_ON, wc->regs + WC_DPMS_STATE);	/* already on from OBP */
 	wildcat_flush_rect(wc, plane_state, &full);
 }
@@ -230,7 +244,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	struct wildcat_device *wc;
 	struct drm_device *dev;
 	struct drm_display_mode *cvt;
-	u32 res, cfg, barlow;
+	struct wc_layout lay;
+	u32 barlow;
 	int ret;
 
 	if (PCI_FUNC(pdev->devfn) != 0)
@@ -260,11 +275,14 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 		return -ENOMEM;
 
 	/* Adopt the OBP-programmed mode. */
-	res = readl(wc->regs + WC_RESOLUTION);
-	cfg = readl(wc->regs + WC_CONFIG);
-	wc->width     = (res & 0xffff) + 1;
-	wc->height    = (res >> 16) + 1;
-	wc->stride_px = 1u << ((cfg >> 16) & 0xff);
+	barlow = (u32)(pci_resource_start(pdev, 0) & 0xffffffff);
+	wc_read_layout_8bpp(wc->regs, barlow, &lay);
+	wc->width     = lay.width;
+	wc->height    = lay.height;
+	wc->stride_px = lay.stride_px;
+	wc->buf0      = lay.buf0;
+	wc->buf1      = lay.buf1;
+	wc->heal      = param_heal;
 	if (!wc->width || !wc->height ||
 	    wc->width > 4096 || wc->height > 4096 ||
 	    wc->stride_px < wc->width) {
@@ -272,10 +290,6 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 			wc->width, wc->height, wc->stride_px);
 		return -EINVAL;
 	}
-
-	barlow    = (u32)(pci_resource_start(pdev, 0) & 0xffffffff);
-	wc->buf0  = readl(wc->regs + WC_FB8_ADDR0) - barlow;
-	wc->buf1  = readl(wc->regs + WC_FB8_ADDR1) - barlow;
 
 	wc->scratch = devm_kzalloc(&pdev->dev,
 				   (size_t)wc->stride_px * wc->height,
@@ -328,8 +342,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
 
 	dev_info(&pdev->dev,
-		 "wildcat KMS: %ux%u XRGB8888->RGB332, mirror to buffers +0x%x/+0x%x (stride %u px)\n",
-		 wc->width, wc->height, wc->buf0, wc->buf1, wc->stride_px);
+		 "wildcat KMS: %ux%u XRGB8888->RGB332, buffers +0x%x/+0x%x (stride %u px), buf1 via %s\n",
+		 wc->width, wc->height, wc->buf0, wc->buf1, wc->stride_px,
+		 wc->heal ? "engine copy (heal)" : "CPU mirror");
 	return 0;
 }
 
