@@ -53,6 +53,8 @@
 #include <linux/delay.h>
 #include <linux/vmalloc.h>
 
+#include "wildcat_regs.h"
+
 static int param_fn1;
 module_param_named(fn1, param_fn1, int, 0444);
 MODULE_PARM_DESC(fn1, "probe fn1 MMIO (2nd head; default 0)");
@@ -65,33 +67,8 @@ static int param_accel = 1;
 module_param_named(accel, param_accel, int, 0444);
 MODULE_PARM_DESC(accel, "8bpp only: 1=hardware 2D console (fast, default; raw mmap checkerboards), 0=deferred-io shadow (correct for all clients, slow)");
 
-/* Display-engine registers, offsets within the register BAR (fn0 = BAR1). */
-#define WC_JFB_ENGINE	0x6000	/* Cougar/JFB 2D command FIFO (PIO) */
-#define WC_STATUS	0x8044
-#define WC_STATUS_DONE	0x00000004
-#define WC_RESOLUTION	0x8070	/* (h-1)<<16 | (w-1) */
-#define WC_CONFIG	0x8074	/* bits 23:16 = log2(stride in px) */
-#define WC_FB32_ADDR0	0x8078
-#define WC_FB32_ADDR1	0x807c
-#define WC_FB8_ADDR0	0x8080
-#define WC_FB8_ADDR1	0x8084
-#define WC_DPMS_STATE	0x80e4
-#define WC_CMAP_INDEX	0x80bc
-#define WC_CMAP_DATA	0x80c0
-#define WC_COLOR_MODE0	0x809c	/* per-pixel-index color mode table, 4 entries */
-#define WC_CMC_IMAGE32	0x00010000	/* mode: scan 32bpp IMAGE buffer pair */
-#define WC_MISR		0x80c8	/* frame signature: write 0 arms, bit31 valid */
-#define WC_STATUS_VRT_EN	0x00010000	/* CSR: vblank flag enable */
-#define WC_STATUS_VRT_PEND	0x01000000	/* CSR: vblank pending (w1c) */
-#define WC_STATUS_KEEP		0x007f000b	/* CSR: bits preserved on write */
-
-/* Ternary ROP codes (engine helpers, reserved for the DRM driver). */
-#define WC_ROP_CLEAR	0x00000000
-#define WC_ROP_COPY	0x00330000
-#define WC_ROP_SET	0x00ff0000
-#define WC_BLT_BACKWARDS_Y	(0x08 | 0x02)
-#define WC_BLT_BACKWARDS_X	(0x04 | 0x01)
-#define WC_COORDS(x, y)	(((y) << 16) | ((x) & 0xffff))
+/* Register map, ROP codes, JFB 2D engine helper and CLUT/layout helpers are
+ * shared with the KMS driver in wildcat_regs.h. */
 
 struct wildcat_par {
 	struct pci_dev *pdev;
@@ -139,8 +116,7 @@ static void wildcat_clut_write(struct wildcat_par *par, int index, u32 val)
 	unsigned long flags;
 
 	spin_lock_irqsave(&par->lock, flags);
-	writel(index, par->regs + WC_CMAP_INDEX);
-	writel(val, par->regs + WC_CMAP_DATA);
+	wc_clut_write(par->regs, index, val);
 	spin_unlock_irqrestore(&par->lock, flags);
 }
 
@@ -162,7 +138,7 @@ static int wildcat_setcolreg(unsigned regno, unsigned red, unsigned green,
 	}
 
 	/* 10 bits/channel, B:G:R packed (matches e3d) */
-	value = ((blue >> 6) << 20) | ((green >> 6) << 10) | (red >> 6);
+	value = wc_clut_pack(red >> 6, green >> 6, blue >> 6);
 	wildcat_clut_write(par, regno, value);
 	return 0;
 }
@@ -238,43 +214,8 @@ static const struct fb_ops wildcat_fbops = {
 	.fb_setcolreg	= wildcat_setcolreg,
 };
 
-/* ---- JFB 2D command engine (also drives the accel=1 fast console) -------- */
-
-static int wc_rop_wait(struct wildcat_par *par)
-{
-	int i;
-
-	for (i = 1000000; i != 0; i--) {
-		if (readl(par->regs + WC_STATUS) & WC_STATUS_DONE)
-			break;
-		udelay(1);
-	}
-	return i;
-}
-
-static void wc_rop_jfb(struct wildcat_par *par, int sx, int sy,
-		       int dx, int dy, int w, int h,
-		       u32 rop, u32 planemask)
-{
-	const u32 spr = 0x54ff0303, splr = 0x5c0000ff;
-	void __iomem *reg = par->regs + WC_JFB_ENGINE;
-	int dir = 0;
-
-	if (sy < dy) { sy += h - 1; dy += h; dir |= WC_BLT_BACKWARDS_Y; }
-	if (sx < dx) { sx += w - 1; dx += w; dir |= WC_BLT_BACKWARDS_X; }
-
-	writel(0x00400016, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
-	writel(spr, reg); writel(splr, reg);
-	writel(0x61000001, reg); writel(0, reg); writel(0x6301c080, reg);
-	writel(0x80000000, reg); writel(rop, reg); writel(planemask, reg);
-	writel(0, reg); writel(0x64000303, reg); writel(WC_COORDS(0, 0), reg);
-	writel(0, reg); writel(0x00030000, reg); writel(0x2200010d, reg);
-	writel(0x33f01000 | dir, reg); writel(WC_COORDS(dx, dy), reg);
-	writel(WC_COORDS(w, h), reg); writel(WC_COORDS(sx, sy), reg);
-	writel(0x5a000001, reg); writel(0x5b000001, reg);
-}
-
 /* ---- accelerated 8bpp console (accel=1) ---------------------------------- */
+/* JFB 2D engine helpers wc_rop_wait()/wc_rop_jfb() live in wildcat_regs.h. */
 
 /* One engine ROP updates BOTH WID buffers, so fills/copies are a single call.
  * imageblit (glyph data) has no engine path here, so it is mirrored into both
@@ -287,7 +228,7 @@ static void wildcat_accel_fillrect(struct fb_info *info,
 	struct wildcat_par *par = info->par;
 
 	/* cursor invert (ROP_XOR) can't use the clear+set trick — soft it */
-	if (rect->rop == ROP_XOR || !wc_rop_wait(par)) {
+	if (rect->rop == ROP_XOR || !wc_rop_wait(par->regs)) {
 		char __iomem *b = info->screen_base;
 
 		cfb_fillrect(info, rect);
@@ -297,14 +238,14 @@ static void wildcat_accel_fillrect(struct fb_info *info,
 		return;
 	}
 	/* solid fill = clear all 8 planes, then set the planes in the colour */
-	wc_rop_jfb(par, rect->dx, rect->dy, rect->dx, rect->dy,
+	wc_rop_jfb(par->regs, rect->dx, rect->dy, rect->dx, rect->dy,
 		   rect->width, rect->height, WC_ROP_CLEAR, 0xff);
-	wc_rop_wait(par);
+	wc_rop_wait(par->regs);
 	if (rect->color & 0xff) {
-		wc_rop_jfb(par, rect->dx, rect->dy, rect->dx, rect->dy,
+		wc_rop_jfb(par->regs, rect->dx, rect->dy, rect->dx, rect->dy,
 			   rect->width, rect->height, WC_ROP_SET,
 			   rect->color & 0xff);
-		wc_rop_wait(par);
+		wc_rop_wait(par->regs);
 	}
 }
 
@@ -313,7 +254,7 @@ static void wildcat_accel_copyarea(struct fb_info *info,
 {
 	struct wildcat_par *par = info->par;
 
-	if (!wc_rop_wait(par)) {
+	if (!wc_rop_wait(par->regs)) {
 		char __iomem *b = info->screen_base;
 
 		cfb_copyarea(info, area);
@@ -322,9 +263,9 @@ static void wildcat_accel_copyarea(struct fb_info *info,
 		info->screen_base = b;
 		return;
 	}
-	wc_rop_jfb(par, area->sx, area->sy, area->dx, area->dy,
+	wc_rop_jfb(par->regs, area->sx, area->sy, area->dx, area->dy,
 		   area->width, area->height, WC_ROP_COPY, 0xff);
-	wc_rop_wait(par);
+	wc_rop_wait(par->regs);
 }
 
 static void wildcat_accel_imageblit(struct fb_info *info,
@@ -357,16 +298,17 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 	struct wildcat_par *par;
 	bool truecolor = param_bpp != 8;
 	bool accel = param_accel && !truecolor;
-	u32 res = readl(regs + WC_RESOLUTION);
-	u32 cfg = readl(regs + WC_CONFIG);
 	u32 barlow = (u32)(pci_resource_start(pdev, 0) & 0xffffffff);
-	u32 width = (res & 0xffff) + 1;
-	u32 height = (res >> 16) + 1;
-	u32 stride_px = 1u << ((cfg >> 16) & 0xff);
-	u32 line = truecolor ? stride_px * 4 : stride_px;
-	u32 fb_size = line * height;
-	u32 buf0, buf1;
+	struct wc_layout lay;
+	u32 width, height, stride_px, line, fb_size, buf0, buf1;
 	int err, i;
+
+	wc_read_layout_8bpp(regs, barlow, &lay);
+	width = lay.width;
+	height = lay.height;
+	stride_px = lay.stride_px;
+	line = truecolor ? stride_px * 4 : stride_px;
+	fb_size = line * height;
 
 	if (!width || !height || width > 4096 || height > 4096) {
 		dev_err(&pdev->dev, "implausible geometry %ux%u\n", width, height);
@@ -377,8 +319,8 @@ static int wildcat_init_fb(struct pci_dev *pdev, void __iomem *regs)
 		buf0 = readl(regs + WC_FB32_ADDR0) - barlow;
 		buf1 = readl(regs + WC_FB32_ADDR1) - barlow;
 	} else {
-		buf0 = readl(regs + WC_FB8_ADDR0) - barlow;
-		buf1 = readl(regs + WC_FB8_ADDR1) - barlow;
+		buf0 = lay.buf0;
+		buf1 = lay.buf1;
 	}
 
 	info = framebuffer_alloc(sizeof(*par), &pdev->dev);
