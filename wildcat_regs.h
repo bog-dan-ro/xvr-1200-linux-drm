@@ -99,9 +99,23 @@
 #define WC_STRAP_FLAGS		0x32b9	/* bit2: VTG bit18; bit4: shared PLL bank; bit7: suppress 1-cougar VCC bit1 */
 #define WC_STRAP_VRAM		0x32d0	/* VRAM size in 16MB units */
 
-/* 32bpp multisample-image colour-mode descriptor (EXPERIMENTAL, KNOWN BROKEN —
- * see findings/phase5_display/phase5_modeset.md §"M5 CORRECTION"). */
-#define WC_CMC_IMAGE32	0x00010000
+/* Colour-mode (CMC) descriptors for CG_COLOR_MODE_CTRL0..3 (0x809c/a0/a4/a8).
+ * HW-PROVEN 2026-07-10 (findings/phase5_display/phase5_truecolor_impl_spec.md):
+ * after the engine fast-clear (wc_fast_clear below) both IMAGE descriptors give
+ * identical clean single-sample 32bpp scanout from IMAGE0. Write ALL FOUR slots
+ * so the per-pixel WID tag is irrelevant. */
+#define WC_CMC_IMAGE32		0x00010000	/* Linux/RHEL3 truecolor value */
+#define WC_CMC_IMAGE24_NATIVE	0x00160400	/* Solaris/OBP-native TC24 value */
+/* Console/OBP restore set for slots 0..3: */
+#define WC_CMC_CONSOLE0		0x00160400	/* TC24 image (unused at console) */
+#define WC_CMC_CONSOLE1		0x00160551	/* 8bpp indexed overlay (console) */
+#define WC_CMC_CONSOLE2		0x00160792	/* LUT-routed 24-bit image */
+#define WC_CMC_CONSOLE3		0x00160550	/* 8bpp gray overlay */
+
+/* GSR (0x8040) safety: fresh-boot XVR-1200 value is 0x010f0103 — LEAVE IT.
+ * NEVER write 0x010f01ff (RHEL3 Wildcat-III routing): on XVR-1200 it makes the
+ * 0x6000 FIFO bounce host writes => fatal Cheetah deferred bus-error panic. */
+#define WC_GSR_BOOT		0x010f0103
 
 /* ---- Ternary ROP codes + blit direction for the JFB 2D engine ------------ */
 #define WC_ROP_CLEAR	0x00000000
@@ -160,11 +174,44 @@ static inline void wc_rop_jfb(void __iomem *regs, int sx, int sy,
 	writel(0x5a000001, reg); writel(0x5b000001, reg);
 }
 
+/* Engine FAST-CLEAR — (re)initialises the hidden per-pixel sample/WID/buffer
+ * tag planes that the CPU cannot address. REQUIRED once after every modeset
+ * before 32bpp IMAGE-plane scanout: without it the tags still describe OBP's
+ * console layout and the image scans out as tile-alternating garbage (the M5
+ * "checkerboard"). After it, scanout reads IMAGE0 ONLY, single-sample,
+ * CPU-linear — no dual-buffer mirroring at 32bpp. HW-PROVEN 2026-07-10.
+ *
+ * Packet = RHEL3 DDX WCClearFrameBuffer payload (frag-system reg9 := 0x98
+ * fast-clear mode, full-screen Rectangle2D, reg9 := 0x02000104 normal-mode
+ * restore) wrapped in the proven M3/Solaris SPR/SPLR routing framing.
+ * Caller must wc_rop_wait() before and after, like wc_rop_jfb().
+ * ⚠ Only send with GSR at a known-good routing (boot value WC_GSR_BOOT);
+ * a mis-routed FIFO write is a fatal machine check, not an error return. */
+static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
+				 int ncougars)
+{
+	void __iomem *reg = regs + WC_JFB_ENGINE;
+	u32 fifow = hdisplay <= 1024 ? 0x400 : hdisplay <= 2048 ? 0x800 : 0x1000;
+	u32 w = ((fifow + ncougars - 1) / ncougars + 0x1f) >> 5;
+
+	writel(0x00400011, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
+	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);
+	writel(0x61081000, reg); writel(0, reg); writel(0, reg);
+	writel(0x64000600, reg); writel(0x00000098, reg); writel(w << 16, reg);
+	writel(0x11000000, reg); writel(0, reg);
+	writel(((u32)vdisplay << 16) | (w * ncougars * 64), reg);
+	writel(0x64000200, reg); writel(0x02000104, reg);
+	writel(0x5a000001, reg); writel(0x5b000001, reg);
+}
+
 /* The 8bpp overlay treats pixel value 0xff as a TRANSPARENCY KEY — the RAMDAC
  * shows the image plane beneath instead of CLUT[0xff]. Proven on XVR-1200 hw
  * (only 0xff is transparent; 0xfe renders opaque). So the highest opaque RGB332
- * index is 0xfe; a straight-through 8bpp index path must avoid emitting 0xff. */
+ * index is 0xfe; a straight-through 8bpp index path must avoid emitting 0xff.
+ * Truecolor mode inverts this: fill BOTH overlay buffers with 0xff so the
+ * whole screen shows the IMAGE plane (phase5_truecolor_impl_spec.md §4). */
 #define WC_RGB332_OPAQUE_MAX	0xfe
+#define WC_OVERLAY_TRANSPARENT	0xff
 
 /* ---- CLUT ---------------------------------------------------------------- */
 

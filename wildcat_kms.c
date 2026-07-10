@@ -2,11 +2,13 @@
 /*
  * wildcat_kms — minimal DRM/KMS driver for 3DLabs Wildcat 4 / Sun XVR-1200.
  *
- * Milestone 7 (v0.2) — REAL MODESET (replaces v0.1's "adopt the OBP mode"):
+ * Milestone 8 (v0.3) — TRUECOLOR: real 32bpp XRGB8888 scanout from the
+ * IMAGE plane, per findings/phase5_display/phase5_truecolor_impl_spec.md
+ * (every step hardware-proven 2026-07-10, live wcreg session, screen15.jpg):
  *
  *  - PCI probe (fn0 only); maps BAR1 (register block) and BAR0 (FB aperture).
- *  - Full hardware mode-set on every pipe enable, ported 1:1 from the
- *    Solaris 9 XVR-1200 kernel driver (/solaris9/jfb: jfb_video_init ->
+ *  - Full hardware mode-set on every pipe enable (M7/v0.2), ported 1:1 from
+ *    the Solaris 9 XVR-1200 kernel driver (/solaris9/jfb: jfb_video_init ->
  *    jfb_load_sync_regs -> jfb_video_layout -> jfb_multiview_init), per
  *    findings/phase5_display/phase5_modeset_impl_spec.md §8. Video PLL,
  *    VTG/sync/blank timing, pixel FIFO, RAMDAC routing and the scanout
@@ -16,26 +18,27 @@
  *    mode list up to 1280x1024 is exposed; every formula was verified
  *    byte-exact against the live OBP-programmed 1280x1024@60 registers.
  *  - One drm_simple_display_pipe = connector + CRTC + plane + encoder.
- *  - It ADVERTISES XRGB8888 to userspace (so the Xorg `modesetting` DDX,
- *    Wayland compositors and Qt eglfs/kms actually bind — the whole point of
- *    KMS on this non-VGA card). Each frame is converted to 8bpp RGB332
- *    (host-endian, see wc_convert_rect) and put into BOTH physical overlay
- *    buffers (WC_FB8_ADDR0/1). That is the *proven-clean* 8bpp overlay path
- *    from the fbdev driver (M2/M4): the RAMDAC picks buffer 0 or 1 per tile,
- *    and both hold identical pixels, so there is never a stale/checkerboard
- *    tile. The CLUT is loaded with a fixed 3-3-2 ramp so the RGB332 indices
- *    render as colour.
- *
- *    COLOUR IS COARSE (8/8/4 levels). Full truecolor needs the per-window WID
- *    colour-model RE + engine-driven scanout (see phase5_modeset.md
- *    §"M5 CORRECTION"); that is a later milestone. RGB332 is used here because
- *    it is the only >0-colour format that reaches the screen correctly with
- *    zero new hardware RE.
+ *  - TRUECOLOR (truecolor=1, default): after every modeset the driver fires
+ *    the 2D-engine FAST-CLEAR (wc_fast_clear — the RHEL3 WCClearFrameBuffer
+ *    packet), which (re)initialises the hidden per-pixel sample/WID/buffer
+ *    tag planes the CPU cannot address; without it the IMAGE plane scans out
+ *    as tile-alternating garbage (the M5 "checkerboard"). Then all four CMC
+ *    descriptors are set to WC_CMC_IMAGE32 and both 8bpp overlay buffers are
+ *    filled with the 0xFF transparency key so every pixel shows the IMAGE
+ *    plane. Scanout is then a plain CPU copy of XRGB8888 into IMAGE0 ONLY
+ *    (single buffer — post-clear IMAGE1 is not scanned, hw-proven), stored
+ *    little-endian (the aperture is LE; source is read CPU-native, the
+ *    proven M6 endian model).
+ *  - FALLBACK (truecolor=0): the proven-clean M6 8bpp overlay path — each
+ *    frame converted to RGB332 (host-endian, see wc_convert_rect) and put
+ *    into BOTH physical overlay buffers (WC_FB8_ADDR0/1; the RAMDAC picks
+ *    buffer 0 or 1 per tile), fixed 3-3-2 CLUT ramp. Coarse colour, kept as
+ *    the known-good path and for console-restore experiments.
  *
  *  - dumb GEM = shmem (system RAM). Scanout is still a CPU copy, exactly like
  *    the fbdev deferred-io path. The M3 JFB 2D command engine (VRAM->VRAM,
- *    proven) will replace this CPU copy in a later increment, together with
- *    real modeset and truecolor.
+ *    proven) may replace this CPU copy in a later increment (engine ops are
+ *    tag-aware, and post-fast-clear the tags are sane).
  *
  *  - fbdev-over-KMS via drm_fbdev_shmem (Linux text console on /dev/dri/card0).
  *
@@ -81,7 +84,14 @@
  * buffers (M2/M4). See findings/phase6_kms/phase6_m6_kms_bringup.md. */
 static int param_heal = 1;
 module_param_named(heal, param_heal, int, 0444);
-MODULE_PARM_DESC(heal, "1=engine identity-copy heals buf1 from buf0 (halves PIO; EXPERIMENTAL), 0=CPU mirror to both buffers (proven)");
+MODULE_PARM_DESC(heal, "8bpp fallback only: 1=engine identity-copy heals buf1 from buf0 (halves PIO), 0=CPU mirror to both buffers");
+
+/* truecolor=1 (default): 32bpp XRGB8888 scanout from the IMAGE plane (engine
+ * fast-clear + CMC 0x10000 + transparent overlay), hw-proven 2026-07-10.
+ * truecolor=0: the M6 8bpp RGB332 overlay path (coarse colour, known-good). */
+static int param_truecolor = 1;
+module_param_named(truecolor, param_truecolor, int, 0444);
+MODULE_PARM_DESC(truecolor, "1=32bpp IMAGE-plane scanout (default), 0=8bpp RGB332 overlay fallback");
 
 struct wildcat_device {
 	struct drm_device drm;
@@ -90,11 +100,14 @@ struct wildcat_device {
 
 	void __iomem *regs;		/* BAR1 register block */
 	void __iomem *fb;		/* BAR0 aperture */
-	u32 buf0, buf1;			/* byte offsets of the 8bpp buffer pair */
+	u32 img0;			/* byte offset of the 32bpp IMAGE0 buffer */
+	u32 buf0, buf1;			/* byte offsets of the 8bpp overlay pair */
 	u32 width, height;
 	u32 stride_px;			/* hw scanout stride (== bytes/line at 8bpp) */
-	bool heal;			/* engine broadcasts buf0->buf1 (else CPU mirror) */
-	u8 *scratch;			/* RGB332 conversion target, one screen */
+	bool truecolor;			/* 32bpp IMAGE-plane scanout (else RGB332) */
+	bool heal;			/* 8bpp: engine broadcasts buf0->buf1 (else CPU mirror) */
+	u8 *scratch;			/* 8bpp: RGB332 conversion target, one screen */
+	__le32 *linebuf;		/* 32bpp: one LE-swabbed staging row */
 
 	/* mode-set state (config-header straps + pipe-0 routing words) */
 	u32 fb_base32;			/* low 32 bits of BAR0 bus address */
@@ -255,6 +268,39 @@ static void wc_write_gsr(struct wildcat_device *wc, u32 val)
 			writel(readl(wc->regs + WC_CG_DOG_TRACK),
 			       wc->regs + WC_CG_DOG_TRACK);
 }
+
+/* Write the four CG_COLOR_MODE_CTRL descriptors inside a vblank window —
+ * the proven wcreg `cmc` protocol (jfb_arm_vrt combo): arm VRT (CSR bit16)
+ * + clear pending (bit24, w1c), poll pending for a bit over one frame, write
+ * the four words, then ack + disarm. On poll timeout write immediately, like
+ * the tool does (harmless: worst case is one visible tear frame). */
+static void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4])
+{
+	void __iomem *regs = wc->regs;
+	u32 csr = readl(regs + WC_STATUS);
+	int i;
+
+	writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN | WC_STATUS_VRT_PEND,
+	       regs + WC_STATUS);
+	readl(regs + WC_STATUS);
+	for (i = 40000; i; i--) {	/* ~40ms: > 2 frames at 60Hz */
+		if (readl(regs + WC_STATUS) & WC_STATUS_VRT_PEND)
+			break;
+		udelay(1);
+	}
+	for (i = 0; i < 4; i++)
+		writel(cmc[i], regs + WC_COLOR_MODE0 + 4 * i);
+	csr = readl(regs + WC_STATUS);
+	writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) | WC_STATUS_VRT_PEND,
+	       regs + WC_STATUS);
+	readl(regs + WC_STATUS);
+}
+
+/* Console/OBP CMC restore set (cmtable — the only four values Solaris ever
+ * programs; slot 1 = the 8bpp indexed overlay the console WID selects). */
+static const u32 wc_cmc_console[4] = {
+	WC_CMC_CONSOLE0, WC_CMC_CONSOLE1, WC_CMC_CONSOLE2, WC_CMC_CONSOLE3,
+};
 
 /* Only the low 32MB of the 128MB BAR0 are DDR-backed on this board
  * (hw-probed; the strap claims 128MB but writes above 32MB read back
@@ -502,9 +548,11 @@ static int wc_modeset(struct wildcat_device *wc,
 	wc->width = w;
 	wc->height = h;
 	wc->stride_px = stride;
+	wc->img0 = img0 - wc->fb_base32;	/* == 0: IMAGE0 sits at BAR0+0 */
 	wc->buf0 = ovl0 - img0;
 	wc->buf1 = ovl1 - img0;
-	memset(wc->scratch, 0, WC_SCRATCH_SIZE);
+	if (wc->scratch)
+		memset(wc->scratch, 0, WC_SCRATCH_SIZE);
 
 	drm_dbg(&wc->drm,
 		"modeset %ux%u: clk %u->%u kHz pll %08x vtg %08x resolver %08x fifo %x/%x bufs +%x/+%x stride %u\n",
@@ -561,21 +609,50 @@ static void wc_convert_rect(struct wildcat_device *wc, const void *src,
 	}
 }
 
-/* Convert the damaged region of the XRGB8888 source to RGB332 (wc_convert_rect)
- * into the matching position of the persistent full-frame scratch buffer, then
- * get the affected rows into BOTH physical overlay buffers. wc_convert_rect
- * writes each clip pixel at its true (x,y) in scratch. Row-granular (whole
- * stride rows) keeps the copy simple; the win over full-frame is only touching
- * the dirty rows — a console line (~16 rows), not all 1024.
+/* Truecolor: copy the damaged clip of the XRGB8888 source into IMAGE0 —
+ * SINGLE buffer (post-fast-clear IMAGE1 is not scanned, hw-proven), linear,
+ * stride_px * 4 bytes/line. Each source word is read CPU-NATIVE (fbcon fills
+ * its palette host-native — the proven M6 endian model, see wc_convert_rect)
+ * and stored LITTLE-ENDIAN, because the aperture is LE (the truecolor gradient
+ * proved px = R<<16|G<<8|B stored LE). One row is swabbed into a small staging
+ * buffer so the aperture write is a single memcpy_toio per row, not 1 PIO
+ * store per pixel. Clip-granular: only the damaged pixels are touched. */
+static void wc_flush_rect32(struct wildcat_device *wc,
+			    struct drm_plane_state *state,
+			    const struct drm_rect *rect)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
+	unsigned int dst_pitch = wc->stride_px * 4;
+
+	for (y = 0; y < h; y++) {
+		const u32 *s = (const u32 *)((const u8 *)shadow->data[0].vaddr +
+			(size_t)(rect->y1 + y) * fb->pitches[0] +
+			(size_t)rect->x1 * 4);
+		size_t off = wc->img0 + (size_t)(rect->y1 + y) * dst_pitch +
+			     (size_t)rect->x1 * 4;
+
+		for (x = 0; x < w; x++)
+			wc->linebuf[x] = cpu_to_le32(s[x]);
+		memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
+	}
+}
+
+/* 8bpp fallback: convert the damaged region of the XRGB8888 source to RGB332
+ * (wc_convert_rect) into the matching position of the persistent full-frame
+ * scratch buffer, then get the affected rows into BOTH physical overlay
+ * buffers. wc_convert_rect writes each clip pixel at its true (x,y) in
+ * scratch. Row-granular (whole stride rows) keeps the copy simple; the win
+ * over full-frame is only touching the dirty rows — a console line (~16
+ * rows), not all 1024.
  *
  * The RAMDAC picks buffer 0/1 per tile, so both must hold identical pixels or
  * the screen checkerboards (buffer-alias FB8_ADDR1:=FB8_ADDR0 was tested and
  * FAILED — see findings). Two ways to satisfy that:
  *  - heal=1: write the rows to buffer 0 (one PIO pass), then broadcast into
  *    buffer 1 with a single JFB engine screen->screen copy of the same rows.
- *    The engine writes BOTH WID buffers from one source read (M3-proven), so an
- *    identity copy heals buffer 1 from the freshly-written buffer 0 *iff* the
- *    engine reads buffer 0. That is the hardware question this path tests.
+ *    The engine writes BOTH WID buffers from one source read (hw-proven M6).
  *  - heal=0: the proven CPU mirror — memcpy_toio the rows to both buffers.
  */
 static void wildcat_flush_rect(struct wildcat_device *wc,
@@ -590,6 +667,11 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 
 	if (!fb)
 		return;
+
+	if (wc->truecolor) {
+		wc_flush_rect32(wc, state, rect);
+		return;
+	}
 
 	/* XRGB8888 -> RGB332, host-endian (see wc_convert_rect: the LE-only
 	 * kernel helper byte-swaps colours on this big-endian sparc64). */
@@ -636,8 +718,41 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 			crtc_state->adjusted_mode.vdisplay);
 		return;
 	}
+	if (wc->truecolor) {
+		static const u32 cmc_image[4] = {
+			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
+			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
+		};
+		size_t obytes = (size_t)wc->stride_px * wc->height;
+
+		/* The jfb modeset tail leaves GSR = 0x010f01ff. Restore the
+		 * main routing (== the fresh-boot value 0x010f0103 on this
+		 * board) before touching the FIFO: the fast-clear was proven
+		 * under it, and a FIFO write under a bad routing is a fatal
+		 * machine check (phase5_truecolor_re.md §PANIC). Scanout
+		 * composition is identical under 0x0103 and 0x01ff (MISR-
+		 * proven), so it stays at gsr_main from here on. */
+		wc_write_gsr(wc, wc->gsr_main);
+
+		/* Engine FAST-CLEAR: reinitialise the hidden per-pixel
+		 * sample/WID/buffer tags — REQUIRED after every modeset,
+		 * else the IMAGE plane scans out as tile garbage. */
+		wc_rop_wait(wc->regs);
+		wc_fast_clear(wc->regs, wc->width, wc->height,
+			      wc->num_cougars);
+		if (!wc_rop_wait(wc->regs))
+			drm_warn(&wc->drm, "fast-clear did not retire\n");
+
+		/* All four CMC slots -> 32bpp IMAGE descriptor (per-pixel
+		 * WID becomes irrelevant), then both overlay buffers -> the
+		 * 0xFF transparency key so the IMAGE plane shows through. */
+		wc_write_cmc(wc, cmc_image);
+		memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
+		memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
+	} else {
+		wc_load_332_clut(wc->regs);
+	}
 	drm_rect_init(&full, 0, 0, wc->width, wc->height);
-	wc_load_332_clut(wc->regs);
 	wildcat_flush_rect(wc, plane_state, &full);
 }
 
@@ -648,6 +763,14 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	/* DPMS off (0, per the e3d/WC_DPMS_STATE decode); re-enable runs the
 	 * full modeset, so blanking here is safe now that modeset is real. */
 	writel(0, wc->regs + WC_DPMS_STATE);
+
+	/* Put the console/OBP descriptor set back so whatever scans out next
+	 * (8bpp fbdev module, OBP) sees the overlay again. The overlay bytes
+	 * themselves are gone (we filled them with the transparency key) — the
+	 * OBP console text only comes back on a PROM reset — but the COLOUR
+	 * MODEL is restored. Re-enable re-runs the full truecolor sequence. */
+	if (wc->truecolor)
+		wc_write_cmc(wc, wc_cmc_console);
 }
 
 static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -720,7 +843,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-1200 (KMS)",
 	.major			= 0,
-	.minor			= 2,
+	.minor			= 3,
 	.fops			= &wildcat_fops,
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
@@ -784,11 +907,21 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wc->gsr_slave = wc->num_cougars >= 2 ?
 			((mask & ~1u) | 0x200) | 0x10f0000 : 0;
 	wc->fb_base32 = (u32)(pci_resource_start(pdev, 0) & 0xfffffff0);
+	wc->truecolor = param_truecolor;
 	wc->heal      = param_heal;
 
-	wc->scratch = devm_kzalloc(&pdev->dev, WC_SCRATCH_SIZE, GFP_KERNEL);
-	if (!wc->scratch)
-		return -ENOMEM;
+	if (wc->truecolor) {
+		/* one LE staging row; max stride = next_pow2(max_width 1280) */
+		wc->linebuf = devm_kmalloc(&pdev->dev, 2048 * sizeof(u32),
+					   GFP_KERNEL);
+		if (!wc->linebuf)
+			return -ENOMEM;
+	} else {
+		wc->scratch = devm_kzalloc(&pdev->dev, WC_SCRATCH_SIZE,
+					   GFP_KERNEL);
+		if (!wc->scratch)
+			return -ENOMEM;
+	}
 
 	ret = drmm_mode_config_init(dev);
 	if (ret)
@@ -826,10 +959,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
 
 	dev_info(&pdev->dev,
-		 "wildcat KMS v0.2 (real modeset): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x, buf1 via %s\n",
+		 "wildcat KMS v0.3 (%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
+		 wc->truecolor ? "truecolor XRGB8888, IMAGE0"
+			       : "8bpp RGB332 overlay fallback",
 		 wc->num_cougars, wc->clkgen_c2, wc->vtg_bit18,
 		 wc->gsr_main, wc->gsr_load, wc->gsr_slave,
-		 wc->heal ? "engine copy (heal)" : "CPU mirror");
+		 wc->truecolor ? "" : wc->heal ? ", buf1 via engine copy (heal)"
+					       : ", buf1 via CPU mirror");
 	return 0;
 }
 
