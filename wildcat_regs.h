@@ -46,6 +46,59 @@
 #define WC_STATUS_VRT_PEND	0x01000000	/* vblank pending (w1c) */
 #define WC_STATUS_KEEP		0x007f000b	/* bits preserved on write */
 
+/* ---- Mode-set registers (phase5 modeset RE) ------------------------------
+ * Sources: /solaris9/jfb jfb_load_sync_regs@0x120d04, jfb_video_layout,
+ * jfb_multiview_init, DetermineConfiguration3 (all decompiled + the computed
+ * values verified byte-exact against the live OBP-programmed XVR-1200 —
+ * findings/phase5_display/phase5_modeset_impl_spec.md).  BAR1 byte offset ==
+ * CG word index * 4 throughout (display window regs carry the CG_* names of
+ * findings/registers.md; a few are unnamed in every binary and stay numeric).
+ */
+#define WC_CG_GSR		0x8040	/* 0x2010 subsystem routing */
+#define WC_CG_RESOLVER		0x805c	/* 0x2017 CG_RESOLVER_CONTROL */
+#define WC_CG_MSLINK0		0x8060	/* 0x2018 multisample link bank 0 */
+#define WC_CG_MSLINK1		0x8064	/* 0x2019 */
+#define WC_CG_CLIP_LOW		0x8068	/* 0x201a CG_DISPLAY_CLIP_LOW */
+#define WC_CG_CLIP_HIGH		0x806c	/* 0x201b CG_DISPLAY_CLIP_HIGH */
+/* 0x8070 WC_RESOLUTION == 0x201c CG_DIRECT_ACCESS_DESKTOP_SIZE,
+ * 0x8074 WC_CONFIG     == 0x201d CG_DIRECT_ACCESS_CONFIGURATION,
+ * 0x8078..0x8084       == 0x201e..0x2021 IMAGE/OVERLAY buffer bases (above) */
+#define WC_CG_DEPTH_ADDR	0x8088	/* 0x2022 depth buffer base */
+#define WC_CG_STENCIL_ADDR	0x808c	/* 0x2023 stencil buffer base */
+#define WC_CG_INVALID_ADDR	0x8090	/* 0x2024 fb-invalid base */
+#define WC_CG_CURSOR_CTRL	0x80ac	/* 0x202b CG_CURSOR_CONTROL */
+#define WC_CG_RAMDAC_CTRL	0x80c4	/* 0x2031 CG_RAMDAC_CONTROL */
+#define WC_CG_DOG_TRACK		0x80cc	/* 0x2033 CG_DOG_TRACK_TIMING (GSR strobe) */
+#define WC_CG_FIFO_DA_CTRL	0x80d0	/* 0x2034 CG_PIXEL_FIFO_DIRECT_ACCESS_CONTROL */
+#define WC_CG_FIFO_CTRL		0x80d4	/* 0x2035 CG_PIXEL_FIFO_CONTROL */
+#define WC_CG_TIMING_LATCH	0x80dc	/* 0x2037 (unnamed) timing commit strobe */
+#define WC_CG_VTG_CTRL		0x80ec	/* 0x203b CG_VTG_CONTROL */
+#define WC_CG_VIDEO_CLK_CTRL	0x80f4	/* 0x203d CG_VIDEO_CLOCK_CONTROL */
+#define WC_CG_HBLANK		0x80f8	/* 0x203e CG_HORIZONTAL_BLANK: total<<16|active, half-px */
+#define WC_CG_HSYNC		0x80fc	/* 0x203f CG_HORIZONTAL_SYNC: end<<16|start, half-px */
+#define WC_CG_HSHIFT_EN		0x8100	/* 0x2040 CG_HORIZONTAL_SHIFT_ENABLE */
+#define WC_CG_VBLANK_P(i)	(0x8104 + (i) * 4) /* 0x2041.. P0..P5, half-lines */
+#define WC_CG_VSYNC_P(i)	(0x811c + (i) * 4) /* 0x2047.. P0..P5, half-lines */
+#define WC_CG_MVIEW_DONE	0x8134	/* 0x204d CG_MULTIVIEW_DONE_CONTROL */
+#define WC_CG_MVIEW_ALIGN	0x8138	/* 0x204e CG_MULTIVIEW_PIXEL_ALIGN_CONTROL */
+#define WC_CG_MSLINK2		0x8158	/* 0x2056 multisample link bank 2 */
+#define WC_CG_MSLINK3		0x815c	/* 0x2057 */
+#define WC_CG_UNBLANK0		0x81a8	/* 0x206a (unnamed) output unblank */
+#define WC_CG_UNBLANK1		0x81ac	/* 0x206b */
+/* Python/global block */
+#define WC_PY_MVIEW_MODE	0x3188	/* 0xc62 multiview/genlock handshake */
+#define WC_PY_MODE_ACK		0x31a0	/* 0xc68 mode-change ack */
+#define WC_PY_INTERLACE		0x31bc	/* 0xc6f interlace control (pipe 0) */
+#define WC_PY_CLKSRC		0x31c0	/* 0xc70 clock source */
+/* Video PLL bank (pipe 0 == shared bank; per-pipe stride (pipe<<2)*0x100) */
+#define WC_PLL_DATA		0x40b0	/* 0x102c */
+#define WC_PLL_STROBE		0x40c0	/* 0x1030: 0x1000 -> 10us -> 0 */
+/* Board config-header straps (byte reads; DetermineConfiguration3) */
+#define WC_STRAP_NCOUGARS	0x32a4	/* & 0xf = total cougar count */
+#define WC_STRAP_CLKGENC0	0x32b2	/* clkgen C0 MHz; SelectedClkGenCFreqTimes2 = *2 */
+#define WC_STRAP_FLAGS		0x32b9	/* bit2: VTG bit18; bit4: shared PLL bank; bit7: suppress 1-cougar VCC bit1 */
+#define WC_STRAP_VRAM		0x32d0	/* VRAM size in 16MB units */
+
 /* 32bpp multisample-image colour-mode descriptor (EXPERIMENTAL, KNOWN BROKEN —
  * see findings/phase5_display/phase5_modeset.md §"M5 CORRECTION"). */
 #define WC_CMC_IMAGE32	0x00010000

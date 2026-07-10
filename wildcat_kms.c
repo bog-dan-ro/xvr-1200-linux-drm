@@ -2,16 +2,20 @@
 /*
  * wildcat_kms — minimal DRM/KMS driver for 3DLabs Wildcat 4 / Sun XVR-1200.
  *
- * Milestone 6 (v0.1) — first DRM/KMS bring-up. Deliberately minimal:
+ * Milestone 7 (v0.2) — REAL MODESET (replaces v0.1's "adopt the OBP mode"):
  *
  *  - PCI probe (fn0 only); maps BAR1 (register block) and BAR0 (FB aperture).
- *  - TAKES OVER the mode OBP already programmed. It reads the live geometry
- *    from WC_RESOLUTION / WC_CONFIG and the scanout-buffer pair from
- *    WC_FB8_ADDR0/1. There is NO real modeset yet — the phase5 sequence
- *    (jfb_load_sync_regs, findings/phase5_display/phase5_modeset.md) is the
- *    next increment.
- *  - One drm_simple_display_pipe = connector + CRTC + plane + encoder, single
- *    fixed mode at the detected resolution.
+ *  - Full hardware mode-set on every pipe enable, ported 1:1 from the
+ *    Solaris 9 XVR-1200 kernel driver (/solaris9/jfb: jfb_video_init ->
+ *    jfb_load_sync_regs -> jfb_video_layout -> jfb_multiview_init), per
+ *    findings/phase5_display/phase5_modeset_impl_spec.md §8. Video PLL,
+ *    VTG/sync/blank timing, pixel FIFO, RAMDAC routing and the scanout
+ *    buffer layout are all computed from the requested drm_display_mode;
+ *    board parameters (cougar count, clkgen frequency, VTG strap) are read
+ *    from the config-header straps like the vendor driver does. The DMT
+ *    mode list up to 1280x1024 is exposed; every formula was verified
+ *    byte-exact against the live OBP-programmed 1280x1024@60 registers.
+ *  - One drm_simple_display_pipe = connector + CRTC + plane + encoder.
  *  - It ADVERTISES XRGB8888 to userspace (so the Xorg `modesetting` DDX,
  *    Wayland compositors and Qt eglfs/kms actually bind — the whole point of
  *    KMS on this non-VGA card). Each frame is converted to 8bpp RGB332
@@ -44,11 +48,14 @@
 #include <linux/pci.h>
 #include <linux/delay.h>
 #include <linux/iosys-map.h>
+#include <linux/log2.h>
+#include <linux/sizes.h>
 
 #include <drm/drm_aperture.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_fbdev_shmem.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -88,10 +95,423 @@ struct wildcat_device {
 	u32 stride_px;			/* hw scanout stride (== bytes/line at 8bpp) */
 	bool heal;			/* engine broadcasts buf0->buf1 (else CPU mirror) */
 	u8 *scratch;			/* RGB332 conversion target, one screen */
-	struct drm_display_mode mode;	/* the single reported mode */
+
+	/* mode-set state (config-header straps + pipe-0 routing words) */
+	u32 fb_base32;			/* low 32 bits of BAR0 bus address */
+	u32 num_cougars;		/* rasterizers driving head 0 (strap) */
+	u32 clkgen_c2;			/* SelectedClkGenCFreqTimes2 (strap MHz*2) */
+	bool vtg_bit18;			/* strap: VTG_CONTROL base 0x40002 not 2 */
+	bool suppress_1c_vcc_bit1;	/* strap bit7 (1-cougar boards only) */
+	u32 gsr_main, gsr_load, gsr_slave;
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
+
+/* ============================ real mode-set =================================
+ *
+ * Ported 1:1 from the Solaris 9 XVR-1200 kernel driver (/solaris9/jfb):
+ * jfb_video_init -> jfb_load_sync_regs -> jfb_video_layout ->
+ * jfb_multiview_init, per findings/phase5_display/phase5_modeset_impl_spec.md.
+ * Every formula was decompile-extracted and verified byte-exact against the
+ * live OBP-programmed registers of this board (VESA 1280x1024@60: PLL word
+ * 0xa9373fbc, RESOLVER 0x83ff1400, HSYNC 0x02d00298, HBLANK 0x034c0280,
+ * HSHIFT 0x0280034c, VSYNC_P5 0x08080802, VBLANK_P5 0x08540800, RAMDAC base
+ * 0x0833xxxx, VCC base 0x111000).  Known jfb-vs-OBP deltas we inherit from
+ * jfb (Sun's shipping driver, so presumed at least as correct as the boot
+ * fcode): the pixel-FIFO "+a" addend is one less than OBP's and FIFO_CTRL's
+ * low byte carries c2 (OBP: c1); VTG bit5 stays 0 (OBP sets it); the
+ * multiview align reg ends up 0 (OBP leaves it set).
+ *
+ * Single head (pipe 0) only.  NOTE the "slave" routing pass is NOT a second
+ * head: with 2 Cougar rasterizers on one pipe, the second Cougar is brought
+ * up through the slave/load routing words (DetermineConfiguration3: slave =
+ * (((1<<n)-2) | 0x200) | 0x10f0000 = 0x010f0202 for n=2 — non-zero, so the
+ * slave branches below DO run on the XVR-1200).
+ */
+
+/* Wildcat on-chip video PLL ("PLL6s2"/FSC, 67.5MHz reference — strap
+ * 0x32ba bit4 confirms the 67.5MHz variant on this board):
+ *   out kHz = 67500*M/(N*P1*P2),  M 3..72, N 1..27, P1/P2 1..8,
+ *   VCO = 67500*M/N in [vco_min(M) .. 800000] kHz,
+ *   vco_min = 400/604/700 MHz for M 3-34 / 35-50 / 51-72.
+ * Tables verbatim from /solaris9/jfb .rodata @0x1283ec (== phase5_pll.md). */
+static const u8 wc_pll_mval[22] = {
+	0x00, 0xbc, 0x70, 0xfa, 0x3b, 0x6e, 0xf1, 0xb3, 0x4d, 0xec, 0x2b,
+	0x29, 0xcb, 0x83, 0x84, 0xa2, 0x7b, 0x72, 0x18, 0x73, 0x69, 0x00,
+};
+static const u8 wc_pll_nval[12] = {
+	0x00, 0x14, 0x19, 0x22, 0x34, 0x06, 0x17, 0x18, 0x1d, 0x1e, 0x1f, 0x00,
+};
+static const u8 wc_pll_pval[9] = { 0, 7, 6, 5, 4, 3, 2, 1, 0 };
+static const u8 wc_pll_ctrl[5] = { 0x21, 0x29, 0x2a, 0x32, 0x73 };
+/* (P2<<4 | P1) pairs, descending P1*P2 product — search order matters */
+static const u8 wc_pll_p1p2[30] = {
+	0x88, 0x87, 0x77, 0x86, 0x76, 0x85, 0x66, 0x75, 0x84, 0x65,
+	0x74, 0x55, 0x83, 0x73, 0x54, 0x63, 0x82, 0x53, 0x72, 0x62,
+	0x52, 0x33, 0x81, 0x71, 0x61, 0x51, 0x41, 0x31, 0x21, 0x11,
+};
+
+/* GetPllVideoRegisterValue (jfb @0x115f54).  Hardware-verified: (M=8, N=1,
+ * P1=1, P2=5) -> 0xa9373fbc, the exact word OBP left in the PLL bank. */
+static u32 wc_pll_word(u32 m, u32 n, u32 p1, u32 p2)
+{
+	u32 mbit = m & 7, menc, nenc, ctrl;
+
+	menc = ((wc_pll_mval[m >> 3] >> mbit) |
+		(wc_pll_mval[(m >> 3) + 1] << (8 - mbit))) & 0xff;
+	if (n == 1) {
+		nenc = 0x3f;
+	} else {
+		u32 nbit = n % 6;
+
+		nenc = ((wc_pll_nval[n / 6] >> nbit) |
+			(wc_pll_nval[n / 6 + 1] << (6 - nbit))) & 0x3f;
+	}
+	ctrl = m < 5 ? wc_pll_ctrl[0] : m < 17 ? wc_pll_ctrl[1] :
+	       m < 35 ? wc_pll_ctrl[2] : m < 71 ? wc_pll_ctrl[3] :
+	       wc_pll_ctrl[4];
+	return 0x80000000 | ctrl << 24 | (u32)wc_pll_pval[p2] << 20 |
+	       (u32)wc_pll_pval[p1] << 16 | nenc << 8 | menc;
+}
+
+/* jfb_calc_video_pll (@0x1160dc), best-fit variant (closest != 0).  The
+ * original accepts candidates inside a symmetric band of ±tol permille and
+ * widens tol 4..18, tracking min |err| across all passes; each pass's
+ * candidate set is a subset of the ±18‰ one and the scan order inside a
+ * pass is identical, so a single ±18‰ best-fit pass is equivalent. */
+static int wc_pll_calc(u32 target_khz, u32 *achieved_khz, u32 *pll_word)
+{
+	u32 lo = target_khz - target_khz * 18 / 1000;
+	u32 hi = target_khz + target_khz * 18 / 1000;
+	u32 best = 0, best_err = ~0u, bm = 0, bn = 0, bp1 = 0, bp2 = 0;
+	u32 n, m, i;
+
+	if (!target_khz || target_khz > 350000)
+		return -EINVAL;
+	for (n = 1; n <= 27; n++) {
+		u32 vco_unit = 67500 / n;	/* integer div first, as jfb */
+
+		if (vco_unit < 2500)
+			break;
+		for (i = 0; i < 30; i++) {
+			u32 p1 = wc_pll_p1p2[i] & 0xf, p2 = wc_pll_p1p2[i] >> 4;
+
+			for (m = 72; m >= 3; m--) {
+				u32 vco = vco_unit * m, cand, err;
+				u32 vco_min = m >= 51 ? 700000 :
+					      m >= 35 ? 604000 : 400000;
+
+				if (vco > 800000)
+					continue;
+				if (vco < vco_min)
+					break;
+				cand = 67500 * m / (n * p1 * p2);
+				if (cand > hi)
+					continue;
+				if (cand < lo)
+					break;	/* cand only shrinks with m */
+				err = cand > target_khz ? cand - target_khz :
+							  target_khz - cand;
+				if (err < best_err) {
+					best_err = err;
+					best = cand;
+					bm = m;
+					bn = n;
+					bp1 = p1;
+					bp2 = p2;
+					if (!err)
+						goto done;
+				}
+			}
+		}
+	}
+done:
+	if (!best)
+		return -ERANGE;
+	*achieved_khz = best;
+	*pll_word = wc_pll_word(bm, bn, bp1, bp2);
+	return 0;
+}
+
+/* PLL bank load strobe (pipe 0 == the shared bank at the same offset) */
+static void wc_pll_load(struct wildcat_device *wc, u32 word)
+{
+	writel(word, wc->regs + WC_PLL_DATA);
+	writel(0x1000, wc->regs + WC_PLL_STROBE);
+	udelay(10);
+	writel(0, wc->regs + WC_PLL_STROBE);
+}
+
+/* CGWriteSubsystemRoutingRegister: write the GSR; if the 0xff00 field
+ * changed, strobe DOG_TRACK_TIMING x10 (read + write back). */
+static void wc_write_gsr(struct wildcat_device *wc, u32 val)
+{
+	u32 old = readl(wc->regs + WC_CG_GSR);
+	int i;
+
+	writel(val, wc->regs + WC_CG_GSR);
+	if ((old ^ val) & 0xff00)
+		for (i = 0; i < 10; i++)
+			writel(readl(wc->regs + WC_CG_DOG_TRACK),
+			       wc->regs + WC_CG_DOG_TRACK);
+}
+
+/* Only the low 32MB of the 128MB BAR0 are DDR-backed on this board
+ * (hw-probed; the strap claims 128MB but writes above 32MB read back
+ * 0xffffffff).  The buffer layout ends at 16*next_pow2(w)*h from base. */
+#define WC_VRAM_BACKED	0x02000000u
+#define WC_SCRATCH_SIZE	(WC_VRAM_BACKED / 16)	/* == max stride*height */
+
+static enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
+					  const struct drm_display_mode *mode)
+{
+	u32 bytes = (1u << order_base_2(mode->hdisplay)) * mode->vdisplay;
+	u32 khz, word;
+
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+		return MODE_NO_INTERLACE;
+	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
+		return MODE_NO_DBLESCAN;
+	if (bytes > WC_SCRATCH_SIZE)	/* == layout end > WC_VRAM_BACKED */
+		return MODE_MEM;
+	if (wc_pll_calc(mode->clock, &khz, &word))
+		return MODE_CLOCK_RANGE;
+	return MODE_OK;
+}
+
+/* The full mode-set.  Caller must have drained the 2D engine (jfb calls
+ * ifb_flush_graphics + jfb_wait_piosafe first).  Register write ORDER is
+ * preserved from the jfb_load_sync_regs decompile; the udelay(1000)s are
+ * the vendor's drv_usecwait guards. */
+static int wc_modeset(struct wildcat_device *wc,
+		      const struct drm_display_mode *mode)
+{
+	void __iomem *regs = wc->regs;
+	u32 w = mode->hdisplay, h = mode->vdisplay;
+	u32 n = wc->num_cougars;
+	/* horizontal positions in half-pixels (2 dots/clock), active-first */
+	u32 hss = (w >> 1) + ((mode->hsync_start - w) >> 1);
+	u32 hse = hss + ((mode->hsync_end - mode->hsync_start) >> 1);
+	u32 htot = hse + ((mode->htotal - mode->hsync_end) >> 1);
+	/* vertical positions in HALF-LINES: the VTG counts half-lines — the
+	 * Sun mode table stores 2x the VESA line values (hw-verified:
+	 * VBLANK_P5 readback 0x08540800 = 2132<<16|2048 for 1024/1066) */
+	u32 va = h * 2;
+	u32 vss = va + (mode->vsync_start - mode->vdisplay) * 2;
+	u32 vse = vss + (mode->vsync_end - mode->vsync_start) * 2;
+	u32 vtot = vse + (mode->vtotal - mode->vsync_end) * 2;
+	u32 vcc, vtg, vtg_full, vtg_final, resolver, ramdac, align, shift;
+	u32 t, pos, delta, thresh, ratio, fa, fb1, fb2, fc1, fc2;
+	u32 pll, achieved, logw, stride, bytes, imgspan;
+	u32 img0, img1, ovl0, ovl1, depth, stencil, invalid;
+	bool boost = false;
+	u32 clksrc, v;
+	int ret, i;
+
+	ret = wc_pll_calc(mode->clock, &achieved, &pll);
+	if (ret)
+		return ret;
+
+	/* CG_VIDEO_CLOCK_CONTROL base: DotsPerClock = log2(nCougars) in
+	 * bit-nibbles 20/16/12 (jfb g_jfb_vcc_dotsperclock_by_ncougars[n]);
+	 * VCC bit2 is suppressed (hard) on this family, bit1 only matters
+	 * on 1-cougar boards. */
+	vcc = n == 2 ? 0x111000 : 0;
+	if (n == 1 && !wc->suppress_1c_vcc_bit1)
+		vcc |= 2;
+
+	/* pixel-FIFO timing bytes (FSC PLL type 3):
+	 * ratio = MHz/(4*nCougars)/ClkGenCFreqTimes2, 16.16 fixed point */
+	ratio = ((achieved / 1000) << 14) / n / wc->clkgen_c2;
+	fa  = (ratio * 24 + 0xffff) >> 16;
+	fb1 = ((ratio * 79 + 0xffff) >> 16) + 6;
+	fb2 = fb1 + fa;
+	fc1 = ((ratio * 83 + 0xffff) >> 16) + 6;
+	fc2 = fc1 + fa;
+
+	/* CG_RAMDAC_CONTROL base */
+	clksrc = readl(regs + WC_PY_CLKSRC);
+	ramdac = (clksrc & 8) ? 0x300000 : 0;	/* bit3 = pipe-0 flavour */
+	ramdac |= n == 1 ? 0x70000 : n == 2 ? 0x30000 : 0x10000;
+	ramdac |= 0x8000000;	/* internal RAMDAC PLL (WC4 never suppresses) */
+
+	/* CG_VTG_CONTROL (no sync-on-green/composite/interlace support) */
+	vtg = wc->vtg_bit18 ? 0x40002 : 2;
+	if (mode->flags & DRM_MODE_FLAG_PHSYNC)
+		vtg |= 0x1000000;
+	if (mode->flags & DRM_MODE_FLAG_PVSYNC)
+		vtg |= 0x2000000;
+	shift = n == 1 ? 5 : n * 4 + 0xd;
+	vtg_full = vtg | shift << 8;
+
+	/* CG_RESOLVER_CONTROL: t = ceil(ceil(w/n)/32) 32px tile columns per
+	 * cougar, top nibble = last-column leftover in 4n-px units */
+	t = ((w + n - 1) / n + 31) >> 5;
+	resolver = ((w - (t - 1) * n * 32 + n * 4 - 1) / (n * 4)) << 28 |
+		   (h - 1) << 16 | t << 8;
+
+	/* multiview pixel-align position: a V position just inside the
+	 * longest blank sub-region, in (half-lines/2) << 7 */
+	delta = (vtot * 6 + 999) / 1000;
+	thresh = ((vtot * 6 + 999) / 500) & ~1u;
+	if ((vss - va) * 2 > thresh)
+		pos = va + delta;
+	else if ((vse - vss) * 2 > thresh)
+		pos = vss + delta;
+	else
+		pos = vse + delta;
+	align = (pos >> 1) << 7;
+
+	/* ---- jfb_video_init steps 4+5: route, clear multisample links ---- */
+	wc_write_gsr(wc, wc->gsr_main);
+	writel(0, regs + WC_CG_MSLINK0);
+	writel(0, regs + WC_CG_MSLINK1);
+	writel(0, regs + WC_CG_MSLINK2);
+	writel(0, regs + WC_CG_MSLINK3);
+
+	/* ---- jfb_load_sync_regs ---- */
+	writel(0, regs + WC_PY_MODE_ACK);
+	v = clksrc | 4;
+	if (clksrc & 8)
+		v = clksrc | 5;
+	if (v & 0x20)
+		v |= 0x10;
+	writel(v, regs + WC_PY_CLKSRC);
+	wc_write_gsr(wc, wc->gsr_main);
+	writel(vtg_full, regs + WC_CG_VTG_CTRL);
+	writel(vcc, regs + WC_CG_VIDEO_CLK_CTRL);
+
+	/* PLL: >120MHz clocks whose word has P1=1 start on a boosted (i.e.
+	 * divided-down) post-divider; the real word is restored at the end */
+	if ((pll & 0x70000) == (u32)wc_pll_pval[1] << 16 && achieved > 120000) {
+		u32 div = 2;
+
+		while (achieved / div >= 120000 && div < 8)
+			div++;
+		wc_pll_load(wc, (pll & 0xfff8ffff) |
+				(u32)wc_pll_pval[div] << 16);
+		boost = true;
+	} else {
+		wc_pll_load(wc, pll);
+	}
+	udelay(1000);
+	writel(vcc | 0x1000000, regs + WC_CG_VIDEO_CLK_CTRL);
+	udelay(1000);
+	if (wc->gsr_slave) {
+		wc_write_gsr(wc, wc->gsr_slave);
+		writel(vcc | 0x1000001, regs + WC_CG_VIDEO_CLK_CTRL);
+		udelay(1000);
+		wc_write_gsr(wc, wc->gsr_load);
+	}
+	writel(vcc | 0x1000001, regs + WC_CG_VIDEO_CLK_CTRL);
+	udelay(1000);
+	if (wc->gsr_slave)
+		wc_write_gsr(wc, wc->gsr_main);
+	writel(vtg_full, regs + WC_CG_VTG_CTRL);
+	writel(WC_DPMS_ON, regs + WC_DPMS_STATE);
+	writel(vcc | 0x3000001, regs + WC_CG_VIDEO_CLK_CTRL);
+
+	writel(resolver, regs + WC_CG_RESOLVER);
+	writel(fb2 << 24 | 0x80000000 | fb1 << 16 | fc2 << 8 | fc1,
+	       regs + WC_CG_FIFO_DA_CTRL);
+	writel(0x39000000 | fb2 << 16 | 0x3900 | fc2, regs + WC_CG_FIFO_CTRL);
+	writel(readl(regs + WC_CG_CURSOR_CTRL) & ~0x80000,
+	       regs + WC_CG_CURSOR_CTRL);	/* clear doublewide bit */
+	writel(hse << 16 | hss, regs + WC_CG_HSYNC);
+	writel(htot << 16 | (w >> 1), regs + WC_CG_HBLANK);
+	writel((DIV_ROUND_UP(w, n * 4) * n) << 17 | htot,
+	       regs + WC_CG_HSHIFT_EN);
+	for (i = 0; i < 5; i++) {	/* P0..P3 zero + P4 (no dup chain) */
+		writel(0, regs + WC_CG_VSYNC_P(i));
+		writel(0, regs + WC_CG_VBLANK_P(i));
+	}
+	writel(vse << 16 | vss, regs + WC_CG_VSYNC_P(5));
+	writel(vtot << 16 | va, regs + WC_CG_VBLANK_P(5));
+	writel(1, regs + WC_CG_TIMING_LATCH);
+	writel(align, regs + WC_CG_MVIEW_ALIGN);
+	writel(0, regs + WC_CG_CLIP_LOW);
+	writel((h - 1) << 16 | (w - 1), regs + WC_CG_CLIP_HIGH);
+
+	/* per-cougar RAMDAC reload, each under its own routing */
+	for (i = 0; i < n; i++) {
+		wc_write_gsr(wc, (0x101u << i) | 0x10f0000);
+		writel(ramdac | (u32)i << 12, regs + WC_CG_RAMDAC_CTRL);
+	}
+
+	/* final VTG enable — issued under the LOAD routing, as jfb does */
+	if (wc->vtg_bit18)
+		vtg_final = ((vtg & ~2u) | shift << 8) | 1;
+	else
+		vtg_final = vtg_full | 1;
+	if (wc->gsr_slave) {
+		wc_write_gsr(wc, wc->gsr_slave);
+		writel(vtg_final, regs + WC_CG_VTG_CTRL);
+		writel(0, regs + WC_CG_MVIEW_DONE);
+		udelay(1000);
+	}
+	if (!wc->vtg_bit18)
+		vtg_final = (vtg_full & ~2u) | 1;
+	vtg_final |= 0xf0000;
+	/* (sync-on-green / composite-sync would clear bits 17/16 here) */
+	wc_write_gsr(wc, wc->gsr_load);
+	writel(vtg_final, regs + WC_CG_VTG_CTRL);
+
+	udelay(1000);
+	writel(0x80000000, regs + WC_CG_MVIEW_DONE);
+	if (wc->gsr_slave)
+		wc_write_gsr(wc, wc->gsr_main);
+	if (boost) {
+		wc_pll_load(wc, pll);
+		udelay(1000);
+	}
+	writel(0xffffffff, regs + WC_CG_UNBLANK0);	/* unblank regs are */
+	writel(0x03ffffff, regs + WC_CG_UNBLANK1);	/* enabled on WC4    */
+	wc_write_gsr(wc, 0x10f01ff);
+	writel(0, regs + WC_PY_INTERLACE);
+
+	/* ---- jfb_video_layout: buffer bases + direct-access config ----
+	 * (reproduces the live OBP layout byte-for-byte at 1280x1024) */
+	logw = order_base_2(w);
+	stride = 1u << logw;
+	bytes = stride * h;
+	imgspan = bytes * 4;
+	img0 = wc->fb_base32;
+	img1 = ALIGN(img0 + imgspan, SZ_4K);
+	ovl0 = ALIGN(img1 + imgspan, SZ_4K);
+	ovl1 = ALIGN(ovl0 + bytes, SZ_4K);
+	depth = ALIGN(ovl1 + bytes, SZ_4K);
+	stencil = ALIGN(depth + imgspan, SZ_4K);
+	invalid = ALIGN(stencil + bytes, SZ_4K);
+	wc_write_gsr(wc, wc->gsr_main);
+	writel(img0, regs + WC_FB32_ADDR0);
+	writel(img1, regs + WC_FB32_ADDR1);
+	writel(ovl0, regs + WC_FB8_ADDR0);
+	writel(ovl1, regs + WC_FB8_ADDR1);
+	writel(depth, regs + WC_CG_DEPTH_ADDR);
+	writel(stencil, regs + WC_CG_STENCIL_ADDR);
+	writel(invalid, regs + WC_CG_INVALID_ADDR);
+	writel(logw << 16 | 0x1a000088, regs + WC_CONFIG);
+	writel((h - 1) << 16 | (w - 1), regs + WC_RESOLUTION);
+
+	/* ---- jfb_multiview_init, single-head tail ---- */
+	wc_write_gsr(wc, 0x10f01ff);
+	writel(0x20, regs + WC_PY_MVIEW_MODE);
+	writel(0, regs + WC_CG_MVIEW_ALIGN);
+
+	/* adopt the new scanout geometry */
+	wc->width = w;
+	wc->height = h;
+	wc->stride_px = stride;
+	wc->buf0 = ovl0 - img0;
+	wc->buf1 = ovl1 - img0;
+	memset(wc->scratch, 0, WC_SCRATCH_SIZE);
+
+	drm_dbg(&wc->drm,
+		"modeset %ux%u: clk %u->%u kHz pll %08x vtg %08x resolver %08x fifo %x/%x bufs +%x/+%x stride %u\n",
+		w, h, mode->clock, achieved, pll, vtg_final, resolver,
+		fb1, fc1, wc->buf0, wc->buf1, stride);
+	return 0;
+}
 
 /* The fixed RGB 3-3-2 CLUT ramp (wc_load_332_clut) lives in wildcat_regs.h. */
 
@@ -195,23 +615,39 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 	}
 }
 
+static enum drm_mode_status
+wildcat_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
+			const struct drm_display_mode *mode)
+{
+	return wc_mode_check(to_wildcat(pipe->crtc.dev), mode);
+}
+
 static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 				struct drm_crtc_state *crtc_state,
 				struct drm_plane_state *plane_state)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
-	struct drm_rect full = { 0, 0, wc->width, wc->height };
+	struct drm_rect full;
 
+	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
+	if (wc_modeset(wc, &crtc_state->adjusted_mode)) {
+		drm_err(&wc->drm, "modeset %ux%u failed\n",
+			crtc_state->adjusted_mode.hdisplay,
+			crtc_state->adjusted_mode.vdisplay);
+		return;
+	}
+	drm_rect_init(&full, 0, 0, wc->width, wc->height);
 	wc_load_332_clut(wc->regs);
-	writel(WC_DPMS_ON, wc->regs + WC_DPMS_STATE);	/* already on from OBP */
 	wildcat_flush_rect(wc, plane_state, &full);
 }
 
 static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
-	/* Intentionally does NOT DPMS-off: this is a bring-up driver with no
-	 * console fallback, so leaving the last frame on screen is friendlier
-	 * than a black screen on rmmod. Real DPMS lands with the modeset work. */
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+
+	/* DPMS off (0, per the e3d/WC_DPMS_STATE decode); re-enable runs the
+	 * full modeset, so blanking here is safe now that modeset is real. */
+	writel(0, wc->regs + WC_DPMS_STATE);
 }
 
 static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -228,6 +664,7 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 }
 
 static const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
+	.mode_valid = wildcat_pipe_mode_valid,
 	.enable  = wildcat_pipe_enable,
 	.disable = wildcat_pipe_disable,
 	.update  = wildcat_pipe_update,
@@ -238,17 +675,26 @@ static const u32 wildcat_formats[] = {
 	DRM_FORMAT_XRGB8888,
 };
 
-/* ---- connector: one fixed mode at the detected resolution ---------------- */
+/* ---- connector: DMT modes up to 1280x1024 (no EDID support yet) ---------- */
 
 static int wildcat_conn_get_modes(struct drm_connector *connector)
 {
-	struct wildcat_device *wc = to_wildcat(connector->dev);
+	int count = drm_add_modes_noedid(connector, 1280, 1024);
 
-	return drm_connector_helper_get_modes_fixed(connector, &wc->mode);
+	drm_set_preferred_mode(connector, 1280, 1024);
+	return count;
+}
+
+static enum drm_mode_status
+wildcat_conn_mode_valid(struct drm_connector *connector,
+			struct drm_display_mode *mode)
+{
+	return wc_mode_check(to_wildcat(connector->dev), mode);
 }
 
 static const struct drm_connector_helper_funcs wildcat_conn_helper_funcs = {
-	.get_modes = wildcat_conn_get_modes,
+	.get_modes  = wildcat_conn_get_modes,
+	.mode_valid = wildcat_conn_mode_valid,
 };
 
 static const struct drm_connector_funcs wildcat_conn_funcs = {
@@ -274,7 +720,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-1200 (KMS)",
 	.major			= 0,
-	.minor			= 1,
+	.minor			= 2,
 	.fops			= &wildcat_fops,
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
@@ -286,9 +732,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 {
 	struct wildcat_device *wc;
 	struct drm_device *dev;
-	struct drm_display_mode *cvt;
-	struct wc_layout lay;
-	u32 barlow;
+	u32 mask;
+	u8 strap;
 	int ret;
 
 	if (PCI_FUNC(pdev->devfn) != 0)
@@ -317,45 +762,41 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	if (!wc->regs || !wc->fb)
 		return -ENOMEM;
 
-	/* Adopt the OBP-programmed mode. */
-	barlow = (u32)(pci_resource_start(pdev, 0) & 0xffffffff);
-	wc_read_layout_8bpp(wc->regs, barlow, &lay);
-	wc->width     = lay.width;
-	wc->height    = lay.height;
-	wc->stride_px = lay.stride_px;
-	wc->buf0      = lay.buf0;
-	wc->buf1      = lay.buf1;
-	wc->heal      = param_heal;
-	if (!wc->width || !wc->height ||
-	    wc->width > 4096 || wc->height > 4096 ||
-	    wc->stride_px < wc->width) {
-		dev_err(&pdev->dev, "implausible geometry %ux%u stride %u\n",
-			wc->width, wc->height, wc->stride_px);
-		return -EINVAL;
+	/* Board parameters from the config-header straps, exactly as the
+	 * vendor driver's DetermineConfiguration3 reads them.  Single-pipe
+	 * layout: ALL cougars drive head 0 (matches OBP's GSR 0x010f0103). */
+	wc->num_cougars = readb(wc->regs + WC_STRAP_NCOUGARS) & 0xf;
+	wc->clkgen_c2 = (u32)readb(wc->regs + WC_STRAP_CLKGENC0) * 2;
+	strap = readb(wc->regs + WC_STRAP_FLAGS);
+	wc->vtg_bit18 = strap & 0x04;
+	wc->suppress_1c_vcc_bit1 = strap & 0x80;
+	if ((wc->num_cougars != 1 && wc->num_cougars != 2) || !wc->clkgen_c2) {
+		dev_err(&pdev->dev,
+			"implausible config straps: %u cougars, clkgen*2 %u\n",
+			wc->num_cougars, wc->clkgen_c2);
+		return -ENODEV;
 	}
+	/* pipe-0 routing words (DetermineConfiguration3; slave != 0 means the
+	 * SECOND COUGAR of this head, not a second display head) */
+	mask = (1u << wc->num_cougars) - 1;
+	wc->gsr_main  = (1u << 8) | 0x10f0000 | mask;
+	wc->gsr_load  = 0x101 | 0x10f0000;
+	wc->gsr_slave = wc->num_cougars >= 2 ?
+			((mask & ~1u) | 0x200) | 0x10f0000 : 0;
+	wc->fb_base32 = (u32)(pci_resource_start(pdev, 0) & 0xfffffff0);
+	wc->heal      = param_heal;
 
-	wc->scratch = devm_kzalloc(&pdev->dev,
-				   (size_t)wc->stride_px * wc->height,
-				   GFP_KERNEL);
+	wc->scratch = devm_kzalloc(&pdev->dev, WC_SCRATCH_SIZE, GFP_KERNEL);
 	if (!wc->scratch)
 		return -ENOMEM;
-
-	/* Build the single reported mode. Timings are cosmetic (we do not
-	 * modeset — OBP already did), so a CVT mode at the live size is fine. */
-	cvt = drm_cvt_mode(dev, wc->width, wc->height, 60, false, false, false);
-	if (!cvt)
-		return -ENOMEM;
-	wc->mode = *cvt;
-	wc->mode.type |= DRM_MODE_TYPE_PREFERRED;
-	drm_mode_destroy(dev, cvt);
 
 	ret = drmm_mode_config_init(dev);
 	if (ret)
 		return ret;
-	dev->mode_config.min_width  = wc->width;
-	dev->mode_config.max_width  = wc->width;
-	dev->mode_config.min_height = wc->height;
-	dev->mode_config.max_height = wc->height;
+	dev->mode_config.min_width  = 320;
+	dev->mode_config.max_width  = 1280;
+	dev->mode_config.min_height = 200;
+	dev->mode_config.max_height = 1024;
 	dev->mode_config.preferred_depth = 24;	/* XRGB8888 fbdev */
 	dev->mode_config.funcs = &wildcat_mode_config_funcs;
 
@@ -385,8 +826,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
 
 	dev_info(&pdev->dev,
-		 "wildcat KMS: %ux%u XRGB8888->RGB332, buffers +0x%x/+0x%x (stride %u px), buf1 via %s\n",
-		 wc->width, wc->height, wc->buf0, wc->buf1, wc->stride_px,
+		 "wildcat KMS v0.2 (real modeset): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x, buf1 via %s\n",
+		 wc->num_cougars, wc->clkgen_c2, wc->vtg_bit18,
+		 wc->gsr_main, wc->gsr_load, wc->gsr_slave,
 		 wc->heal ? "engine copy (heal)" : "CPU mirror");
 	return 0;
 }
