@@ -302,11 +302,18 @@ static const u32 wc_cmc_console[4] = {
 	WC_CMC_CONSOLE0, WC_CMC_CONSOLE1, WC_CMC_CONSOLE2, WC_CMC_CONSOLE3,
 };
 
-/* Only the low 32MB of the 128MB BAR0 are DDR-backed on this board
- * (hw-probed; the strap claims 128MB but writes above 32MB read back
- * 0xffffffff).  The buffer layout ends at 16*next_pow2(w)*h from base. */
-#define WC_VRAM_BACKED	0x02000000u
-#define WC_SCRATCH_SIZE	(WC_VRAM_BACKED / 16)	/* == max stride*height */
+/* CPU access to BAR0 decodes ONLY where a buffer descriptor covers the
+ * address (hw-probed 2026-07-10: moving the STENCIL descriptor away made its
+ * old range read 0xffffffff and did NOT open its new range at +40MB; the
+ * INVALID region never decodes CPU access at all). The proven CPU-decodable
+ * span on this board is ~30MB; DDR beyond that is engine-only territory (the
+ * board strap claims 128MB, the card carries 384MB total). The vendor jfb
+ * driver at 1920x1080+ happily places DEPTH/STENCIL/INVALID past the CPU
+ * window — nothing CPU-side ever touches them — so a mode is admissible iff
+ * its CPU-touched regions (IMAGE0..OVERLAY1 = 10 bytes/px of stride*height)
+ * fit the window. */
+#define WC_VRAM_CPU	0x01e00000u	/* proven CPU-decodable span (30MB) */
+#define WC_SCRATCH_SIZE	(2048u * 1200u)	/* 8bpp shadow: max stride * height */
 
 static enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 					  const struct drm_display_mode *mode)
@@ -318,7 +325,9 @@ static enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 		return MODE_NO_INTERLACE;
 	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
 		return MODE_NO_DBLESCAN;
-	if (bytes > WC_SCRATCH_SIZE)	/* == layout end > WC_VRAM_BACKED */
+	if (10ull * bytes > WC_VRAM_CPU)	/* IMG0+IMG1+OVL0+OVL1 */
+		return MODE_MEM;
+	if (!wc->truecolor && bytes > WC_SCRATCH_SIZE)
 		return MODE_MEM;
 	if (wc_pll_calc(mode->clock, &khz, &word))
 		return MODE_CLOCK_RANGE;
@@ -802,9 +811,12 @@ static const u32 wildcat_formats[] = {
 
 static int wildcat_conn_get_modes(struct drm_connector *connector)
 {
-	int count = drm_add_modes_noedid(connector, 1280, 1024);
+	int count = drm_add_modes_noedid(connector, 1920, 1200);
 
-	drm_set_preferred_mode(connector, 1280, 1024);
+	/* 1920x1080@60 (148.5MHz, exact PLL hit M44/N4/P1*P2=5) is the vendor
+	 * default on this monitor (Solaris 10 prconf, sol10.txt) and fits the
+	 * CPU window with room to spare (10B/px = 22.1MB of 30MB). */
+	drm_set_preferred_mode(connector, 1920, 1080);
 	return count;
 }
 
@@ -843,7 +855,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-1200 (KMS)",
 	.major			= 0,
-	.minor			= 3,
+	.minor			= 4,
 	.fops			= &wildcat_fops,
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
@@ -927,9 +939,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 	dev->mode_config.min_width  = 320;
-	dev->mode_config.max_width  = 1280;
+	dev->mode_config.max_width  = 1920;
 	dev->mode_config.min_height = 200;
-	dev->mode_config.max_height = 1024;
+	dev->mode_config.max_height = 1200;
 	dev->mode_config.preferred_depth = 24;	/* XRGB8888 fbdev */
 	dev->mode_config.funcs = &wildcat_mode_config_funcs;
 
@@ -959,7 +971,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
 
 	dev_info(&pdev->dev,
-		 "wildcat KMS v0.3 (%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
+		 "wildcat KMS v0.4 (%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
 		 wc->truecolor ? "truecolor XRGB8888, IMAGE0"
 			       : "8bpp RGB332 overlay fallback",
 		 wc->num_cougars, wc->clkgen_c2, wc->vtg_bit18,
