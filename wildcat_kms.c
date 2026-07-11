@@ -50,6 +50,9 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/hwmon.h>
+#include <linux/i2c.h>
+#include <linux/i2c-algo-bit.h>
 #include <linux/iosys-map.h>
 #include <linux/log2.h>
 #include <linux/sizes.h>
@@ -93,6 +96,160 @@ static int param_truecolor = 1;
 module_param_named(truecolor, param_truecolor, int, 0444);
 MODULE_PARM_DESC(truecolor, "1=32bpp IMAGE-plane scanout (default), 0=8bpp RGB332 overlay fallback");
 
+/* One bit-banged I2C bus on a Cougar GPIO register (WC_I2C_SENSOR carries
+ * the board's LM75 thermal sensor, WC_I2C_DDC the monitor's DDC/EDID; see
+ * wildcat_regs.h for the RE trail). Bit layout per head nibble: drive
+ * SDA=bit0 SCL=bit1 (1 = released), sense SDA=bit2 SCL=bit3. Wrapped in
+ * i2c-algo-bit so the kernel does the protocol (incl. DDC clock
+ * stretching), exactly like every other GPU DDC implementation. */
+struct wc_i2c_bus {
+	struct i2c_adapter adap;
+	struct i2c_algo_bit_data algo;
+	void __iomem *ctl;	/* BAR1 + WC_I2C_* register */
+	int shift;		/* 0 = head0/sensor, 4 = head1 */
+	u32 out;		/* currently driven SDA|SCL state */
+};
+
+static void wc_i2c_setsda(void *data, int state)
+{
+	struct wc_i2c_bus *bus = data;
+
+	bus->out = (bus->out & ~1u) | !!state;
+	writel(bus->out << bus->shift, bus->ctl);
+}
+
+static void wc_i2c_setscl(void *data, int state)
+{
+	struct wc_i2c_bus *bus = data;
+
+	bus->out = (bus->out & ~2u) | (state ? 2 : 0);
+	writel(bus->out << bus->shift, bus->ctl);
+}
+
+static int wc_i2c_getsda(void *data)
+{
+	struct wc_i2c_bus *bus = data;
+
+	return (readl(bus->ctl) >> (bus->shift + 2)) & 1;
+}
+
+static int wc_i2c_getscl(void *data)
+{
+	struct wc_i2c_bus *bus = data;
+
+	return (readl(bus->ctl) >> (bus->shift + 3)) & 1;
+}
+
+static void wc_i2c_unregister(void *adap)
+{
+	i2c_del_adapter(adap);
+}
+
+/* Register one bus. scl_sense=false skips SCL readback (the vendor lm75
+ * code never senses SCL on the sensor bus, so don't gamble the adapter's
+ * self-test on an unproven bit; DDC provably senses it — clock stretch). */
+static int wc_i2c_register(struct device *parent, struct wc_i2c_bus *bus,
+			   const char *name, void __iomem *ctl, int shift,
+			   bool scl_sense)
+{
+	int ret;
+
+	bus->ctl = ctl;
+	bus->shift = shift;
+	bus->out = 3;				/* both lines released */
+	writel(bus->out << shift, bus->ctl);
+
+	bus->algo.data = bus;
+	bus->algo.setsda = wc_i2c_setsda;
+	bus->algo.setscl = wc_i2c_setscl;
+	bus->algo.getsda = wc_i2c_getsda;
+	bus->algo.getscl = scl_sense ? wc_i2c_getscl : NULL;
+	bus->algo.udelay = 5;			/* ~100kHz, DDC-spec safe */
+	bus->algo.timeout = usecs_to_jiffies(2200);
+
+	bus->adap.owner = THIS_MODULE;
+	bus->adap.algo_data = &bus->algo;
+	bus->adap.dev.parent = parent;
+	snprintf(bus->adap.name, sizeof(bus->adap.name), "%s", name);
+
+	ret = i2c_bit_add_bus(&bus->adap);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(parent, wc_i2c_unregister, &bus->adap);
+}
+
+/* ---- LM75 thermal sensor -> hwmon (temp via `sensors` / sysfs) ----------
+ * LM75 register map (vendor jfb_getthermal reads the same): 0 = temperature
+ * (s16, 9 significant bits, 0.5°C/LSB in the top bits), 2 = T_hyst,
+ * 3 = T_os (overtemp setpoint). */
+static int wc_lm75_read16(struct wc_i2c_bus *bus, u8 reg, s32 *mdeg)
+{
+	u8 out[2];
+	struct i2c_msg msgs[2] = {
+		{ .addr = WC_LM75_ADDR, .flags = 0, .len = 1, .buf = &reg },
+		{ .addr = WC_LM75_ADDR, .flags = I2C_M_RD, .len = 2,
+		  .buf = out },
+	};
+	int ret;
+
+	ret = i2c_transfer(&bus->adap, msgs, 2);
+	if (ret != 2)
+		return ret < 0 ? ret : -EIO;
+	*mdeg = ((s16)(out[0] << 8 | out[1]) >> 7) * 500;
+	return 0;
+}
+
+static umode_t wc_hwmon_is_visible(const void *data,
+				   enum hwmon_sensor_types type, u32 attr,
+				   int channel)
+{
+	return 0444;
+}
+
+static int wc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			 u32 attr, int channel, long *val)
+{
+	struct wc_i2c_bus *bus = dev_get_drvdata(dev);	/* the sensor bus */
+	s32 mdeg;
+	u8 reg;
+	int ret;
+
+	switch (attr) {
+	case hwmon_temp_input:
+		reg = 0;
+		break;
+	case hwmon_temp_max:
+		reg = 3;	/* LM75 T_os */
+		break;
+	case hwmon_temp_max_hyst:
+		reg = 2;	/* LM75 T_hyst */
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	ret = wc_lm75_read16(bus, reg, &mdeg);
+	if (ret)
+		return ret;
+	*val = mdeg;
+	return 0;
+}
+
+static const struct hwmon_channel_info *const wc_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX |
+				 HWMON_T_MAX_HYST),
+	NULL
+};
+
+static const struct hwmon_ops wc_hwmon_ops = {
+	.is_visible = wc_hwmon_is_visible,
+	.read = wc_hwmon_read,
+};
+
+static const struct hwmon_chip_info wc_hwmon_chip = {
+	.ops = &wc_hwmon_ops,
+	.info = wc_hwmon_info,
+};
+
 struct wildcat_device {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
@@ -108,6 +265,10 @@ struct wildcat_device {
 	bool heal;			/* 8bpp: engine broadcasts buf0->buf1 (else CPU mirror) */
 	u8 *scratch;			/* 8bpp: RGB332 conversion target, one screen */
 	__le32 *linebuf;		/* 32bpp: one LE-swabbed staging row */
+
+	struct wc_i2c_bus i2c_sensor;	/* LM75 thermal (WC_I2C_SENSOR) */
+	struct wc_i2c_bus i2c_ddc;	/* head-0 monitor DDC (WC_I2C_DDC) */
+	bool have_sensor, have_ddc;
 
 	/* mode-set state (config-header straps + pipe-0 routing words) */
 	u32 fb_base32;			/* low 32 bits of BAR0 bus address */
@@ -811,11 +972,30 @@ static const u32 wildcat_formats[] = {
 
 static int wildcat_conn_get_modes(struct drm_connector *connector)
 {
-	int count = drm_add_modes_noedid(connector, 1920, 1200);
+	struct wildcat_device *wc = to_wildcat(connector->dev);
+	int count;
 
-	/* 1920x1080@60 (148.5MHz, exact PLL hit M44/N4/P1*P2=5) is the vendor
-	 * default on this monitor (Solaris 10 prconf, sol10.txt) and fits the
-	 * CPU window with room to spare (10B/px = 22.1MB of 30MB). */
+	/* Real EDID over the head-0 DDC bus (the vendor read_edid path,
+	 * done by drm core over our i2c adapter). Also publishes the blob
+	 * at /sys/class/drm/card0-DVI-I-1/edid. */
+	if (wc->have_ddc) {
+		const struct drm_edid *edid =
+			drm_edid_read_ddc(connector, &wc->i2c_ddc.adap);
+
+		drm_edid_connector_update(connector, edid);
+		if (edid) {
+			count = drm_edid_connector_add_modes(connector);
+			drm_edid_free(edid);
+			if (count)
+				return count;
+		}
+	}
+
+	/* No EDID (bus dead / ancient monitor): the pre-EDID behaviour.
+	 * 1920x1080@60 (148.5MHz, exact PLL hit M44/N4/P1*P2=5) is the
+	 * vendor default on this monitor (Solaris 10 prconf, sol10.txt)
+	 * and fits the CPU window with room to spare (10B/px = 22.1MB). */
+	count = drm_add_modes_noedid(connector, 1920, 1200);
 	drm_set_preferred_mode(connector, 1920, 1080);
 	return count;
 }
@@ -855,7 +1035,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-1200 (KMS)",
 	.major			= 0,
-	.minor			= 4,
+	.minor			= 5,
 	.fops			= &wildcat_fops,
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
@@ -935,6 +1115,41 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 			return -ENOMEM;
 	}
 
+	/* I2C: thermal sensor + monitor DDC. Both are conveniences — a dead
+	 * bus must not kill the display driver, so failures only warn. */
+	ret = wc_i2c_register(&pdev->dev, &wc->i2c_sensor, "wildcat sensor",
+			      wc->regs + WC_I2C_SENSOR, 0, false);
+	if (ret)
+		dev_warn(&pdev->dev, "sensor i2c bus failed (%d), no hwmon\n",
+			 ret);
+	wc->have_sensor = !ret;
+	ret = wc_i2c_register(&pdev->dev, &wc->i2c_ddc, "wildcat ddc",
+			      wc->regs + WC_I2C_DDC, 0, true);
+	if (ret)
+		dev_warn(&pdev->dev, "ddc i2c bus failed (%d), no EDID\n",
+			 ret);
+	wc->have_ddc = !ret;
+
+	if (wc->have_sensor) {
+		struct device *hdev;
+		s32 mdeg;
+
+		/* probe the LM75 once: no/other board variant -> no hwmon */
+		if (wc_lm75_read16(&wc->i2c_sensor, 0, &mdeg) == 0) {
+			hdev = devm_hwmon_device_register_with_info(&pdev->dev,
+					"wildcat", &wc->i2c_sensor,
+					&wc_hwmon_chip, NULL);
+			if (IS_ERR(hdev))
+				dev_warn(&pdev->dev, "hwmon failed (%ld)\n",
+					 PTR_ERR(hdev));
+			else
+				dev_info(&pdev->dev, "LM75 at %d.%03u degC\n",
+					 mdeg / 1000, mdeg % 1000);
+		} else {
+			dev_info(&pdev->dev, "no LM75 answer, no hwmon\n");
+		}
+	}
+
 	ret = drmm_mode_config_init(dev);
 	if (ret)
 		return ret;
@@ -971,7 +1186,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
 
 	dev_info(&pdev->dev,
-		 "wildcat KMS v0.4 (%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
+		 "wildcat KMS v0.5 (%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
 		 wc->truecolor ? "truecolor XRGB8888, IMAGE0"
 			       : "8bpp RGB332 overlay fallback",
 		 wc->num_cougars, wc->clkgen_c2, wc->vtg_bit18,

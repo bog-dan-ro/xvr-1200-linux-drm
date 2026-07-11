@@ -99,6 +99,24 @@
 #define WC_STRAP_FLAGS		0x32b9	/* bit2: VTG bit18; bit4: shared PLL bank; bit7: suppress 1-cougar VCC bit1 */
 #define WC_STRAP_VRAM		0x32d0	/* VRAM size in 16MB units */
 
+/* Bit-banged I2C buses (RE: /solaris9/jfb — jfb_lm75_* @0x1258d8.. and
+ * ddc2_bit-bang + read_edid @0x11cce8..0x11d2a0). jfb addresses these via
+ * softc->pCougarRegs which maps BAR1+0x2000 (ifb_attach regs_map_setup:
+ * offset 0x2000 len 0xC000) — so its +0x11e4/+0x11b0 = BAR1 0x31e4/0x31b0,
+ * in the Python/strap GPIO neighbourhood (live-verified: 0x31e4 idle reads
+ * 0xcf = lines driven+sensed high). Register layout, per head nibble:
+ *   drive:  bit0 = SDA, bit1 = SCL  (write drives BOTH; 1 = released/high)
+ *   sense:  bit2 = SDA, bit3 = SCL  (actual line levels)
+ * WC_I2C_SENSOR bit5 = thermal interrupt enable (jfb_thermal_arm).
+ * WC_I2C_SENSOR carries the board's LM75 thermal sensor (7-bit addr 0x48;
+ * jfb reads it at ~400kHz, delays in ns via drv_usecwait). WC_I2C_DDC is the
+ * monitor DDC channel: head 0 = bits [3:0], head 1 = bits [7:4]; the vendor
+ * read_edid does a standard DDC2 128-byte read from addr 0x50 with SCL
+ * clock-stretching. */
+#define WC_I2C_SENSOR		0x31e4	/* LM75 bus (pCougarRegs+0x11e4) */
+#define WC_I2C_DDC		0x31b0	/* per-head DDC bus (pCougarRegs+0x11b0) */
+#define WC_LM75_ADDR		0x48	/* jfb sends 0x90/0x91 = 0x48<<1 */
+
 /* Colour-mode (CMC) descriptors for CG_COLOR_MODE_CTRL0..3 (0x809c/a0/a4/a8).
  * HW-PROVEN 2026-07-10 (findings/phase5_display/phase5_truecolor_impl_spec.md):
  * after the engine fast-clear (wc_fast_clear below) both IMAGE descriptors give
