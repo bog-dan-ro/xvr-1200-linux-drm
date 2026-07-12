@@ -66,7 +66,15 @@
 #define WC_CG_DEPTH_ADDR	0x8088	/* 0x2022 depth buffer base */
 #define WC_CG_STENCIL_ADDR	0x808c	/* 0x2023 stencil buffer base */
 #define WC_CG_INVALID_ADDR	0x8090	/* 0x2024 fb-invalid base */
-#define WC_CG_CURSOR_CTRL	0x80ac	/* 0x202b CG_CURSOR_CONTROL */
+#define WC_CG_CURSOR_CTRL	0x80ac	/* 0x202b CG_CURSOR_CONTROL: 0x60000 | clipY<<8 | clipX */
+#define WC_CG_CURSOR_POS	0x80b0	/* 0x202c CG_CURSOR_POSITION: y<<16 | x; bit31=off */
+#define WC_CG_CURSOR_SHAPE	0x80b4	/* 0x202d CG_CURSOR_SHAPE_DATA: 128-dword auto-inc port */
+#define WC_CG_CURSOR_PALETTE	0x80b8	/* 0x202e CG_CURSOR_PALETTE_DATA: 0x80000000 reset, then colors */
+#define WC_CURSOR_ENABLE	0x00060000	/* CURSOR_CONTROL enable/mode bits */
+#define WC_CURSOR_OFF		0x80000000	/* CURSOR_POSITION bit31 = cursor off */
+#define WC_CURSOR_PAL_RESET	0x80000000	/* CURSOR_PALETTE_DATA index reset */
+#define WC_CURSOR_SIZE		32		/* hw cursor is 32x32 (WCInitHWCursor) */
+#define WC_CURSOR_SHAPE_DWORDS	128		/* 32x32 * 4bpp = 512 B = 128 dwords */
 #define WC_CG_RAMDAC_CTRL	0x80c4	/* 0x2031 CG_RAMDAC_CONTROL */
 #define WC_CG_DOG_TRACK		0x80cc	/* 0x2033 CG_DOG_TRACK_TIMING (GSR strobe) */
 #define WC_CG_FIFO_DA_CTRL	0x80d0	/* 0x2034 CG_PIXEL_FIFO_DIRECT_ACCESS_CONTROL */
@@ -134,6 +142,48 @@
  * NEVER write 0x010f01ff (RHEL3 Wildcat-III routing): on XVR-1200 it makes the
  * 0x6000 FIFO bounce host writes => fatal Cheetah deferred bus-error panic. */
 #define WC_GSR_BOOT		0x010f0103
+
+/* ---- DMA engine + interrupts ---------------------------------------------
+ * RE: findings/phase6_kernel/phase6_dma_ring_irq_spec.md (Linux RHEL3
+ * WCInterruptRoutine/WCQueueDmaDescriptor + Solaris jfb ifb_dma_* cross-check).
+ * WC_INTR_STATUS: status bits 16..23 are W1C; bits 24..31 are the per-source
+ * interrupt ENABLES (enable = status << 8, RW byte); bit 7 = "interrupt
+ * asserted" summary — the shared-IRQ "is it ours" gate. */
+#define WC_INTR_STATUS		0x3000
+#define WC_INTR_OURS		0x00000080
+#define WC_INTR_PCICLK_STOP	0x00000100	/* jfb: "Unexpected PCI clock stop" */
+#define WC_INTR_BUSERR		0x00010000	/* jfb: PCI "Bus Error" */
+#define WC_INTR_DMA_DONE	0x00020000	/* CB with INT_EN completed */
+#define WC_INTR_DMA_CONT	0x00040000	/* engine stopped, chain continues */
+#define WC_INTR_DMA_GROUP	0x00060000	/* vendor reap-trigger mask */
+#define WC_INTR_SUBSYS		0x00080000	/* routed 0x8044 group (VRT/pause) */
+#define WC_INTR_IFIFO_OVFL	0x00100000
+#define WC_INTR_OFIFO_UNFL	0x00200000
+#define WC_INTR_DB_MEMERR	0x00400000
+#define WC_INTR_THERMAL		0x00800000	/* LM75 OS pin (0x31e4 bit4) + monitor */
+#define WC_INTR_EN(status)	((u32)(status) << 8)
+
+#define WC_DMA_CTRL		0x3040	/* write WC_DMA_GO to start; bit2 = busy */
+#define WC_DMA_CURCB		0x3044	/* executing/last CB bus addr (:=0 pre-GO) */
+#define WC_DMA_NEXTCB		0x3048	/* head/next CB bus addr; 0 = chain done */
+#define WC_DMA_STATUS1		0x3050	/* extra completion status (:=0 pre-GO) */
+#define WC_DMA_GO		0x00000003
+#define WC_DMA_BUSY		0x00000004
+
+/* 0x20-byte DMA control block, fetched by the engine from host memory in
+ * LITTLE-ENDIAN (x86 RHEL3 ground truth). Word layout (vendor names from
+ * WCDumpDmaDescriptor): 0 scatterGatherTableAddress, 1 physicalAddressOffset,
+ * 2 controlAndTransferCount, 3 runLengthRunSkip, 4/5 blockLength/rowLength,
+ * 6 tBusPhysicalAddress, 7 linkAddress (0 = end of chain). */
+#define WC_CB_WORDS		8
+#define WC_CB_BYTES		0x20
+#define WC_CB_INT_EN		0x04000000	/* interrupt when this CB retires */
+#define WC_CB_READ		0x02000000	/* device -> host */
+#define WC_CB_COUNT_MASK	0x01ffffff	/* byte count */
+/* TBus destinations (word 6): */
+#define WC_TBUS_FIFO		0x6000	/* JFB/Cougar command FIFO (writes) */
+#define WC_TBUS_FIFO_RD		0x4000	/* FIFO readback path (reads) */
+#define WC_TBUS_NULL		0x40f0	/* no-op sink (vendor wait-all fence) */
 
 /* ---- Ternary ROP codes + blit direction for the JFB 2D engine ------------ */
 #define WC_ROP_CLEAR	0x00000000
