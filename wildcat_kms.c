@@ -358,6 +358,8 @@ struct wildcat_device {
 	 * path (wc_dma_submit_sync): probe self-tests, ucode upload, wait-all
 	 * fence. The M11 ring below backs asynchronous scanout. */
 	bool dma_ok;
+	bool dma_stopping;		/* detach: reject new submissions */
+	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
 	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
 	struct mutex dma_mutex;		/* single producer for both paths */
 	struct completion dma_done;
@@ -1042,6 +1044,7 @@ static void wc_ring_reap(struct wildcat_device *wc)
 		u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
 		u32 nextcb = readl(wc->regs + WC_DMA_NEXTCB);
 		u32 curcb  = readl(wc->regs + WC_DMA_CURCB);
+		u32 ctrl   = readl(wc->regs + WC_DMA_CTRL);
 
 		if (nextcb == cb_bus)
 			break;			/* this CB is the one executing */
@@ -1049,6 +1052,13 @@ static void wc_ring_reap(struct wildcat_device *wc)
 		if (nextcb == 0 && curcb == cb_bus) {
 			u32 link = le32_to_cpu(wc->cbring[slot * WC_CB_WORDS + 7]);
 
+			/* NEXTCB reaches zero as soon as the engine dequeues the
+			 * final CB, while its payload can still be in flight.  Do not
+			 * retire/reuse that CB or kick a late link until DMA itself is
+			 * idle.  Issuing GO in this BUSY window can overlap engines and
+			 * was observed later as unrelated kernel-memory corruption. */
+			if (ctrl & WC_DMA_BUSY)
+				break;
 			if (link) {		/* engine parked before a late link */
 				wc->ring_restarts++;
 				writel(link, wc->regs + WC_DMA_NEXTCB);
@@ -1129,10 +1139,14 @@ static int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 	u32 v;
 	int ret = 0, i;
 
-	if (!wc->dma_ok)
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
 		return -ENODEV;
 
 	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	cb[0] = 0;					/* no scatter table */
 	cb[1] = wc_word((u32)bus, wc_cb_be);
@@ -1348,13 +1362,15 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus)
 	} else {
 		unsigned int prev = (wc->ring_head - 1) & WC_RING_MASK;
 		u32 prev_bus = (u32)wc->cbring_bus + prev * WC_CB_BYTES;
-		u32 nextcb, curcb;
+		u32 nextcb, curcb, ctrl;
 
 		wc->cbring[prev * WC_CB_WORDS + 7] = cpu_to_le32(cb_bus);
 		wmb();			/* link visible before we read the engine */
 		nextcb = readl(wc->regs + WC_DMA_NEXTCB);
 		curcb  = readl(wc->regs + WC_DMA_CURCB);
-		if (nextcb == 0 && curcb == prev_bus) {
+		ctrl   = readl(wc->regs + WC_DMA_CTRL);
+		if (nextcb == 0 && curcb == prev_bus &&
+		    !(ctrl & WC_DMA_BUSY)) {
 			wc->ring_restarts++;
 			writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
 			readl(wc->regs + WC_DMA_CTRL);
@@ -1401,6 +1417,8 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	}
 
 	mutex_lock(&wc->dma_mutex);		/* single producer for the ring */
+	if (READ_ONCE(wc->dma_stopping))
+		goto out;
 	for (ry = 0; ry < h; ry += rows_per) {
 		unsigned int sr = min(rows_per, h - ry), r, c, slot, i;
 		unsigned long flags;
@@ -1478,19 +1496,27 @@ static void wc_ring_drain(struct wildcat_device *wc)
 	if (!wc->ring_ok)
 		return;
 	for (spin = 500; spin; spin--) {		/* up to ~500 ms */
-		bool empty;
+		bool idle;
+		u32 ctrl, nextcb;
 
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		wc_ring_reap(wc);
-		empty = (wc->ring_head == wc->ring_tail);
+		ctrl = readl(wc->regs + WC_DMA_CTRL);
+		nextcb = readl(wc->regs + WC_DMA_NEXTCB);
+		idle = wc->ring_head == wc->ring_tail &&
+		       !(ctrl & WC_DMA_BUSY) && !nextcb;
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
-		if (empty)
+		if (idle)
 			break;
 		msleep(1);
 	}
 	if (!spin)
-		drm_warn(&wc->drm, "ring drain timeout: %u in-flight\n",
-			 (u32)(wc->ring_head - wc->ring_tail));
+		drm_warn(&wc->drm,
+			 "ring drain timeout: %u in-flight, ctrl %08x next %08x cur %08x\n",
+			 (u32)(wc->ring_head - wc->ring_tail),
+			 readl(wc->regs + WC_DMA_CTRL),
+			 readl(wc->regs + WC_DMA_NEXTCB),
+			 readl(wc->regs + WC_DMA_CURCB));
 	wc_rop_wait(wc->regs);
 }
 
@@ -2142,6 +2168,7 @@ static void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 			 pdev->irq, ret);
 		return;
 	}
+	wc->irq_requested = true;
 
 	/* ack anything stale, then arm exactly the DMA-completion pair */
 	spin_lock_irqsave(&wc->irq_lock, flags);
@@ -2676,6 +2703,17 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	if (!wc->regs || !wc->fb)
 		return -ENOMEM;
 
+	/* OpenBoot leaves PCI bus mastering enabled and a warm reboot does not
+	 * reliably reset the Wildcat DMA block.  Kill any inherited command
+	 * before allocating objects whose addresses a stale CB could corrupt.
+	 * wc_dma_init() explicitly restores PCI MASTER when DMA is requested. */
+	pci_clear_master(pdev);
+	writel(0, wc->regs + WC_DMA_CTRL);
+	writel(0, wc->regs + WC_DMA_NEXTCB);
+	writel(0, wc->regs + WC_DMA_CURCB);
+	writel(0, wc->regs + WC_DMA_STATUS1);
+	readl(wc->regs + WC_DMA_CTRL);
+
 	/* Board parameters from the config-header straps, exactly as the
 	 * vendor driver's DetermineConfiguration3 reads them.  Single-pipe
 	 * layout: ALL cougars drive head 0 (matches OBP's GSR 0x010f0103). */
@@ -2832,23 +2870,87 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	return 0;
 }
 
+/* Stop every path that can touch host memory before devres releases the IRQ
+ * and coherent CB/bounce allocations.  In particular, an empty software ring
+ * is not sufficient: NEXTCB reaches zero before DMA_CTRL.BUSY necessarily
+ * clears.  A stale bus master continuing after dmam_free_coherent() explains
+ * the delayed, unrelated socket-filter/RCU crashes seen after old unloads. */
+static void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
+{
+	unsigned long flags;
+	u32 intr;
+	bool sync_irq = wc->irq_requested;
+	int i;
+
+	WRITE_ONCE(wc->dma_stopping, true);
+
+	/* Wait out any submitter which entered before dma_stopping, then keep the
+	 * producer mutex until bus mastering is gone. */
+	mutex_lock(&wc->dma_mutex);
+	if (wc->dma_ok)
+		wc_ring_drain(wc);
+
+	/* Disable all interrupt enables and acknowledge every pending status bit,
+	 * then stop the DMA controller. */
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	intr = readl(wc->regs + WC_INTR_STATUS);
+	writel(intr & 0x00ffffff, wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	writel(0, wc->regs + WC_DMA_CTRL);
+	readl(wc->regs + WC_DMA_CTRL);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+	for (i = 10000; i; i--) {
+		if (!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY))
+			break;
+		udelay(1);
+	}
+	if (!i)
+		drm_warn(&wc->drm,
+			 "DMA still busy during shutdown; forcing PCI master off\n");
+
+	/* This is the hard safety boundary: after clearing PCI MASTER the board
+	 * cannot follow a stale CB into memory which devres is about to free. */
+	pci_clear_master(pdev);
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	writel(0, wc->regs + WC_DMA_NEXTCB);
+	writel(0, wc->regs + WC_DMA_CURCB);
+	writel(0, wc->regs + WC_DMA_STATUS1);
+	readl(wc->regs + WC_DMA_CTRL);
+	wc->ring_ok = false;
+	wc->dma_ok = false;
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	mutex_unlock(&wc->dma_mutex);
+
+	/* The handler is devm-managed and is released after remove returns. Ensure
+	 * no invocation which saw the old ring state is still running first. */
+	if (sync_irq) {
+		synchronize_irq(pdev->irq);
+		wc->irq_requested = false;
+	}
+	dev_info(&pdev->dev, "DMA shutdown complete; PCI bus master disabled\n");
+}
+
 static void wildcat_pci_remove(struct pci_dev *pdev)
 {
 	struct drm_device *dev = pci_get_drvdata(pdev);
 	struct wildcat_device *wc = to_wildcat(dev);
 
+	WRITE_ONCE(wc->dma_stopping, true);
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
+	wc_dma_shutdown(wc, pdev);
+}
 
-	/* Belt-and-braces: make sure no CB is still reading our coherent slot
-	 * memory (devm frees it after this returns), then quiesce interrupt
-	 * sources before the handler goes away (enable byte := 0; devm frees
-	 * the IRQ after this returns). */
-	if (wc->dma_ok) {
-		wc_ring_drain(wc);
-		writel(0, wc->regs + WC_INTR_STATUS);
-		readl(wc->regs + WC_INTR_STATUS);
-	}
+static void wildcat_pci_shutdown(struct pci_dev *pdev)
+{
+	struct drm_device *dev = pci_get_drvdata(pdev);
+	struct wildcat_device *wc = to_wildcat(dev);
+
+	WRITE_ONCE(wc->dma_stopping, true);
+	drm_atomic_helper_shutdown(dev);
+	wc_dma_shutdown(wc, pdev);
 }
 
 static const struct pci_device_id wildcat_ids[] = {
@@ -2862,6 +2964,7 @@ static struct pci_driver wildcat_kms_pci_driver = {
 	.id_table = wildcat_ids,
 	.probe    = wildcat_pci_probe,
 	.remove   = wildcat_pci_remove,
+	.shutdown = wildcat_pci_shutdown,
 };
 
 module_pci_driver(wildcat_kms_pci_driver);
