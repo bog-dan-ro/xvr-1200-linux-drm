@@ -1366,6 +1366,8 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus)
 	wc->ring_submitted++;
 }
 
+static void wc_ring_drain(struct wildcat_device *wc);	/* defined below */
+
 /* RING DMA scanout (dma_ring=1): split the damaged rect into row-strips that
  * fit one slot, R/B-swap each into a free slot's bounce, and APPEND it to the
  * hardware chain without waiting. The engine walks the chain continuously
@@ -1448,6 +1450,13 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 		wc_ring_append_locked(wc, i * 4, WC_TBUS_FIFO);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 	}
+	/* Drain THIS flush before returning so its bounce slots can't be reused
+	 * by the next flush while their DMA is still in flight. Strips within the
+	 * flush still pipeline continuously (the drain is only between flushes);
+	 * this is what a compositor doing rapid full-window redraws (labwc) needs
+	 * — the fully-async reuse raced faster than the DMAs retired. Still ~10x
+	 * the uncached CPU memcpy_toio, since the strips ran chained. */
+	wc_ring_drain(wc);
 out:
 	mutex_unlock(&wc->dma_mutex);
 	if (param_dma_scanout > 1)
@@ -2392,11 +2401,18 @@ static int wildcat_cursor_async_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new =
 		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old = plane->state;
 	struct drm_crtc_state *crtc_state;
 
 	if (!new->crtc || !new->fb)
 		return -EINVAL;
-	if (new->fb != plane->state->fb)	/* shape change -> sync path */
+	/* This hook is position-only.  Shape, visibility or geometry changes need
+	 * the regular atomic path so it can reload/disable the hardware sprite and
+	 * replace the complete plane state coherently. */
+	if (new->fb != old->fb || new->crtc != old->crtc ||
+	    new->visible != old->visible ||
+	    new->src_w != old->src_w || new->src_h != old->src_h ||
+	    new->crtc_w != old->crtc_w || new->crtc_h != old->crtc_h)
 		return -EINVAL;
 	crtc_state = drm_atomic_get_existing_crtc_state(state, new->crtc);
 	if (!crtc_state || !crtc_state->active)
@@ -2413,8 +2429,10 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 		drm_atomic_get_new_plane_state(state, plane);
 	unsigned long flags;
 
-	/* commit the moved position into the live state (drm_atomic_helper_
-	 * async_commit swaps fb refs afterwards; we must NOT touch state->fb) */
+	/* drm_atomic_helper_async_commit() does not swap plane states.  Its helper
+	 * contract requires the driver to update the live state in place, including
+	 * the cached src/dst rectangles, and swap fb ownership into the temporary
+	 * state so cleanup drops the old reference. */
 	plane->state->crtc_x = new->crtc_x;
 	plane->state->crtc_y = new->crtc_y;
 	plane->state->crtc_w = new->crtc_w;
@@ -2423,6 +2441,10 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 	plane->state->src_y = new->src_y;
 	plane->state->src_w = new->src_w;
 	plane->state->src_h = new->src_h;
+	plane->state->src = new->src;
+	plane->state->dst = new->dst;
+	plane->state->visible = new->visible;
+	swap(plane->state->fb, new->fb);
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc_cursor_move(wc, new->crtc_x, new->crtc_y);
@@ -2449,6 +2471,16 @@ static const u32 wildcat_cursor_formats[] = {
 	DRM_FORMAT_ARGB8888,
 };
 
+/* Advertise the LINEAR modifier so DRM_CAP_ADDFB2_MODIFIERS is set. wlroots
+ * (labwc) only uses drmModeAddFB2WithModifiers; without an advertised modifier
+ * it can't create a scanout framebuffer ("AddFB2WithModifiers: Operation not
+ * supported") and falls back to headless. Our scanout is linear, so LINEAR is
+ * honest and needs no format handling. Shared by the primary + cursor planes. */
+static const u64 wildcat_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
+
 /* Attach a HW cursor plane to the simple-pipe CRTC. Soft-fails to SW cursor. */
 static void wildcat_cursor_init(struct wildcat_device *wc)
 {
@@ -2458,7 +2490,7 @@ static void wildcat_cursor_init(struct wildcat_device *wc)
 	ret = drm_universal_plane_init(dev, &wc->cursor,
 			drm_crtc_mask(&wc->pipe.crtc),
 			&wildcat_cursor_plane_funcs, wildcat_cursor_formats,
-			ARRAY_SIZE(wildcat_cursor_formats), NULL,
+			ARRAY_SIZE(wildcat_cursor_formats), wildcat_modifiers,
 			DRM_PLANE_TYPE_CURSOR, "cursor");
 	if (ret) {
 		drm_warn(dev, "cursor plane init failed (%d); SW cursor\n", ret);
@@ -2477,7 +2509,20 @@ static void wildcat_cursor_init(struct wildcat_device *wc)
 }
 
 static const u32 wildcat_formats[] = {
+	/* The shadow is consumed as CPU-native 0x00RRGGBB words.  This is
+	 * XRGB8888 on little-endian and BGRX8888 ("BX24") on sparc64.  It must
+	 * match quirk_addfb_prefer_host_byte_order below, which also makes fbdev
+	 * and legacy AddFB select the host-order format.
+	 *
+	 * wlroots' pixman renderer still requests canonical XRGB8888 ("XR24")
+	 * on big-endian hosts even though pixman stores native 0x00RRGGBB words.
+	 * Advertise that compatibility alias as well; on little-endian the two
+	 * macros are identical, so avoid placing the same format in the list
+	 * twice. */
+	DRM_FORMAT_HOST_XRGB8888,
+#ifdef __BIG_ENDIAN
 	DRM_FORMAT_XRGB8888,
+#endif
 };
 
 /* ---- connector: DMT modes up to 1280x1024 (no EDID support yet) ---------- */
@@ -2532,8 +2577,50 @@ static const struct drm_connector_funcs wildcat_conn_funcs = {
 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
 };
 
+/* DIRTYFB defines num_clips==0 as a full-frame update.  Preserve that
+ * distinction by turning it into an explicit clip before the atomic helper:
+ * wildcat_pipe_update deliberately skips an unchanged primary plane with no
+ * clips because cursor-only commits pull that plane into the atomic state.
+ * Passing a zero-clip DIRTYFB through unchanged made those two cases
+ * indistinguishable and silently dropped Xorg updates (most visibly, partial
+ * xterm glyphs). */
+static int wildcat_fb_dirty(struct drm_framebuffer *fb,
+			    struct drm_file *file_priv, unsigned int flags,
+			    unsigned int color, struct drm_clip_rect *clips,
+			    unsigned int num_clips)
+{
+	struct drm_clip_rect full;
+
+	if (!num_clips) {
+		full.x1 = 0;
+		full.y1 = 0;
+		full.x2 = fb->width;
+		full.y2 = fb->height;
+		clips = &full;
+		num_clips = 1;
+		drm_dbg_kms(fb->dev,
+			    "zero-clip DIRTYFB promoted to full-frame damage\n");
+	}
+	return drm_atomic_helper_dirtyfb(fb, file_priv, flags, color,
+					 clips, num_clips);
+}
+
+static const struct drm_framebuffer_funcs wildcat_fb_funcs = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+	.dirty		= wildcat_fb_dirty,
+};
+
+static struct drm_framebuffer *
+wildcat_fb_create(struct drm_device *dev, struct drm_file *file,
+		  const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	return drm_gem_fb_create_with_funcs(dev, file, mode_cmd,
+					    &wildcat_fb_funcs);
+}
+
 static const struct drm_mode_config_funcs wildcat_mode_config_funcs = {
-	.fb_create	= drm_gem_fb_create_with_dirty,
+	.fb_create	= wildcat_fb_create,
 	.atomic_check	= drm_atomic_helper_check,
 	.atomic_commit	= drm_atomic_helper_commit,
 };
@@ -2677,6 +2764,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	dev->mode_config.max_height = 1200;
 	dev->mode_config.preferred_depth = 24;	/* XRGB8888 fbdev */
 	dev->mode_config.funcs = &wildcat_mode_config_funcs;
+	/* DRM disables the ADDFB2 ioctl on big-endian by default ("addfb2 broken
+	 * on bigendian"): fourcc codes are LE-defined but the fb is host order.
+	 * wlroots (labwc) ONLY uses ADDFB2, so without this it can't create a
+	 * scanout FB and falls back to headless. Opt in: our formats are already
+	 * treated host-native (the scanout flush reads the source CPU-native and
+	 * R/B-swabs, same as the working fbcon/Xorg legacy-AddFB path). */
+	dev->mode_config.quirk_addfb_prefer_host_byte_order = true;
 
 	drm_connector_helper_add(&wc->connector, &wildcat_conn_helper_funcs);
 	ret = drm_connector_init(dev, &wc->connector, &wildcat_conn_funcs,
@@ -2686,7 +2780,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 
 	ret = drm_simple_display_pipe_init(dev, &wc->pipe, &wildcat_pipe_funcs,
 					   wildcat_formats,
-					   ARRAY_SIZE(wildcat_formats), NULL,
+					   ARRAY_SIZE(wildcat_formats),
+					   wildcat_modifiers,
 					   &wc->connector);
 	if (ret)
 		return ret;
@@ -2708,7 +2803,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
 
 	dev_info(&pdev->dev,
-		 "wildcat KMS v0.8 (%s%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
+		 "wildcat KMS v0.9 (%s%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
 		 wc->truecolor ? "truecolor XRGB8888, IMAGE0"
 			       : "8bpp RGB332 overlay fallback",
 		 wc->dma_ok ? ", DMA+IRQ" : ", PIO only",
