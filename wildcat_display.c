@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "wildcat_kms.h"
+
+static void wc_convert_rect(struct wildcat_device *wc, const void *src,
+			    unsigned int src_pitch, const struct drm_rect *rect)
+{
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
+
+	for (y = 0; y < h; y++) {
+		const u32 *s = (const u32 *)((const u8 *)src +
+			(size_t)(rect->y1 + y) * src_pitch + (size_t)rect->x1 * 4);
+		u8 *d = wc->scratch +
+			(size_t)(rect->y1 + y) * wc->stride_px + rect->x1;
+
+		for (x = 0; x < w; x++) {
+			u32 pix = s[x];		/* CPU-native, as fbcon stored it */
+			u8 v = ((pix >> 16) & 0xe0) |	/* R 23:21 -> 7:5 */
+			       ((pix >> 11) & 0x1c) |	/* G 15:13 -> 4:2 */
+			       ((pix >>  6) & 0x03);	/* B  7:6  -> 1:0 */
+
+			/* RGB332 index 0xff is the 8bpp overlay's TRANSPARENCY KEY:
+			 * the RAMDAC shows the (unused, garbage) image plane beneath
+			 * instead of a colour, so 0xff pixels render as static noise.
+			 * Proven on hardware: only 0xff, not 0xfe. Bold-white text
+			 * (e.g. htop's meter [ ] brackets) is the only thing that
+			 * lands on it, so nudge 0xff -> 0xfe to keep it opaque
+			 * (imperceptible: blue level 3->2, and whites already skew
+			 * yellow from the 2-bit blue). */
+			d[x] = (v == 0xff) ? WC_RGB332_OPAQUE_MAX : v;
+		}
+	}
+}
+
+/* Truecolor: copy the damaged clip of the XRGB8888 source into IMAGE0 —
+ * SINGLE buffer (post-fast-clear IMAGE1 is not scanned, hw-proven), linear,
+ * stride_px * 4 bytes/line. Each source word is read CPU-NATIVE (fbcon fills
+ * its palette host-native — the proven M6 endian model, see wc_convert_rect).
+ *
+ * Channel order: the scanout pixel is RED-LOW — memory bytes [R,G,B,X].
+ * Ground truth: Solaris X TrueColor masks R=0x0000ff G=0x00ff00 B=0xff0000
+ * (sol10 prconf, findings phase6_m8 §4), and the working 8bpp CLUT packs
+ * red low too (b<<20|g<<10|r). Our source is XRGB8888 (X<<24|R<<16|G<<8|B),
+ * so swap R<->B while swabbing the row to LE (the naive cpu_to_le32 copy
+ * shipped in v0.3..v0.5 put B in byte 0: red/blue swapped on screen —
+ * invisible on text/gray content, caught by htop on the console).
+ * One row is staged so the aperture write is a single memcpy_toio per row,
+ * not 1 PIO store per pixel. Clip-granular: only damaged pixels touched. */
+static void wc_flush_rect32(struct wildcat_device *wc,
+			    struct drm_plane_state *state,
+			    const struct drm_rect *rect)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
+	unsigned int dst_pitch = wc->stride_px * 4;
+
+	/* Raw 2D image-write packets require pass-through firmware.  With the
+	 * vendor geometry pair resident, preserve that firmware for native GL
+	 * and use the proven CPU aperture scanout path. */
+	if (param_dma_scanout && wc->dma_ok && !wc->raw_dma_blocked) {
+		wc_flush_rect32_dma(wc, state, rect);
+		return;
+	}
+
+	for (y = 0; y < h; y++) {
+		const u32 *s = (const u32 *)((const u8 *)shadow->data[0].vaddr +
+			(size_t)(rect->y1 + y) * fb->pitches[0] +
+			(size_t)rect->x1 * 4);
+		size_t off = wc->img0 + (size_t)(rect->y1 + y) * dst_pitch +
+			     (size_t)rect->x1 * 4;
+
+		for (x = 0; x < w; x++)
+			wc->linebuf[x] = cpu_to_le32(wc_xrgb_to_rlow(s[x]));
+		memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
+	}
+}
+
+/* 8bpp fallback: convert the damaged region of the XRGB8888 source to RGB332
+ * (wc_convert_rect) into the matching position of the persistent full-frame
+ * scratch buffer, then get the affected rows into BOTH physical overlay
+ * buffers. wc_convert_rect writes each clip pixel at its true (x,y) in
+ * scratch. Row-granular (whole stride rows) keeps the copy simple; the win
+ * over full-frame is only touching the dirty rows — a console line (~16
+ * rows), not all 1024.
+ *
+ * The RAMDAC picks buffer 0/1 per tile, so both must hold identical pixels or
+ * the screen checkerboards (buffer-alias FB8_ADDR1:=FB8_ADDR0 was tested and
+ * FAILED — see findings). Two ways to satisfy that:
+ *  - heal=1: write the rows to buffer 0 (one PIO pass), then broadcast into
+ *    buffer 1 with a single JFB engine screen->screen copy of the same rows.
+ *    The engine writes BOTH WID buffers from one source read (hw-proven M6).
+ *  - heal=0: the proven CPU mirror — memcpy_toio the rows to both buffers.
+ */
+static void wildcat_flush_rect(struct wildcat_device *wc,
+			       struct drm_plane_state *state,
+			       const struct drm_rect *rect)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	unsigned int pitch = wc->stride_px;	/* RGB332 = 1 byte/pixel */
+	size_t row_off = (size_t)rect->y1 * pitch;
+	size_t row_len = (size_t)drm_rect_height(rect) * pitch;
+
+	if (!fb)
+		return;
+
+	if (wc->truecolor) {
+		wc_flush_rect32(wc, state, rect);
+		return;
+	}
+
+	/* XRGB8888 -> RGB332, host-endian (see wc_convert_rect: the LE-only
+	 * kernel helper byte-swaps colours on this big-endian sparc64). */
+	wc_convert_rect(wc, shadow->data[0].vaddr, fb->pitches[0], rect);
+
+	/* buffer 0 always gets a full-width row copy (scratch is a correct
+	 * persistent full-frame RGB332 shadow, so whole rows are valid). */
+	memcpy_toio(wc->fb + wc->buf0 + row_off, wc->scratch + row_off, row_len);
+
+	if (wc->heal) {
+		/* fence buffer-0's posted PCI writes (read back one dword from the
+		 * region we just wrote) so the engine reads the new VRAM, not stale
+		 * bytes still in flight, then broadcast buf0 -> buf1. */
+		readl(wc->fb + wc->buf0 + row_off);
+		wc_rop_wait(wc->regs);
+		wc_rop_jfb(wc->regs, 0, rect->y1, 0, rect->y1,
+			   wc->width, drm_rect_height(rect),
+			   WC_ROP_COPY, 0xff);
+		wc_rop_wait(wc->regs);
+	} else {
+		memcpy_toio(wc->fb + wc->buf1 + row_off,
+			    wc->scratch + row_off, row_len);
+	}
+}
+
+
+static enum drm_mode_status
+wildcat_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
+			const struct drm_display_mode *mode)
+{
+	return wc_mode_check(to_wildcat(pipe->crtc.dev), mode);
+}
+
+static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
+				struct drm_crtc_state *crtc_state,
+				struct drm_plane_state *plane_state)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	struct drm_rect full;
+
+	wc_ring_drain(wc);	/* finish any DMA to the old surface first */
+	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
+	if (wc_modeset(wc, &crtc_state->adjusted_mode)) {
+		drm_err(&wc->drm, "modeset %ux%u failed\n",
+			crtc_state->adjusted_mode.hdisplay,
+			crtc_state->adjusted_mode.vdisplay);
+		return;
+	}
+	if (wc->truecolor) {
+		static const u32 cmc_image[4] = {
+			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
+			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
+		};
+		size_t obytes = (size_t)wc->stride_px * wc->height;
+
+		/* The jfb modeset tail leaves GSR = 0x010f01ff. Restore the
+		 * main routing (== the fresh-boot value 0x010f0103 on this
+		 * board) before touching the FIFO: the fast-clear was proven
+		 * under it, and a FIFO write under a bad routing is a fatal
+		 * machine check (phase5_truecolor_re.md §PANIC). Scanout
+		 * composition is identical under 0x0103 and 0x01ff (MISR-
+		 * proven), so it stays at gsr_main from here on. */
+		wc_write_gsr(wc, wc->gsr_main);
+
+		/* Engine FAST-CLEAR: reinitialise the hidden per-pixel
+		 * sample/WID/buffer tags — REQUIRED after every modeset,
+		 * else the IMAGE plane scans out as tile garbage. */
+		wc_rop_wait(wc->regs);
+		wc_fast_clear(wc->regs, wc->width, wc->height,
+			      wc->num_cougars);
+		if (!wc_rop_wait(wc->regs))
+			drm_warn(&wc->drm, "fast-clear did not retire\n");
+
+		/* All four CMC slots -> 32bpp IMAGE descriptor (per-pixel
+		 * WID becomes irrelevant), then both overlay buffers -> the
+		 * 0xFF transparency key so the IMAGE plane shows through. */
+		wc_write_cmc(wc, cmc_image);
+		memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
+		memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
+	} else {
+		wc_load_332_clut(wc->regs);
+	}
+	drm_rect_init(&full, 0, 0, wc->width, wc->height);
+	wildcat_flush_rect(wc, plane_state, &full);
+}
+
+static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+
+	wc_ring_drain(wc);	/* let in-flight scanout DMAs finish before blank */
+
+	/* DPMS off (0, per the e3d/WC_DPMS_STATE decode); re-enable runs the
+	 * full modeset, so blanking here is safe now that modeset is real. */
+	writel(0, wc->regs + WC_DPMS_STATE);
+
+	/* Put the console/OBP descriptor set back so whatever scans out next
+	 * (8bpp fbdev module, OBP) sees the overlay again. The overlay bytes
+	 * themselves are gone (we filled them with the transparency key) — the
+	 * OBP console text only comes back on a PROM reset — but the COLOUR
+	 * MODEL is restored. Re-enable re-runs the full truecolor sequence. */
+	if (wc->truecolor)
+		wc_write_cmc(wc, wc_cmc_console);
+}
+
+static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
+				struct drm_plane_state *old_state)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	struct drm_plane_state *state = pipe->plane.state;
+	struct drm_rect rect;
+
+	if (!pipe->crtc.state->active)
+		return;
+	/* A cursor-plane commit pulls the (unchanged) primary plane into the
+	 * same atomic state. With no damage clips, drm_atomic_helper_damage_merged
+	 * reports a FULL-frame update, so every mouse move would repaint the whole
+	 * screen (pointer crawls at pixels/sec, the box goes unresponsive). Skip
+	 * when the framebuffer is unchanged and this commit supplied no damage —
+	 * i.e. the primary wasn't really updated. Real updates change the fb
+	 * (flip) or carry damage clips (Xorg DirtyFB / fbcon), so they still flush. */
+	if (state->fb == old_state->fb &&
+	    drm_plane_get_damage_clips_count(state) == 0)
+		return;
+	if (drm_atomic_helper_damage_merged(old_state, state, &rect))
+		wildcat_flush_rect(wc, state, &rect);
+}
+
+const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
+	.mode_valid = wildcat_pipe_mode_valid,
+	.enable  = wildcat_pipe_enable,
+	.disable = wildcat_pipe_disable,
+	.update  = wildcat_pipe_update,
+	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
+};
+
+/* ---- connector: DMT modes up to 1280x1024 (no EDID support yet) ---------- */
+
+static int wildcat_conn_get_modes(struct drm_connector *connector)
+{
+	struct wildcat_device *wc = to_wildcat(connector->dev);
+	int count;
+
+	/* Real EDID over the head-0 DDC bus (the vendor read_edid path,
+	 * done by drm core over our i2c adapter). Also publishes the blob
+	 * at /sys/class/drm/card0-DVI-I-1/edid. */
+	if (wc->have_ddc) {
+		const struct drm_edid *edid =
+			drm_edid_read_ddc(connector, &wc->i2c_ddc.adap);
+
+		drm_edid_connector_update(connector, edid);
+		if (edid) {
+			count = drm_edid_connector_add_modes(connector);
+			drm_edid_free(edid);
+			if (count)
+				return count;
+		}
+	}
+
+	/* No EDID (bus dead / ancient monitor): the pre-EDID behaviour.
+	 * 1920x1080@60 (148.5MHz, exact PLL hit M44/N4/P1*P2=5) is the
+	 * vendor default on this monitor (Solaris 10 prconf, sol10.txt)
+	 * and fits the CPU window with room to spare (10B/px = 22.1MB). */
+	count = drm_add_modes_noedid(connector, 1920, 1200);
+	drm_set_preferred_mode(connector, 1920, 1080);
+	return count;
+}
+
+static enum drm_mode_status
+wildcat_conn_mode_valid(struct drm_connector *connector,
+			struct drm_display_mode *mode)
+{
+	return wc_mode_check(to_wildcat(connector->dev), mode);
+}
+
+const struct drm_connector_helper_funcs wildcat_conn_helper_funcs = {
+	.get_modes  = wildcat_conn_get_modes,
+	.mode_valid = wildcat_conn_mode_valid,
+};
+
+const struct drm_connector_funcs wildcat_conn_funcs = {
+	.fill_modes		= drm_helper_probe_single_connector_modes,
+	.destroy		= drm_connector_cleanup,
+	.reset			= drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+};
+
+/* DIRTYFB defines num_clips==0 as a full-frame update.  Preserve that
+ * distinction by turning it into an explicit clip before the atomic helper:
+ * wildcat_pipe_update deliberately skips an unchanged primary plane with no
+ * clips because cursor-only commits pull that plane into the atomic state.
+ * Passing a zero-clip DIRTYFB through unchanged made those two cases
+ * indistinguishable and silently dropped Xorg updates (most visibly, partial
+ * xterm glyphs). */
+static int wildcat_fb_dirty(struct drm_framebuffer *fb,
+			    struct drm_file *file_priv, unsigned int flags,
+			    unsigned int color, struct drm_clip_rect *clips,
+			    unsigned int num_clips)
+{
+	struct drm_clip_rect full;
+
+	if (!num_clips) {
+		full.x1 = 0;
+		full.y1 = 0;
+		full.x2 = fb->width;
+		full.y2 = fb->height;
+		clips = &full;
+		num_clips = 1;
+		drm_dbg_kms(fb->dev,
+			    "zero-clip DIRTYFB promoted to full-frame damage\n");
+	}
+	return drm_atomic_helper_dirtyfb(fb, file_priv, flags, color,
+					 clips, num_clips);
+}
+
+static const struct drm_framebuffer_funcs wildcat_fb_funcs = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+	.dirty		= wildcat_fb_dirty,
+};
+
+static struct drm_framebuffer *
+wildcat_fb_create(struct drm_device *dev, struct drm_file *file,
+		  const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	return drm_gem_fb_create_with_funcs(dev, file, mode_cmd,
+					    &wildcat_fb_funcs);
+}
+
+const struct drm_mode_config_funcs wildcat_mode_config_funcs = {
+	.fb_create	= wildcat_fb_create,
+	.atomic_check	= drm_atomic_helper_check,
+	.atomic_commit	= drm_atomic_helper_commit,
+};

@@ -1,15 +1,17 @@
-# Out-of-tree build for the wildcat bring-up driver.
+# Out-of-tree build for the wildcat DRM/KMS driver (wildcat_kms.ko).
 #
-# Cross-compiled on dragon against the same tree the blade runs
-# (6.12.95-blade). Deploy copies the module to /root/wildcat/ on the
-# blade — NEVER into /lib/modules, so it can only be loaded manually.
+# Cross-compiled on the dev host against the same kernel tree the blade runs
+# (6.12.95-blade). Deploy copies the module to /root/wildcat/ on the blade —
+# NEVER into /lib/modules, so it can only be loaded manually.  See README.md
+# for the source-file layout and the on-target build.
 
 ifneq ($(KERNELRELEASE),)
-# wildcat.ko    = M0-M5 fbdev bring-up/reference driver (8bpp, deferred-io)
-# wildcat_kms.ko = M6 DRM/KMS driver (needs CONFIG_DRM* in the kernel)
-# Both match the same PCI ID; load only ONE at a time.
-obj-m := wildcat.o wildcat_kms.o
-wildcat-y := wildcat_drv.o
+# wildcat_kms.ko = DRM/KMS driver for the Sun XVR-1200 (3DLabs Wildcat 4).
+# Needs CONFIG_DRM* in the kernel.  Composite module — one object per concern.
+obj-m := wildcat_kms.o
+wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
+		 wildcat_display.o wildcat_dma.o wildcat_ucode.o \
+		 wildcat_cursor.o
 else
 
 KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-sparc64
@@ -24,35 +26,24 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
 
+# Cross-build and copy the module to the blade (does NOT load it).
 deploy: all
-	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat'
-	scp $(SSH_OPTS) wildcat.ko $(BLADE):/root/wildcat/
-
-# load/unload helpers for the dev loop
-load: deploy
-	ssh $(SSH_OPTS) $(BLADE) 'insmod /root/wildcat/wildcat.ko && dmesg | tail -40'
-
-unload:
-	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat && dmesg | tail -5'
-
-# --- M6 DRM/KMS module (wildcat_kms.ko) --------------------------------------
-# NOTE: needs the DRM-enabled kernel (boot image #4). Deploy it ONCE first:
-#   make image BLADE=root@<ip>   # then reboot the blade into it
-kms-deploy: all
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat'
 	scp $(SSH_OPTS) wildcat_kms.ko $(BLADE):/root/wildcat/
 
-kms-load: kms-deploy
-	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat 2>/dev/null; rmmod wildcat_kms 2>/dev/null; \
-		insmod /root/wildcat/wildcat_kms.ko && sleep 1 && \
+# Convenience loader for the dev loop.  WARNING: a live rmmod+insmod can lose
+# the PCI driver-core klist reload race and oops the box (needs a power-cycle).
+# Prefer REBOOTING the blade between loads, then insmod once.
+load: deploy
+	ssh $(SSH_OPTS) $(BLADE) 'insmod /root/wildcat/wildcat_kms.ko && sleep 1 && \
 		dmesg | tail -40 && echo "--- /dev/dri ---" && ls -l /dev/dri/ 2>&1'
 
-kms-unload:
+unload:
 	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat_kms && dmesg | tail -5'
 
-# Deploy the DRM-enabled kernel image (#4). One-time; reboot the blade after.
+# Deploy the DRM-enabled kernel image. One-time; reboot the blade after.
 image:
 	scp $(SSH_OPTS) $(KDIR)/arch/sparc/boot/image $(BLADE):/boot/vmlinux-6.12.95-blade
 
-.PHONY: all clean deploy load unload kms-deploy kms-load kms-unload image
+.PHONY: all clean deploy load unload image
 endif

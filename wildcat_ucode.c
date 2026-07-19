@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "wildcat_kms.h"
+
+/* ===================== M10b: Tomcat microcode upload =======================
+ *
+ * Why here: DMA'd command streams (TBus 0x6000) pass through the Tomcat
+ * geometry stage; without microcode the stream is consumed and nothing
+ * reaches the rasterizers (hw-observed: packet DMA completes, doesn't draw —
+ * PIO to the BAR1+0x6000 window bypasses the Tomcat, which is why the 2D
+ * console never needed ucode). The 0xa0000000-framed loader stream below is
+ * the Tomcat's hardware bootstrap path and works without any ucode present.
+ *
+ * Container + loader RE (findings phase6_m9 addendum + jfbdaemon
+ * tomcat_load_ucode @0x12620, full decompile 2026-07-11/13):
+ *   "TCAT" | n_init(<=0x400) | n_init init-command words |
+ *   "TCAT" | format_version | software_version | packed type/segment counts |
+ *   segments: { id, class, load_addr, size_in_32B_units(<=0xfff) } + code
+ * The vendor uploads all 13 XVR-1200 segments in file order.  Segment 0 is
+ * common code; groups A (ids 1..8 at 0xf80) and B (ids 9..12 at 0xf00) are
+ * overlays, so the final ids 8 and 12 remain resident for normal geometry.
+ * Every non-zero segment is preceded by {0x13c00001, 0} (processor select).
+ * Each chunk = frame word 0xa0000000|n_units|(unit_addr<<12) + n_units*32
+ * bytes of code; after each segment: the file's init commands + a fixed
+ * 9-word JFB tail. All words LITTLE-ENDIAN in host memory: the LE file bytes
+ * are copied RAW (jfbdaemon's readswap()+byte-swapped DMA mapping net to the
+ * same thing; CB-LE proven on hw by the endianness probe).
+ *
+ * The blob is Sun's property (not redistributable) — loaded at runtime via
+ * request_firmware from /lib/firmware/wildcat/jfb.ucode, never shipped. */
+
+#define WC_TCAT_MAGIC		0x54414354	/* "TCAT" read LE */
+#define WC_UCODE_CHUNK_UNITS	0x180		/* 12KB of code per DMA */
+
+static const u32 wc_ucode_tail[9] = {
+	0x00400008, 0x5b000002, 0x5a000000, 0x54ff01ff, 0x5c0000ff,
+	0x63010000, 0x00000000, 0x5a000001, 0x5b000001,
+};
+
+/* Send one segment: framed code chunks, then init commands + JFB tail
+ * (jfbdaemon emits init+tail after EVERY segment; kept faithful). */
+static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
+				 u32 units, u32 addr, bool prefix,
+				 const u8 *init, u32 n_init)
+{
+	u32 *b = wc->dmabuf;
+	u32 i, n, len;
+	int ret;
+
+	while (units) {
+		n = min_t(u32, units, WC_UCODE_CHUNK_UNITS);
+		i = 0;
+		if (prefix) {		/* once, before the first frame */
+			b[i++] = wc_word(0x13c00001, wc_data_be);
+			b[i++] = 0;
+			prefix = false;
+		}
+		b[i++] = wc_word(0xa0000000 | n | (addr << 12), wc_data_be);
+		memcpy(&b[i], code, n * 32);	/* LE file bytes, raw */
+		len = i * 4 + n * 32;
+		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len,
+					 WC_TBUS_FIFO, 0);
+		if (ret)
+			return ret;
+		code += n * 32;
+		addr += n;
+		units -= n;
+	}
+
+	memcpy(b, init, n_init * 4);		/* LE file bytes, raw */
+	for (i = 0; i < ARRAY_SIZE(wc_ucode_tail); i++)
+		b[n_init + i] = wc_word(wc_ucode_tail[i], wc_data_be);
+	return wc_dma_submit_sync(wc, wc->dmabuf_bus,
+				  (n_init + ARRAY_SIZE(wc_ucode_tail)) * 4,
+				  WC_TBUS_FIFO, 0);
+}
+
+/* Pass-through microcode: the tiny (17-unit) program that makes the Tomcat
+ * geometry stage FORWARD raw command streams to the rasterizers. Loaded by
+ * every vendor driver whenever the full ucode isn't active (Solaris
+ * jfb_load_pt_ucode — called from attach/resume/reset/state-restore — and
+ * RHEL3 WCDownloadPassThruMicrocode). Without it, DMA'd 2D packets die in
+ * the geometry stage. The blob ships pre-framed ({0x13c00001,0} processor
+ * select + 0xa0001011 + code); byte-identical in the s9 and s10 kernels
+ * (extracted from /solaris9/jfb .data 0x128460, verified against
+ * solaris10 kernel/jfb @0x28888). */
+static int wc_ucode_load_pt(struct wildcat_device *wc)
+{
+	const struct firmware *fw;
+	u32 *b = wc->dmabuf;
+	u32 i;
+	int ret;
+
+	ret = request_firmware(&fw, "wildcat/jfb_pt.ucode", wc->drm.dev);
+	if (ret) {
+		drm_info(&wc->drm,
+			 "no wildcat/jfb_pt.ucode firmware — Tomcat stays down (2D console unaffected)\n");
+		return ret;
+	}
+	ret = -EINVAL;
+	if (fw->size < 12 || fw->size > WC_DMABUF_SIZE || (fw->size & 3)) {
+		drm_err(&wc->drm, "jfb_pt.ucode: implausible size %zu\n",
+			fw->size);
+		goto out;
+	}
+	/* the blob ships with the {0x13c00001, 0} processor-select prefix,
+	 * but every jfb_load_pt_ucode call site passes "no prefix" (attach,
+	 * reset, pipe-config all: o1 = 0) — send from the frame word on */
+	if (get_unaligned_le32(fw->data) == 0x13c00001) {
+		memcpy(b, fw->data + 8, fw->size - 8);
+		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, fw->size - 8,
+					 WC_TBUS_FIFO, 0);
+	} else {
+		memcpy(b, fw->data, fw->size);	/* LE file bytes, raw */
+		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, fw->size,
+					 WC_TBUS_FIFO, 0);
+	}
+	if (!ret) {
+		for (i = 0; i < ARRAY_SIZE(wc_ucode_tail); i++)
+			b[i] = wc_word(wc_ucode_tail[i], wc_data_be);
+		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus,
+					 ARRAY_SIZE(wc_ucode_tail) * 4,
+					 WC_TBUS_FIFO, 0);
+	}
+	if (ret)
+		drm_err(&wc->drm, "pass-through ucode upload failed (%d)\n",
+			ret);
+	else
+		drm_info(&wc->drm,
+			 "Tomcat pass-through ucode loaded (%zu bytes)\n",
+			 fw->size);
+out:
+	release_firmware(fw);
+	if (!ret) {
+		wc->ucode_mode = DRM_WILDCAT_UCODE_PASSTHROUGH;
+		wc->raw_dma_blocked = false;
+	}
+	return ret;
+}
+
+static bool wc_ucode_segment_layout_valid(u32 id, u32 type, u32 addr)
+{
+	if (id == 0)
+		return type == 0 && addr == 0;
+	if (id <= 8)
+		return type == 1 && addr == 0xf80;
+	return id < WC_UCODE_SEGMENT_COUNT && type == 2 && addr == 0xf00;
+}
+
+void wc_ucode_clear_geometry(struct wildcat_device *wc)
+{
+	if (wc->geometry_fw)
+		release_firmware(wc->geometry_fw);
+	wc->geometry_fw = NULL;
+	wc->ucode_init = NULL;
+	wc->ucode_n_init = 0;
+	wc->ucode_version = 0;
+	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));
+	memset(wc->ucode_order, 0, sizeof(wc->ucode_order));
+	memset(wc->ucode_resident, 0, sizeof(wc->ucode_resident));
+	if (wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY)
+		wc->ucode_mode = DRM_WILDCAT_UCODE_NONE;
+}
+
+static int wc_ucode_load_geometry(struct wildcat_device *wc)
+{
+	static const u8 expected_order[WC_UCODE_SEGMENT_COUNT] = {
+		0, 1, 5, 2, 6, 3, 7, 4, 8, 9, 10, 11, 12,
+	};
+	const struct firmware *fw;
+	const u8 *d;
+	size_t off;
+	u32 n_init, format_version, counts, segment_count, type_count;
+	u32 seen = 0;
+	unsigned int i;
+	int ret;
+
+	ret = request_firmware(&fw, "wildcat/jfb.ucode", wc->drm.dev);
+	if (ret) {
+		drm_info(&wc->drm,
+			 "no wildcat/jfb.ucode firmware — full geometry disabled\n");
+		return ret;
+	}
+	d = fw->data;
+	if (fw->size < 24 || get_unaligned_le32(d) != WC_TCAT_MAGIC)
+		goto bad;
+	n_init = get_unaligned_le32(d + 4);
+	if (n_init > 0x400 || n_init > (fw->size - 24) / 4)
+		goto bad;
+	off = 8 + (size_t)n_init * 4;
+	if (get_unaligned_le32(d + off) != WC_TCAT_MAGIC)
+		goto bad;
+	format_version = get_unaligned_le32(d + off + 4);
+	wc->ucode_version = get_unaligned_le32(d + off + 8);
+	counts = get_unaligned_le32(d + off + 12);
+	segment_count = counts & 0xff;
+	type_count = (counts >> 8) & 0xff;
+	if (format_version != 3 || segment_count != WC_UCODE_SEGMENT_COUNT ||
+	    type_count != WC_UCODE_TYPE_COUNT || (counts & 0xffff0000))
+		goto bad;
+	wc->ucode_init = d + 8;
+	wc->ucode_n_init = n_init;
+	off += 16;
+
+	for (i = 0; i < WC_UCODE_SEGMENT_COUNT; i++) {
+		struct wc_ucode_segment *segment;
+		u32 id, type, addr, units;
+
+		if (off > fw->size || fw->size - off < 16)
+			goto bad;
+		id = get_unaligned_le32(d + off);
+		type = get_unaligned_le32(d + off + 4);
+		addr = get_unaligned_le32(d + off + 8);
+		units = get_unaligned_le32(d + off + 12);
+		if (id >= WC_UCODE_SEGMENT_COUNT || (seen & BIT(id)) ||
+		    id != expected_order[i] ||
+		    !wc_ucode_segment_layout_valid(id, type, addr) ||
+		    !units || units > 0xfff ||
+		    units > (fw->size - off - 16) / 32)
+			goto bad;
+
+		segment = &wc->ucode_segments[id];
+		segment->code = d + off + 16;
+		segment->id = id;
+		segment->type = type;
+		segment->addr = addr;
+		segment->units = units;
+		wc->ucode_order[i] = id;
+		seen |= BIT(id);
+		off += 16 + (size_t)units * 32;
+	}
+	if (off != fw->size || seen != GENMASK(WC_UCODE_SEGMENT_COUNT - 1, 0))
+		goto bad;
+
+	/* Any full-geometry upload attempt invalidates raw 2D DMA assumptions,
+	 * even if a later segment fails.  Keep scanout on the CPU-safe path. */
+	wc->raw_dma_blocked = true;
+	for (i = 0; i < WC_UCODE_SEGMENT_COUNT; i++) {
+		struct wc_ucode_segment *segment =
+			&wc->ucode_segments[wc->ucode_order[i]];
+
+		ret = wc_ucode_send_segment(wc, segment->code, segment->units,
+					    segment->addr, segment->id != 0,
+					    wc->ucode_init, wc->ucode_n_init);
+		if (ret)
+			goto upload_failed;
+		wc->ucode_resident[segment->type] = segment->id;
+	}
+	if (wc->ucode_resident[1] != 8 || wc->ucode_resident[2] != 12) {
+		ret = -EINVAL;
+		goto upload_failed;
+	}
+
+	wc->geometry_fw = fw;
+	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
+	drm_info(&wc->drm,
+		 "Tomcat geometry ucode v0x%x loaded: 13 segments, resident A=%u B=%u; raw DMA scanout disabled\n",
+		 wc->ucode_version, wc->ucode_resident[1],
+		 wc->ucode_resident[2]);
+	return 0;
+
+upload_failed:
+	drm_err(&wc->drm,
+		"Tomcat geometry ucode upload failed at segment %u (%d); raw DMA remains disabled\n",
+		i < WC_UCODE_SEGMENT_COUNT ? wc->ucode_order[i] : ~0U, ret);
+	release_firmware(fw);
+	wc->ucode_init = NULL;
+	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));
+	memset(wc->ucode_order, 0, sizeof(wc->ucode_order));
+	memset(wc->ucode_resident, 0, sizeof(wc->ucode_resident));
+	wc->ucode_version = 0;
+	wc->ucode_n_init = 0;
+	wc->ucode_mode = DRM_WILDCAT_UCODE_NONE;
+	return ret;
+
+bad:
+	drm_err(&wc->drm,
+		"wildcat/jfb.ucode: malformed or unexpected XVR-1200 TCAT container\n");
+	release_firmware(fw);
+	wc->ucode_init = NULL;
+	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));
+	memset(wc->ucode_order, 0, sizeof(wc->ucode_order));
+	memset(wc->ucode_resident, 0, sizeof(wc->ucode_resident));
+	wc->ucode_version = 0;
+	wc->ucode_n_init = 0;
+	return -EINVAL;
+}
+
+void wc_ucode_load(struct wildcat_device *wc)
+{
+	int ret;
+
+	wc->raw_dma_blocked = true;
+	if (!wc->dma_ok)
+		return;
+	if (!param_ucode) {
+		drm_info(&wc->drm,
+			 "Tomcat ucode disabled; raw DMA scanout unavailable\n");
+		return;
+	}
+	if (param_ucode == 1) {
+		wc_ucode_load_pt(wc);
+		return;
+	}
+	if (param_ucode != 2) {
+		drm_err(&wc->drm, "invalid ucode=%d; expected 0, 1, or 2\n",
+			param_ucode);
+		return;
+	}
+	ret = wc_ucode_load_geometry(wc);
+	if (ret)
+		drm_info(&wc->drm,
+			 "full geometry unavailable (%d); CPU scanout remains active\n",
+			 ret);
+}
+

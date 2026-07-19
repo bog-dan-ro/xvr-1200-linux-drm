@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "wildcat_kms.h"
+
+/* ========================= M10: DMA engine + IRQ ===========================
+ *
+ * RE source: findings/phase6_kernel/phase6_dma_ring_irq_spec.md (RHEL3
+ * WCInterruptRoutine/WCQueueDmaDescriptor/WCRemoveCompletedDescriptors +
+ * Solaris jfb ifb_dma_start/ifb_dma_intr/ifb_dma_link — the two OSes drive
+ * the identical ring protocol).
+ *
+ * Two submission paths share the engine (never concurrently — the sync path
+ * is probe-time only, the ring is runtime scanout):
+ *  - wc_dma_submit_sync: ONE control block, synchronous — probe self-tests,
+ *    ucode upload, the wait-all fence.
+ *  - the M11 chained ring (wc_ring_*): many CBs in flight, ISR-reaped — the
+ *    async scanout path that replaced per-strip GO-wait-GO.
+ *
+ * Interrupt policy: we arm ONLY the DMA-completion pair (status 0x60000).
+ * The vendor also arms the routed-subsystem (VRT/pause, 0x80000) and
+ * thermal/monitor (0x800000) sources — those come with vblank support; and
+ * NOTE the vendor ISR's broadcast routing write 0x10f01ff is FATAL on
+ * XVR-1200, so our future VRT service must iterate per-cougar routes. */
+
+
+/* ---- DMA ring reaper (M11) ------------------------------------------------
+ *
+ * Port of WCRemoveCompletedDescriptors @0x3b63e for single-CB descriptors.
+ * Walks the in-flight slots oldest-first: a slot is still executing iff the
+ * engine's NEXTCB (0x3048) points at its control block; otherwise the engine
+ * has advanced past it, so the slot is complete. End-of-chain restart race
+ * (the same one WCQueueDmaDescriptor's re-check guards, caught here from the
+ * reap side): if the engine parked (NEXTCB==0 and CURCB==this CB) but this
+ * CB's linkAddress was patched non-zero after the engine had already read it
+ * as 0 and stopped, kick the chain — NEXTCB:=link; GO.
+ *
+ * MUST be called with wc->irq_lock held (touches the DMA control registers). */
+static void wc_ring_reap(struct wildcat_device *wc)
+{
+	bool advanced = false;
+
+	while (wc->ring_tail != wc->ring_head) {
+		unsigned int slot = wc->ring_tail & WC_RING_MASK;
+		u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
+		u32 nextcb = readl(wc->regs + WC_DMA_NEXTCB);
+		u32 curcb  = readl(wc->regs + WC_DMA_CURCB);
+		u32 ctrl   = readl(wc->regs + WC_DMA_CTRL);
+
+		if (nextcb == cb_bus)
+			break;			/* this CB is the one executing */
+
+		if (nextcb == 0 && curcb == cb_bus) {
+			u32 link = le32_to_cpu(wc->cbring[slot * WC_CB_WORDS + 7]);
+
+			/* NEXTCB reaches zero as soon as the engine dequeues the
+			 * final CB, while its payload can still be in flight.  Do not
+			 * retire/reuse that CB or kick a late link until DMA itself is
+			 * idle.  Issuing GO in this BUSY window can overlap engines and
+			 * was observed later as unrelated kernel-memory corruption. */
+			if (ctrl & WC_DMA_BUSY)
+				break;
+			if (link) {		/* engine parked before a late link */
+				wc->ring_restarts++;
+				writel(link, wc->regs + WC_DMA_NEXTCB);
+				readl(wc->regs + WC_DMA_CTRL);
+				writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
+				readl(wc->regs + WC_DMA_CTRL);
+			}
+		}
+		WRITE_ONCE(wc->ring_tail, wc->ring_tail + 1);
+		wc->ring_reaped++;
+		advanced = true;
+	}
+	if (advanced)
+		wake_up(&wc->ring_wq);
+}
+
+static irqreturn_t wc_irq(int irq, void *arg)
+{
+	struct wildcat_device *wc = arg;
+	u32 status;
+
+	spin_lock(&wc->irq_lock);
+	status = readl(wc->regs + WC_INTR_STATUS);
+	wc->last_irq_status = status;
+	/* "Ours" = any real status bit pending (16..23) or the summary bit 0x80.
+	 * Gating on 0x80 alone was too strict — DMA-done did not reliably set it,
+	 * so our completions were being returned as IRQ_NONE and the wait timed
+	 * out. The enable byte (24..31) is always armed, so mask it off here. */
+	if (!(status & (0x00ff0000 | WC_INTR_OURS))) {
+		spin_unlock(&wc->irq_lock);
+		return IRQ_NONE;	/* shared line, not us */
+	}
+	wc->intrs++;
+
+	/* W1C-ack every status bit we saw; keep our enables armed */
+	writel((status & 0x00ffffff) | WC_INTR_EN(WC_INTR_DMA_GROUP),
+	       wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);	/* posted-write flush */
+
+	if (status & WC_INTR_DMA_GROUP) {
+		wc->dma_intrs++;
+		if (wc->ring_ok)		/* async scanout ring (no-op if empty) */
+			wc_ring_reap(wc);
+		WRITE_ONCE(wc->dma_irq_seen, true);
+		complete(&wc->dma_done);	/* synchronous path (tests/ucode) */
+	}
+	spin_unlock(&wc->irq_lock);
+	return IRQ_HANDLED;
+}
+
+/* CB/payload word byte order in host memory. x86 RHEL3 writes both native-LE;
+ * Solaris jfb(daemon) writes both native-BE on sparc64 — one of them implies
+ * a swap somewhere (board strap? engine config?). The fence test can't tell
+ * (its control word is a byte palindrome), so the FIFO test probes the
+ * combinations empirically; the winner gets hardcoded. */
+bool wc_cb_be;		/* control-block words big-endian */
+bool wc_data_be;		/* payload words big-endian */
+
+
+/* Submit one transfer described by a single control block and POLL for its
+ * completion. bus/len describe the (coherent) host buffer, tbus the on-chip
+ * destination, ctrl_extra ORs additional control bits (WC_CB_READ). Polling
+ * (not the completion IRQ) is used so this is safe from ANY caller context —
+ * the scanout flush runs from the atomic-commit/deferred-io path where a
+ * wait_for_completion could sit with the completion IRQ effectively unserviced
+ * and time out (observed: dma_scanout froze the console). The vendor's
+ * synchronous path (CGStartDma) polls too. The IRQ handler still runs to ack
+ * the interrupt; it just isn't the completion signal here. */
+int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
+			      u32 len, u32 tbus, u32 ctrl_extra)
+{
+	u32 *cb = (u32 *)wc->cb;
+	unsigned long flags;
+	u32 v;
+	int ret = 0, i;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	cb[0] = 0;					/* no scatter table */
+	cb[1] = wc_word((u32)bus, wc_cb_be);
+	cb[2] = wc_word((len & WC_CB_COUNT_MASK) |
+			WC_CB_INT_EN | ctrl_extra, wc_cb_be);
+	cb[3] = 0;					/* no run/skip */
+	cb[4] = 0;
+	cb[5] = 0;
+	cb[6] = wc_word(tbus, wc_cb_be);
+	cb[7] = 0;					/* end of chain */
+	wmb();		/* CB visible before the engine fetches it */
+
+	reinit_completion(&wc->dma_done);
+	WRITE_ONCE(wc->dma_irq_seen, false);
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	v = readl(wc->regs + WC_DMA_CTRL);
+	if (v & WC_DMA_BUSY) {
+		/* engine still busy from a prior transfer — caller drops this
+		 * update rather than block (a 3s busy-wait here turned the
+		 * occasional engine stall into a hard multi-second freeze). */
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		ret = -EBUSY;
+		goto out;
+	}
+	writel(0, wc->regs + WC_DMA_CURCB);
+	writel(0, wc->regs + WC_DMA_STATUS1);
+	writel((u32)wc->cb_bus, wc->regs + WC_DMA_NEXTCB);
+	readl(wc->regs + WC_DMA_CTRL);		/* posted-write flush */
+	writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
+	readl(wc->regs + WC_DMA_CTRL);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+	/* Prefer IRQ-signalled completion: the interrupt is the hardware's ground
+	 * truth for "CB finished". Register polling can report done (BUSY clear)
+	 * before the engine has finished reading the source bounce, so a fast
+	 * follow-up submit that refills the bounce races the previous transfer and
+	 * drops data (the intermittent cursor-trace / partial-fill symptom). If the
+	 * IRQ doesn't arrive in time, fall back to the register busy-poll so a
+	 * missed interrupt can never hang. */
+	if (param_dma_irq &&
+	    wait_for_completion_timeout(&wc->dma_done, msecs_to_jiffies(100))) {
+		goto done;		/* completed via interrupt */
+	}
+	if (param_dma_irq) {
+		wc->poll_fallbacks++;
+		drm_dbg(&wc->drm, "DMA IRQ miss #%u, polling (status %08x)\n",
+			wc->poll_fallbacks, wc->last_irq_status);
+	}
+	/* fallback (and the param_dma_irq=0 path): BUSY clear AND NEXTCB==0.
+	 * BUSY stays set until the transfer finishes (unlike the NEXTCB/CURCB
+	 * "parked" state reached on mere dequeue); NEXTCB==0 rules out the window
+	 * right after GO before BUSY asserts. */
+	for (i = 3000000; i; i--) {
+		if (!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
+		    !readl(wc->regs + WC_DMA_NEXTCB))
+			break;
+		udelay(1);
+	}
+	if (!i) {
+		drm_err_ratelimited(&wc->drm,
+			"DMA timeout: intr %08x ctrl %08x cur %08x next %08x (cb %08x)\n",
+			readl(wc->regs + WC_INTR_STATUS),
+			readl(wc->regs + WC_DMA_CTRL),
+			readl(wc->regs + WC_DMA_CURCB),
+			readl(wc->regs + WC_DMA_NEXTCB), (u32)wc->cb_bus);
+		ret = -ETIMEDOUT;
+	}
+done:
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/* The proven M3/M8 JFB ROP fill packet (wc_rop_jfb with src==dst, dir=0),
+ * rendered into a DMA buffer as LE words instead of PIO writel()s.
+ * Returns the payload length in bytes. */
+static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
+			     u32 planemask)
+{
+	u32 *b = buf;
+	unsigned int i = 0;
+
+	b[i++] = wc_word(0x00400016, wc_data_be);
+	b[i++] = wc_word(0x5b000002, wc_data_be);
+	b[i++] = wc_word(0x5a000000, wc_data_be);
+	b[i++] = wc_word(0x54ff0303, wc_data_be);	/* spr */
+	b[i++] = wc_word(0x5c0000ff, wc_data_be);	/* splr */
+	b[i++] = wc_word(0x61000001, wc_data_be);
+	b[i++] = 0;
+	b[i++] = wc_word(0x6301c080, wc_data_be);
+	b[i++] = wc_word(0x80000000, wc_data_be);
+	b[i++] = wc_word(WC_ROP_SET, wc_data_be);
+	b[i++] = wc_word(planemask, wc_data_be);
+	b[i++] = 0;
+	b[i++] = wc_word(0x64000303, wc_data_be);
+	b[i++] = wc_word(WC_COORDS(0, 0), wc_data_be);
+	b[i++] = 0;
+	b[i++] = wc_word(0x00030000, wc_data_be);
+	b[i++] = wc_word(0x2200010d, wc_data_be);
+	b[i++] = wc_word(0x33f01000, wc_data_be);	/* dir 0: pure fill */
+	b[i++] = wc_word(WC_COORDS(x, y), wc_data_be);	/* dst */
+	b[i++] = wc_word(WC_COORDS(w, h), wc_data_be);
+	b[i++] = wc_word(WC_COORDS(x, y), wc_data_be);	/* src == dst */
+	b[i++] = wc_word(0x5a000001, wc_data_be);
+	b[i++] = wc_word(0x5b000001, wc_data_be);
+	return i * 4;
+}
+
+/* ---- host->framebuffer image-write (the DMA scanout primitive) ------------
+ *
+ * RE: DDX WCFillImageWriteRects @0x169ac + wcSetROP @0x17de3 + wcSetPlanemask
+ * @0x17e47. The vendor uploads host pixels into a framebuffer rectangle as a
+ * 2D command with the pixels inlined AFTER the primitive word — so it rides
+ * the exact FIFO command path proven in M10. Sequence:
+ *   ROP-load : 0x400006 5b000002 5a000000 0x63004000 (rop<<16) 5a000001 5b000001
+ *   PM-load  : 0x400006 5b000002 5a000000 0x63008000 (planemask) 5a000001 5b000001
+ *   image    : (0x400000|(w*h+7)) 5b000002 5a000000 0x31701080
+ *              (y<<16|x) (h<<16|w) [w*h pixels] 5a000001 5b000001
+ * The image-write draws into the engine's current surface (IMAGE0 after our
+ * truecolor modeset), 32bpp, verbatim pixels (no format conversion), ROP=copy.
+ * Pixels come from src[] (already in the hw order the aperture uses,
+ * R/B-swapped LE like wc_flush_rect32) or, when src==NULL, every pixel is
+ * `fill` (test use). Returns the byte length built into buf. */
+#define WC_IMGWR_HDR_WORDS	20	/* ROP(7) + PM(7) + image framing(6) */
+#define WC_IMGWR_OVERHEAD	(WC_IMGWR_HDR_WORDS + 2)  /* + trailer */
+/* Max words in ONE image-write command. The engine STALLS (ctrl stuck 0x7,
+ * display frozen) on transfers much larger than this — hw-hit with ~1MB
+ * strips. Value = the DDX's dwCmdBufferThreshold (wcAllocCmdBuffer @0x182a4),
+ * the vendor's proven per-flush cap. Larger flushes must be split into
+ * multiple image-writes under this size. */
+#define WC_IMGWR_MAX_WORDS	0x17f3c		/* 98108 words ≈ 384 KB */
+
+/* Emit ROP=copy + planemask=all + the image-write header for a w*h rect at
+ * (x,y). Returns the word index where pixel data begins (== WC_IMGWR_HDR_WORDS);
+ * the caller writes w*h LE pixel words then the 2 trailer words. */
+static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h)
+{
+	unsigned int i = 0, n = (unsigned int)w * h;
+
+	/* ROP = copy (0x33 is the hw source-copy code, == WC_ROP_COPY>>16) */
+	b[i++] = cpu_to_le32(0x00400006);
+	b[i++] = cpu_to_le32(0x5b000002);
+	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(0x63004000);
+	b[i++] = cpu_to_le32(WC_ROP_COPY);
+	b[i++] = cpu_to_le32(0x5a000001);
+	b[i++] = cpu_to_le32(0x5b000001);
+	/* planemask = all */
+	b[i++] = cpu_to_le32(0x00400006);
+	b[i++] = cpu_to_le32(0x5b000002);
+	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(0x63008000);
+	b[i++] = cpu_to_le32(0xffffffff);
+	b[i++] = cpu_to_le32(0x5a000001);
+	b[i++] = cpu_to_le32(0x5b000001);
+	/* image-write primitive + dest rect */
+	b[i++] = cpu_to_le32(0x00400000 | (n + 7));
+	b[i++] = cpu_to_le32(0x5b000002);
+	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(0x31701080);
+	b[i++] = cpu_to_le32(((u32)y << 16) | ((u32)x & 0xffff));
+	b[i++] = cpu_to_le32(((u32)h << 16) | ((u32)w & 0xffff));
+	return i;
+}
+
+static u32 wc_build_image_write(void *buf, int x, int y, int w, int h,
+				const u32 *src, u32 fill)
+{
+	u32 *b = buf;
+	unsigned int i = wc_image_write_hdr(b, x, y, w, h);
+	unsigned int n = (unsigned int)w * h, p;
+
+	for (p = 0; p < n; p++)
+		b[i++] = cpu_to_le32(src ? src[p] : fill);
+	b[i++] = cpu_to_le32(0x5a000001);
+	b[i++] = cpu_to_le32(0x5b000001);
+	return i * 4;
+}
+
+/* Append the slot at `ring_head` (payload already built into slot_buf[slot],
+ * `len` bytes) to the hardware chain and advance ring_head. Port of
+ * WCQueueDmaDescriptor @0x3bafd (single-CB descriptor). Caller holds irq_lock.
+ *
+ * Empty chain (ring_head==ring_tail) -> start fresh: NEXTCB:=this CB; GO
+ * (CURCB/STATUS1 zeroed first, per ifb_dma_start). Non-empty -> patch the
+ * previous slot's CB linkAddress to this CB, then re-check the race: if the
+ * engine already drained (NEXTCB==0 and CURCB==prev CB) our link landed too
+ * late, so restart at this CB; otherwise the engine follows the patched link. */
+static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus)
+{
+	unsigned int slot = wc->ring_head & WC_RING_MASK;
+	u32 *cb = (u32 *)&wc->cbring[slot * WC_CB_WORDS];
+	u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
+
+	cb[0] = 0;					/* no scatter-gather table */
+	cb[1] = cpu_to_le32((u32)wc->slot_bus[slot]);	/* source (payload) */
+	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) | WC_CB_INT_EN);
+	cb[3] = 0;
+	cb[4] = 0;
+	cb[5] = 0;
+	cb[6] = cpu_to_le32(tbus);			/* on-chip destination */
+	cb[7] = 0;					/* linkAddress: end of chain */
+	wmb();				/* CB visible before the engine fetches it */
+
+	if (wc->ring_head == wc->ring_tail) {
+		writel(0, wc->regs + WC_DMA_CURCB);
+		writel(0, wc->regs + WC_DMA_STATUS1);
+		writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
+		readl(wc->regs + WC_DMA_CTRL);		/* posted-write flush */
+		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
+		readl(wc->regs + WC_DMA_CTRL);
+	} else {
+		unsigned int prev = (wc->ring_head - 1) & WC_RING_MASK;
+		u32 prev_bus = (u32)wc->cbring_bus + prev * WC_CB_BYTES;
+		u32 nextcb, curcb, ctrl;
+
+		wc->cbring[prev * WC_CB_WORDS + 7] = cpu_to_le32(cb_bus);
+		wmb();			/* link visible before we read the engine */
+		nextcb = readl(wc->regs + WC_DMA_NEXTCB);
+		curcb  = readl(wc->regs + WC_DMA_CURCB);
+		ctrl   = readl(wc->regs + WC_DMA_CTRL);
+		if (nextcb == 0 && curcb == prev_bus &&
+		    !(ctrl & WC_DMA_BUSY)) {
+			wc->ring_restarts++;
+			writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
+			readl(wc->regs + WC_DMA_CTRL);
+			writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
+			readl(wc->regs + WC_DMA_CTRL);
+		}
+	}
+	wc->ring_head++;
+	wc->ring_submitted++;
+}
+
+void wc_ring_drain(struct wildcat_device *wc);	/* defined below */
+
+/* RING DMA scanout (dma_ring=1): split the damaged rect into row-strips that
+ * fit one slot, R/B-swap each into a free slot's bounce, and APPEND it to the
+ * hardware chain without waiting. The engine walks the chain continuously
+ * (no per-strip GO-wait-GO), so rapid multi-strip flushes pipeline instead of
+ * stalling. Flow control is the ring depth: if all WC_RING_SLOTS slots are
+ * in flight the producer sleeps until the reaper frees one. The CPU fully
+ * consumes the shadow into our coherent bounce here, so the source fb may be
+ * freed as soon as this returns — only our own slot memory is read by DMA. */
+static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
+				     struct drm_plane_state *state,
+				     const struct drm_rect *rect)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	int x1 = rect->x1, y1 = rect->y1;
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
+	unsigned int cap_px = (WC_RING_SLOT_BYTES / 4) - WC_IMGWR_OVERHEAD;
+	unsigned int rows_per, ry;
+
+	if (!w || !h)
+		return;
+	if (!shadow->data[0].vaddr) {
+		drm_err_ratelimited(&wc->drm, "dma flush: no shadow vaddr\n");
+		return;
+	}
+	rows_per = cap_px / w;			/* whole rows per slot */
+	if (!rows_per) {
+		drm_err_ratelimited(&wc->drm,
+			"dma_scanout: width %u exceeds slot capacity\n", w);
+		return;
+	}
+
+	mutex_lock(&wc->dma_mutex);		/* single producer for the ring */
+	if (READ_ONCE(wc->dma_stopping))
+		goto out;
+	for (ry = 0; ry < h; ry += rows_per) {
+		unsigned int sr = min(rows_per, h - ry), r, c, slot, i;
+		unsigned long flags;
+		u32 *b;
+
+		/* 1. reserve a free slot: reap what's done, sleep only if full */
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_reap(wc);
+		while ((u32)(wc->ring_head - wc->ring_tail) >= WC_RING_SLOTS) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			wc->ring_full_waits++;
+			if (!wait_event_timeout(wc->ring_wq,
+				(u32)(wc->ring_head - READ_ONCE(wc->ring_tail)) <
+					WC_RING_SLOTS,
+				msecs_to_jiffies(500))) {
+				wc->ring_timeouts++;
+				drm_err_ratelimited(&wc->drm,
+					"dma ring stall: %u in-flight, ctrl %08x next %08x cur %08x\n",
+					(u32)(wc->ring_head - wc->ring_tail),
+					readl(wc->regs + WC_DMA_CTRL),
+					readl(wc->regs + WC_DMA_NEXTCB),
+					readl(wc->regs + WC_DMA_CURCB));
+				goto out;	/* drop rest; next redraw recovers */
+			}
+			spin_lock_irqsave(&wc->irq_lock, flags);
+			wc_ring_reap(wc);
+		}
+		slot = wc->ring_head & WC_RING_MASK;	/* free while in-flight<N */
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+		/* 2. build the strip's image-write into the slot bounce (CPU) */
+		b = wc->slot_buf[slot];
+		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr);
+		for (r = 0; r < sr; r++) {
+			const u32 *s = (const u32 *)((const u8 *)
+				shadow->data[0].vaddr +
+				(size_t)(y1 + ry + r) * fb->pitches[0] +
+				(size_t)x1 * 4);
+			for (c = 0; c < w; c++)
+				b[i++] = cpu_to_le32(wc_xrgb_to_rlow(s[c]));
+		}
+		b[i++] = cpu_to_le32(0x5a000001);
+		b[i++] = cpu_to_le32(0x5b000001);
+
+		/* 3. append to the chain — the engine pipelines it, no wait */
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_append_locked(wc, i * 4, WC_TBUS_FIFO);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	}
+	/* Drain THIS flush before returning so its bounce slots can't be reused
+	 * by the next flush while their DMA is still in flight. Strips within the
+	 * flush still pipeline continuously (the drain is only between flushes);
+	 * this is what a compositor doing rapid full-window redraws (labwc) needs
+	 * — the fully-async reuse raced faster than the DMAs retired. Still ~10x
+	 * the uncached CPU memcpy_toio, since the strips ran chained. */
+	wc_ring_drain(wc);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	if (param_dma_scanout > 1)
+		dev_info_ratelimited(wc->drm.dev,
+			"dma ring flush %ux%u @%d,%d rows_per %u sub %u reap %u restart %u\n",
+			w, h, x1, y1, rows_per, wc->ring_submitted,
+			wc->ring_reaped, wc->ring_restarts);
+}
+
+/* Drain the ring: reap until empty (poll, IRQ-independent), then wait for the
+ * 2D engine itself to go idle. Called before anything reprograms the scanout
+ * surface or tears the device down, so no in-flight CB is still reading our
+ * coherent slot memory (freed by devm at detach) or writing stale VRAM. */
+void wc_ring_drain(struct wildcat_device *wc)
+{
+	unsigned long flags;
+	int spin;
+
+	if (!wc->ring_ok)
+		return;
+	for (spin = 500; spin; spin--) {		/* up to ~500 ms */
+		bool idle;
+		u32 ctrl, nextcb;
+
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_reap(wc);
+		ctrl = readl(wc->regs + WC_DMA_CTRL);
+		nextcb = readl(wc->regs + WC_DMA_NEXTCB);
+		idle = wc->ring_head == wc->ring_tail &&
+		       !(ctrl & WC_DMA_BUSY) && !nextcb;
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (idle)
+			break;
+		msleep(1);
+	}
+	if (!spin)
+		drm_warn(&wc->drm,
+			 "ring drain timeout: %u in-flight, ctrl %08x next %08x cur %08x\n",
+			 (u32)(wc->ring_head - wc->ring_tail),
+			 readl(wc->regs + WC_DMA_CTRL),
+			 readl(wc->regs + WC_DMA_NEXTCB),
+			 readl(wc->regs + WC_DMA_CURCB));
+	wc_rop_wait(wc->regs);
+}
+
+/* SYNCHRONOUS DMA scanout (dma_ring=0): upload the damaged rect to IMAGE0 as
+ * DMA'd image-write command(s), one strip at a time, waiting for each strip's
+ * completion before starting the next. The engine is drained (wc_rop_wait)
+ * before and between strips. This is the M11-v0.6 path — CLEAN for isolated
+ * single-strip updates but it intermittently STALLS the engine on rapid
+ * multi-strip flushes (that is what the ring below fixes). Kept for A/B. */
+static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
+				     struct drm_plane_state *state,
+				     const struct drm_rect *rect)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	int x1 = rect->x1, y1 = rect->y1;
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
+	unsigned int cap_px = (WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
+	unsigned int rows_per, ry;
+
+	if (!w || !h)
+		return;
+	if (!shadow->data[0].vaddr) {		/* nothing mapped -> would zero-fill */
+		drm_err_ratelimited(&wc->drm, "dma flush: no shadow vaddr\n");
+		return;
+	}
+	if (param_dma_drain)
+		wc_rop_wait(wc->regs);		/* engine idle before we push */
+	rows_per = cap_px / w;			/* whole rows per DMA */
+	if (rows_per == 0) {
+		/* rect wider than the bounce (can't happen: w<=1920 << cap).
+		 * Guard against a bounce overflow rather than recurse. */
+		drm_err_ratelimited(&wc->drm,
+			"dma_scanout: rect width %u exceeds bounce capacity, dropping\n",
+			w);
+		return;
+	}
+
+	for (ry = 0; ry < h; ry += rows_per) {
+		unsigned int sr = min(rows_per, h - ry), r, c;
+		u32 *b = wc->dmabuf;
+		unsigned int i;
+		int ret;
+
+		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr);
+		for (r = 0; r < sr; r++) {
+			const u32 *s = (const u32 *)((const u8 *)
+				shadow->data[0].vaddr +
+				(size_t)(y1 + ry + r) * fb->pitches[0] +
+				(size_t)x1 * 4);
+			for (c = 0; c < w; c++)
+				b[i++] = cpu_to_le32(wc_xrgb_to_rlow(s[c]));
+		}
+		b[i++] = cpu_to_le32(0x5a000001);
+		b[i++] = cpu_to_le32(0x5b000001);
+		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
+		if (ret)
+			drm_err_ratelimited(&wc->drm,
+				"dma flush submit %d (rect %ux%u @%d,%d strip@%u/%u)\n",
+				ret, w, sr, x1, y1 + ry, ry, h);
+		if (param_dma_drain)
+			wc_rop_wait(wc->regs);	/* let the engine drain the FIFO */
+	}
+	if (param_dma_scanout > 1)		/* verbose: log every flush */
+		dev_info_ratelimited(wc->drm.dev,
+			"dma flush rect %ux%u @%d,%d (rows_per %u, drain %d)\n",
+			w, h, x1, y1, rows_per, param_dma_drain);
+}
+
+/* DMA scanout entry (forward-declared before wildcat_flush_rect): the chained
+ * ring (default) or the synchronous per-strip path (dma_ring=0, for A/B). */
+void wc_flush_rect32_dma(struct wildcat_device *wc,
+				struct drm_plane_state *state,
+				const struct drm_rect *rect)
+{
+	if (param_dma_ring && wc->ring_ok)
+		wc_flush_rect32_dma_ring(wc, state, rect);
+	else
+		wc_flush_rect32_dma_sync(wc, state, rect);
+}
+
+/* dmabench: one-boot A/B of the two full-frame scanout paths. */
+void wc_dma_bench(struct wildcat_device *wc)
+{
+	unsigned int w = wc->width, h = wc->height, x, y, r, c, ry, i, k;
+	u32 dst_pitch = wc->stride_px * 4;
+	unsigned int cap_px, rows_per;
+	int iter = param_dmabench;
+	ktime_t t0;
+	s64 cpu_us, dma_us;
+	u32 *src;
+
+	if (!wc->truecolor || !wc->dma_ok || !wc->stride_px || iter < 1)
+		return;
+	if ((size_t)h * dst_pitch > WC_VRAM_CPU)	/* keep writes in-window */
+		return;
+	src = vmalloc((size_t)w * h * 4);
+	if (!src)
+		return;
+	for (i = 0; i < w * h; i++)
+		src[i] = 0x00204060 + i * 7;
+
+	/* CPU path: R/B swap -> linebuf -> memcpy_toio per row */
+	t0 = ktime_get();
+	for (k = 0; k < iter; k++)
+		for (y = 0; y < h; y++) {
+			const u32 *s = src + (size_t)y * w;
+			size_t off = wc->img0 + (size_t)y * dst_pitch;
+
+			for (x = 0; x < w; x++)
+				wc->linebuf[x] = cpu_to_le32(wc_xrgb_to_rlow(s[x]));
+			memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
+		}
+	cpu_us = ktime_us_delta(ktime_get(), t0) / iter;
+
+	/* DMA path: R/B swap -> bounce image-write strips -> DMA to FIFO */
+	cap_px = (WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
+	rows_per = cap_px / w;
+	t0 = ktime_get();
+	for (k = 0; k < iter; k++)
+		for (ry = 0; ry < h; ry += rows_per) {
+			unsigned int sr = min(rows_per, h - ry);
+			u32 *b = wc->dmabuf;
+
+			i = wc_image_write_hdr(b, 0, ry, w, sr);
+			for (r = 0; r < sr; r++) {
+				const u32 *s = src + (size_t)(ry + r) * w;
+
+				for (c = 0; c < w; c++)
+					b[i++] = cpu_to_le32(wc_xrgb_to_rlow(s[c]));
+			}
+			b[i++] = cpu_to_le32(0x5a000001);
+			b[i++] = cpu_to_le32(0x5b000001);
+			wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4,
+					   WC_TBUS_FIFO, 0);
+		}
+	dma_us = ktime_us_delta(ktime_get(), t0) / iter;
+
+	vfree(src);
+	drm_info(&wc->drm,
+		 "dmabench full-frame %ux%u (%d iters): CPU %lld us, DMA %lld us -> %s %lld%%\n",
+		 w, h, iter, cpu_us, dma_us,
+		 dma_us < cpu_us ? "DMA faster by" : "DMA slower by",
+		 dma_us < cpu_us ? (cpu_us - dma_us) * 100 / cpu_us
+				 : (dma_us - cpu_us) * 100 / max_t(s64, cpu_us, 1));
+}
+
+/* dmatest=1: the vendor's own no-op DMA — 4 bytes from a zeroed host page to
+ * the TBus null sink 0x40f0 (WCWaitForAllDMAsToComplete's fence, control word
+ * 0x4000004). Proves fetch/execute/complete/interrupt without touching any
+ * visible state. */
+void wc_dma_fence_test(struct wildcat_device *wc)
+{
+	int ret;
+
+	ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, 4, WC_TBUS_NULL, 0);
+	if (ret)
+		drm_err(&wc->drm, "DMA fence self-test FAILED (%d)\n", ret);
+	else
+		drm_info(&wc->drm,
+			 "DMA fence self-test passed (intrs %u, dma-intrs %u, poll-fallbacks %u, last status %08x)\n",
+			 wc->intrs, wc->dma_intrs, wc->poll_fallbacks,
+			 wc->last_irq_status);
+}
+
+/* dmatest=2: DMA a real 2D packet into the JFB FIFO (TBus 0x6000) — the
+ * data path the ucode upload and DMA command submission need. Uses a PIO
+ * fill of the same rect as a positive control so a null result can be
+ * attributed correctly (wrong readback buffer vs. DMA genuinely not
+ * reaching the engine). Draws index 0xe0 into the 8bpp overlay at buf0;
+ * restores afterwards. Requires a completed modeset (stride_px set). */
+/* Read the 8bpp overlay value at a rect's centre (post-op, engine idle). */
+static u8 wc_probe_center(struct wildcat_device *wc, int x, int y, int w, int h)
+{
+	return readb(wc->fb + wc->buf0 +
+		     (u32)(y + h / 2) * wc->stride_px + x + w / 2);
+}
+
+void wc_dma_fifo_test(struct wildcat_device *wc)
+{
+	/* Two rects in the BLANK bottom band of the screen (below the console
+	 * text) so fbcon does not race our readback: pio_* is the positive
+	 * control (proven PIO path), dma_* the DMA'd 2D packet. Separate rects
+	 * so the two fills can't interact. 8bpp overlay only (buf0 is the
+	 * engine's draw target); truecolor draws to the IMAGE plane elsewhere. */
+	int py, dy, x = 128, w = 192, h = 80;
+	u8 pio_base, pio_v, dma_base, dma_v;
+	u32 len;
+	int ret;
+
+	if (!wc->stride_px || wc->height < 400) {
+		drm_info(&wc->drm, "FIFO DMA test skipped (no modeset yet)\n");
+		return;
+	}
+	if (wc->truecolor) {
+		drm_info(&wc->drm,
+			 "FIFO DMA test skipped in truecolor (engine draws IMAGE plane; use truecolor=0 to validate)\n");
+		return;
+	}
+	py = wc->height - 260;
+	dy = wc->height - 140;
+	if (!wc_rop_wait(wc->regs)) {
+		drm_err(&wc->drm, "FIFO DMA test: engine not idle, skipped\n");
+		return;
+	}
+
+	/* positive control: known-good PIO fill (BAR1+0x6000) */
+	pio_base = wc_probe_center(wc, x, py, w, h);
+	wc_rop_jfb(wc->regs, x, py, x, py, w, h, WC_ROP_SET, 0x55);
+	wc_rop_wait(wc->regs);
+	pio_v = wc_probe_center(wc, x, py, w, h);
+
+	/* the same 2D fill, but DMA'd as a command packet to TBus 0x6000 */
+	dma_base = wc_probe_center(wc, x, dy, w, h);
+	len = wc_build_rop_fill(wc->dmabuf, x, dy, w, h, 0xe0);
+	ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+	dma_v = wc_probe_center(wc, x, dy, w, h);
+
+	/* clean both rects back to blank via the proven PIO path */
+	wc_rop_jfb(wc->regs, x, py, x, py, w, h, WC_ROP_SET, 0x00);
+	wc_rop_jfb(wc->regs, x, dy, x, dy, w, h, WC_ROP_SET, 0x00);
+	wc_rop_wait(wc->regs);
+
+	drm_info(&wc->drm,
+		 "FIFO DMA test: PIO ctrl 0x%02x->0x%02x (want 0x55); DMA fill 0x%02x->0x%02x (want 0xe0), submit ret %d\n",
+		 pio_base, pio_v, dma_base, dma_v, ret);
+	/* Verdict keys off the DMA transition ONLY: base 0x00 -> 0xe0 is
+	 * self-evident proof the DMA'd packet executed. The PIO control is
+	 * informational — it can race fbcon redraw of that screen row, so a
+	 * PIO miss does not invalidate a clean DMA result. */
+	if (!ret && dma_base != 0xe0 && dma_v == 0xe0)
+		drm_info(&wc->drm,
+			 "  -> PASS: DMA'd 2D packet executed on the engine via TBus 0x6000%s\n",
+			 pio_v == 0x55 ? "" : " (PIO control raced fbcon; DMA result stands)");
+	else
+		drm_err(&wc->drm,
+			"  -> FAIL: DMA'd packet did not draw (submit %d, buf0 %02x->%02x); check TBus/ucode/routing\n",
+			ret, dma_base, dma_v);
+}
+
+/* dmatest=3: validate the host->framebuffer image-write primitive (the DMA
+ * scanout building block) in TRUECOLOR mode by DMA'ing a small block of a
+ * known 32bpp value into a rect in the blank bottom band and reading it back
+ * from the IMAGE0 aperture (CPU-decodable there). Restores to 0 afterwards. */
+void wc_dma_image_test(struct wildcat_device *wc)
+{
+	const u32 val = 0x00c0ffee;
+	int x = 128, y, w = 64, h = 32;
+	u32 dst_pitch = wc->stride_px * 4;
+	u32 off, base, got, len;
+	int ret;
+
+	if (!wc->truecolor || !wc->stride_px || wc->height < 400) {
+		drm_info(&wc->drm,
+			 "image-write test skipped (needs truecolor + modeset)\n");
+		return;
+	}
+	y = wc->height - 140;
+	off = wc->img0 + (u32)(y + h / 2) * dst_pitch + (u32)(x + w / 2) * 4;
+	if (off + 4 > WC_VRAM_CPU) {
+		drm_info(&wc->drm, "image-write test skipped (probe off-window)\n");
+		return;
+	}
+	if (!wc_rop_wait(wc->regs)) {
+		drm_err(&wc->drm, "image-write test: engine not idle\n");
+		return;
+	}
+	base = readl(wc->fb + off);
+
+	len = wc_build_image_write(wc->dmabuf, x, y, w, h, NULL, val);
+	ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+	got = readl(wc->fb + off);
+
+	/* restore to blank via a second image-write of zeros */
+	len = wc_build_image_write(wc->dmabuf, x, y, w, h, NULL, 0);
+	wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+
+	drm_info(&wc->drm,
+		 "image-write test: IMAGE0[center] 0x%08x -> 0x%08x (want 0x%08x), submit ret %d\n",
+		 base, got, val, ret);
+	if (!ret && got == val)
+		drm_info(&wc->drm,
+			 "  -> PASS: DMA'd image-write lands host pixels in IMAGE0 (scanout primitive works)\n");
+	else
+		drm_err(&wc->drm,
+			"  -> FAIL: image-write did not land (0x%08x, want 0x%08x)\n",
+			got, val);
+}
+
+/* dmatest=4: FULL-WIDTH multi-row image-write with a per-pixel positional
+ * pattern value=(row<<16|col), DMA'd exactly like the scanout flush, then read
+ * back at a grid IN-DRIVER (no /dev/fb0, no deferred-io). Deterministically
+ * answers whether wide image-writes scramble and whether DMA completes this
+ * boot. Restores the region to 0 after. */
+void wc_dma_wide_test(struct wildcat_device *wc)
+{
+	unsigned int w, h = 8, y0, r, c, i, bad = 0, checks = 0;
+	u32 dst_pitch = wc->stride_px * 4, *b = wc->dmabuf;
+	static const int tx[] = {0, 1, 2, 3, 100, 500, 960, 1000, 1500, 1919};
+	int ret, k;
+
+	if (!wc->truecolor || !wc->stride_px || wc->height < 400)
+		return;
+	w = wc->width;
+	y0 = 200;
+	if ((size_t)(y0 + h) * dst_pitch > WC_VRAM_CPU)
+		return;
+	if (!wc_rop_wait(wc->regs))
+		return;
+
+	i = wc_image_write_hdr(b, 0, y0, w, h);
+	for (r = 0; r < h; r++)
+		for (c = 0; c < w; c++)
+			b[i++] = cpu_to_le32((r << 16) | c);
+	b[i++] = cpu_to_le32(0x5a000001);
+	b[i++] = cpu_to_le32(0x5b000001);
+	ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+
+	for (r = 0; r < h; r += 3) {
+		for (k = 0; k < (int)ARRAY_SIZE(tx); k++) {
+			u32 off = wc->img0 + (y0 + r) * dst_pitch + (u32)tx[k] * 4;
+			u32 want = (r << 16) | (u32)tx[k];
+			u32 v = readl(wc->fb + off);
+
+			checks++;
+			if (v != want) {
+				bad++;
+				if (bad <= 6)
+					drm_info(&wc->drm,
+					  "  wide mismatch (x=%d,row=%u): got 0x%08x want 0x%08x\n",
+					  tx[k], r, v, want);
+			}
+		}
+	}
+
+	/* restore region to 0 */
+	i = wc_image_write_hdr(b, 0, y0, w, h);
+	for (r = 0; r < h * w; r++)
+		b[i++] = 0;
+	b[i++] = cpu_to_le32(0x5a000001);
+	b[i++] = cpu_to_le32(0x5b000001);
+	wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+
+	drm_info(&wc->drm,
+		 "wide image-write test %ux%u: submit ret %d, %u/%u checks bad -> %s\n",
+		 w, h, ret, bad, checks,
+		 (!ret && bad == 0) ? "PASS (no scramble)" : "FAIL");
+}
+
+/* The FIRST DMA image-write after boot lands partial or is dropped entirely
+ * (hardware quirk — observed: probe image-write reads 0, band flush paints
+ * only ~half width; every subsequent image-write is byte-correct). Prime the
+ * engine once with a throwaway image-write so the console's initial full-frame
+ * flush is never the "first" op. Writes zeros to a small bottom-corner rect. */
+void wc_dma_warmup(struct wildcat_device *wc)
+{
+	u32 len;
+	int y;
+
+	if (!wc->truecolor || !wc->stride_px || wc->height < 64)
+		return;
+	y = wc->height - 40;
+	if (!wc_rop_wait(wc->regs))
+		return;
+	len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
+	wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+	/* do it twice — the first is the one that may drop */
+	len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
+	wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+	wc_rop_wait(wc->regs);
+}
+
+
+void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
+{
+	unsigned long flags;
+	u32 v;
+	int ret;
+
+	/* Scanout may begin as soon as DRM registers, before firmware loading.
+	 * Permit raw DMA packets only after pass-through upload succeeds. */
+	wc->raw_dma_blocked = true;
+	spin_lock_init(&wc->irq_lock);
+	mutex_init(&wc->dma_mutex);
+	init_completion(&wc->dma_done);
+	init_waitqueue_head(&wc->ring_wq);
+
+	if (!param_dma)
+		return;
+	if (!pdev->irq) {
+		dev_warn(&pdev->dev, "no PCI IRQ, DMA disabled\n");
+		return;
+	}
+	/* Enable PCI bus mastering — REQUIRED for the engine to read CBs and
+	 * command buffers from host memory. Firmware/OBP happens to leave it
+	 * on at cold boot (so a first load works without this), but the pcim
+	 * teardown clears bus-master on rmmod and pcim_enable_device does not
+	 * restore it, so a reloaded driver's DMA silently times out without
+	 * this call. */
+	pci_set_master(pdev);
+
+	/* CB registers and CB words hold 32-bit bus addresses */
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (ret) {
+		dev_warn(&pdev->dev, "no 32-bit DMA (%d), DMA disabled\n", ret);
+		return;
+	}
+	wc->cb = dmam_alloc_coherent(&pdev->dev, PAGE_SIZE, &wc->cb_bus,
+				     GFP_KERNEL);
+	wc->dmabuf = dmam_alloc_coherent(&pdev->dev, WC_DMABUF_SIZE,
+					 &wc->dmabuf_bus, GFP_KERNEL);
+	if (!wc->cb || !wc->dmabuf) {
+		dev_warn(&pdev->dev, "DMA memory alloc failed, DMA disabled\n");
+		return;
+	}
+
+	/* M11 scanout ring: WC_RING_SLOTS control blocks (one shared coherent
+	 * page) + WC_RING_SLOTS payload bounces. Soft-fails: if the coherent
+	 * allocations don't all succeed the ring stays off and DMA scanout
+	 * uses the single-CB synchronous path (dma_ring=0 behaviour). */
+	BUILD_BUG_ON(WC_RING_SLOTS * WC_CB_BYTES > PAGE_SIZE);
+	BUILD_BUG_ON(WC_RING_SLOTS & WC_RING_MASK);	/* power of two */
+	wc->cbring = dmam_alloc_coherent(&pdev->dev, PAGE_SIZE, &wc->cbring_bus,
+					 GFP_KERNEL);
+	if (wc->cbring) {
+		int s;
+
+		for (s = 0; s < WC_RING_SLOTS; s++) {
+			wc->slot_buf[s] = dmam_alloc_coherent(&pdev->dev,
+				WC_RING_SLOT_BYTES, &wc->slot_bus[s], GFP_KERNEL);
+			if (!wc->slot_buf[s])
+				break;
+		}
+		wc->ring_ok = (s == WC_RING_SLOTS);
+	}
+	if (!wc->ring_ok)
+		dev_warn(&pdev->dev,
+			 "DMA scanout ring alloc failed; per-strip sync fallback\n");
+
+	ret = devm_request_irq(&pdev->dev, pdev->irq, wc_irq, IRQF_SHARED,
+			       "wildcat", wc);
+	if (ret) {
+		dev_warn(&pdev->dev, "IRQ %u request failed (%d), DMA disabled\n",
+			 pdev->irq, ret);
+		return;
+	}
+	wc->irq_requested = true;
+
+	/* ack anything stale, then arm exactly the DMA-completion pair */
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	v = readl(wc->regs + WC_INTR_STATUS);
+	writel(v & 0x00ffffff, wc->regs + WC_INTR_STATUS);
+	writel(WC_INTR_EN(WC_INTR_DMA_GROUP), wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+	wc->dma_ok = true;
+	dev_info(&pdev->dev,
+		 "DMA up: irq %u, CB @%08x, bounce %uK; scanout ring %s (%u x %uK)\n",
+		 pdev->irq, (u32)wc->cb_bus, WC_DMABUF_SIZE / 1024,
+		 wc->ring_ok ? "on" : "off (sync fallback)",
+		 WC_RING_SLOTS, WC_RING_SLOT_BYTES / 1024);
+}
+
+
+/* Stop every path that can touch host memory before devres releases the IRQ
+ * and coherent CB/bounce allocations.  In particular, an empty software ring
+ * is not sufficient: NEXTCB reaches zero before DMA_CTRL.BUSY necessarily
+ * clears.  A stale bus master continuing after dmam_free_coherent() explains
+ * the delayed, unrelated socket-filter/RCU crashes seen after old unloads. */
+void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
+{
+	unsigned long flags;
+	u32 intr;
+	bool sync_irq = wc->irq_requested;
+	int i;
+
+	WRITE_ONCE(wc->dma_stopping, true);
+
+	/* Wait out any submitter which entered before dma_stopping, then keep the
+	 * producer mutex until bus mastering is gone. */
+	mutex_lock(&wc->dma_mutex);
+	if (wc->dma_ok)
+		wc_ring_drain(wc);
+
+	/* Disable all interrupt enables and acknowledge every pending status bit,
+	 * then stop the DMA controller. */
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	intr = readl(wc->regs + WC_INTR_STATUS);
+	writel(intr & 0x00ffffff, wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	writel(0, wc->regs + WC_DMA_CTRL);
+	readl(wc->regs + WC_DMA_CTRL);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+	for (i = 10000; i; i--) {
+		if (!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY))
+			break;
+		udelay(1);
+	}
+	if (!i)
+		drm_warn(&wc->drm,
+			 "DMA still busy during shutdown; forcing PCI master off\n");
+
+	/* This is the hard safety boundary: after clearing PCI MASTER the board
+	 * cannot follow a stale CB into memory which devres is about to free. */
+	pci_clear_master(pdev);
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	writel(0, wc->regs + WC_DMA_NEXTCB);
+	writel(0, wc->regs + WC_DMA_CURCB);
+	writel(0, wc->regs + WC_DMA_STATUS1);
+	readl(wc->regs + WC_DMA_CTRL);
+	wc->ring_ok = false;
+	wc->dma_ok = false;
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	mutex_unlock(&wc->dma_mutex);
+
+	/* The handler is devm-managed and is released after remove returns. Ensure
+	 * no invocation which saw the old ring state is still running first. */
+	if (sync_irq) {
+		synchronize_irq(pdev->irq);
+		wc->irq_requested = false;
+	}
+	wc_ucode_clear_geometry(wc);
+	dev_info(&pdev->dev, "DMA shutdown complete; PCI bus master disabled\n");
+}
+

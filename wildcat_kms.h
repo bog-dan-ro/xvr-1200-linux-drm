@@ -1,0 +1,255 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * wildcat_kms — shared internal definitions for the DRM/KMS driver.
+ *
+ * The driver is split across several translation units that together build
+ * the single wildcat_kms.ko module:
+ *
+ *   wildcat_main.c     PCI probe/remove/shutdown, drm_driver, fops, ioctls,
+ *                      module parameters and the module glue.
+ *   wildcat_modeset.c  video PLL, GSR/CMC programming, the real hardware
+ *                      mode-set (ported from the Solaris 9 jfb driver).
+ *   wildcat_display.c  primary-plane scanout (XRGB8888 / RGB332), the simple
+ *                      display pipe, connector and framebuffer/mode_config.
+ *   wildcat_dma.c      DMA engine + IRQ, the M11 scanout ring, the image-write
+ *                      primitive, probe self-tests and DMA setup/teardown.
+ *   wildcat_ucode.c    Tomcat microcode upload (pass-through + full geometry).
+ *   wildcat_cursor.c   the 32x32 hardware cursor sprite plane.
+ *   wildcat_i2c.c      bit-banged I2C (thermal sensor + monitor DDC) and the
+ *                      LM75 hwmon channel.
+ *
+ * See wildcat_main.c for the hardware/bring-up overview and safety notes.
+ */
+#ifndef _WILDCAT_KMS_H_
+#define _WILDCAT_KMS_H_
+
+#include <linux/module.h>
+#include <linux/pci.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/hwmon.h>
+#include <linux/interrupt.h>
+#include <linux/ktime.h>
+#include <linux/vmalloc.h>
+#include <linux/wait.h>
+#include <linux/i2c.h>
+#include <linux/i2c-algo-bit.h>
+#include <linux/iosys-map.h>
+#include <linux/log2.h>
+#include <linux/sizes.h>
+#include <linux/unaligned.h>
+
+#include <drm/drm_aperture.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_damage_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_edid.h>
+#include <drm/drm_fbdev_shmem.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_mode_config.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_plane_helper.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_simple_kms_helper.h>
+
+#include "wildcat_regs.h"
+#include "wildcat_drm.h"
+
+/* M11 scanout ring geometry. WC_RING_SLOTS must be a power of two (masked
+ * indexing) and WC_RING_SLOTS * WC_CB_BYTES must fit one page (the CBs share a
+ * single coherent page). WC_RING_SLOT_BYTES caps one image-write command's
+ * payload; kept comfortably under the vendor's dwCmdBufferThreshold (~384 KB)
+ * so a slot is never split. 16 * 256 KB = 4 MB of coherent DMA memory.
+ * (These, and the ucode counts below, are needed by struct wildcat_device.) */
+#define WC_RING_SLOTS		16
+#define WC_RING_MASK		(WC_RING_SLOTS - 1)
+#define WC_RING_SLOT_BYTES	(256 * 1024)
+
+#define WC_UCODE_SEGMENT_COUNT	13
+#define WC_UCODE_TYPE_COUNT	3
+
+/* Cross-file sizing constants. */
+#define WC_DMABUF_SIZE	SZ_1M	/* CB payload / command / scanout-strip bounce */
+#define WC_VRAM_CPU	0x01e00000u	/* proven CPU-decodable span (30MB) */
+#define WC_SCRATCH_SIZE	(2048u * 1200u)	/* 8bpp shadow: max stride * height */
+
+/* One bit-banged I2C bus on a Cougar GPIO register (WC_I2C_SENSOR carries
+ * the board's LM75 thermal sensor, WC_I2C_DDC the monitor's DDC/EDID; see
+ * wildcat_regs.h for the RE trail). Bit layout per head nibble: drive
+ * SDA=bit0 SCL=bit1 (1 = released), sense SDA=bit2 SCL=bit3. Wrapped in
+ * i2c-algo-bit so the kernel does the protocol (incl. DDC clock
+ * stretching), exactly like every other GPU DDC implementation. */
+struct wc_i2c_bus {
+	struct i2c_adapter adap;
+	struct i2c_algo_bit_data algo;
+	void __iomem *ctl;	/* BAR1 + WC_I2C_* register */
+	int shift;		/* 0 = head0/sensor, 4 = head1 */
+	u32 out;		/* currently driven SDA|SCL state */
+};
+
+struct wc_ucode_segment {
+	const u8 *code;
+	u32 id;
+	u32 type;
+	u32 addr;
+	u32 units;
+};
+
+struct wildcat_device {
+	struct drm_device drm;
+	struct drm_simple_display_pipe pipe;
+	struct drm_connector connector;
+	struct drm_plane cursor;	/* M12: hardware cursor sprite (32x32 4bpp) */
+	u32 cursor_shape[WC_CURSOR_SHAPE_DWORDS];	/* ARGB->nibble build buffer */
+
+	void __iomem *regs;		/* BAR1 register block */
+	void __iomem *fb;		/* BAR0 aperture */
+	u32 img0;			/* byte offset of the 32bpp IMAGE0 buffer */
+	u32 buf0, buf1;			/* byte offsets of the 8bpp overlay pair */
+	u32 width, height;
+	u32 stride_px;			/* hw scanout stride (== bytes/line at 8bpp) */
+	bool truecolor;			/* 32bpp IMAGE-plane scanout (else RGB332) */
+	bool heal;			/* 8bpp: engine broadcasts buf0->buf1 (else CPU mirror) */
+	u8 *scratch;			/* 8bpp: RGB332 conversion target, one screen */
+	__le32 *linebuf;		/* 32bpp: one LE-swabbed staging row */
+
+	struct wc_i2c_bus i2c_sensor;	/* LM75 thermal (WC_I2C_SENSOR) */
+	struct wc_i2c_bus i2c_ddc;	/* head-0 monitor DDC (WC_I2C_DDC) */
+	bool have_sensor, have_ddc;
+
+	/* mode-set state (config-header straps + pipe-0 routing words) */
+	u32 fb_base32;			/* low 32 bits of BAR0 bus address */
+	u32 num_cougars;		/* rasterizers driving head 0 (strap) */
+	u32 clkgen_c2;			/* SelectedClkGenCFreqTimes2 (strap MHz*2) */
+	bool vtg_bit18;			/* strap: VTG_CONTROL base 0x40002 not 2 */
+	bool suppress_1c_vcc_bit1;	/* strap bit7 (1-cougar boards only) */
+	u32 gsr_main, gsr_load, gsr_slave;
+
+	/* Tomcat firmware state.  Full geometry firmware remains referenced so
+	 * later native-GL work can swap the ARB-imaging overlay segments without
+	 * reparsing or copying Sun's container. */
+	const struct firmware *geometry_fw;
+	const u8 *ucode_init;
+	struct wc_ucode_segment ucode_segments[WC_UCODE_SEGMENT_COUNT];
+	u8 ucode_order[WC_UCODE_SEGMENT_COUNT];
+	u32 ucode_n_init;
+	u32 ucode_version;
+	u32 ucode_resident[WC_UCODE_TYPE_COUNT];
+	u32 ucode_mode;
+	bool raw_dma_blocked;
+
+	/* M10: DMA engine + IRQ. wc->cb/dmabuf back the single-CB SYNCHRONOUS
+	 * path (wc_dma_submit_sync): probe self-tests, ucode upload, wait-all
+	 * fence. The M11 ring below backs asynchronous scanout. */
+	bool dma_ok;
+	bool dma_stopping;		/* detach: reject new submissions */
+	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
+	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
+	struct mutex dma_mutex;		/* single producer for both paths */
+	struct completion dma_done;
+	bool dma_irq_seen;		/* set by ISR on DMA-done; polled by submit */
+	__le32 *cb;			/* one control block (coherent) */
+	dma_addr_t cb_bus;
+	void *dmabuf;			/* payload bounce buffer (coherent) */
+	dma_addr_t dmabuf_bus;
+	u32 intrs, dma_intrs;		/* debug counters */
+	u32 poll_fallbacks;		/* submits where the IRQ did not complete in time */
+	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
+
+	/* M11: chained DMA ring for asynchronous scanout. The producer (flush,
+	 * process context) appends CBs to a hardware chain the engine walks
+	 * continuously; the ISR (and the producer opportunistically) reaps
+	 * completed slots. Port of WCQueueDmaDescriptor @0x3bafd /
+	 * WCRemoveCompletedDescriptors @0x3b63e with single-CB descriptors.
+	 * in-flight = (u32)(ring_head - ring_tail); slot = idx & WC_RING_MASK.
+	 * ring_head advances in the producer (under dma_mutex + irq_lock);
+	 * ring_tail advances in the reaper (under irq_lock). */
+	bool ring_ok;
+	__le32 *cbring;			/* WC_RING_SLOTS control blocks (coherent) */
+	dma_addr_t cbring_bus;
+	void *slot_buf[WC_RING_SLOTS];	/* per-slot payload bounce (coherent) */
+	dma_addr_t slot_bus[WC_RING_SLOTS];
+	u32 ring_head, ring_tail;	/* free-running submit / reap counters */
+	wait_queue_head_t ring_wq;	/* producer waits here for a free slot */
+	u32 ring_submitted, ring_reaped;/* debug counters */
+	u32 ring_restarts;		/* engine-drained-before-link race restarts */
+	u32 ring_full_waits, ring_timeouts;
+};
+
+#define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
+
+static inline u32 wc_xrgb_to_rlow(u32 v)
+{
+	return (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
+}
+
+static inline u32 wc_word(u32 v, bool be)
+{
+	return be ? (__force u32)cpu_to_be32(v) : (__force u32)cpu_to_le32(v);
+}
+
+/* ---- module parameters (defined in wildcat_main.c) ---------------------- */
+extern int param_heal, param_truecolor, param_dma, param_dmatest;
+extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
+extern int param_dmabench, param_ucode;
+
+/* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
+extern bool wc_cb_be, wc_data_be;
+
+/* ---- cross-file data objects -------------------------------------------- */
+extern const struct hwmon_chip_info wc_hwmon_chip;		/* wildcat_i2c.c */
+extern const u32 wc_cmc_console[4];				/* wildcat_modeset.c */
+extern const u64 wildcat_modifiers[];				/* wildcat_cursor.c */
+extern const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs;
+extern const struct drm_connector_funcs wildcat_conn_funcs;
+extern const struct drm_connector_helper_funcs wildcat_conn_helper_funcs;
+extern const struct drm_mode_config_funcs wildcat_mode_config_funcs;
+
+/* ---- wildcat_i2c.c ------------------------------------------------------ */
+int wc_i2c_register(struct device *parent, struct wc_i2c_bus *bus,
+		    const char *name, void __iomem *ctl, int shift,
+		    bool scl_sense);
+int wc_lm75_read16(struct wc_i2c_bus *bus, u8 reg, s32 *mdeg);
+
+/* ---- wildcat_modeset.c -------------------------------------------------- */
+enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
+				   const struct drm_display_mode *mode);
+void wc_write_gsr(struct wildcat_device *wc, u32 val);
+void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4]);
+int wc_modeset(struct wildcat_device *wc, const struct drm_display_mode *mode);
+
+/* ---- wildcat_dma.c ------------------------------------------------------ */
+int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
+		       u32 len, u32 tbus, u32 ctrl_extra);
+void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev);
+void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev);
+void wc_dma_fence_test(struct wildcat_device *wc);
+void wc_dma_warmup(struct wildcat_device *wc);
+void wc_dma_fifo_test(struct wildcat_device *wc);
+void wc_dma_image_test(struct wildcat_device *wc);
+void wc_dma_wide_test(struct wildcat_device *wc);
+void wc_dma_bench(struct wildcat_device *wc);
+void wc_ring_drain(struct wildcat_device *wc);
+void wc_flush_rect32_dma(struct wildcat_device *wc,
+			 struct drm_plane_state *state,
+			 const struct drm_rect *rect);
+
+/* ---- wildcat_ucode.c ---------------------------------------------------- */
+void wc_ucode_load(struct wildcat_device *wc);
+void wc_ucode_clear_geometry(struct wildcat_device *wc);
+
+/* ---- wildcat_cursor.c --------------------------------------------------- */
+void wildcat_cursor_init(struct wildcat_device *wc);
+
+#endif /* _WILDCAT_KMS_H_ */

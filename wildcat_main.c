@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * wildcat_kms — minimal DRM/KMS driver for 3DLabs Wildcat 4 / Sun XVR-1200.
+ *
+ * Milestone 8 (v0.3) — TRUECOLOR: real 32bpp XRGB8888 scanout from the
+ * IMAGE plane, per findings/phase5_display/phase5_truecolor_impl_spec.md
+ * (every step hardware-proven 2026-07-10, live wcreg session, screen15.jpg):
+ *
+ *  - PCI probe (fn0 only); maps BAR1 (register block) and BAR0 (FB aperture).
+ *  - Full hardware mode-set on every pipe enable (M7/v0.2), ported 1:1 from
+ *    the Solaris 9 XVR-1200 kernel driver (/solaris9/jfb: jfb_video_init ->
+ *    jfb_load_sync_regs -> jfb_video_layout -> jfb_multiview_init), per
+ *    findings/phase5_display/phase5_modeset_impl_spec.md §8. Video PLL,
+ *    VTG/sync/blank timing, pixel FIFO, RAMDAC routing and the scanout
+ *    buffer layout are all computed from the requested drm_display_mode;
+ *    board parameters (cougar count, clkgen frequency, VTG strap) are read
+ *    from the config-header straps like the vendor driver does. The DMT
+ *    mode list up to 1280x1024 is exposed; every formula was verified
+ *    byte-exact against the live OBP-programmed 1280x1024@60 registers.
+ *  - One drm_simple_display_pipe = connector + CRTC + plane + encoder.
+ *  - TRUECOLOR (truecolor=1, default): after every modeset the driver fires
+ *    the 2D-engine FAST-CLEAR (wc_fast_clear — the RHEL3 WCClearFrameBuffer
+ *    packet), which (re)initialises the hidden per-pixel sample/WID/buffer
+ *    tag planes the CPU cannot address; without it the IMAGE plane scans out
+ *    as tile-alternating garbage (the M5 "checkerboard"). Then all four CMC
+ *    descriptors are set to WC_CMC_IMAGE32 and both 8bpp overlay buffers are
+ *    filled with the 0xFF transparency key so every pixel shows the IMAGE
+ *    plane. Scanout is then a plain CPU copy of XRGB8888 into IMAGE0 ONLY
+ *    (single buffer — post-clear IMAGE1 is not scanned, hw-proven), stored
+ *    little-endian (the aperture is LE; source is read CPU-native, the
+ *    proven M6 endian model).
+ *  - FALLBACK (truecolor=0): the proven-clean M6 8bpp overlay path — each
+ *    frame converted to RGB332 (host-endian, see wc_convert_rect) and put
+ *    into BOTH physical overlay buffers (WC_FB8_ADDR0/1; the RAMDAC picks
+ *    buffer 0 or 1 per tile), fixed 3-3-2 CLUT ramp. Coarse colour, kept as
+ *    the known-good path and for console-restore experiments.
+ *
+ *  - dumb GEM = shmem (system RAM). Scanout is still a CPU copy, exactly like
+ *    the fbdev deferred-io path. The M3 JFB 2D command engine (VRAM->VRAM,
+ *    proven) may replace this CPU copy in a later increment (engine ops are
+ *    tag-aware, and post-fast-clear the tags are sane).
+ *
+ *  - fbdev-over-KMS via drm_fbdev_shmem (Linux text console on /dev/dri/card0).
+ *
+ * SAFETY: this is a SEPARATE module from the fbdev wildcat.ko. Both match the
+ * same PCI ID, so only ONE may be bound at a time. No MODULE_DEVICE_TABLE, so
+ * udev cannot autoload it.
+ */
+#include "wildcat_kms.h"
+
+/* heal=1 (default): after writing the converted rows to physical buffer 0,
+ * broadcast them into buffer 1 with ONE JFB engine copy instead of a second
+ * CPU memcpy_toio. This is EXPERIMENTAL — it tests the open hardware question
+ * "does the 2D engine's screen->screen copy read from buffer 0?" (M3 never
+ * resolved this because both buffers were always identical). If it works it
+ * halves the slow uncached PIO for every update (including full-screen scroll)
+ * and stays correct for all clients. heal=0 = the proven CPU mirror to both
+ * buffers (M2/M4). See findings/phase6_kms/phase6_m6_kms_bringup.md. */
+int param_heal = 1;
+module_param_named(heal, param_heal, int, 0444);
+MODULE_PARM_DESC(heal, "8bpp fallback only: 1=engine identity-copy heals buf1 from buf0 (halves PIO), 0=CPU mirror to both buffers");
+
+/* truecolor=1 (default): 32bpp XRGB8888 scanout from the IMAGE plane (engine
+ * fast-clear + CMC 0x10000 + transparent overlay), hw-proven 2026-07-10.
+ * truecolor=0: the M6 8bpp RGB332 overlay path (coarse colour, known-good). */
+int param_truecolor = 1;
+module_param_named(truecolor, param_truecolor, int, 0444);
+MODULE_PARM_DESC(truecolor, "1=32bpp IMAGE-plane scanout (default), 0=8bpp RGB332 overlay fallback");
+
+/* M10: DMA engine + interrupts (findings/phase6_kernel/phase6_dma_ring_irq_spec.md).
+ * dma=1 requests the (shared) PCI IRQ, arms ONLY the DMA-completion interrupt
+ * pair, and allocates the CB/bounce DMA memory. Everything soft-fails: any
+ * setup error just leaves the driver in the proven PIO-only mode. */
+int param_dma = 1;
+module_param_named(dma, param_dma, int, 0444);
+MODULE_PARM_DESC(dma, "1=set up DMA engine + IRQ (default), 0=PIO only");
+
+int param_dmatest;
+module_param_named(dmatest, param_dmatest, int, 0444);
+MODULE_PARM_DESC(dmatest, "probe-time DMA self-test: 0=none (default), 1=no-op fence (invisible), 2=2D fill via FIFO DMA (8bpp; brief rect), 3=host->IMAGE0 image-write via DMA (truecolor; scanout primitive)");
+
+/* dma_scanout=1 (default): truecolor flush uploads each damage rect to IMAGE0
+ * via a DMA'd image-write (the chained ring) instead of the CPU memcpy_toio
+ * path — ~16x faster. The CPU still R/B-swaps pixels into a cacheable bounce,
+ * and the engine does the VRAM write. Now the default: with the cursor plane's
+ * flush-guard (cursor moves no longer spuriously repaint the screen) the ring
+ * is fast AND clean in Xorg (user-confirmed). dma_scanout=0 = CPU path
+ * (fallback / A-B); =2 adds verbose per-flush logging. */
+int param_dma_scanout = 1;
+module_param_named(dma_scanout, param_dma_scanout, int, 0644);
+MODULE_PARM_DESC(dma_scanout, "truecolor flush: 1=DMA ring image-write (default), 0=CPU memcpy_toio, 2=+verbose per-flush log");
+
+/* dma_drain=1 (default): wc_rop_wait (engine idle) before the strip loop and
+ * after each strip's DMA. Toggle to 0 to bisect whether these drains cause the
+ * flush regression. */
+int param_dma_drain = 1;
+module_param_named(dma_drain, param_dma_drain, int, 0644);
+MODULE_PARM_DESC(dma_drain, "1=wc_rop_wait engine-drain around DMA scanout strips (default), 0=off (bisect)");
+
+/* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
+ * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on
+ * completion and drop data on fast follow-up transfers). */
+int param_dma_irq = 1;
+module_param_named(dma_irq, param_dma_irq, int, 0644);
+MODULE_PARM_DESC(dma_irq, "1=IRQ-signalled DMA completion + poll fallback (default), 0=poll only");
+
+/* dma_ring=1 (default): DMA scanout uses the chained multi-CB ring — the
+ * producer appends control blocks to a hardware chain the engine walks
+ * continuously, and the ISR reaps completions (WCQueueDmaDescriptor /
+ * WCRemoveCompletedDescriptors model). This replaces the per-strip
+ * GO-wait-GO that intermittently STALLED the engine on rapid multi-strip
+ * flushes (full-frame console, big Xorg redraws). 0 = the old synchronous
+ * per-strip path (kept for A/B / bisection). */
+int param_dma_ring = 1;
+module_param_named(dma_ring, param_dma_ring, int, 0644);
+MODULE_PARM_DESC(dma_ring, "DMA scanout: 1=chained CB ring, ISR-reaped (default), 0=synchronous per-strip");
+
+/* dmabench=N: at probe, time N full-frame flushes each way (CPU memcpy_toio vs
+ * DMA'd image-write) from a synthetic source and print µs — a one-boot A/B of
+ * the scanout paths. Leaves a pattern on screen (repainted on next redraw). */
+int param_dmabench;
+module_param_named(dmabench, param_dmabench, int, 0444);
+MODULE_PARM_DESC(dmabench, "N>0: probe-time A/B benchmark of N full-frame CPU vs DMA flushes (truecolor)");
+
+int param_ucode = 1;
+module_param_named(ucode, param_ucode, int, 0444);
+MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildcat/jfb_pt.ucode (default; enables 2D-over-DMA), 2=full geometry wildcat/jfb.ucode (GL segment streams; raw 2D packets will NOT pass). Soft-fails if firmware absent");
+
+/* ---- driver / fops ------------------------------------------------------- */
+
+static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
+				  struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_get_info *info = data;
+	struct pci_dev *pdev = to_pci_dev(dev->dev);
+	u32 size = info->size;
+	u32 flags = info->flags;
+	u32 pad0 = info->pad0;
+
+	(void)file;
+	if (size != sizeof(*info) || flags || pad0)
+		return -EINVAL;
+
+	memset(info, 0, sizeof(*info));
+	info->size = sizeof(*info);
+	info->abi_major = DRM_WILDCAT_ABI_MAJOR;
+	info->abi_minor = DRM_WILDCAT_ABI_MINOR;
+	info->pci_device_id = pdev->device;
+	info->pci_subsystem_vendor = pdev->subsystem_vendor;
+	info->pci_subsystem_device = pdev->subsystem_device;
+	info->num_cougars = wc->num_cougars;
+	info->firmware_mode = wc->ucode_mode;
+	info->firmware_version = wc->ucode_version;
+	info->resident_group_a = wc->ucode_resident[1];
+	info->resident_group_b = wc->ucode_resident[2];
+	info->vram_bytes = pci_resource_len(pdev, 0);
+	if (wc->dma_ok)
+		info->features |= DRM_WILDCAT_FEATURE_DMA;
+	if (wc->geometry_fw)
+		info->features |= DRM_WILDCAT_FEATURE_GEOMETRY_UCODE;
+
+	return 0;
+}
+
+static const struct drm_ioctl_desc wildcat_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
+			  DRM_RENDER_ALLOW),
+};
+
+DEFINE_DRM_GEM_FOPS(wildcat_fops);
+
+static const struct drm_driver wildcat_drm_driver = {
+	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+	.name			= "wildcat",
+	.desc			= "3DLabs Wildcat 4 / Sun XVR-600/1200 (DRM/KMS)",
+	.major			= 0,
+	.minor			= 6,
+	.fops			= &wildcat_fops,
+	.ioctls			= wildcat_ioctls,
+	.num_ioctls		= ARRAY_SIZE(wildcat_ioctls),
+	DRM_GEM_SHMEM_DRIVER_OPS,
+};
+
+/* Primary-plane scanout formats (used only here, at pipe init). */
+static const u32 wildcat_formats[] = {
+	/* The shadow is consumed as CPU-native 0x00RRGGBB words.  This is
+	 * XRGB8888 on little-endian and BGRX8888 ("BX24") on sparc64.  It must
+	 * match quirk_addfb_prefer_host_byte_order below, which also makes fbdev
+	 * and legacy AddFB select the host-order format.
+	 *
+	 * wlroots' pixman renderer still requests canonical XRGB8888 ("XR24")
+	 * on big-endian hosts even though pixman stores native 0x00RRGGBB words.
+	 * Advertise that compatibility alias as well; on little-endian the two
+	 * macros are identical, so avoid placing the same format in the list
+	 * twice. */
+	DRM_FORMAT_HOST_XRGB8888,
+#ifdef __BIG_ENDIAN
+	DRM_FORMAT_XRGB8888,
+#endif
+};
+
+/* ---- probe --------------------------------------------------------------- */
+
+static int wildcat_pci_probe(struct pci_dev *pdev,
+			     const struct pci_device_id *id)
+{
+	struct wildcat_device *wc;
+	struct drm_device *dev;
+	u32 mask;
+	u8 strap;
+	int ret;
+
+	if (PCI_FUNC(pdev->devfn) != 0)
+		return -ENODEV;		/* head 0 only for now */
+
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		return ret;
+
+	/* Evict anything currently owning the FB aperture (e.g. the in-tree
+	 * sunxvr500fb "e3d", or an OF simple-framebuffer). */
+	ret = drm_aperture_remove_conflicting_pci_framebuffers(pdev,
+							&wildcat_drm_driver);
+	if (ret)
+		return ret;
+
+	wc = devm_drm_dev_alloc(&pdev->dev, &wildcat_drm_driver,
+				struct wildcat_device, drm);
+	if (IS_ERR(wc))
+		return PTR_ERR(wc);
+	dev = &wc->drm;
+	pci_set_drvdata(pdev, dev);
+
+	wc->regs = pcim_iomap(pdev, 1, 0);	/* register BAR */
+	wc->fb   = pcim_iomap(pdev, 0, 0);	/* FB aperture */
+	if (!wc->regs || !wc->fb)
+		return -ENOMEM;
+
+	/* OpenBoot leaves PCI bus mastering enabled and a warm reboot does not
+	 * reliably reset the Wildcat DMA block.  Kill any inherited command
+	 * before allocating objects whose addresses a stale CB could corrupt.
+	 * wc_dma_init() explicitly restores PCI MASTER when DMA is requested. */
+	pci_clear_master(pdev);
+	writel(0, wc->regs + WC_DMA_CTRL);
+	writel(0, wc->regs + WC_DMA_NEXTCB);
+	writel(0, wc->regs + WC_DMA_CURCB);
+	writel(0, wc->regs + WC_DMA_STATUS1);
+	readl(wc->regs + WC_DMA_CTRL);
+
+	/* Board parameters from the config-header straps, exactly as the
+	 * vendor driver's DetermineConfiguration3 reads them.  Single-pipe
+	 * layout: ALL cougars drive head 0 (matches OBP's GSR 0x010f0103). */
+	wc->num_cougars = readb(wc->regs + WC_STRAP_NCOUGARS) & 0xf;
+	wc->clkgen_c2 = (u32)readb(wc->regs + WC_STRAP_CLKGENC0) * 2;
+	strap = readb(wc->regs + WC_STRAP_FLAGS);
+	wc->vtg_bit18 = strap & 0x04;
+	wc->suppress_1c_vcc_bit1 = strap & 0x80;
+	if ((wc->num_cougars != 1 && wc->num_cougars != 2) || !wc->clkgen_c2) {
+		dev_err(&pdev->dev,
+			"implausible config straps: %u cougars, clkgen*2 %u\n",
+			wc->num_cougars, wc->clkgen_c2);
+		return -ENODEV;
+	}
+	/* pipe-0 routing words (DetermineConfiguration3; slave != 0 means the
+	 * SECOND COUGAR of this head, not a second display head) */
+	mask = (1u << wc->num_cougars) - 1;
+	wc->gsr_main  = (1u << 8) | 0x10f0000 | mask;
+	wc->gsr_load  = 0x101 | 0x10f0000;
+	wc->gsr_slave = wc->num_cougars >= 2 ?
+			((mask & ~1u) | 0x200) | 0x10f0000 : 0;
+	wc->fb_base32 = (u32)(pci_resource_start(pdev, 0) & 0xfffffff0);
+	wc->truecolor = param_truecolor;
+	wc->heal      = param_heal;
+
+	if (wc->truecolor) {
+		/* one LE staging row; max stride = next_pow2(max_width 1280) */
+		wc->linebuf = devm_kmalloc(&pdev->dev, 2048 * sizeof(u32),
+					   GFP_KERNEL);
+		if (!wc->linebuf)
+			return -ENOMEM;
+	} else {
+		wc->scratch = devm_kzalloc(&pdev->dev, WC_SCRATCH_SIZE,
+					   GFP_KERNEL);
+		if (!wc->scratch)
+			return -ENOMEM;
+	}
+
+	/* I2C: thermal sensor + monitor DDC. Both are conveniences — a dead
+	 * bus must not kill the display driver, so failures only warn. */
+	ret = wc_i2c_register(&pdev->dev, &wc->i2c_sensor, "wildcat sensor",
+			      wc->regs + WC_I2C_SENSOR, 0, false);
+	if (ret)
+		dev_warn(&pdev->dev, "sensor i2c bus failed (%d), no hwmon\n",
+			 ret);
+	wc->have_sensor = !ret;
+	ret = wc_i2c_register(&pdev->dev, &wc->i2c_ddc, "wildcat ddc",
+			      wc->regs + WC_I2C_DDC, 0, true);
+	if (ret)
+		dev_warn(&pdev->dev, "ddc i2c bus failed (%d), no EDID\n",
+			 ret);
+	wc->have_ddc = !ret;
+
+	if (wc->have_sensor) {
+		struct device *hdev;
+		s32 mdeg;
+
+		/* probe the LM75 once: no/other board variant -> no hwmon */
+		if (wc_lm75_read16(&wc->i2c_sensor, 0, &mdeg) == 0) {
+			hdev = devm_hwmon_device_register_with_info(&pdev->dev,
+					"wildcat", &wc->i2c_sensor,
+					&wc_hwmon_chip, NULL);
+			if (IS_ERR(hdev))
+				dev_warn(&pdev->dev, "hwmon failed (%ld)\n",
+					 PTR_ERR(hdev));
+			else
+				dev_info(&pdev->dev, "LM75 at %d.%03u degC\n",
+					 mdeg / 1000, mdeg % 1000);
+		} else {
+			dev_info(&pdev->dev, "no LM75 answer, no hwmon\n");
+		}
+	}
+
+	/* M10: IRQ + DMA engine (soft-fails into PIO-only mode) */
+	wc_dma_init(wc, pdev);
+
+	ret = drmm_mode_config_init(dev);
+	if (ret)
+		return ret;
+	/* min_* bound FRAMEBUFFER dimensions, not modes (modes are pruned by
+	 * max_*, the connector DMT list and wc_mode_check). Keep it small so the
+	 * 32x32 hardware-cursor fb is accepted (min_width=320 rejected it). */
+	dev->mode_config.min_width  = WC_CURSOR_SIZE;
+	dev->mode_config.max_width  = 1920;
+	dev->mode_config.min_height = WC_CURSOR_SIZE;
+	dev->mode_config.max_height = 1200;
+	dev->mode_config.preferred_depth = 24;	/* XRGB8888 fbdev */
+	dev->mode_config.funcs = &wildcat_mode_config_funcs;
+	/* DRM disables the ADDFB2 ioctl on big-endian by default ("addfb2 broken
+	 * on bigendian"): fourcc codes are LE-defined but the fb is host order.
+	 * wlroots (labwc) ONLY uses ADDFB2, so without this it can't create a
+	 * scanout FB and falls back to headless. Opt in: our formats are already
+	 * treated host-native (the scanout flush reads the source CPU-native and
+	 * R/B-swabs, same as the working fbcon/Xorg legacy-AddFB path). */
+	dev->mode_config.quirk_addfb_prefer_host_byte_order = true;
+
+	drm_connector_helper_add(&wc->connector, &wildcat_conn_helper_funcs);
+	ret = drm_connector_init(dev, &wc->connector, &wildcat_conn_funcs,
+				 DRM_MODE_CONNECTOR_DVII);
+	if (ret)
+		return ret;
+
+	ret = drm_simple_display_pipe_init(dev, &wc->pipe, &wildcat_pipe_funcs,
+					   wildcat_formats,
+					   ARRAY_SIZE(wildcat_formats),
+					   wildcat_modifiers,
+					   &wc->connector);
+	if (ret)
+		return ret;
+
+	/* expose FB_DAMAGE_CLIPS so fbdev/clients send fine-grained damage
+	 * (else every update reports full-frame and we repaint the whole screen) */
+	drm_plane_enable_fb_damage_clips(&wc->pipe.plane);
+
+	/* M12: hardware cursor plane — stops modesetting from compositing a SW
+	 * cursor into the scanout buffer (the cursor-trace source). */
+	wildcat_cursor_init(wc);
+
+	drm_mode_config_reset(dev);
+
+	ret = drm_dev_register(dev, 0);
+	if (ret)
+		return ret;
+
+	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
+
+	dev_info(&pdev->dev,
+		 "wildcat KMS v0.9 (%s%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
+		 wc->truecolor ? "truecolor XRGB8888, IMAGE0"
+			       : "8bpp RGB332 overlay fallback",
+		 wc->dma_ok ? ", DMA+IRQ" : ", PIO only",
+		 wc->num_cougars, wc->clkgen_c2, wc->vtg_bit18,
+		 wc->gsr_main, wc->gsr_load, wc->gsr_slave,
+		 wc->truecolor ? "" : wc->heal ? ", buf1 via engine copy (heal)"
+					       : ", buf1 via CPU mirror");
+
+	/* Probe-time DMA self-tests (see param_dmatest). The FIFO test needs
+	 * the initial fbdev modeset to have run (stride_px/buf0 valid) AND
+	 * the Tomcat microcode (a DMA'd command stream dies in the ucode-less
+	 * geometry stage — hw-observed), so ucode loads in between. */
+	if (wc->dma_ok && param_dmatest >= 1)
+		wc_dma_fence_test(wc);
+	wc_ucode_load(wc);
+	if (wc->dma_ok && !wc->raw_dma_blocked)
+		wc_dma_warmup(wc);	/* absorb the first-image-write drop */
+	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest == 2)
+		wc_dma_fifo_test(wc);
+	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest >= 3)
+		wc_dma_image_test(wc);
+	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest >= 4)
+		wc_dma_wide_test(wc);
+	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmabench > 0)
+		wc_dma_bench(wc);
+	if (wc->dma_ok && wc->raw_dma_blocked &&
+	    (param_dmatest >= 2 || param_dmabench > 0))
+		drm_info(dev,
+			 "raw DMA 2D tests skipped for current Tomcat firmware state\n");
+	return 0;
+}
+static void wildcat_pci_remove(struct pci_dev *pdev)
+{
+	struct drm_device *dev = pci_get_drvdata(pdev);
+	struct wildcat_device *wc = to_wildcat(dev);
+
+	WRITE_ONCE(wc->dma_stopping, true);
+	drm_dev_unplug(dev);
+	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
+	wc_dma_shutdown(wc, pdev);
+}
+
+static void wildcat_pci_shutdown(struct pci_dev *pdev)
+{
+	struct drm_device *dev = pci_get_drvdata(pdev);
+	struct wildcat_device *wc = to_wildcat(dev);
+
+	WRITE_ONCE(wc->dma_stopping, true);
+	drm_atomic_helper_shutdown(dev);
+	wc_dma_shutdown(wc, pdev);
+}
+
+static const struct pci_device_id wildcat_ids[] = {
+	{ PCI_DEVICE(0x3d3d, 0x07a2) },	/* Wildcat-5110 silicon (XVR-1200/-600) */
+	{ }
+};
+/* No MODULE_DEVICE_TABLE on purpose: no modalias -> udev cannot autoload. */
+
+static struct pci_driver wildcat_kms_pci_driver = {
+	.name     = "wildcat_kms",
+	.id_table = wildcat_ids,
+	.probe    = wildcat_pci_probe,
+	.remove   = wildcat_pci_remove,
+	.shutdown = wildcat_pci_shutdown,
+};
+
+module_pci_driver(wildcat_kms_pci_driver);
+
+MODULE_AUTHOR("BogDan Vatra");
+MODULE_DESCRIPTION("3DLabs Wildcat 4 / Sun XVR-1200 DRM/KMS driver");
+MODULE_FIRMWARE("wildcat/jfb.ucode");
+MODULE_FIRMWARE("wildcat/jfb_pt.ucode");
+MODULE_LICENSE("GPL");
