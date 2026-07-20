@@ -89,9 +89,24 @@ insmod /root/wildcat/wildcat_kms.ko      # defaults: truecolor, DMA ring, ucode=
 
 The console and Xorg (`modesetting` DDX) then come up on `/dev/dri/card0`.
 
-> ⚠️ **Reboot between loads.** A live `rmmod` + `insmod` can lose the PCI
-> driver-core `driver_bound`/`klist_add_tail` race and oops the machine (needs a
-> power-cycle). Reboot the blade, then `insmod` once.
+> ⚠️ **Reboot between loads — unless you use `nofbdev=1`.** With the default
+> fbdev console, a live `rmmod` + `insmod` oopses the machine in the driver-core
+> `bus_for_each_dev → driver_bound → klist_add_tail` walk (a use-after-free of a
+> recycled `device_private`). Root cause: the **fbdev/fbcon console handover** —
+> each load takes the VT console over to `wildcatdrmfb` and each unload hands it
+> back, and repeating that corrupts driver-core device state on this kernel. So
+> either reboot between loads, **or** load with `nofbdev=1` for the dev loop:
+>
+> ```sh
+> insmod /root/wildcat/wildcat_kms.ko nofbdev=1   # no /dev/fb0, no monitor console
+> ```
+>
+> `nofbdev=1` skips fbdev entirely (no `/dev/fb0`, no framebuffer console) and
+> reloads cleanly indefinitely (validated 8/8+ `rmmod`/`insmod` cycles with full
+> DMA + ucode). Use it while iterating on modeset/DMA/ucode/register code; drop
+> it (and reboot between loads) when you need `/dev/fb0` or the monitor console.
+> The crash is a kernel-side fbcon/console-handover fragility that this driver
+> only triggers — see `findings/phase6_kernel/phase6_reload_race.md`.
 
 ## Firmware
 

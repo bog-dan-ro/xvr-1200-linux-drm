@@ -54,9 +54,11 @@ static void wc_flush_rect32(struct wildcat_device *wc,
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
 	unsigned int dst_pitch = wc->stride_px * 4;
 
-	/* Raw 2D image-write packets require pass-through firmware.  With the
-	 * vendor geometry pair resident, preserve that firmware for native GL
-	 * and use the proven CPU aperture scanout path. */
+	/* Raw 2D image-write packets need SOME Tomcat microcode resident;
+	 * both pass-through and the full geometry program forward our
+	 * PassThrough-framed packets (hw-validated byte-exact under both).
+	 * raw_dma_blocked covers ucode=0, a failed upload, or a warmup that
+	 * never verified. */
 	if (param_dma_scanout && wc->dma_ok && !wc->raw_dma_blocked) {
 		wc_flush_rect32_dma(wc, state, rect);
 		return;

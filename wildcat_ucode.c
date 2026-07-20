@@ -231,8 +231,10 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	if (off != fw->size || seen != GENMASK(WC_UCODE_SEGMENT_COUNT - 1, 0))
 		goto bad;
 
-	/* Any full-geometry upload attempt invalidates raw 2D DMA assumptions,
-	 * even if a later segment fails.  Keep scanout on the CPU-safe path. */
+	/* Block raw 2D DMA across the upload (and permanently if any segment
+	 * fails); a successful load re-enables it below — the geometry
+	 * program forwards PassThrough-framed 2D packets (hw-validated:
+	 * byte-exact scanout under resident geometry, 2026-07-19). */
 	wc->raw_dma_blocked = true;
 	for (i = 0; i < WC_UCODE_SEGMENT_COUNT; i++) {
 		struct wc_ucode_segment *segment =
@@ -252,8 +254,9 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 
 	wc->geometry_fw = fw;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
+	wc->raw_dma_blocked = false;
 	drm_info(&wc->drm,
-		 "Tomcat geometry ucode v0x%x loaded: 13 segments, resident A=%u B=%u; raw DMA scanout disabled\n",
+		 "Tomcat geometry ucode v0x%x loaded: 13 segments, resident A=%u B=%u; raw 2D DMA stays on\n",
 		 wc->ucode_version, wc->ucode_resident[1],
 		 wc->ucode_resident[2]);
 	return 0;

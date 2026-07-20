@@ -866,28 +866,32 @@ void wc_dma_wide_test(struct wildcat_device *wc)
 		 (!ret && bad == 0) ? "PASS (no scramble)" : "FAIL");
 }
 
-/* The FIRST DMA image-write after boot lands partial or is dropped entirely
- * (hardware quirk — observed: probe image-write reads 0, band flush paints
- * only ~half width; every subsequent image-write is byte-correct). Prime the
- * engine once with a throwaway image-write so the console's initial full-frame
- * flush is never the "first" op. Writes zeros to a small bottom-corner rect. */
+/* Prime the engine past the post-microcode-load drop window: the first few
+ * raw image-writes after a ucode load are swallowed while the geometry stage
+ * starts (1 under pass-through, a few under full geometry).  Best-effort only —
+ * we prime the synchronous submit path with a handful of throwaway writes to a
+ * bottom-corner rect so the console's first small flush isn't half-painted.
+ *
+ * Deliberately does NOT disable raw DMA: the real scanout path is the DMA RING
+ * (wc_flush_rect32_dma), which is hardware-validated byte-exact under both
+ * pass-through and full geometry (geomprobe 0/1260) and additionally self-heals
+ * via the deferred-io full-frame first flush.  ucode=0 (no forwarder resident)
+ * is already covered by the raw_dma_blocked gate set in wc_ucode_load. */
 void wc_dma_warmup(struct wildcat_device *wc)
 {
 	u32 len;
-	int y;
+	int y, i;
 
 	if (!wc->truecolor || !wc->stride_px || wc->height < 64)
 		return;
 	y = wc->height - 40;
-	if (!wc_rop_wait(wc->regs))
-		return;
-	len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
-	wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
-	wc_rop_wait(wc->regs);
-	/* do it twice — the first is the one that may drop */
-	len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
-	wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
-	wc_rop_wait(wc->regs);
+	for (i = 0; i < 6; i++) {
+		if (!wc_rop_wait(wc->regs))
+			return;
+		len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
+		wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+		wc_rop_wait(wc->regs);
+	}
 }
 
 

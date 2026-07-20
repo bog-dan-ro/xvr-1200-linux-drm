@@ -124,7 +124,7 @@ MODULE_PARM_DESC(dmabench, "N>0: probe-time A/B benchmark of N full-frame CPU vs
 
 int param_ucode = 1;
 module_param_named(ucode, param_ucode, int, 0444);
-MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildcat/jfb_pt.ucode (default; enables 2D-over-DMA), 2=full geometry wildcat/jfb.ucode (GL segment streams; raw 2D packets will NOT pass). Soft-fails if firmware absent");
+MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildcat/jfb_pt.ucode (default; enables 2D-over-DMA), 2=full geometry wildcat/jfb.ucode (GL segment streams; PassThrough-framed raw 2D still passes). Soft-fails if firmware absent");
 
 /* ---- driver / fops ------------------------------------------------------- */
 
@@ -201,6 +201,19 @@ static const u32 wildcat_formats[] = {
 };
 
 /* ---- probe --------------------------------------------------------------- */
+
+/* Skip the generic fbdev/fbcon emulation (no /dev/fb0, no monitor text
+ * console).  With fbdev enabled, each load takes the VT console over to
+ * wildcatdrmfb and each unload hands it back; on this kernel that repeated
+ * fbcon console handover corrupts driver-core device state and the NEXT
+ * insmod oopses in bus_for_each_dev->driver_bound (findings phase6_kernel/
+ * phase6_reload_race.md).  nofbdev=1 removes the fbcon handover, making the
+ * module reload cleanly (validated 10/10 reload cycles) — useful for the
+ * dev loop when you don't need the framebuffer console. */
+static int param_nofbdev;
+module_param_named(nofbdev, param_nofbdev, int, 0444);
+MODULE_PARM_DESC(nofbdev,
+	"1=skip fbdev/fbcon setup (no /dev/fb0, no monitor console) so the module reloads without reboot; 0=normal fbdev console (default), reboot required between loads");
 
 static int wildcat_pci_probe(struct pci_dev *pdev,
 			     const struct pci_device_id *id)
@@ -372,7 +385,10 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
-	drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
+	if (!param_nofbdev)
+		drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
+	else
+		drm_info(dev, "nofbdev=1: no fbdev/fbcon (reload-safe, no /dev/fb0)\n");
 
 	dev_info(&pdev->dev,
 		 "wildcat KMS v0.9 (%s%s): %u cougar(s), clkgen*2 %u, vtg18 %d, GSR %08x/%08x/%08x%s\n",
