@@ -159,13 +159,85 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		info->features |= DRM_WILDCAT_FEATURE_DMA;
 	if (wc->geometry_fw)
 		info->features |= DRM_WILDCAT_FEATURE_GEOMETRY_UCODE;
+	if (wc->truecolor)	/* engine FILL/COPY on the IMAGE-plane scanout */
+		info->features |= DRM_WILDCAT_FEATURE_ACCEL_2D;
 
 	return 0;
+}
+
+/* Hardware 2D on the active scanout: a whitelisted solid FILL or overlap-safe
+ * COPY of the currently-displayed framebuffer's IMAGE plane. The kernel builds
+ * the exact engine packets — userspace supplies only op + rectangle (+ colour),
+ * never FIFO words. DRM_MASTER only (the caller must own the CRTC it draws to).
+ */
+static int wildcat_2d_ioctl(struct drm_device *dev, void *data,
+			    struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_2d *a = data;
+	struct drm_plane *plane = &wc->pipe.plane;
+	struct drm_gem_object *obj;
+	bool is_copy, scanout_match;
+	int ret;
+
+	if (a->flags || a->pad)
+		return -EINVAL;
+	if (!wc->truecolor)		/* engine surface is the IMAGE plane only */
+		return -EOPNOTSUPP;
+	if (!wc->width || !wc->height)	/* no modeset has established a surface */
+		return -EIO;
+
+	switch (a->op) {
+	case DRM_WILDCAT_2D_FILL:
+		is_copy = false;
+		if (a->src_x || a->src_y)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_2D_COPY:
+		is_copy = true;
+		if (a->color)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Rectangle within the live mode, overflow-safe (all operands u32; the
+	 * subtraction can't underflow because w<=width and h<=height are checked
+	 * first). The engine would clip anyway, but we reject rather than clip. */
+	if (!a->w || !a->h || a->w > wc->width || a->h > wc->height ||
+	    a->dst_x > wc->width - a->w || a->dst_y > wc->height - a->h)
+		return -EINVAL;
+	if (is_copy &&
+	    (a->src_x > wc->width - a->w || a->src_y > wc->height - a->h))
+		return -EINVAL;
+
+	/* The op draws into the live scanout surface, so the target GEM handle
+	 * must be BOTH file-owned (drm_gem_object_lookup) AND the framebuffer
+	 * currently bound to the CRTC's primary plane. This ties the engine to a
+	 * buffer the caller owns and is actually displaying — never a raw address. */
+	obj = drm_gem_object_lookup(file, a->handle);
+	if (!obj)
+		return -ENOENT;
+	drm_modeset_lock(&plane->mutex, NULL);
+	scanout_match = plane->state && plane->state->fb &&
+			plane->state->fb->obj[0] == obj;
+	drm_modeset_unlock(&plane->mutex);
+	if (!scanout_match) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+
+	ret = wc_2d_op(wc, is_copy, a->dst_x, a->dst_y, a->w, a->h,
+		       a->src_x, a->src_y, wc_xrgb_to_rlow(a->color));
+	drm_gem_object_put(obj);
+	return ret;
 }
 
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);

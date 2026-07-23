@@ -179,7 +179,14 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 	swap(plane->state->fb, new->fb);
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
-	wc_cursor_move(wc, new->crtc_x, new->crtc_y);
+	/* async_check only guarantees visibility is UNCHANGED, so a move between
+	 * two off-screen positions arrives here with new->visible==false. Match
+	 * the sync path (wildcat_cursor_update) and hide, rather than let
+	 * wc_cursor_move re-show a clipped sliver of a cursor that should be off. */
+	if (new->visible)
+		wc_cursor_move(wc, new->crtc_x, new->crtc_y);
+	else
+		writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 

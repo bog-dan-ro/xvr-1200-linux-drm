@@ -108,13 +108,14 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
-/* CB/payload word byte order in host memory. x86 RHEL3 writes both native-LE;
- * Solaris jfb(daemon) writes both native-BE on sparc64 — one of them implies
- * a swap somewhere (board strap? engine config?). The fence test can't tell
- * (its control word is a byte palindrome), so the FIFO test probes the
- * combinations empirically; the winner gets hardcoded. */
-bool wc_cb_be;		/* control-block words big-endian */
-bool wc_data_be;		/* payload words big-endian */
+/* CB and payload words are LITTLE-ENDIAN in host memory — PROVEN on hardware
+ * (findings/phase6_kms/phase6_m10_dma_ring.md): the fence CB word6 (0x40f0)
+ * only completes when written LE, and an all-BE probe timed out. The vendor
+ * SPARC driver reaches the same LE bytes via a BE->LE DMA mapping; we store LE
+ * directly with cpu_to_le32 and use no-swap coherent DMA. The former runtime
+ * wc_cb_be/wc_data_be selector bools were dead (never set true) and are gone;
+ * every builder now uses cpu_to_le32 unconditionally. See the endian audit
+ * (findings/phase6_kms/drm_wildcat_endian_audit.tsv). */
 
 
 /* Submit one transfer described by a single control block and POLL for its
@@ -144,13 +145,13 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 	}
 
 	cb[0] = 0;					/* no scatter table */
-	cb[1] = wc_word((u32)bus, wc_cb_be);
-	cb[2] = wc_word((len & WC_CB_COUNT_MASK) |
-			WC_CB_INT_EN | ctrl_extra, wc_cb_be);
+	cb[1] = cpu_to_le32((u32)bus);
+	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) |
+			    WC_CB_INT_EN | ctrl_extra);
 	cb[3] = 0;					/* no run/skip */
 	cb[4] = 0;
 	cb[5] = 0;
-	cb[6] = wc_word(tbus, wc_cb_be);
+	cb[6] = cpu_to_le32(tbus);
 	cb[7] = 0;					/* end of chain */
 	wmb();		/* CB visible before the engine fetches it */
 
@@ -225,29 +226,29 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
 	u32 *b = buf;
 	unsigned int i = 0;
 
-	b[i++] = wc_word(0x00400016, wc_data_be);
-	b[i++] = wc_word(0x5b000002, wc_data_be);
-	b[i++] = wc_word(0x5a000000, wc_data_be);
-	b[i++] = wc_word(0x54ff0303, wc_data_be);	/* spr */
-	b[i++] = wc_word(0x5c0000ff, wc_data_be);	/* splr */
-	b[i++] = wc_word(0x61000001, wc_data_be);
+	b[i++] = cpu_to_le32(0x00400016);
+	b[i++] = cpu_to_le32(0x5b000002);
+	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(0x54ff0303);	/* spr */
+	b[i++] = cpu_to_le32(0x5c0000ff);	/* splr */
+	b[i++] = cpu_to_le32(0x61000001);
 	b[i++] = 0;
-	b[i++] = wc_word(0x6301c080, wc_data_be);
-	b[i++] = wc_word(0x80000000, wc_data_be);
-	b[i++] = wc_word(WC_ROP_SET, wc_data_be);
-	b[i++] = wc_word(planemask, wc_data_be);
+	b[i++] = cpu_to_le32(0x6301c080);
+	b[i++] = cpu_to_le32(0x80000000);
+	b[i++] = cpu_to_le32(WC_ROP_SET);
+	b[i++] = cpu_to_le32(planemask);
 	b[i++] = 0;
-	b[i++] = wc_word(0x64000303, wc_data_be);
-	b[i++] = wc_word(WC_COORDS(0, 0), wc_data_be);
+	b[i++] = cpu_to_le32(0x64000303);
+	b[i++] = cpu_to_le32(WC_COORDS(0, 0));
 	b[i++] = 0;
-	b[i++] = wc_word(0x00030000, wc_data_be);
-	b[i++] = wc_word(0x2200010d, wc_data_be);
-	b[i++] = wc_word(0x33f01000, wc_data_be);	/* dir 0: pure fill */
-	b[i++] = wc_word(WC_COORDS(x, y), wc_data_be);	/* dst */
-	b[i++] = wc_word(WC_COORDS(w, h), wc_data_be);
-	b[i++] = wc_word(WC_COORDS(x, y), wc_data_be);	/* src == dst */
-	b[i++] = wc_word(0x5a000001, wc_data_be);
-	b[i++] = wc_word(0x5b000001, wc_data_be);
+	b[i++] = cpu_to_le32(0x00030000);
+	b[i++] = cpu_to_le32(0x2200010d);
+	b[i++] = cpu_to_le32(0x33f01000);	/* dir 0: pure fill */
+	b[i++] = cpu_to_le32(WC_COORDS(x, y));	/* dst */
+	b[i++] = cpu_to_le32(WC_COORDS(w, h));
+	b[i++] = cpu_to_le32(WC_COORDS(x, y));	/* src == dst */
+	b[i++] = cpu_to_le32(0x5a000001);
+	b[i++] = cpu_to_le32(0x5b000001);
 	return i * 4;
 }
 
@@ -591,6 +592,55 @@ void wc_flush_rect32_dma(struct wildcat_device *wc,
 		wc_flush_rect32_dma_ring(wc, state, rect);
 	else
 		wc_flush_rect32_dma_sync(wc, state, rect);
+}
+
+/* ---- accelerated 2D on the active scanout (DRM_IOCTL_WILDCAT_2D) ----------
+ *
+ * Draw ONE whitelisted 2D-engine primitive — a solid colour FILL (Rectangle2D
+ * with a foreground colour) or an overlap-safe screen->screen COPY — directly
+ * into the current scanout surface (IMAGE0 after the truecolor modeset). The
+ * caller (wildcat_2d_ioctl) has already validated the op, the rectangle bounds
+ * against the live mode, and that the target GEM handle is the framebuffer on
+ * the CRTC; this routine owns the hardware sequencing:
+ *   - dma_mutex serializes against BOTH scanout paths (the ring flush and the
+ *     synchronous submit both take it), so a 2D op never interleaves with a
+ *     scanout DMA on the shared FIFO;
+ *   - wc_ring_drain() guarantees no in-flight scanout CB is still feeding the
+ *     FIFO (TBus 0x6000) before we push PIO command words to the same FIFO;
+ *   - GSR is re-asserted to the known-good gsr_main (== boot 0x010f0103) before
+ *     any FIFO write — a mis-routed FIFO write is a fatal machine check, and
+ *     the broadcast 0x010f01ff is never used here;
+ *   - both waits are bounded (wc_rop_wait caps its spin), so a wedged engine
+ *     returns -ETIMEDOUT instead of hanging.
+ * These are small fixed command packets (no inline pixels, no host DMA), so PIO
+ * is used directly — the same path wc_fast_clear / the 8bpp heal-copy already
+ * drive. `rlow_color` is the hardware red-low pixel value (FILL only). */
+int wc_2d_op(struct wildcat_device *wc, bool is_copy,
+	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color)
+{
+	int ret = 0;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	wc_ring_drain(wc);			/* no scanout DMA on the FIFO */
+	if (!wc_rop_wait(wc->regs)) {		/* engine idle before we push */
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);		/* known-good routing (no-op if set) */
+	if (is_copy)
+		wc_copy_jfb(wc->regs, sx, sy, dx, dy, w, h);
+	else
+		wc_fill_jfb(wc->regs, dx, dy, w, h, rlow_color,
+			    WC_ROP_COPY, 0xffffffff);
+	if (!wc_rop_wait(wc->regs))		/* op retired */
+		ret = -ETIMEDOUT;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
 }
 
 /* dmabench: one-boot A/B of the two full-frame scanout paths. */

@@ -447,22 +447,6 @@ int wc_modeset(struct wildcat_device *wc,
 		fb1, fc1, wc->buf0, wc->buf1, stride);
 	return 0;
 }
-
-/* The fixed RGB 3-3-2 CLUT ramp (wc_load_332_clut) lives in wildcat_regs.h. */
-
-/* Convert an XRGB8888 clip to RGB332, reading the source as a CPU-NATIVE u32.
- *
- * We deliberately do NOT use drm_fb_xrgb8888_to_rgb332(): it does le32_to_cpu()
- * on every source word, i.e. it assumes the framebuffer holds XRGB8888 in
- * little-endian byte order. But the fbdev-emulation console (our only consumer)
- * fills its 16-colour palette with NATIVE u32 words — setcmap_pseudo_palette()
- * packs (r<<16)|(g<<8)|b with no endian conversion — and fbcon stores those
- * native words into the shadow. On this big-endian sparc64 the two disagree, so
- * the LE helper byte-swaps every pixel: e.g. console cyan 0x0000AAAA becomes
- * RGB332 index 0xA0 (pure red). Reading the word natively here matches exactly
- * what fbcon wrote, so the colours come out right (green→green, cyan→cyan,
- * white→yellowish from the 2-bit blue). On a little-endian host this native read
- * is identical to the le32 path, so the driver stays portable.
- *
- * RGB332 layout matches the kernel helper and wc_load_332_clut(): 7:5=R 4:2=G
- * 1:0=B. The persistent full-frame scratch is the RGB332 shadow. */
+/* (The RGB 3-3-2 CLUT ramp wc_load_332_clut lives in wildcat_regs.h; the
+ * XRGB8888->RGB332 host-native converter wc_convert_rect lives, with its own
+ * endian rationale, in wildcat_display.c.) */

@@ -194,11 +194,6 @@ static inline u32 wc_xrgb_to_rlow(u32 v)
 	return (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
 }
 
-static inline u32 wc_word(u32 v, bool be)
-{
-	return be ? (__force u32)cpu_to_be32(v) : (__force u32)cpu_to_le32(v);
-}
-
 /* ---- module parameters (defined in wildcat_main.c) ---------------------- */
 extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
@@ -244,6 +239,8 @@ void wc_ring_drain(struct wildcat_device *wc);
 void wc_flush_rect32_dma(struct wildcat_device *wc,
 			 struct drm_plane_state *state,
 			 const struct drm_rect *rect);
+int wc_2d_op(struct wildcat_device *wc, bool is_copy,
+	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */
 void wc_ucode_load(struct wildcat_device *wc);

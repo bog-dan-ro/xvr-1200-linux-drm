@@ -242,6 +242,76 @@ static inline void wc_rop_jfb(void __iomem *regs, int sx, int sy,
 	writel(0x5a000001, reg); writel(0x5b000001, reg);
 }
 
+/* Emit one JFB SOLID-FILL packet: load foreground colour + ROP + planemask,
+ * then a Rectangle2D primitive that fills the (x,y,w,h) rect of the engine's
+ * current surface (IMAGE0 after the truecolor modeset). This is the DDX
+ * WCSetupForSolidFill (wcSetForegroundColor 0x61080000 / wcSetROP 0x63004000 /
+ * wcSetPlanemask 0x63008000) + WCSubsequentSolidFillRect (Rectangle2D
+ * 0x11000000) sequence — verified word-for-word against /clean/rhel3_wildcat_ddx
+ * @0x15d74/0x15d2e/0x17d0c/0x17de3/0x17e47 — wrapped in the same proven
+ * standalone SPR/SPLR routing framing wc_fast_clear/wc_rop_jfb use. `colour` is
+ * the hardware red-low pixel value (caller applies wc_xrgb_to_rlow); `rop` is a
+ * pre-shifted ROP word (WC_ROP_COPY = dst:=fg). Caller must wc_rop_wait() before
+ * and after, and (like wc_rop_jfb) only issue with GSR at a known-good routing. */
+static inline void wc_fill_jfb(void __iomem *regs, int x, int y, int w, int h,
+			       u32 colour, u32 rop, u32 planemask)
+{
+	void __iomem *reg = regs + WC_JFB_ENGINE;
+
+	writel(0x0040000f, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
+	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);	/* spr / splr */
+	writel(0x61080000, reg); writel(colour, reg);		/* foreground */
+	writel(0x63004000, reg); writel(rop, reg);		/* ROP */
+	writel(0x63008000, reg); writel(planemask, reg);	/* planemask */
+	writel(0x11000000, reg);				/* Rectangle2D */
+	writel(WC_COORDS(x, y), reg);				/* dest origin */
+	writel(WC_COORDS(w, h), reg);				/* extent */
+	writel(0x5a000001, reg); writel(0x5b000001, reg);
+}
+
+/* Emit one JFB overlap-safe screen->screen COPY of a w*h rect from (sx,sy) to
+ * (dx,dy) on the engine's current surface (IMAGE0 in truecolor). Modeled 1:1 on
+ * the DDX WCSubsequentScreenToScreenCopy (/clean/rhel3_wildcat_ddx @0x15b06,
+ * single-display path) — ROP=copy + planemask=all + the 0x33f01000|dir copy
+ * primitive with (dstXY, extent, srcXY) — wrapped in the proven standalone
+ * SPR/SPLR routing framing. Overlap direction is the vendor's SINGLE-axis rule:
+ * dst-below-src -> dir 10 (Y-backward, src inclusive-last / dst one-past); else
+ * same-row-and-dst-right -> dir 5 (X-backward); else dir 0 (forward). The engine
+ * writes the logical framebuffer (both WID buffers) from one read, so a single
+ * op is overlap-correct. Caller must wc_rop_wait() before and after, and only
+ * issue under a known-good GSR. */
+static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
+			       int dx, int dy, int w, int h)
+{
+	void __iomem *reg = regs + WC_JFB_ENGINE;
+	int ddx = dx - sx, ddy = dy - sy;
+	u32 dir;
+
+	if (ddy < 1) {
+		if (ddx < 1 || ddy != 0) {
+			dir = 0;
+		} else {			/* same row, dst right of src */
+			dir = WC_BLT_BACKWARDS_X;	/* 5 */
+			sx += w - 1;
+			dx += w;
+		}
+	} else {				/* dst below src */
+		dir = WC_BLT_BACKWARDS_Y;		/* 10 */
+		sy += h - 1;
+		dy += h;
+	}
+
+	writel(0x0040000e, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
+	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);	/* spr / splr */
+	writel(0x63004000, reg); writel(WC_ROP_COPY, reg);	/* ROP = copy */
+	writel(0x63008000, reg); writel(0xffffffff, reg);	/* planemask */
+	writel(0x33f01000 | dir, reg);				/* copy primitive */
+	writel(WC_COORDS(dx, dy), reg);				/* dest */
+	writel(WC_COORDS(w, h), reg);				/* extent */
+	writel(WC_COORDS(sx, sy), reg);				/* source */
+	writel(0x5a000001, reg); writel(0x5b000001, reg);
+}
+
 /* Engine FAST-CLEAR — (re)initialises the hidden per-pixel sample/WID/buffer
  * tag planes that the CPU cannot address. REQUIRED once after every modeset
  * before 32bpp IMAGE-plane scanout: without it the tags still describe OBP's

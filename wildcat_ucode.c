@@ -15,15 +15,24 @@
  *   "TCAT" | n_init(<=0x400) | n_init init-command words |
  *   "TCAT" | format_version | software_version | packed type/segment counts |
  *   segments: { id, class, load_addr, size_in_32B_units(<=0xfff) } + code
- * The vendor uploads all 13 XVR-1200 segments in file order.  Segment 0 is
- * common code; groups A (ids 1..8 at 0xf80) and B (ids 9..12 at 0xf00) are
- * overlays, so the final ids 8 and 12 remain resident for normal geometry.
- * Every non-zero segment is preceded by {0x13c00001, 0} (processor select).
- * Each chunk = frame word 0xa0000000|n_units|(unit_addr<<12) + n_units*32
- * bytes of code; after each segment: the file's init commands + a fixed
- * 9-word JFB tail. All words LITTLE-ENDIAN in host memory: the LE file bytes
- * are copied RAW (jfbdaemon's readswap()+byte-swapped DMA mapping net to the
- * same thing; CB-LE proven on hw by the endianness probe).
+ * COLD-LOAD MODEL (RHEL3 TCLoadCode, corrected per
+ * findings/tomcat_firmware_gl_dma_usage_2026-07-22.md — the newest authority):
+ * the vendor validates the whole 13-segment container but uploads **segment 0
+ * only** (the main resident dispatcher, id 0 / type 0 / addr 0). Segments 1..12
+ * are two overlay groups sharing the two instruction-RAM windows (type 1 @0xf80,
+ * type 2 @0xf00 — only ONE of each can be resident); TCLoadCode caches them
+ * host-side and demand-loads one on the first imaging/pixel op that needs it.
+ * The resident overlay IDs therefore begin {0,0,0}: ordinary geometry (and our
+ * framed raw 2D) is dispatched by resident segment 0 with NO overlay. This
+ * driver has no GL submit path, so it uploads segment 0 (enough to forward
+ * PassThrough-framed raw 2D image-writes) and keeps 1..12 cached for a future
+ * native-GL demand loader — it never forces an overlay resident.
+ * Every non-zero segment (a future demand load) is preceded by {0x13c00001, 0}
+ * (processor select); segment 0 has no prefix. Each chunk = frame word
+ * 0xa0000000|n_units|(unit_addr<<12) + n_units*32 bytes of code; after the
+ * segment: the file's init commands + a fixed 9-word JFB tail. All words
+ * LITTLE-ENDIAN in host memory: the LE file bytes are copied RAW (jfbdaemon's
+ * readswap()+byte-swapped DMA mapping net to the same thing; CB-LE proven on hw).
  *
  * The blob is Sun's property (not redistributable) — loaded at runtime via
  * request_firmware from /lib/firmware/wildcat/jfb.ucode, never shipped. */
@@ -50,11 +59,11 @@ static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
 		n = min_t(u32, units, WC_UCODE_CHUNK_UNITS);
 		i = 0;
 		if (prefix) {		/* once, before the first frame */
-			b[i++] = wc_word(0x13c00001, wc_data_be);
+			b[i++] = cpu_to_le32(0x13c00001);
 			b[i++] = 0;
 			prefix = false;
 		}
-		b[i++] = wc_word(0xa0000000 | n | (addr << 12), wc_data_be);
+		b[i++] = cpu_to_le32(0xa0000000 | n | (addr << 12));
 		memcpy(&b[i], code, n * 32);	/* LE file bytes, raw */
 		len = i * 4 + n * 32;
 		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len,
@@ -68,7 +77,7 @@ static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
 
 	memcpy(b, init, n_init * 4);		/* LE file bytes, raw */
 	for (i = 0; i < ARRAY_SIZE(wc_ucode_tail); i++)
-		b[n_init + i] = wc_word(wc_ucode_tail[i], wc_data_be);
+		b[n_init + i] = cpu_to_le32(wc_ucode_tail[i]);
 	return wc_dma_submit_sync(wc, wc->dmabuf_bus,
 				  (n_init + ARRAY_SIZE(wc_ucode_tail)) * 4,
 				  WC_TBUS_FIFO, 0);
@@ -116,7 +125,7 @@ static int wc_ucode_load_pt(struct wildcat_device *wc)
 	}
 	if (!ret) {
 		for (i = 0; i < ARRAY_SIZE(wc_ucode_tail); i++)
-			b[i] = wc_word(wc_ucode_tail[i], wc_data_be);
+			b[i] = cpu_to_le32(wc_ucode_tail[i]);
 		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus,
 					 ARRAY_SIZE(wc_ucode_tail) * 4,
 					 WC_TBUS_FIFO, 0);
@@ -231,40 +240,39 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	if (off != fw->size || seen != GENMASK(WC_UCODE_SEGMENT_COUNT - 1, 0))
 		goto bad;
 
-	/* Block raw 2D DMA across the upload (and permanently if any segment
-	 * fails); a successful load re-enables it below — the geometry
-	 * program forwards PassThrough-framed 2D packets (hw-validated:
-	 * byte-exact scanout under resident geometry, 2026-07-19). */
+	/* Block raw 2D DMA across the upload (and permanently if it fails); a
+	 * successful load re-enables it below — resident segment 0 forwards our
+	 * PassThrough-framed 2D image-writes (hw-validated byte-exact scanout
+	 * under resident geometry, 2026-07-19). */
 	wc->raw_dma_blocked = true;
-	for (i = 0; i < WC_UCODE_SEGMENT_COUNT; i++) {
-		struct wc_ucode_segment *segment =
-			&wc->ucode_segments[wc->ucode_order[i]];
 
-		ret = wc_ucode_send_segment(wc, segment->code, segment->units,
-					    segment->addr, segment->id != 0,
-					    wc->ucode_init, wc->ucode_n_init);
-		if (ret)
-			goto upload_failed;
-		wc->ucode_resident[segment->type] = segment->id;
-	}
-	if (wc->ucode_resident[1] != 8 || wc->ucode_resident[2] != 12) {
-		ret = -EINVAL;
+	/* Upload SEGMENT 0 ONLY (the main resident dispatcher), exactly as RHEL3
+	 * TCLoadCode does (findings/tomcat_firmware_gl_dma_usage_2026-07-22.md).
+	 * Segments 1..12 stay cached in ucode_segments[] (the blob is pinned in
+	 * wc->geometry_fw) for a future native-GL demand loader; the two overlay
+	 * windows stay unoccupied and ucode_resident[] stays {0,0,0}. Ordinary
+	 * geometry and framed raw 2D are dispatched by segment 0 with NO overlay.
+	 * seg 0 has id 0 -> no {0x13c00001,0} processor-select prefix. */
+	ret = wc_ucode_send_segment(wc, wc->ucode_segments[0].code,
+				    wc->ucode_segments[0].units,
+				    wc->ucode_segments[0].addr, false,
+				    wc->ucode_init, wc->ucode_n_init);
+	if (ret)
 		goto upload_failed;
-	}
+	/* ucode_resident[] deliberately left {0,0,0}: no overlay forced resident. */
 
 	wc->geometry_fw = fw;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
 	wc->raw_dma_blocked = false;
 	drm_info(&wc->drm,
-		 "Tomcat geometry ucode v0x%x loaded: 13 segments, resident A=%u B=%u; raw 2D DMA stays on\n",
-		 wc->ucode_version, wc->ucode_resident[1],
-		 wc->ucode_resident[2]);
+		 "Tomcat geometry ucode v0x%x: segment 0 resident (dispatcher), segments 1-12 cached for demand-load, no overlay resident; raw 2D DMA stays on\n",
+		 wc->ucode_version);
 	return 0;
 
 upload_failed:
 	drm_err(&wc->drm,
-		"Tomcat geometry ucode upload failed at segment %u (%d); raw DMA remains disabled\n",
-		i < WC_UCODE_SEGMENT_COUNT ? wc->ucode_order[i] : ~0U, ret);
+		"Tomcat geometry ucode: segment 0 upload failed (%d); raw DMA remains disabled\n",
+		ret);
 	release_firmware(fw);
 	wc->ucode_init = NULL;
 	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));

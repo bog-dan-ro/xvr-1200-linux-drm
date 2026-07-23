@@ -16,7 +16,7 @@ The module is split by concern; `wildcat_kms.h` ties the units together.
 |---|---|
 | `wildcat_kms.h`     | shared internal header: `struct wildcat_device`, module-param & data externs, cross-file prototypes, the common include set. |
 | `wildcat_regs.h`    | RE'd hardware register offsets, ROP/2D-engine helpers, CLUT/layout helpers (also used by the tools). |
-| `wildcat_drm.h`     | userspace ABI (UAPI): `DRM_IOCTL_WILDCAT_GET_INFO` + `struct drm_wildcat_get_info`. |
+| `wildcat_drm.h`     | userspace ABI (UAPI): `DRM_IOCTL_WILDCAT_GET_INFO` (read-only discovery) + `DRM_IOCTL_WILDCAT_2D` (hardware solid FILL / overlap-safe COPY on the active scanout; DRM_MASTER, whitelisted kernel-built packets, no raw FIFO words). |
 | `wildcat_main.c`    | PCI probe/remove/shutdown, `drm_driver`, fops, the GET_INFO ioctl, module parameters, module glue. |
 | `wildcat_modeset.c` | video PLL, GSR/CMC programming, the full hardware mode-set (`wc_modeset`, ported from Solaris 9 jfb). |
 | `wildcat_display.c` | primary-plane scanout (XRGB8888 / RGB332 convert + flush), the simple display pipe, connector, framebuffer/mode_config. |
@@ -43,6 +43,7 @@ module build):
 | `glxtriangle.c`    | `gcc -o glxtriangle glxtriangle.c -lGL -lX11` | GLX OpenGL triangle — Mesa GL-over-X smoke test. |
 | `eglgbmtriangle.c` | `gcc -o eglgbmtriangle eglgbmtriangle.c -lEGL -lGL -lgbm` | EGL + GBM headless OpenGL triangle (no X). |
 | `wcmode.c`         | `gcc -I/usr/include/libdrm -o wcmode wcmode.c -ldrm` | raw KMS modeset test: dumb XRGB8888 buffer + SMPTE bars + SetCrtc. |
+| `wc2dtest.c`       | `gcc -O2 -I/usr/include/libdrm -o wc2dtest wc2dtest.c -ldrm` | 2D-accel validator (DRM master): SetCrtc a scanout, drive `DRM_IOCTL_WILDCAT_2D` FILL/COPY, verify via BAR0 guard-pattern readback (fills, every copy direction, overlap, boundary, negative, ordering). 33/0 on hardware. |
 | `wcreg.c`          | `gcc -o wcreg wcreg.c` | BAR1 register peek/poke/dump via sysfs `resource` mmap (LE↔BE swab). |
 | `wcconfig.c`       | `gcc -o wcconfig wcconfig.c` | `fbconfig -prconf`-style report (FRU/config; mmaps BARs + `/dev/mem`, root). |
 | `fbgrad.py`        | — (python3) | `/dev/fb0` gradient painter. |
@@ -102,9 +103,13 @@ The console and Xorg (`modesetting` DDX) then come up on `/dev/dri/card0`.
 > ```
 >
 > `nofbdev=1` skips fbdev entirely (no `/dev/fb0`, no framebuffer console) and
-> reloads cleanly indefinitely (validated 8/8+ `rmmod`/`insmod` cycles with full
-> DMA + ucode). Use it while iterating on modeset/DMA/ucode/register code; drop
-> it (and reboot between loads) when you need `/dev/fb0` or the monitor console.
+> makes reloads *far* more likely to succeed, but it is **not** guaranteed clean:
+> a plain `nofbdev=1` insmod/rmmod loop can still hit the driver-core
+> `klist_add_tail`/`device_private` recycle oops within a few cycles (2026-07-23
+> retest — see `findings/phase6_kernel/phase6_reload_race.md` "Correction
+> 2026-07-23"). The safe rule remains **one `insmod` per boot**; use `nofbdev=1`
+> for quicker dev iteration, but reboot if a reload misbehaves. Drop it (and
+> reboot between loads) when you need `/dev/fb0` or the monitor console.
 > The crash is a kernel-side fbcon/console-handover fragility that this driver
 > only triggers — see `findings/phase6_kernel/phase6_reload_race.md`.
 
