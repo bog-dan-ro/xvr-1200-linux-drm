@@ -117,6 +117,13 @@ int param_readback_probe;
 module_param_named(readback_probe, param_readback_probe, int, 0644);
 MODULE_PARM_DESC(readback_probe, "N=read+summarize a centered NxN RGBA pbuffer square after DRAW (1..32, debug)");
 
+/* present_probe=1: after a successful readback_probe, copy that bounded square
+ * into the matching centre of linear IMAGE0 through the proved CPU aperture.
+ * This intentionally cannot present more than readback_probe's 32x32 cap. */
+int param_present_probe;
+module_param_named(present_probe, param_present_probe, int, 0644);
+MODULE_PARM_DESC(present_probe, "1=copy the bounded readback_probe square to IMAGE0 (debug)");
+
 /* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
  * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on
  * completion and drop data on fast follow-up transfers). */

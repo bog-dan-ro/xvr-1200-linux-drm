@@ -885,6 +885,53 @@ static u32 wc_occlusion_probe(struct wildcat_device *wc)
 #define WC_READBACK_MAX_DIM	32u
 
 /*
+ * First presentation gate: copy only the returned diagnostic square into the
+ * matching centre of linear IMAGE0.  ReadPixels rows arrive in GL bottom-up
+ * order, while scanout rows are top-down.  IMAGE0's proved byte order is
+ * [R,G,B,X], staged through the same LE line buffer as the normal CPU flush.
+ */
+static int wc_present_readback_locked(struct wildcat_device *wc,
+				      const u8 *pixel,
+				      u32 width, u32 height)
+{
+	u32 dst_x, dst_y, row, column;
+	size_t flush_offset;
+
+	if (!wc->truecolor || !wc->linebuf ||
+	    width > wc->width || height > wc->height)
+		return -EOPNOTSUPP;
+	dst_x = wc->width / 2 - width / 2;
+	dst_y = wc->height / 2 - height / 2;
+
+	for (row = 0; row < height; row++) {
+		const u8 *source =
+			pixel + (size_t)(height - 1 - row) * width * 4;
+		size_t offset = wc->img0 +
+			((size_t)(dst_y + row) * wc->stride_px + dst_x) * 4;
+
+		for (column = 0; column < width; column++) {
+			const u8 *rgba = source + column * 4;
+			u32 red_low = (u32)rgba[2] << 16 |
+				      (u32)rgba[1] << 8 | rgba[0];
+
+			wc->linebuf[column] = cpu_to_le32(red_low);
+		}
+		memcpy_toio(wc->fb + offset, wc->linebuf,
+			    (size_t)width * 4);
+	}
+
+	/* Flush the final posted PCI write before reporting presentation. */
+	flush_offset = wc->img0 +
+		((size_t)(dst_y + height - 1) * wc->stride_px +
+		 dst_x + width - 1) * 4;
+	readl(wc->fb + flush_offset);
+	drm_info(&wc->drm,
+		 "present_probe: copied pbuffer %ux%u to IMAGE0 at %u,%u\n",
+		 width, height, dst_x, dst_y);
+	return 0;
+}
+
+/*
  * DEBUG (readback_probe=N): mirror RHEL3's ordered ICDReadPixels operation
  * for a bounded square using three control blocks in the synchronous coherent
  * page:
@@ -1002,6 +1049,14 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 		 pixel[0], pixel[1], pixel[2], pixel[3],
 		 middle[0], middle[1], middle[2], middle[3],
 		 last[0], last[1], last[2], last[3]);
+	if (READ_ONCE(param_present_probe)) {
+		ret = wc_present_readback_locked(wc, pixel, width, height);
+		if (ret) {
+			drm_err(&wc->drm,
+				"present_probe: IMAGE0 copy failed (%d)\n", ret);
+			return ret;
+		}
+	}
 	return 0;
 }
 

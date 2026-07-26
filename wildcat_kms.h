@@ -251,7 +251,7 @@ static inline u32 wc_xrgb_to_rlow(u32 v)
 extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
-extern int param_readback_probe;
+extern int param_readback_probe, param_present_probe;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
 extern bool wc_cb_be, wc_data_be;
