@@ -20,6 +20,8 @@ DYNAMIC_WORDS = 46
 IFB_INIT_WORDS = 63
 IFB_INIT_FIRST_WORDS = IFB_INIT_WORDS + FIRST_USE_WORDS
 IFB_INIT_FRAMES = ((0, 2), (2, 25), (27, 19), (46, 17))
+PBUFFER_CLEAR_WORDS = 24
+FIRST_USE_CLEAR_WORDS = FIRST_USE_WORDS + PBUFFER_CLEAR_WORDS + DYNAMIC_WORDS
 READBACK_SETUP_WORDS = 30
 READBACK_CLOSE_WORDS = 3
 READBACK_WORDS = READBACK_SETUP_WORDS + READBACK_CLOSE_WORDS
@@ -258,6 +260,40 @@ def first_use_words(
     return words
 
 
+def pbuffer_clear_words(
+    target: dict[str, int], clear_color: int = 0xFF000000
+) -> list[int]:
+    words = [
+        0x00400017,
+        0x5B000002,
+        0x5A000000,
+        0x54FF00FF,
+        0x5C0000FF,
+        0x61081001,
+        0x00000000,
+        0x00000000,
+        clear_color,
+        0x6300C280,
+        0x00000000,
+        0x00000000,
+        0x00330000,
+        0xFFFFFFFF,
+        0x64000303,
+        0x00000000,
+        0x00000000,
+        0x00030000,
+        0x02000084,
+        0x11000000,
+        0x00000000,
+        (target["height"] << 16) | target["width"],
+        0x5A000001,
+        0x5B000001,
+    ]
+    if len(words) != PBUFFER_CLEAR_WORDS:
+        raise AssertionError(f"pbuffer clear oracle has {len(words)} words")
+    return words
+
+
 def readback_words(
     target: dict[str, int], x: int, y: int, width: int = 1, height: int = 1
 ) -> list[int]:
@@ -387,6 +423,10 @@ def main() -> int:
     target = canonical_target()
     expected_first = first_use_words(system, bdu, vertex, target)
     expected_dynamic = dynamic_words(target)
+    expected_pbuffer_clear = pbuffer_clear_words(target)
+    expected_first_clear = (
+        expected_first + expected_pbuffer_clear + expected_dynamic
+    )
     expected_ifb_init_first = ifb_init + expected_first
     expected_readback = readback_words(target, 640, 512)
     expected_readback_16 = readback_words(target, 632, 504, 16, 16)
@@ -394,6 +434,12 @@ def main() -> int:
 
     actual_first, first_metadata_raw = run_dump(executable, None)
     actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
+    actual_pbuffer_clear, pbuffer_clear_metadata_raw = run_dump(
+        executable, "pbuffer-clear"
+    )
+    actual_first_clear, first_clear_metadata_raw = run_dump(
+        executable, "first-use-clear"
+    )
     actual_ifb_init, ifb_init_metadata_raw = run_dump(
         executable, "ifb-init"
     )
@@ -415,6 +461,12 @@ def main() -> int:
     )
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
+    compare("pbuffer clear", actual_pbuffer_clear, expected_pbuffer_clear)
+    compare(
+        "first-use plus pbuffer clear and target restore",
+        actual_first_clear,
+        expected_first_clear,
+    )
     compare("ifb_init orphan", actual_ifb_init, ifb_init)
     compare(
         "ifb_init plus first-use",
@@ -440,6 +492,16 @@ def main() -> int:
     metadata_cases = [
         ("first-use", first_metadata_raw, FIRST_USE_WORDS),
         ("dynamic", dynamic_metadata_raw, DYNAMIC_WORDS),
+        (
+            "pbuffer clear",
+            pbuffer_clear_metadata_raw,
+            PBUFFER_CLEAR_WORDS,
+        ),
+        (
+            "first-use plus pbuffer clear and target restore",
+            first_clear_metadata_raw,
+            FIRST_USE_CLEAR_WORDS,
+        ),
         ("ifb_init", ifb_init_metadata_raw, IFB_INIT_WORDS),
         (
             "ifb_init plus first-use",
@@ -480,6 +542,12 @@ def main() -> int:
 
     first_bytes = struct.pack(f"<{len(actual_first)}I", *actual_first)
     dynamic_bytes = struct.pack(f"<{len(actual_dynamic)}I", *actual_dynamic)
+    pbuffer_clear_bytes = struct.pack(
+        f"<{len(actual_pbuffer_clear)}I", *actual_pbuffer_clear
+    )
+    first_clear_bytes = struct.pack(
+        f"<{len(actual_first_clear)}I", *actual_first_clear
+    )
     ifb_init_bytes = struct.pack(
         f"<{len(actual_ifb_init)}I", *actual_ifb_init
     )
@@ -502,7 +570,8 @@ def main() -> int:
         for actual, _ in actual_ifb_init_frames
     ]
     print(
-        "PASS: first-use 1856/1856, dynamic 46/46, ifb_init 63/63, "
+        "PASS: first-use 1856/1856, dynamic 46/46, pbuffer clear 24/24, "
+        "first-use+clear+restore 1926/1926, ifb_init 63/63, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
         "33/33 words match; "
@@ -510,6 +579,10 @@ def main() -> int:
         f"0x{target['total_bytes']:08x}; "
         f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
         f"dynamic_sha256={hashlib.sha256(dynamic_bytes).hexdigest()} "
+        "pbuffer_clear_sha256="
+        f"{hashlib.sha256(pbuffer_clear_bytes).hexdigest()} "
+        "first_clear_sha256="
+        f"{hashlib.sha256(first_clear_bytes).hexdigest()} "
         f"ifb_init_sha256={hashlib.sha256(ifb_init_bytes).hexdigest()} "
         "ifb_init_first_sha256="
         f"{hashlib.sha256(ifb_init_first_bytes).hexdigest()} "

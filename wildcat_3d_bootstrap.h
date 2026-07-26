@@ -29,16 +29,21 @@ typedef uint64_t wc3d_u64;
 #define WC3D_DYNAMIC_PREAMBLE_WORDS	46u
 #define WC3D_FIRST_USE_WORDS		1856u
 #define WC3D_IFB_INIT_ORPHAN_WORDS	63u
+#define WC3D_PBUFFER_CLEAR_WORDS	24u
 #define WC3D_READBACK_SETUP_WORDS	30u
 #define WC3D_READBACK_CLOSE_WORDS	3u
 #define WC3D_READBACK_WORDS		(WC3D_READBACK_SETUP_WORDS + \
 					 WC3D_READBACK_CLOSE_WORDS)
+#define WC3D_MAX_DRAW_PREFIX_WORDS	(WC3D_FIRST_USE_WORDS + \
+					 WC3D_PBUFFER_CLEAR_WORDS + \
+					 WC3D_DYNAMIC_PREAMBLE_WORDS)
 #define WC3D_MAX_PREAMBLE_WORDS		(WC3D_IFB_INIT_ORPHAN_WORDS + \
-					 WC3D_FIRST_USE_WORDS)
+					 WC3D_MAX_DRAW_PREFIX_WORDS)
 
 #define WC3D_TILE_BYTES			0x4000u
 #define WC3D_ROUTE_BOTH			0x54c00303u
 #define WC3D_COLOR_MODE_PBUFFER		0x02002184u
+#define WC3D_CLEAR_MODE_PBUFFER		0x02000084u
 
 struct wc3d_target {
 	wc3d_u32 valid;
@@ -500,6 +505,52 @@ wc3d_build_preamble(struct wc3d_writer *writer,
 	    wc3d_put_color_mode(writer, target) ||
 	    wc3d_put_target(writer, target) ||
 	    writer->count - start != expected)
+		return -1;
+	return 0;
+}
+
+/*
+ * Exact RHEL3 ICDClear -> CGClearPbuffer color-only operation.  The pbuffer
+ * target must already be bound.  clear_color uses the vendor's packed
+ * AABBGGRR value; 0xff000000 is opaque black.  The clear changes routing and
+ * clear state, so the caller must restore the dynamic target preamble before
+ * ordinary geometry.
+ */
+static inline int
+wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
+			 const struct wc3d_target *target,
+			 wc3d_u32 clear_color)
+{
+	wc3d_u32 start = writer->count;
+
+	if (!target->valid || target->num_cougars != 2 ||
+	    !target->width || !target->height ||
+	    target->width > 0xffff || target->height > 0xffff ||
+	    wc3d_put(writer, 0x00400017) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, clear_color) ||
+	    wc3d_put(writer, 0x6300c280) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, 0xffffffff) ||
+	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, target->plane_mask_control) ||
+	    wc3d_put(writer, WC3D_CLEAR_MODE_PBUFFER) ||
+	    wc3d_put(writer, 0x11000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, (target->height << 16) | target->width) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_PBUFFER_CLEAR_WORDS)
 		return -1;
 	return 0;
 }

@@ -129,6 +129,14 @@ int param_present_probe;
 module_param_named(present_probe, param_present_probe, int, 0644);
 MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy one full-width centered strip to IMAGE0 (debug)");
 
+/*
+ * pbuffer_clear=1: prepend the exact RHEL3 color-only CGClearPbuffer operation
+ * and then restore the dynamic target state before each diagnostic DRAW.
+ */
+bool param_pbuffer_clear;
+module_param_named(pbuffer_clear, param_pbuffer_clear, bool, 0644);
+MODULE_PARM_DESC(pbuffer_clear, "prepend an opaque-black RHEL3 pbuffer clear before each DRAW (debug)");
+
 /* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
  * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on
  * completion and drop data on fast follow-up transfers). */
@@ -161,7 +169,7 @@ MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildc
 /* ---- driver / fops ------------------------------------------------------- */
 
 #define WC_SUBMIT_MAX_WORDS	((WC_RING_SLOT_BYTES / 4) - \
-				 WC3D_FIRST_USE_WORDS)
+				 WC3D_MAX_DRAW_PREFIX_WORDS)
 
 static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)

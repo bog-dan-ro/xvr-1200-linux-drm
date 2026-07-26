@@ -252,6 +252,7 @@ extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe;
+extern bool param_pbuffer_clear;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
 extern bool wc_cb_be, wc_data_be;
@@ -305,7 +306,8 @@ void wc_3d_context_init(struct wildcat_device *wc);
 void wc_3d_target_update(struct wildcat_device *wc);
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
-			      u32 client_words, u32 *out_words,
+			      u32 client_words, bool clear_pbuffer,
+			      u32 *out_words,
 			      bool *out_first_use);
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,

@@ -76,7 +76,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
  */
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
-			      u32 client_words, u32 *out_words,
+			      u32 client_words, bool clear_pbuffer,
+			      u32 *out_words,
 			      bool *out_first_use)
 {
 	struct wc_3d_emit_state emit = {
@@ -105,6 +106,11 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 		return -E2BIG;
 	writer.capacity -= client_words;
 	if (wc3d_build_preamble(&writer, &wc->context3d.target, first_use))
+		return -E2BIG;
+	if (clear_pbuffer &&
+	    (wc3d_build_pbuffer_clear(&writer, &wc->context3d.target,
+				       0xff000000) ||
+	     wc3d_build_preamble(&writer, &wc->context3d.target, false)))
 		return -E2BIG;
 	if (emit.index != writer.count ||
 	    writer.count + client_words > capacity_words)

@@ -35,6 +35,8 @@ int main(int argc, char **argv)
 	enum {
 		DUMP_FIRST_USE,
 		DUMP_DYNAMIC,
+		DUMP_PBUFFER_CLEAR,
+		DUMP_FIRST_USE_CLEAR,
 		DUMP_IFB_INIT,
 		DUMP_IFB_INIT_FIRST,
 		DUMP_IFB_INIT_FRAME_0,
@@ -61,6 +63,10 @@ int main(int argc, char **argv)
 	if (argc == 2) {
 		if (!strcmp(argv[1], "dynamic"))
 			mode = DUMP_DYNAMIC;
+		else if (!strcmp(argv[1], "pbuffer-clear"))
+			mode = DUMP_PBUFFER_CLEAR;
+		else if (!strcmp(argv[1], "first-use-clear"))
+			mode = DUMP_FIRST_USE_CLEAR;
 		else if (!strcmp(argv[1], "ifb-init"))
 			mode = DUMP_IFB_INIT;
 		else if (!strcmp(argv[1], "ifb-init-first"))
@@ -84,7 +90,15 @@ int main(int argc, char **argv)
 	}
 	if (wc3d_plan_target(&target, 1280, 1024, 2048, 2, 0x08000000))
 		return 2;
-	if (mode == DUMP_IFB_INIT) {
+	if (mode == DUMP_PBUFFER_CLEAR) {
+		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
+			return 3;
+	} else if (mode == DUMP_FIRST_USE_CLEAR) {
+		if (wc3d_build_preamble(&writer, &target, 1) ||
+		    wc3d_build_pbuffer_clear(&writer, &target, 0xff000000) ||
+		    wc3d_build_preamble(&writer, &target, 0))
+			return 3;
+	} else if (mode == DUMP_IFB_INIT) {
 		if (wc3d_put_ifb_init_orphan(&writer))
 			return 3;
 	} else if (mode == DUMP_READBACK_1X1) {

@@ -1088,7 +1088,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	unsigned int slot;
 	u32 len, stream_words;
 	u64 seq;
-	bool first_use;
+	bool clear_pbuffer, first_use;
 	int present_mode, readback_dim, ret;
 
 	*out_seq = 0;
@@ -1099,7 +1099,8 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	if (wc->raw_dma_blocked || wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
 		return -EOPNOTSUPP;
 	if (!n_words ||
-	    n_words > WC_RING_SLOT_BYTES / sizeof(u32) - WC3D_FIRST_USE_WORDS)
+	    n_words > WC_RING_SLOT_BYTES / sizeof(u32) -
+		      WC3D_MAX_DRAW_PREFIX_WORDS)
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
@@ -1115,10 +1116,12 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	if (ret)
 		goto out;
 
+	clear_pbuffer = READ_ONCE(param_pbuffer_clear);
 	wc_write_gsr(wc, wc->gsr_main);		/* known-good per-head route */
 	ret = wc_3d_build_stream_locked(wc, wc->slot_buf[slot],
 					WC_RING_SLOT_BYTES / sizeof(u32),
-					cmd_le, n_words, &stream_words,
+					cmd_le, n_words, clear_pbuffer,
+					&stream_words,
 					&first_use);
 	if (ret)
 		goto out;
@@ -1139,6 +1142,10 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	wc_3d_submit_queued_locked(wc, first_use);
 	*out_seq = seq;
 	ret = 0;
+	if (clear_pbuffer)
+		drm_info(&wc->drm,
+			 "pbuffer_clear: DRAW seq %llu includes opaque-black full-target clear\n",
+			 (unsigned long long)seq);
 
 	readback_dim = READ_ONCE(param_readback_probe);
 	if (readback_dim > 0) {
