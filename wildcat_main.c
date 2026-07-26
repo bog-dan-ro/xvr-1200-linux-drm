@@ -109,13 +109,13 @@ int param_occlusion_probe;
 module_param_named(occlusion_probe, param_occlusion_probe, int, 0644);
 MODULE_PARM_DESC(occlusion_probe, "1=read+log the occlusion/pixel-pass count after each DRAW (debug)");
 
-/* readback_probe=1: after each native DRAW, run the vendor's ordered
- * setup -> four-byte DB read -> close sequence against the center pixel of the
- * kernel-owned pbuffer. This is a bounded bring-up diagnostic, not a render-
- * completion ABI or a presentation path. */
+/* readback_probe=N: after each native DRAW, run the vendor's ordered
+ * setup -> contiguous DB read -> close sequence against a centred NxN square
+ * of the kernel-owned pbuffer (1..32). This is a bounded bring-up diagnostic,
+ * not a render-completion ABI or a presentation path. */
 int param_readback_probe;
 module_param_named(readback_probe, param_readback_probe, int, 0644);
-MODULE_PARM_DESC(readback_probe, "1=read+log one raw RGBA pbuffer pixel after each DRAW (debug)");
+MODULE_PARM_DESC(readback_probe, "N=read+summarize a centered NxN RGBA pbuffer square after DRAW (1..32, debug)");
 
 /* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
  * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on

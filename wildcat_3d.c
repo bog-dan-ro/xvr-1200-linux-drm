@@ -118,15 +118,15 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 }
 
 /*
- * Build the two command sides of the vendor 1x1 pbuffer readback.  The DMA
- * layer inserts the four-byte device-to-host descriptor between them.
+ * Build the two command sides of the vendor pbuffer rectangle readback.  The
+ * DMA layer inserts the width*height*4-byte descriptor between them.
  * Caller holds dma_mutex, keeping the target generation stable.
  */
-int wc_3d_build_readback_1x1_locked(struct wildcat_device *wc,
-				    __le32 *setup, u32 setup_capacity,
-				    __le32 *close, u32 close_capacity,
-				    u32 x, u32 y, u32 *setup_words,
-				    u32 *close_words)
+int wc_3d_build_readback_locked(struct wildcat_device *wc,
+				__le32 *setup, u32 setup_capacity,
+				__le32 *close, u32 close_capacity,
+				u32 x, u32 y, u32 width, u32 height,
+				u32 *setup_words, u32 *close_words)
 {
 	struct wc_3d_emit_state setup_emit = {
 		.dst = setup,
@@ -153,12 +153,14 @@ int wc_3d_build_readback_1x1_locked(struct wildcat_device *wc,
 	    target->stride != wc->stride_px ||
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
-	if (x >= target->width || y >= target->height)
+	if (!width || !height || x >= target->width || y >= target->height ||
+	    width > target->width - x || height > target->height - y)
 		return -EINVAL;
 	if (setup_capacity < WC3D_READBACK_SETUP_WORDS ||
 	    close_capacity < WC3D_READBACK_CLOSE_WORDS)
 		return -E2BIG;
-	if (wc3d_build_readback_setup(&setup_writer, target, x, y) ||
+	if (wc3d_build_readback_rect_setup(&setup_writer, target, x, y,
+					    width, height) ||
 	    wc3d_build_readback_close(&close_writer))
 		return -EIO;
 	if (setup_emit.index != setup_writer.count ||

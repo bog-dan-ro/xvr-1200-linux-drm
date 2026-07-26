@@ -258,8 +258,17 @@ def first_use_words(
     return words
 
 
-def readback_words(target: dict[str, int], x: int, y: int) -> list[int]:
-    if not 0 <= x < target["width"] or not 0 <= y < target["height"]:
+def readback_words(
+    target: dict[str, int], x: int, y: int, width: int = 1, height: int = 1
+) -> list[int]:
+    if (
+        width < 1
+        or height < 1
+        or width > 0xFFFF
+        or height > 0xFFFF
+        or not 0 <= x <= target["width"] - width
+        or not 0 <= y <= target["height"] - height
+    ):
         raise ValueError("readback coordinate is outside the target")
     source = ((target["height"] - 1 - y) << 16) | x
     setup = [
@@ -288,7 +297,7 @@ def readback_words(target: dict[str, int], x: int, y: int) -> list[int]:
         0x51000000,
         0x41F08002,
         source,
-        0x00010001,
+        (height << 16) | width,
         0x51000000,
         0x51000000,
         0x51000000,
@@ -380,6 +389,7 @@ def main() -> int:
     expected_dynamic = dynamic_words(target)
     expected_ifb_init_first = ifb_init + expected_first
     expected_readback = readback_words(target, 640, 512)
+    expected_readback_16 = readback_words(target, 632, 504, 16, 16)
 
     actual_first, first_metadata_raw = run_dump(executable, None)
     actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
@@ -395,6 +405,9 @@ def main() -> int:
     ]
     actual_readback, readback_metadata_raw = run_dump(
         executable, "readback-1x1"
+    )
+    actual_readback_16, readback_16_metadata_raw = run_dump(
+        executable, "readback-16x16"
     )
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
@@ -413,6 +426,7 @@ def main() -> int:
             ifb_init[offset : offset + frame_words],
         )
     compare("readback 1x1", actual_readback, expected_readback)
+    compare("readback 16x16", actual_readback_16, expected_readback_16)
 
     metadata_cases = [
         ("first-use", first_metadata_raw, FIRST_USE_WORDS),
@@ -424,6 +438,7 @@ def main() -> int:
             IFB_INIT_FIRST_WORDS,
         ),
         ("readback 1x1", readback_metadata_raw, READBACK_WORDS),
+        ("readback 16x16", readback_16_metadata_raw, READBACK_WORDS),
     ]
     metadata_cases.extend(
         (
@@ -460,6 +475,9 @@ def main() -> int:
     readback_bytes = struct.pack(
         f"<{len(actual_readback)}I", *actual_readback
     )
+    readback_16_bytes = struct.pack(
+        f"<{len(actual_readback_16)}I", *actual_readback_16
+    )
     frame_hashes = [
         hashlib.sha256(
             struct.pack(f"<{len(actual)}I", *actual)
@@ -469,7 +487,8 @@ def main() -> int:
     print(
         "PASS: first-use 1856/1856, dynamic 46/46, ifb_init 63/63, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
-        "ifb_init+first-use 1919/1919, readback 1x1 33/33 words match; "
+        "ifb_init+first-use 1919/1919, readback 1x1 and 16x16 "
+        "33/33 words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
         f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
@@ -479,6 +498,8 @@ def main() -> int:
         f"{hashlib.sha256(ifb_init_first_bytes).hexdigest()} "
         "readback_1x1_sha256="
         f"{hashlib.sha256(readback_bytes).hexdigest()} "
+        "readback_16x16_sha256="
+        f"{hashlib.sha256(readback_16_bytes).hexdigest()} "
         + " ".join(
             f"ifb_init_frame{index}_sha256={digest}"
             for index, digest in enumerate(frame_hashes)

@@ -882,81 +882,126 @@ static u32 wc_occlusion_probe(struct wildcat_device *wc)
 	return result;
 }
 
+#define WC_READBACK_MAX_DIM	32u
+
 /*
- * DEBUG (readback_probe=1): mirror RHEL3's ordered ICDReadPixels operation
- * using three control blocks in the synchronous coherent page:
+ * DEBUG (readback_probe=N): mirror RHEL3's ordered ICDReadPixels operation
+ * for a bounded square using three control blocks in the synchronous coherent
+ * page:
  *
- *   setup commands -> four-byte device-to-host DB read -> close commands
+ *   setup commands -> contiguous device-to-host DB read -> close commands
  *
  * Only the close CB interrupts, so dma_done cannot report the setup or pixel
- * descriptor as terminal.  Caller holds dma_mutex after wc_ring_drain().
+ * descriptor as terminal.  For default-packed RGBA/ubyte, RHEL3's
+ * __CGSetupICDPixels makes runPitch == runBytes == width*4, so WCDmaTransfer
+ * selects this same contiguous descriptor for any height.  Caller holds
+ * dma_mutex after wc_ring_drain().
  */
 static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
-				    u64 seq)
+				    u32 width, u32 height, u64 seq)
 {
 	enum {
 		WC_READBACK_SETUP_OFFSET = 0,
 		WC_READBACK_PIXEL_OFFSET = 0x100,
-		WC_READBACK_CLOSE_OFFSET = 0x200,
 	};
 	__le32 *setup = (__le32 *)((u8 *)wc->dmabuf +
 				  WC_READBACK_SETUP_OFFSET);
 	u8 *pixel = (u8 *)wc->dmabuf + WC_READBACK_PIXEL_OFFSET;
-	__le32 *close = (__le32 *)((u8 *)wc->dmabuf +
-				  WC_READBACK_CLOSE_OFFSET);
+	__le32 *close;
 	__le32 *cb0 = wc->cb;
 	__le32 *cb1 = cb0 + WC_CB_WORDS;
 	__le32 *cb2 = cb1 + WC_CB_WORDS;
 	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
 	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
-	u32 setup_words, close_words;
+	const u8 *middle, *last;
+	u8 minimum[4] = { 0xff, 0xff, 0xff, 0xff };
+	u8 maximum[4] = { 0, 0, 0, 0 };
+	u32 setup_words, close_words, pixel_count, pixel_bytes, close_offset;
+	u32 hash = 2166136261u;
+	u32 untouched = 0;
+	unsigned int i, component;
 	int ret;
+
+	if (!width || !height ||
+	    width > WC_READBACK_MAX_DIM || height > WC_READBACK_MAX_DIM)
+		return -EINVAL;
+	pixel_count = width * height;
+	pixel_bytes = pixel_count * 4;
+	close_offset = ALIGN(WC_READBACK_PIXEL_OFFSET + pixel_bytes, 0x100);
+	close = (__le32 *)((u8 *)wc->dmabuf + close_offset);
 
 	BUILD_BUG_ON(WC3D_READBACK_SETUP_WORDS * sizeof(__le32) >
 		     WC_READBACK_PIXEL_OFFSET);
-	BUILD_BUG_ON(WC_READBACK_PIXEL_OFFSET + 4 >
-		     WC_READBACK_CLOSE_OFFSET);
-	BUILD_BUG_ON(WC_READBACK_CLOSE_OFFSET +
+	BUILD_BUG_ON(ALIGN(WC_READBACK_PIXEL_OFFSET +
+			   WC_READBACK_MAX_DIM * WC_READBACK_MAX_DIM * 4,
+			   0x100) +
 		     WC3D_READBACK_CLOSE_WORDS * sizeof(__le32) >
 		     WC_DMABUF_SIZE);
 	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
 
-	ret = wc_3d_build_readback_1x1_locked(
+	ret = wc_3d_build_readback_locked(
 		wc, setup, WC3D_READBACK_SETUP_WORDS,
-		close, WC3D_READBACK_CLOSE_WORDS, x, y,
+		close, WC3D_READBACK_CLOSE_WORDS,
+		x, y, width, height,
 		&setup_words, &close_words);
 	if (ret) {
 		drm_err(&wc->drm,
-			"readback_probe: command build failed at %u,%u (%d)\n",
-			x, y, ret);
+			"readback_probe: %ux%u command build failed at %u,%u (%d)\n",
+			width, height, x, y, ret);
 		return ret;
 	}
 
-	memset(pixel, 0xa5, 4);
+	memset(pixel, 0xa5, pixel_bytes);
 	wc_dma_build_cb(cb0,
 			wc->dmabuf_bus + WC_READBACK_SETUP_OFFSET,
 			setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
 			cb1_bus);
 	wc_dma_build_cb(cb1,
-			wc->dmabuf_bus + WC_READBACK_PIXEL_OFFSET, 4,
+			wc->dmabuf_bus + WC_READBACK_PIXEL_OFFSET, pixel_bytes,
 			WC_TBUS_DB_READ, WC_CB_READ, cb2_bus);
 	wc_dma_build_cb(cb2,
-			wc->dmabuf_bus + WC_READBACK_CLOSE_OFFSET,
+			wc->dmabuf_bus + close_offset,
 			close_words * sizeof(__le32), WC_TBUS_FIFO,
 			WC_CB_INT_EN, 0);
 
 	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
-					 "1x1 RGBA readback timeout");
+					 "RGBA rectangle readback timeout");
 	if (ret) {
 		drm_err(&wc->drm,
 			"readback_probe: ordered DMA chain failed (%d)\n", ret);
 		return ret;
 	}
 	dma_rmb();
+	for (i = 0; i < pixel_bytes; i++) {
+		hash ^= pixel[i];
+		hash *= 16777619u;
+	}
+	for (i = 0; i < pixel_count; i++) {
+		const u8 *sample = pixel + i * 4;
+
+		if (sample[0] == 0xa5 && sample[1] == 0xa5 &&
+		    sample[2] == 0xa5 && sample[3] == 0xa5)
+			untouched++;
+		for (component = 0; component < 4; component++) {
+			minimum[component] =
+				min(minimum[component], sample[component]);
+			maximum[component] =
+				max(maximum[component], sample[component]);
+		}
+	}
+	middle = pixel + ((height / 2) * width + width / 2) * 4;
+	last = pixel + (pixel_count - 1) * 4;
 	drm_info(&wc->drm,
-		 "readback_probe: DRAW seq %llu DMA-consumed; pbuffer GL(%u,%u) raw RGBA %02x %02x %02x %02x\n",
-		 (unsigned long long)seq, x, y,
-		 pixel[0], pixel[1], pixel[2], pixel[3]);
+		 "readback_probe: DRAW seq %llu DMA-consumed; pbuffer GL(%u,%u) %ux%u fnv1a %08x untouched %u/%u\n",
+		 (unsigned long long)seq, x, y, width, height, hash,
+		 untouched, pixel_count);
+	drm_info(&wc->drm,
+		 "readback_probe: RGBA range %02x%02x%02x%02x..%02x%02x%02x%02x samples %02x%02x%02x%02x/%02x%02x%02x%02x/%02x%02x%02x%02x\n",
+		 minimum[0], minimum[1], minimum[2], minimum[3],
+		 maximum[0], maximum[1], maximum[2], maximum[3],
+		 pixel[0], pixel[1], pixel[2], pixel[3],
+		 middle[0], middle[1], middle[2], middle[3],
+		 last[0], last[1], last[2], last[3]);
 	return 0;
 }
 
@@ -985,7 +1030,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	u32 len, stream_words;
 	u64 seq;
 	bool first_use;
-	int ret;
+	int readback_dim, ret;
 
 	*out_seq = 0;
 	if (!wc->dma_ok || !wc->ring_ok || READ_ONCE(wc->dma_stopping))
@@ -1036,21 +1081,33 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	*out_seq = seq;
 	ret = 0;
 
-	if (param_readback_probe) {
-		u32 x = wc->context3d.target.width / 2;
-		u32 y = wc->context3d.target.height / 2;
+	readback_dim = READ_ONCE(param_readback_probe);
+	if (readback_dim > 0) {
+		u32 size = readback_dim;
+		u32 x, y;
 
 		/*
 		 * Explicit debug exception: retire the DRAW source DMA before
 		 * issuing the ordered vendor pbuffer readback chain.  Its result
 		 * is logged only; no render-finished sequence is published.
 		 */
+		if (size > WC_READBACK_MAX_DIM ||
+		    size > wc->context3d.target.width ||
+		    size > wc->context3d.target.height) {
+			drm_err(&wc->drm,
+				"readback_probe: invalid square dimension %u (max %u)\n",
+				size, WC_READBACK_MAX_DIM);
+			ret = -EINVAL;
+			goto out;
+		}
+		x = wc->context3d.target.width / 2 - size / 2;
+		y = wc->context3d.target.height / 2 - size / 2;
 		wc_ring_drain(wc);
 		if (wc_engine_is_wedged(wc)) {
 			ret = -EIO;
 			goto out;
 		}
-		ret = wc_readback_probe_locked(wc, x, y, seq);
+		ret = wc_readback_probe_locked(wc, x, y, size, size, seq);
 		if (ret)
 			goto out;
 	} else if (param_occlusion_probe) {
