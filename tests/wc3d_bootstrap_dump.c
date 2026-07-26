@@ -11,6 +11,7 @@
 #include <endian.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../wildcat_3d_bootstrap.h"
@@ -27,6 +28,35 @@ static int dump_emit_le(void *opaque, wc3d_u32 word)
 	if (state->count >= WC3D_MAX_PREAMBLE_WORDS)
 		return -1;
 	state->words[state->count++] = htole32(word);
+	return 0;
+}
+
+static int load_file(const char *path, uint8_t **data, uint32_t *size)
+{
+	FILE *file;
+	uint8_t *buffer;
+	long length;
+
+	file = fopen(path, "rb");
+	if (!file)
+		return -1;
+	if (fseek(file, 0, SEEK_END) || (length = ftell(file)) < 0 ||
+	    (uint64_t)length > UINT32_MAX || fseek(file, 0, SEEK_SET)) {
+		fclose(file);
+		return -1;
+	}
+	buffer = malloc((size_t)length);
+	if (!buffer) {
+		fclose(file);
+		return -1;
+	}
+	if (fread(buffer, 1, (size_t)length, file) != (size_t)length ||
+	    fclose(file)) {
+		free(buffer);
+		return -1;
+	}
+	*data = buffer;
+	*size = (uint32_t)length;
 	return 0;
 }
 
@@ -49,9 +79,17 @@ int main(int argc, char **argv)
 		DUMP_READBACK_1X1,
 		DUMP_READBACK_16X16,
 		DUMP_READBACK_1280X16,
+		DUMP_EXEC_ADDRESS_TABLE,
 	} mode = DUMP_FIRST_USE;
 	static const uint32_t frame_offset[] = { 0, 2, 27, 46 };
 	static const uint32_t frame_words[] = { 2, 25, 19, 17 };
+	static const uint32_t function_ids[WC3D_EXEC_FUNCTION_COUNT] = {
+		0x10, 0x10, 0x10, 0x10, 0x10,
+	};
+	uint8_t synthetic_segment[0xc00];
+	uint8_t *loaded_segment = NULL;
+	const uint8_t *exec_segment = synthetic_segment;
+	uint32_t exec_segment_bytes = sizeof(synthetic_segment);
 	struct wc3d_target target;
 	struct dump_state state = { 0 };
 	struct wc3d_writer writer = {
@@ -59,9 +97,13 @@ int main(int argc, char **argv)
 		.opaque = &state,
 		.capacity = WC3D_MAX_PREAMBLE_WORDS,
 	};
+	size_t index;
 	size_t written;
 
-	if (argc > 2)
+	for (index = 0; index < sizeof(synthetic_segment); index++)
+		synthetic_segment[index] = (uint8_t)(index * 37u + 11u);
+
+	if (argc > 3)
 		return 1;
 	if (argc == 2) {
 		if (!strcmp(argv[1], "dynamic"))
@@ -94,12 +136,28 @@ int main(int argc, char **argv)
 			mode = DUMP_READBACK_16X16;
 		else if (!strcmp(argv[1], "readback-1280x16"))
 			mode = DUMP_READBACK_1280X16;
+		else if (!strcmp(argv[1], "execute-address-table"))
+			mode = DUMP_EXEC_ADDRESS_TABLE;
 		else
 			return 1;
 	}
+	if (argc == 3) {
+		if (strcmp(argv[1], "execute-address-table") ||
+		    load_file(argv[2], &loaded_segment, &exec_segment_bytes))
+			return 1;
+		mode = DUMP_EXEC_ADDRESS_TABLE;
+		exec_segment = loaded_segment;
+	}
 	if (wc3d_plan_target(&target, 1280, 1024, 2048, 2, 0x08000000))
 		return 2;
-	if (mode == DUMP_PBUFFER_CLEAR) {
+	if (mode == DUMP_EXEC_ADDRESS_TABLE) {
+		if (wc3d_build_execute_address_table(&writer, exec_segment,
+						     exec_segment_bytes,
+						     function_ids)) {
+			free(loaded_segment);
+			return 3;
+		}
+	} else if (mode == DUMP_PBUFFER_CLEAR) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
 			return 3;
 	} else if (mode == DUMP_FIRST_USE_CLEAR) {
@@ -151,6 +209,7 @@ int main(int argc, char **argv)
 					 mode != DUMP_DYNAMIC))
 			return 3;
 	}
+	free(loaded_segment);
 	if (writer.count != state.count)
 		return 4;
 

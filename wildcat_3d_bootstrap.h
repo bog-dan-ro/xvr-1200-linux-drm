@@ -12,14 +12,21 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+typedef u8 wc3d_u8;
 typedef u32 wc3d_u32;
 typedef u64 wc3d_u64;
 #else
 #include <stdint.h>
+typedef uint8_t wc3d_u8;
 typedef uint32_t wc3d_u32;
 typedef uint64_t wc3d_u64;
 #endif
 
+#define WC3D_EXEC_FUNCTION_COUNT	5u
+#define WC3D_EXEC_INSN_WORDS		8u
+#define WC3D_EXEC_SECOND_HALF_BYTES	0x800u
+#define WC3D_EXEC_ADDRESS_WORDS		(2u + WC3D_EXEC_FUNCTION_COUNT * \
+					 (2u + 2u * WC3D_EXEC_INSN_WORDS))
 #define WC3D_SYSTEM_WORDS		702u
 #define WC3D_BDU_WORDS			203u
 #define WC3D_VERTEX_WORDS		898u
@@ -406,6 +413,72 @@ wc3d_put_array(struct wc3d_writer *writer, const wc3d_u32 *words,
 	for (i = 0; i < count; i++)
 		if (wc3d_put(writer, words[i]))
 			return -1;
+	return 0;
+}
+
+static inline wc3d_u32 wc3d_load_le32(const wc3d_u8 *bytes)
+{
+	return (wc3d_u32)bytes[0] |
+	       (wc3d_u32)bytes[1] << 8 |
+	       (wc3d_u32)bytes[2] << 16 |
+	       (wc3d_u32)bytes[3] << 24;
+}
+
+/*
+ * Exact RHEL3 TCProcessRequestBuffer request-list type 3 expansion.  The
+ * userspace ICD sends five primitive-function IDs; the kernel driver copies
+ * each selected segment-0 instruction pair into live Tomcat slots 0x28..0x2c
+ * and 0x68..0x6c.  Function 0x10 is the vendor default for unlit,
+ * untextured points, lines, triangles, quads and polygons.
+ *
+ * `segment0` contains raw little-endian firmware bytes.  As with every other
+ * portable builder, the caller's emit callback owns the sole output-endian
+ * conversion.
+ */
+static inline int
+wc3d_build_execute_address_table(
+	struct wc3d_writer *writer, const wc3d_u8 *segment0,
+	wc3d_u32 segment0_bytes,
+	const wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT])
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 function;
+
+	if (!segment0 || !function_ids ||
+	    wc3d_put(writer, 0x13c00001) ||
+	    wc3d_put(writer, 0x00000000))
+		return -1;
+
+	for (function = 0; function < WC3D_EXEC_FUNCTION_COUNT; function++) {
+		wc3d_u64 first =
+			(wc3d_u64)function_ids[function] *
+			WC3D_EXEC_INSN_WORDS * sizeof(wc3d_u32);
+		wc3d_u64 second = first + WC3D_EXEC_SECOND_HALF_BYTES;
+		wc3d_u32 word;
+
+		if (second + WC3D_EXEC_INSN_WORDS * sizeof(wc3d_u32) >
+		    segment0_bytes ||
+		    wc3d_put(writer, 0xa0000001 |
+			      ((0x28u + function) << 12)))
+			return -1;
+		for (word = 0; word < WC3D_EXEC_INSN_WORDS; word++)
+			if (wc3d_put(writer,
+				     wc3d_load_le32(segment0 + first +
+						     word * sizeof(wc3d_u32))))
+				return -1;
+
+		if (wc3d_put(writer, 0xa0000001 |
+			      ((0x68u + function) << 12)))
+			return -1;
+		for (word = 0; word < WC3D_EXEC_INSN_WORDS; word++)
+			if (wc3d_put(writer,
+				     wc3d_load_le32(segment0 + second +
+						     word * sizeof(wc3d_u32))))
+				return -1;
+	}
+
+	if (writer->count - start != WC3D_EXEC_ADDRESS_WORDS)
+		return -1;
 	return 0;
 }
 

@@ -9,6 +9,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -28,6 +29,10 @@ FIRST_USE_CLEAR_DEPTHVIS_WORDS = FIRST_USE_CLEAR_WORDS + DEPTHVIS_RESET_WORDS
 READBACK_SETUP_WORDS = 30
 READBACK_CLOSE_WORDS = 3
 READBACK_WORDS = READBACK_SETUP_WORDS + READBACK_CLOSE_WORDS
+EXEC_FUNCTION_COUNT = 5
+EXEC_INSN_WORDS = 8
+EXEC_SECOND_HALF_BYTES = 0x800
+EXEC_ADDRESS_WORDS = 92
 TILE_BYTES = 0x4000
 
 
@@ -389,6 +394,58 @@ def readback_words(
     return setup + close
 
 
+def execute_address_words(
+    segment0: bytes, function_ids: tuple[int, ...] = (0x10,) * 5
+) -> list[int]:
+    if len(function_ids) != EXEC_FUNCTION_COUNT:
+        raise ValueError("execute table requires five function IDs")
+    words = [0x13C00001, 0x00000000]
+    for slot, function_id in enumerate(function_ids):
+        first = function_id * EXEC_INSN_WORDS * 4
+        second = first + EXEC_SECOND_HALF_BYTES
+        if second + EXEC_INSN_WORDS * 4 > len(segment0):
+            raise ValueError("execute function lies outside segment 0")
+        words.append(0xA0000001 | ((0x28 + slot) << 12))
+        words.extend(
+            struct.unpack_from(f"<{EXEC_INSN_WORDS}I", segment0, first)
+        )
+        words.append(0xA0000001 | ((0x68 + slot) << 12))
+        words.extend(
+            struct.unpack_from(f"<{EXEC_INSN_WORDS}I", segment0, second)
+        )
+    if len(words) != EXEC_ADDRESS_WORDS:
+        raise AssertionError(f"execute-table oracle has {len(words)} words")
+    return words
+
+
+def parse_tcat_segment0(path: Path) -> bytes:
+    data = path.read_bytes()
+    if len(data) < 24 or data[:4] != b"TCAT":
+        raise ValueError(f"{path} is not a TCAT container")
+    (n_init,) = struct.unpack_from("<I", data, 4)
+    offset = 8 + n_init * 4
+    if offset + 16 > len(data) or data[offset : offset + 4] != b"TCAT":
+        raise ValueError(f"{path} has a malformed second TCAT header")
+    _, _, counts = struct.unpack_from("<III", data, offset + 4)
+    segment_count = counts & 0xFF
+    offset += 16
+    segment0 = None
+    for _ in range(segment_count):
+        if offset + 16 > len(data):
+            raise ValueError(f"{path} has a truncated segment header")
+        segment_id, _, _, units = struct.unpack_from("<IIII", data, offset)
+        offset += 16
+        code_bytes = units * 32
+        if offset + code_bytes > len(data):
+            raise ValueError(f"{path} has truncated segment {segment_id}")
+        if segment_id == 0:
+            segment0 = data[offset : offset + code_bytes]
+        offset += code_bytes
+    if offset != len(data) or segment0 is None:
+        raise ValueError(f"{path} has an invalid segment layout")
+    return segment0
+
+
 def parse_metadata(stderr: bytes) -> dict[str, int]:
     result: dict[str, int] = {}
     for key, value in re.findall(rb"([a-z0-9_]+)=([0-9a-fA-F]+)", stderr):
@@ -411,10 +468,14 @@ def parse_metadata(stderr: bytes) -> dict[str, int]:
     return result
 
 
-def run_dump(executable: Path, mode: str | None) -> tuple[list[int], bytes]:
+def run_dump(
+    executable: Path, mode: str | None, argument: Path | None = None
+) -> tuple[list[int], bytes]:
     command = [str(executable)]
     if mode:
         command.append(mode)
+    if argument:
+        command.append(str(argument))
     completed = subprocess.run(command, check=True, capture_output=True)
     if len(completed.stdout) % 4:
         raise ValueError("builder output is not a whole number of words")
@@ -478,6 +539,35 @@ def main() -> int:
     expected_readback = readback_words(target, 640, 512)
     expected_readback_16 = readback_words(target, 632, 504, 16, 16)
     expected_readback_1280x16 = readback_words(target, 0, 504, 1280, 16)
+    synthetic_segment = bytes(
+        (index * 37 + 11) & 0xFF for index in range(0xC00)
+    )
+    expected_exec = execute_address_words(synthetic_segment)
+    actual_exec, exec_metadata_raw = run_dump(
+        executable, "execute-address-table"
+    )
+    actual_firmware_exec = None
+    firmware_exec_metadata_raw = None
+    firmware_path = project_root / "findings" / "jfb.ucode"
+    if firmware_path.exists():
+        segment0 = parse_tcat_segment0(firmware_path)
+        expected_firmware_exec = execute_address_words(segment0)
+        with tempfile.NamedTemporaryFile() as raw_segment:
+            raw_segment.write(segment0)
+            raw_segment.flush()
+            (
+                actual_firmware_exec,
+                firmware_exec_metadata_raw,
+            ) = run_dump(
+                executable,
+                "execute-address-table",
+                Path(raw_segment.name),
+            )
+        compare(
+            "actual-firmware execute-address table",
+            actual_firmware_exec,
+            expected_firmware_exec,
+        )
 
     actual_first, first_metadata_raw = run_dump(executable, None)
     actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
@@ -560,6 +650,7 @@ def main() -> int:
         actual_readback_1280x16,
         expected_readback_1280x16,
     )
+    compare("execute-address table", actual_exec, expected_exec)
 
     metadata_cases = [
         ("first-use", first_metadata_raw, FIRST_USE_WORDS),
@@ -602,7 +693,16 @@ def main() -> int:
             readback_1280x16_metadata_raw,
             READBACK_WORDS,
         ),
+        ("execute-address table", exec_metadata_raw, EXEC_ADDRESS_WORDS),
     ]
+    if firmware_exec_metadata_raw is not None:
+        metadata_cases.append(
+            (
+                "actual-firmware execute-address table",
+                firmware_exec_metadata_raw,
+                EXEC_ADDRESS_WORDS,
+            )
+        )
     metadata_cases.extend(
         (
             f"ifb_init frame {index}",
@@ -660,6 +760,16 @@ def main() -> int:
     readback_1280x16_bytes = struct.pack(
         f"<{len(actual_readback_1280x16)}I", *actual_readback_1280x16
     )
+    exec_bytes = struct.pack(f"<{len(actual_exec)}I", *actual_exec)
+    firmware_exec_hash = (
+        hashlib.sha256(
+            struct.pack(
+                f"<{len(actual_firmware_exec)}I", *actual_firmware_exec
+            )
+        ).hexdigest()
+        if actual_firmware_exec is not None
+        else "skipped"
+    )
     frame_hashes = [
         hashlib.sha256(
             struct.pack(f"<{len(actual)}I", *actual)
@@ -673,7 +783,7 @@ def main() -> int:
         "first-use+clear+restore+depthvis 1933/1933, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
-        "33/33 words match; "
+        "33/33, and execute-address table 92/92 words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
         f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
@@ -697,6 +807,9 @@ def main() -> int:
         f"{hashlib.sha256(readback_16_bytes).hexdigest()} "
         "readback_1280x16_sha256="
         f"{hashlib.sha256(readback_1280x16_bytes).hexdigest()} "
+        "execute_address_sha256="
+        f"{hashlib.sha256(exec_bytes).hexdigest()} "
+        f"firmware_execute_address_sha256={firmware_exec_hash} "
         + " ".join(
             f"ifb_init_frame{index}_sha256={digest}"
             for index, digest in enumerate(frame_hashes)
