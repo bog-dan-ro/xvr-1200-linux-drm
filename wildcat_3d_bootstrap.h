@@ -29,6 +29,10 @@ typedef uint64_t wc3d_u64;
 #define WC3D_DYNAMIC_PREAMBLE_WORDS	46u
 #define WC3D_FIRST_USE_WORDS		1856u
 #define WC3D_IFB_INIT_ORPHAN_WORDS	63u
+#define WC3D_READBACK_SETUP_WORDS	30u
+#define WC3D_READBACK_CLOSE_WORDS	3u
+#define WC3D_READBACK_WORDS		(WC3D_READBACK_SETUP_WORDS + \
+					 WC3D_READBACK_CLOSE_WORDS)
 #define WC3D_MAX_PREAMBLE_WORDS		(WC3D_IFB_INIT_ORPHAN_WORDS + \
 					 WC3D_FIRST_USE_WORDS)
 
@@ -496,6 +500,80 @@ wc3d_build_preamble(struct wc3d_writer *writer,
 	    wc3d_put_color_mode(writer, target) ||
 	    wc3d_put_target(writer, target) ||
 	    writer->count - start != expected)
+		return -1;
+	return 0;
+}
+
+/*
+ * Exact RHEL3 ICDReadPixels command side for a one-pixel
+ * GL_RGBA/GL_UNSIGNED_BYTE read from the kernel-owned pbuffer.  The caller
+ * must place a four-byte device-to-host DB-read DMA descriptor after this
+ * setup and before wc3d_build_readback_close(); those three descriptors are
+ * one ordered operation.
+ *
+ * x/y use the GL lower-left origin.  ICDReadPixels converts y to the
+ * hardware's top-origin coordinate in the request packet.
+ */
+static inline int
+wc3d_build_readback_setup(struct wc3d_writer *writer,
+			  const struct wc3d_target *target,
+			  wc3d_u32 x, wc3d_u32 y)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 source;
+
+	if (!target->valid || target->num_cougars != 2 ||
+	    x >= target->width || y >= target->height)
+		return -1;
+	source = ((target->height - 1 - y) << 16) | (x & 0xffff);
+
+	/*
+	 * __TCReadPixelsRGBtoRGB default pixel-transfer state, followed by
+	 * PassThrough-open and ICDReadPixels' pbuffer packet.
+	 */
+	if (wc3d_put(writer, 0x00400004) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x53000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x00400004) ||
+	    wc3d_put(writer, 0x61000001) ||
+	    wc3d_put(writer, 0x00201000) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x00400010) ||
+	    wc3d_put(writer, target->route | 0x0000ff00) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x64080200) ||
+	    wc3d_put(writer, target->color_mode) ||
+	    wc3d_put(writer, target->pixel_pitch_base) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x41f08002) ||
+	    wc3d_put(writer, source) ||
+	    wc3d_put(writer, 0x00010001) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    writer->count - start != WC3D_READBACK_SETUP_WORDS)
+		return -1;
+	return 0;
+}
+
+static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
+{
+	wc3d_u32 start = writer->count;
+
+	if (wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_READBACK_CLOSE_WORDS)
 		return -1;
 	return 0;
 }

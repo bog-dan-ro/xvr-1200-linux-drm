@@ -41,6 +41,7 @@ int main(int argc, char **argv)
 		DUMP_IFB_INIT_FRAME_1,
 		DUMP_IFB_INIT_FRAME_2,
 		DUMP_IFB_INIT_FRAME_3,
+		DUMP_READBACK_1X1,
 	} mode = DUMP_FIRST_USE;
 	static const uint32_t frame_offset[] = { 0, 2, 27, 46 };
 	static const uint32_t frame_words[] = { 2, 25, 19, 17 };
@@ -70,6 +71,8 @@ int main(int argc, char **argv)
 			mode = DUMP_IFB_INIT_FRAME_2;
 		else if (!strcmp(argv[1], "ifb-init-frame-3"))
 			mode = DUMP_IFB_INIT_FRAME_3;
+		else if (!strcmp(argv[1], "readback-1x1"))
+			mode = DUMP_READBACK_1X1;
 		else
 			return 1;
 	}
@@ -77,6 +80,10 @@ int main(int argc, char **argv)
 		return 2;
 	if (mode == DUMP_IFB_INIT) {
 		if (wc3d_put_ifb_init_orphan(&writer))
+			return 3;
+	} else if (mode == DUMP_READBACK_1X1) {
+		if (wc3d_build_readback_setup(&writer, &target, 640, 512) ||
+		    wc3d_build_readback_close(&writer))
 			return 3;
 	} else if (mode >= DUMP_IFB_INIT_FRAME_0) {
 		uint32_t frame = mode - DUMP_IFB_INIT_FRAME_0;

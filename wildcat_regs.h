@@ -183,6 +183,7 @@
 /* TBus destinations (word 6): */
 #define WC_TBUS_FIFO		0x6000	/* JFB/Cougar command FIFO (writes) */
 #define WC_TBUS_FIFO_RD		0x4000	/* FIFO readback path (reads) */
+#define WC_TBUS_DB_READ		0x8000	/* pbuffer pixel DB read (device -> host) */
 #define WC_TBUS_NULL		0x40f0	/* no-op sink (vendor wait-all fence) */
 
 /* ---- Ternary ROP codes + blit direction for the JFB 2D engine ------------ */

@@ -223,15 +223,28 @@ static irqreturn_t wc_irq(int irq, void *arg)
  * (findings/phase6_kms/drm_wildcat_endian_audit.tsv). */
 
 
-/*
- * Build one legacy single control block for [bus,len] -> tbus, start the
- * engine, and wait for DMA consumption (IRQ-signalled with a bounded register
- * poll fallback). The caller holds dma_mutex and has drained the chained ring.
- */
-static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
-			       u32 len, u32 tbus, u32 ctrl_extra)
+static void wc_dma_build_cb(__le32 *cb, dma_addr_t bus, u32 len, u32 tbus,
+			    u32 ctrl, dma_addr_t link)
 {
-	u32 *cb = (u32 *)wc->cb;
+	cb[0] = 0;					/* no scatter table */
+	cb[1] = cpu_to_le32((u32)bus);
+	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) | ctrl);
+	cb[3] = 0;					/* no run/skip */
+	cb[4] = 0;
+	cb[5] = 0;
+	cb[6] = cpu_to_le32(tbus);
+	cb[7] = cpu_to_le32((u32)link);
+}
+
+/*
+ * Start a prepared control-block chain and wait for its terminal interrupt
+ * (with the existing bounded register-poll fallback).  The caller holds
+ * dma_mutex, has drained the asynchronous ring, and has put WC_CB_INT_EN only
+ * on the chain's terminal descriptor.
+ */
+static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
+				     dma_addr_t head_bus, const char *where)
+{
 	unsigned long flags;
 	u32 v;
 	int ret = 0, i;
@@ -239,16 +252,7 @@ static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 
-	cb[0] = 0;					/* no scatter table */
-	cb[1] = cpu_to_le32((u32)bus);
-	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) |
-			    WC_CB_INT_EN | ctrl_extra);
-	cb[3] = 0;					/* no run/skip */
-	cb[4] = 0;
-	cb[5] = 0;
-	cb[6] = cpu_to_le32(tbus);
-	cb[7] = 0;					/* end of chain */
-	wmb();		/* CB visible before the engine fetches it */
+	wmb();		/* complete chain visible before the engine fetches it */
 
 	reinit_completion(&wc->dma_done);
 	WRITE_ONCE(wc->dma_irq_seen, false);
@@ -264,7 +268,7 @@ static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
 	}
 	writel(0, wc->regs + WC_DMA_CURCB);
 	writel(0, wc->regs + WC_DMA_STATUS1);
-	writel((u32)wc->cb_bus, wc->regs + WC_DMA_NEXTCB);
+	writel((u32)head_bus, wc->regs + WC_DMA_NEXTCB);
 	readl(wc->regs + WC_DMA_CTRL);		/* posted-write flush */
 	writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 	readl(wc->regs + WC_DMA_CTRL);
@@ -297,15 +301,30 @@ static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
 	}
 	if (!i) {
 		drm_err_ratelimited(&wc->drm,
-			"DMA timeout: intr %08x ctrl %08x cur %08x next %08x (cb %08x)\n",
+			"DMA timeout in %s: intr %08x ctrl %08x cur %08x next %08x (head %08x)\n",
+			where,
 			readl(wc->regs + WC_INTR_STATUS),
 			readl(wc->regs + WC_DMA_CTRL),
 			readl(wc->regs + WC_DMA_CURCB),
-			readl(wc->regs + WC_DMA_NEXTCB), (u32)wc->cb_bus);
+			readl(wc->regs + WC_DMA_NEXTCB), (u32)head_bus);
 		ret = -ETIMEDOUT;
-		wc_engine_wedge(wc, "synchronous DMA timeout");
+		wc_engine_wedge(wc, where);
 	}
 	return ret;
+}
+
+/*
+ * Build one legacy single control block for [bus,len] -> tbus, start the
+ * engine, and wait for DMA consumption. The caller holds dma_mutex and has
+ * drained the chained ring.
+ */
+static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
+			       u32 len, u32 tbus, u32 ctrl_extra)
+{
+	wc_dma_build_cb(wc->cb, bus, len, tbus,
+			WC_CB_INT_EN | ctrl_extra, 0);
+	return __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					 "synchronous DMA timeout");
 }
 
 /* Submit one transfer described by a single control block and wait for its
@@ -864,6 +883,84 @@ static u32 wc_occlusion_probe(struct wildcat_device *wc)
 }
 
 /*
+ * DEBUG (readback_probe=1): mirror RHEL3's ordered ICDReadPixels operation
+ * using three control blocks in the synchronous coherent page:
+ *
+ *   setup commands -> four-byte device-to-host DB read -> close commands
+ *
+ * Only the close CB interrupts, so dma_done cannot report the setup or pixel
+ * descriptor as terminal.  Caller holds dma_mutex after wc_ring_drain().
+ */
+static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
+				    u64 seq)
+{
+	enum {
+		WC_READBACK_SETUP_OFFSET = 0,
+		WC_READBACK_PIXEL_OFFSET = 0x100,
+		WC_READBACK_CLOSE_OFFSET = 0x200,
+	};
+	__le32 *setup = (__le32 *)((u8 *)wc->dmabuf +
+				  WC_READBACK_SETUP_OFFSET);
+	u8 *pixel = (u8 *)wc->dmabuf + WC_READBACK_PIXEL_OFFSET;
+	__le32 *close = (__le32 *)((u8 *)wc->dmabuf +
+				  WC_READBACK_CLOSE_OFFSET);
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	__le32 *cb2 = cb1 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
+	u32 setup_words, close_words;
+	int ret;
+
+	BUILD_BUG_ON(WC3D_READBACK_SETUP_WORDS * sizeof(__le32) >
+		     WC_READBACK_PIXEL_OFFSET);
+	BUILD_BUG_ON(WC_READBACK_PIXEL_OFFSET + 4 >
+		     WC_READBACK_CLOSE_OFFSET);
+	BUILD_BUG_ON(WC_READBACK_CLOSE_OFFSET +
+		     WC3D_READBACK_CLOSE_WORDS * sizeof(__le32) >
+		     WC_DMABUF_SIZE);
+	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
+
+	ret = wc_3d_build_readback_1x1_locked(
+		wc, setup, WC3D_READBACK_SETUP_WORDS,
+		close, WC3D_READBACK_CLOSE_WORDS, x, y,
+		&setup_words, &close_words);
+	if (ret) {
+		drm_err(&wc->drm,
+			"readback_probe: command build failed at %u,%u (%d)\n",
+			x, y, ret);
+		return ret;
+	}
+
+	memset(pixel, 0xa5, 4);
+	wc_dma_build_cb(cb0,
+			wc->dmabuf_bus + WC_READBACK_SETUP_OFFSET,
+			setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
+			cb1_bus);
+	wc_dma_build_cb(cb1,
+			wc->dmabuf_bus + WC_READBACK_PIXEL_OFFSET, 4,
+			WC_TBUS_DB_READ, WC_CB_READ, cb2_bus);
+	wc_dma_build_cb(cb2,
+			wc->dmabuf_bus + WC_READBACK_CLOSE_OFFSET,
+			close_words * sizeof(__le32), WC_TBUS_FIFO,
+			WC_CB_INT_EN, 0);
+
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					 "1x1 RGBA readback timeout");
+	if (ret) {
+		drm_err(&wc->drm,
+			"readback_probe: ordered DMA chain failed (%d)\n", ret);
+		return ret;
+	}
+	dma_rmb();
+	drm_info(&wc->drm,
+		 "readback_probe: DRAW seq %llu DMA-consumed; pbuffer GL(%u,%u) raw RGBA %02x %02x %02x %02x\n",
+		 (unsigned long long)seq, x, y,
+		 pixel[0], pixel[1], pixel[2], pixel[3]);
+	return 0;
+}
+
+/*
  * Native 3D command-stream submit (DRM_IOCTL_WILDCAT_SUBMIT / DRAW).
  * `cmd_le` is an already-validated little-endian Tomcat stream.  The kernel
  * copies it into one coherent ring slot, stamps a slot-bound geometry job and
@@ -939,7 +1036,24 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	*out_seq = seq;
 	ret = 0;
 
-	if (param_occlusion_probe) {
+	if (param_readback_probe) {
+		u32 x = wc->context3d.target.width / 2;
+		u32 y = wc->context3d.target.height / 2;
+
+		/*
+		 * Explicit debug exception: retire the DRAW source DMA before
+		 * issuing the ordered vendor pbuffer readback chain.  Its result
+		 * is logged only; no render-finished sequence is published.
+		 */
+		wc_ring_drain(wc);
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		ret = wc_readback_probe_locked(wc, x, y, seq);
+		if (ret)
+			goto out;
+	} else if (param_occlusion_probe) {
 		/*
 		 * Explicit debug exception: force this queue through the DMA
 		 * consumption boundary before issuing the vendor readback probe.

@@ -2,10 +2,10 @@
 /*
  * wc3dtest — privileged diagnostic/negative-validation harness for the native
  * 3D submit ABI (DRM_IOCTL_WILDCAT_SUBMIT / WAIT, ABI 1.2). It exercises
- * validate -> kernel ring queue -> IRQ/poll DMA-consumed fence -> independent
- * framebuffer readback before the Mesa Gallium driver exists. WAIT proves only
- * that the source slot is reusable; any observed pixels are separate evidence
- * about rendering. It builds the Tomcat command stream by hand from
+ * validate -> kernel ring queue -> IRQ/poll DMA-consumed fence before the Mesa
+ * Gallium driver exists. WAIT proves only that the source slot is reusable;
+ * the opt-in kernel readback_probe provides separate pbuffer-pixel evidence.
+ * It builds the Tomcat command stream by hand from
  * findings/phase7_dri/gl_post_2d_packet_vectors.tsv.
  *
  * Requires the geometry firmware resident: load the module with ucode=2.
@@ -435,7 +435,8 @@ int main(int argc, char **argv)
 				.num_entries = nent, .entries = (uintptr_t)ent };
 			/* The ABI 1.2 DRAW target is a private tiled pbuffer and may not
 			 * decode through either CPU aperture. These scans are observations,
-			 * not the rendering verdict; use kernel occlusion_probe=1 for that. */
+			 * not the rendering verdict; use kernel readback_probe=1 for an
+			 * actual pbuffer pixel. */
 			const size_t STEP = 8 * 4;		/* sample every 8 px */
 			uint8_t *snap0 = malloc(map / STEP * 3);
 			uint8_t *snap2 = (bar2 && map2) ? malloc(map2 / STEP * 3) : NULL;

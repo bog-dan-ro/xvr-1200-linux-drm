@@ -20,6 +20,9 @@ DYNAMIC_WORDS = 46
 IFB_INIT_WORDS = 63
 IFB_INIT_FIRST_WORDS = IFB_INIT_WORDS + FIRST_USE_WORDS
 IFB_INIT_FRAMES = ((0, 2), (2, 25), (27, 19), (46, 17))
+READBACK_SETUP_WORDS = 30
+READBACK_CLOSE_WORDS = 3
+READBACK_WORDS = READBACK_SETUP_WORDS + READBACK_CLOSE_WORDS
 TILE_BYTES = 0x4000
 
 
@@ -255,6 +258,50 @@ def first_use_words(
     return words
 
 
+def readback_words(target: dict[str, int], x: int, y: int) -> list[int]:
+    if not 0 <= x < target["width"] or not 0 <= y < target["height"]:
+        raise ValueError("readback coordinate is outside the target")
+    source = ((target["height"] - 1 - y) << 16) | x
+    setup = [
+        0x00400004,
+        0x5B000002,
+        0x5A000000,
+        0x53000000,
+        0x54FF00FF,
+        0x00400004,
+        0x61000001,
+        0x00201000,
+        0x5A000001,
+        0x5B000001,
+        0x00400002,
+        0x5B000002,
+        0x5A000000,
+        0x00400010,
+        0x54C0FF03,
+        0x5C0000FF,
+        0x64080200,
+        0x02002184,
+        target["pixel_pitch_base"],
+        0x51000000,
+        0x51000000,
+        0x51000000,
+        0x51000000,
+        0x41F08002,
+        source,
+        0x00010001,
+        0x51000000,
+        0x51000000,
+        0x51000000,
+        0x51000000,
+    ]
+    close = [0x00400002, 0x5A000001, 0x5B000001]
+    if len(setup) != READBACK_SETUP_WORDS:
+        raise AssertionError(f"readback setup oracle has {len(setup)} words")
+    if len(close) != READBACK_CLOSE_WORDS:
+        raise AssertionError(f"readback close oracle has {len(close)} words")
+    return setup + close
+
+
 def parse_metadata(stderr: bytes) -> dict[str, int]:
     result: dict[str, int] = {}
     for key, value in re.findall(rb"([a-z0-9_]+)=([0-9a-fA-F]+)", stderr):
@@ -332,6 +379,7 @@ def main() -> int:
     expected_first = first_use_words(system, bdu, vertex, target)
     expected_dynamic = dynamic_words(target)
     expected_ifb_init_first = ifb_init + expected_first
+    expected_readback = readback_words(target, 640, 512)
 
     actual_first, first_metadata_raw = run_dump(executable, None)
     actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
@@ -345,6 +393,9 @@ def main() -> int:
         run_dump(executable, f"ifb-init-frame-{index}")
         for index in range(len(IFB_INIT_FRAMES))
     ]
+    actual_readback, readback_metadata_raw = run_dump(
+        executable, "readback-1x1"
+    )
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
     compare("ifb_init orphan", actual_ifb_init, ifb_init)
@@ -361,6 +412,7 @@ def main() -> int:
             actual,
             ifb_init[offset : offset + frame_words],
         )
+    compare("readback 1x1", actual_readback, expected_readback)
 
     metadata_cases = [
         ("first-use", first_metadata_raw, FIRST_USE_WORDS),
@@ -371,6 +423,7 @@ def main() -> int:
             ifb_init_first_metadata_raw,
             IFB_INIT_FIRST_WORDS,
         ),
+        ("readback 1x1", readback_metadata_raw, READBACK_WORDS),
     ]
     metadata_cases.extend(
         (
@@ -404,6 +457,9 @@ def main() -> int:
     ifb_init_first_bytes = struct.pack(
         f"<{len(actual_ifb_init_first)}I", *actual_ifb_init_first
     )
+    readback_bytes = struct.pack(
+        f"<{len(actual_readback)}I", *actual_readback
+    )
     frame_hashes = [
         hashlib.sha256(
             struct.pack(f"<{len(actual)}I", *actual)
@@ -413,7 +469,7 @@ def main() -> int:
     print(
         "PASS: first-use 1856/1856, dynamic 46/46, ifb_init 63/63, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
-        "ifb_init+first-use 1919/1919 words match; "
+        "ifb_init+first-use 1919/1919, readback 1x1 33/33 words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
         f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
@@ -421,6 +477,8 @@ def main() -> int:
         f"ifb_init_sha256={hashlib.sha256(ifb_init_bytes).hexdigest()} "
         "ifb_init_first_sha256="
         f"{hashlib.sha256(ifb_init_first_bytes).hexdigest()} "
+        "readback_1x1_sha256="
+        f"{hashlib.sha256(readback_bytes).hexdigest()} "
         + " ".join(
             f"ifb_init_frame{index}_sha256={digest}"
             for index, digest in enumerate(frame_hashes)

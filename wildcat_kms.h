@@ -251,6 +251,7 @@ static inline u32 wc_xrgb_to_rlow(u32 v)
 extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
+extern int param_readback_probe;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
 extern bool wc_cb_be, wc_data_be;
@@ -306,6 +307,11 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, u32 *out_words,
 			      bool *out_first_use);
+int wc_3d_build_readback_1x1_locked(struct wildcat_device *wc,
+				    __le32 *setup, u32 setup_capacity,
+				    __le32 *close, u32 close_capacity,
+				    u32 x, u32 y, u32 *setup_words,
+				    u32 *close_words);
 void wc_3d_submit_queued_locked(struct wildcat_device *wc, bool first_use);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */

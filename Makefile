@@ -1,7 +1,7 @@
 # Out-of-tree build for the wildcat DRM/KMS driver (wildcat_kms.ko).
 #
 # Cross-compiled on the dev host against the same kernel tree the blade runs
-# (6.12.95-blade). Deploy copies the module to /root/wildcat/ on the blade —
+# (6.12.98-blade). Deploy copies the module to /root/wildcat/ on the blade —
 # NEVER into /lib/modules, so it can only be loaded manually.  See README.md
 # for the source-file layout and the on-target build.
 
@@ -14,7 +14,7 @@ wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
 		 wildcat_cursor.o wildcat_3d.o
 else
 
-KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-sparc64
+KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.98
 ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
 BLADE         ?= root@192.168.0.195
