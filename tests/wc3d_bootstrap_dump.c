@@ -43,6 +43,7 @@ int main(int argc, char **argv)
 		DUMP_IFB_INIT_FRAME_3,
 		DUMP_READBACK_1X1,
 		DUMP_READBACK_16X16,
+		DUMP_READBACK_1280X16,
 	} mode = DUMP_FIRST_USE;
 	static const uint32_t frame_offset[] = { 0, 2, 27, 46 };
 	static const uint32_t frame_words[] = { 2, 25, 19, 17 };
@@ -76,6 +77,8 @@ int main(int argc, char **argv)
 			mode = DUMP_READBACK_1X1;
 		else if (!strcmp(argv[1], "readback-16x16"))
 			mode = DUMP_READBACK_16X16;
+		else if (!strcmp(argv[1], "readback-1280x16"))
+			mode = DUMP_READBACK_1280X16;
 		else
 			return 1;
 	}
@@ -91,6 +94,11 @@ int main(int argc, char **argv)
 	} else if (mode == DUMP_READBACK_16X16) {
 		if (wc3d_build_readback_rect_setup(&writer, &target,
 						    632, 504, 16, 16) ||
+		    wc3d_build_readback_close(&writer))
+			return 3;
+	} else if (mode == DUMP_READBACK_1280X16) {
+		if (wc3d_build_readback_rect_setup(&writer, &target,
+						    0, 504, 1280, 16) ||
 		    wc3d_build_readback_close(&writer))
 			return 3;
 	} else if (mode >= DUMP_IFB_INIT_FRAME_0) {

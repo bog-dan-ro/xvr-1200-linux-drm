@@ -109,20 +109,25 @@ int param_occlusion_probe;
 module_param_named(occlusion_probe, param_occlusion_probe, int, 0644);
 MODULE_PARM_DESC(occlusion_probe, "1=read+log the occlusion/pixel-pass count after each DRAW (debug)");
 
-/* readback_probe=N: after each native DRAW, run the vendor's ordered
+/*
+ * readback_probe=N: after each native DRAW, run the vendor's ordered
  * setup -> contiguous DB read -> close sequence against a centred NxN square
- * of the kernel-owned pbuffer (1..32). This is a bounded bring-up diagnostic,
- * not a render-completion ABI or a presentation path. */
+ * of the kernel-owned pbuffer (1..32).  present_probe=2 expands the width to
+ * one scanline while retaining N rows.  This is a bounded bring-up diagnostic,
+ * not a render-completion ABI.
+ */
 int param_readback_probe;
 module_param_named(readback_probe, param_readback_probe, int, 0644);
-MODULE_PARM_DESC(readback_probe, "N=read+summarize a centered NxN RGBA pbuffer square after DRAW (1..32, debug)");
+MODULE_PARM_DESC(readback_probe, "N=read a centered NxN square, or N-row strip with present_probe=2 (1..32, debug)");
 
-/* present_probe=1: after a successful readback_probe, copy that bounded square
- * into the matching centre of linear IMAGE0 through the proved CPU aperture.
- * This intentionally cannot present more than readback_probe's 32x32 cap. */
+/*
+ * After a successful readback_probe, copy the returned rectangle into the
+ * matching centre of linear IMAGE0 through the proved CPU aperture.  Mode 1
+ * keeps the square; mode 2 expands it to one full-width, at-most-32-row strip.
+ */
 int param_present_probe;
 module_param_named(present_probe, param_present_probe, int, 0644);
-MODULE_PARM_DESC(present_probe, "1=copy the bounded readback_probe square to IMAGE0 (debug)");
+MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy one full-width centered strip to IMAGE0 (debug)");
 
 /* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
  * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on

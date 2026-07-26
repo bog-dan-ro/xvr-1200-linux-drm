@@ -882,13 +882,14 @@ static u32 wc_occlusion_probe(struct wildcat_device *wc)
 	return result;
 }
 
-#define WC_READBACK_MAX_DIM	32u
+#define WC_READBACK_MAX_WIDTH	2048u
+#define WC_READBACK_MAX_HEIGHT	32u
 
 /*
- * First presentation gate: copy only the returned diagnostic square into the
- * matching centre of linear IMAGE0.  ReadPixels rows arrive in GL bottom-up
- * order, while scanout rows are top-down.  IMAGE0's proved byte order is
- * [R,G,B,X], staged through the same LE line buffer as the normal CPU flush.
+ * Copy only the returned diagnostic rectangle into the matching centre of
+ * linear IMAGE0.  ReadPixels rows arrive in GL bottom-up order, while scanout
+ * rows are top-down.  IMAGE0's proved byte order is [R,G,B,X], staged through
+ * the same LE line buffer as the normal CPU flush.
  */
 static int wc_present_readback_locked(struct wildcat_device *wc,
 				      const u8 *pixel,
@@ -933,8 +934,8 @@ static int wc_present_readback_locked(struct wildcat_device *wc,
 
 /*
  * DEBUG (readback_probe=N): mirror RHEL3's ordered ICDReadPixels operation
- * for a bounded square using three control blocks in the synchronous coherent
- * page:
+ * for a bounded rectangle using three control blocks in the synchronous
+ * coherent page:
  *
  *   setup commands -> contiguous device-to-host DB read -> close commands
  *
@@ -945,7 +946,8 @@ static int wc_present_readback_locked(struct wildcat_device *wc,
  * dma_mutex after wc_ring_drain().
  */
 static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
-				    u32 width, u32 height, u64 seq)
+				    u32 width, u32 height, u64 seq,
+				    bool present)
 {
 	enum {
 		WC_READBACK_SETUP_OFFSET = 0,
@@ -970,7 +972,8 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 	int ret;
 
 	if (!width || !height ||
-	    width > WC_READBACK_MAX_DIM || height > WC_READBACK_MAX_DIM)
+	    width > WC_READBACK_MAX_WIDTH ||
+	    height > WC_READBACK_MAX_HEIGHT)
 		return -EINVAL;
 	pixel_count = width * height;
 	pixel_bytes = pixel_count * 4;
@@ -980,7 +983,8 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 	BUILD_BUG_ON(WC3D_READBACK_SETUP_WORDS * sizeof(__le32) >
 		     WC_READBACK_PIXEL_OFFSET);
 	BUILD_BUG_ON(ALIGN(WC_READBACK_PIXEL_OFFSET +
-			   WC_READBACK_MAX_DIM * WC_READBACK_MAX_DIM * 4,
+			   WC_READBACK_MAX_WIDTH *
+			   WC_READBACK_MAX_HEIGHT * 4,
 			   0x100) +
 		     WC3D_READBACK_CLOSE_WORDS * sizeof(__le32) >
 		     WC_DMABUF_SIZE);
@@ -1049,7 +1053,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 		 pixel[0], pixel[1], pixel[2], pixel[3],
 		 middle[0], middle[1], middle[2], middle[3],
 		 last[0], last[1], last[2], last[3]);
-	if (READ_ONCE(param_present_probe)) {
+	if (present) {
 		ret = wc_present_readback_locked(wc, pixel, width, height);
 		if (ret) {
 			drm_err(&wc->drm,
@@ -1085,7 +1089,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	u32 len, stream_words;
 	u64 seq;
 	bool first_use;
-	int readback_dim, ret;
+	int present_mode, readback_dim, ret;
 
 	*out_seq = 0;
 	if (!wc->dma_ok || !wc->ring_ok || READ_ONCE(wc->dma_stopping))
@@ -1139,6 +1143,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	readback_dim = READ_ONCE(param_readback_probe);
 	if (readback_dim > 0) {
 		u32 size = readback_dim;
+		u32 width = size;
 		u32 x, y;
 
 		/*
@@ -1146,23 +1151,36 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 * issuing the ordered vendor pbuffer readback chain.  Its result
 		 * is logged only; no render-finished sequence is published.
 		 */
-		if (size > WC_READBACK_MAX_DIM ||
-		    size > wc->context3d.target.width ||
-		    size > wc->context3d.target.height) {
+		present_mode = READ_ONCE(param_present_probe);
+		if (present_mode < 0 || present_mode > 2) {
 			drm_err(&wc->drm,
-				"readback_probe: invalid square dimension %u (max %u)\n",
-				size, WC_READBACK_MAX_DIM);
+				"present_probe: invalid mode %d (expected 0..2)\n",
+				present_mode);
 			ret = -EINVAL;
 			goto out;
 		}
-		x = wc->context3d.target.width / 2 - size / 2;
+		if (present_mode == 2)
+			width = wc->context3d.target.width;
+		if (width > WC_READBACK_MAX_WIDTH ||
+		    size > WC_READBACK_MAX_HEIGHT ||
+		    width > wc->context3d.target.width ||
+		    size > wc->context3d.target.height) {
+			drm_err(&wc->drm,
+				"readback_probe: invalid rectangle %ux%u (max %ux%u)\n",
+				width, size, WC_READBACK_MAX_WIDTH,
+				WC_READBACK_MAX_HEIGHT);
+			ret = -EINVAL;
+			goto out;
+		}
+		x = wc->context3d.target.width / 2 - width / 2;
 		y = wc->context3d.target.height / 2 - size / 2;
 		wc_ring_drain(wc);
 		if (wc_engine_is_wedged(wc)) {
 			ret = -EIO;
 			goto out;
 		}
-		ret = wc_readback_probe_locked(wc, x, y, size, size, seq);
+		ret = wc_readback_probe_locked(wc, x, y, width, size, seq,
+					       present_mode != 0);
 		if (ret)
 			goto out;
 	} else if (param_occlusion_probe) {

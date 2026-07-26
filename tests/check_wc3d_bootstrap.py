@@ -390,6 +390,7 @@ def main() -> int:
     expected_ifb_init_first = ifb_init + expected_first
     expected_readback = readback_words(target, 640, 512)
     expected_readback_16 = readback_words(target, 632, 504, 16, 16)
+    expected_readback_1280x16 = readback_words(target, 0, 504, 1280, 16)
 
     actual_first, first_metadata_raw = run_dump(executable, None)
     actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
@@ -409,6 +410,9 @@ def main() -> int:
     actual_readback_16, readback_16_metadata_raw = run_dump(
         executable, "readback-16x16"
     )
+    actual_readback_1280x16, readback_1280x16_metadata_raw = run_dump(
+        executable, "readback-1280x16"
+    )
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
     compare("ifb_init orphan", actual_ifb_init, ifb_init)
@@ -427,6 +431,11 @@ def main() -> int:
         )
     compare("readback 1x1", actual_readback, expected_readback)
     compare("readback 16x16", actual_readback_16, expected_readback_16)
+    compare(
+        "readback 1280x16",
+        actual_readback_1280x16,
+        expected_readback_1280x16,
+    )
 
     metadata_cases = [
         ("first-use", first_metadata_raw, FIRST_USE_WORDS),
@@ -439,6 +448,11 @@ def main() -> int:
         ),
         ("readback 1x1", readback_metadata_raw, READBACK_WORDS),
         ("readback 16x16", readback_16_metadata_raw, READBACK_WORDS),
+        (
+            "readback 1280x16",
+            readback_1280x16_metadata_raw,
+            READBACK_WORDS,
+        ),
     ]
     metadata_cases.extend(
         (
@@ -478,6 +492,9 @@ def main() -> int:
     readback_16_bytes = struct.pack(
         f"<{len(actual_readback_16)}I", *actual_readback_16
     )
+    readback_1280x16_bytes = struct.pack(
+        f"<{len(actual_readback_1280x16)}I", *actual_readback_1280x16
+    )
     frame_hashes = [
         hashlib.sha256(
             struct.pack(f"<{len(actual)}I", *actual)
@@ -487,7 +504,7 @@ def main() -> int:
     print(
         "PASS: first-use 1856/1856, dynamic 46/46, ifb_init 63/63, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
-        "ifb_init+first-use 1919/1919, readback 1x1 and 16x16 "
+        "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
         "33/33 words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
@@ -500,6 +517,8 @@ def main() -> int:
         f"{hashlib.sha256(readback_bytes).hexdigest()} "
         "readback_16x16_sha256="
         f"{hashlib.sha256(readback_16_bytes).hexdigest()} "
+        "readback_1280x16_sha256="
+        f"{hashlib.sha256(readback_1280x16_bytes).hexdigest()} "
         + " ".join(
             f"ifb_init_frame{index}_sha256={digest}"
             for index, digest in enumerate(frame_hashes)
