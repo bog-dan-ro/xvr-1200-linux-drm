@@ -37,6 +37,9 @@ int main(int argc, char **argv)
 		DUMP_DYNAMIC,
 		DUMP_PBUFFER_CLEAR,
 		DUMP_FIRST_USE_CLEAR,
+		DUMP_DEPTHVIS_RESET,
+		DUMP_DEPTHVIS_FLUSH,
+		DUMP_FIRST_USE_CLEAR_DEPTHVIS,
 		DUMP_IFB_INIT,
 		DUMP_IFB_INIT_FIRST,
 		DUMP_IFB_INIT_FRAME_0,
@@ -67,6 +70,12 @@ int main(int argc, char **argv)
 			mode = DUMP_PBUFFER_CLEAR;
 		else if (!strcmp(argv[1], "first-use-clear"))
 			mode = DUMP_FIRST_USE_CLEAR;
+		else if (!strcmp(argv[1], "depthvis-reset"))
+			mode = DUMP_DEPTHVIS_RESET;
+		else if (!strcmp(argv[1], "depthvis-flush"))
+			mode = DUMP_DEPTHVIS_FLUSH;
+		else if (!strcmp(argv[1], "first-use-clear-depthvis"))
+			mode = DUMP_FIRST_USE_CLEAR_DEPTHVIS;
 		else if (!strcmp(argv[1], "ifb-init"))
 			mode = DUMP_IFB_INIT;
 		else if (!strcmp(argv[1], "ifb-init-first"))
@@ -97,6 +106,18 @@ int main(int argc, char **argv)
 		if (wc3d_build_preamble(&writer, &target, 1) ||
 		    wc3d_build_pbuffer_clear(&writer, &target, 0xff000000) ||
 		    wc3d_build_preamble(&writer, &target, 0))
+			return 3;
+	} else if (mode == DUMP_DEPTHVIS_RESET) {
+		if (wc3d_build_depthvis_reset(&writer, 0x80000000))
+			return 3;
+	} else if (mode == DUMP_DEPTHVIS_FLUSH) {
+		if (wc3d_build_depthvis_flush(&writer, 2))
+			return 3;
+	} else if (mode == DUMP_FIRST_USE_CLEAR_DEPTHVIS) {
+		if (wc3d_build_preamble(&writer, &target, 1) ||
+		    wc3d_build_pbuffer_clear(&writer, &target, 0xff000000) ||
+		    wc3d_build_preamble(&writer, &target, 0) ||
+		    wc3d_build_depthvis_reset(&writer, 0x80000000))
 			return 3;
 	} else if (mode == DUMP_IFB_INIT) {
 		if (wc3d_put_ifb_init_orphan(&writer))

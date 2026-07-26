@@ -77,6 +77,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, bool clear_pbuffer,
+			      bool reset_depthvis,
 			      u32 *out_words,
 			      bool *out_first_use)
 {
@@ -112,6 +113,9 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 				       0xff000000) ||
 	     wc3d_build_preamble(&writer, &wc->context3d.target, false)))
 		return -E2BIG;
+	if (reset_depthvis &&
+	    wc3d_build_depthvis_reset(&writer, 0x80000000))
+		return -E2BIG;
 	if (emit.index != writer.count ||
 	    writer.count + client_words > capacity_words)
 		return -EIO;
@@ -120,6 +124,30 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	       (size_t)client_words * sizeof(*dst));
 	*out_words = writer.count + client_words;
 	*out_first_use = first_use;
+	return 0;
+}
+
+int wc_3d_build_depthvis_flush(__le32 *dst, u32 capacity_words,
+			       u32 num_cougars, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (capacity_words < WC3D_DEPTHVIS_FLUSH_WORDS)
+		return -E2BIG;
+	if (wc3d_build_depthvis_flush(&writer, num_cougars))
+		return -EINVAL;
+	if (emit.index != writer.count ||
+	    writer.count != WC3D_DEPTHVIS_FLUSH_WORDS)
+		return -EIO;
+	*out_words = writer.count;
 	return 0;
 }
 

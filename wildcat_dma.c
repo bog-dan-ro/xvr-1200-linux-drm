@@ -824,62 +824,78 @@ out:
 	return ret;
 }
 
-/* DEBUG (occlusion_probe=1): after the DRAW's source DMA is consumed, read the
- * geometry occlusion / pixel-pass count, replicating the vendor
- * TCGetOcclusionResult@0x3596a exactly. This is a separate raster-pipe probe:
- *   - PIO-emits a readback block to the vendor's command-FIFO RING at BAR1 byte
- *     0x1000 (word 0x400) — a sequential-address ring, NOT our 0x6000 single-port
- *     2D FIFO; polls GRFSTAT 0xc05 (byte 0x3014), triggers readback via 0xc06
- *     (byte 0x3018), waits 0x1004 (byte 0x4010) bit2, reads the FIFO output dummy;
- *   - then per-cougar routes the GSR (1<<(cougar+8)|0x1000000) and reads the
- *     occlusion count reg 0x20b7 (byte 0x82dc) bits 0xf00000, OR-accumulating;
- *   - restores gsr_main (vendor leaves 0x10f01ff; we re-assert known-good).
- * Caller holds dma_mutex after wc_ring_drain. Bounded spins keep a stuck FIFO
- * from hanging forever. Returns the OR of the per-cougar 0xf00000 fields
- * (0 => no fragments latched).
+/*
+ * DEBUG (occlusion_probe=1): safe Solaris depth-visibility measurement.
+ *
+ * The DRAW prefix first emits ogl_ifb_eval_occlusion_test's exact reset
+ * packet.  After source-DMA retirement, this function mirrors
+ * jfb_save_depthvis_one_screen:
+ *
+ *   Cougar flush command -> one-word TBus 0x8000 drain ->
+ *   one-word alpha/depth register read from TBus 0x82dc
+ *
+ * All three operations form one ordered DMA chain.  This avoids the old
+ * RHEL3 PIO reconstruction, its broadcast-GSR writes and its repeated-use
+ * hang.  Caller holds dma_mutex after wc_ring_drain().
  */
-#define WC_OCC_FIFO	0x1000		/* vendor PIO command-FIFO ring (word 0x400) */
-#define WC_OCC_GRFSTAT	0x3014		/* reg 0xc05 */
-#define WC_OCC_READBACK	0x3018		/* reg 0xc06 (write 4 = trigger) */
-#define WC_OCC_STATUS	0x4010		/* reg 0x1004 */
-#define WC_OCC_COUNT	0x82dc		/* reg 0x20b7 (bits 0xf00000) */
-static u32 wc_occlusion_probe(struct wildcat_device *wc)
+#define WC_DEPTHVIS_DRAIN_OFFSET	0x100
+#define WC_DEPTHVIS_RESULT_OFFSET	0x104
+#define WC_TBUS_ALPHA_DEPTH		0x82dc
+static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
 {
-	static const u32 blk[14] = {
-		0x0040000d, 0x5b000002, 0x5a000000, 0x54ff03ff, 0x5c0000ff,
-		0x61000001, 0x00000000, 0x41001000, 0x00000000, 0x00010001,
-		0x51000000, 0x51000000, 0x51000000, 0x51000000,
-	};
-	void __iomem *r = wc->regs, *fifo = r + WC_OCC_FIFO;
-	u32 result = 0;
-	int i, t;
+	__le32 *command = wc->dmabuf;
+	__le32 *drain = (__le32 *)((u8 *)wc->dmabuf +
+				   WC_DEPTHVIS_DRAIN_OFFSET);
+	__le32 *result = (__le32 *)((u8 *)wc->dmabuf +
+				    WC_DEPTHVIS_RESULT_OFFSET);
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	__le32 *cb2 = cb1 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
+	u32 command_words, raw, visibility;
+	int ret;
 
-	/* FIFO idle (input word-count baseline 0x100) before we push */
-	for (t = 200000; t && (readl(r + WC_OCC_GRFSTAT) & 0x3ff) != 0x100; t--)
-		cpu_relax();
-	for (i = 0; i < 14; i++)
-		writel(cpu_to_le32(blk[i]), fifo + i * 4);
-	/* drain + output-ready handshake (vendor's three spins) */
-	for (t = 200000; t && (readl(r + WC_OCC_GRFSTAT) & 0x3ff) != 0x100; t--)
-		cpu_relax();
-	for (t = 200000; t && !(readl(r + WC_OCC_GRFSTAT) & 0x8000); t--)
-		cpu_relax();
-	for (t = 200000; t && !(readl(r + WC_OCC_STATUS) & 4); t--)
-		cpu_relax();
-	writel(4, r + WC_OCC_READBACK);			/* trigger the readback */
-	for (t = 200000; t && (readl(r + WC_OCC_GRFSTAT) >> 16) == 0; t--)
-		cpu_relax();
-	(void)readl(fifo + 14 * 4);			/* dummy readback pop */
-	writel(cpu_to_le32(0x00400002), fifo + 14 * 4);	/* close the PassThrough block */
-	writel(cpu_to_le32(0x5a000001), fifo + 15 * 4);
-	writel(cpu_to_le32(0x5b000001), fifo + 16 * 4);
-	for (i = 0; i < (int)wc->num_cougars; i++) {
-		wc_write_gsr(wc, (1u << (i + 8)) | 0x01000000);	/* route to cougar i */
-		result |= readl(r + WC_OCC_COUNT) & 0x00f00000;
+	BUILD_BUG_ON(WC3D_DEPTHVIS_FLUSH_WORDS * sizeof(__le32) >
+		     WC_DEPTHVIS_DRAIN_OFFSET);
+	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
+
+	ret = wc_3d_build_depthvis_flush(command,
+					 WC_DEPTHVIS_DRAIN_OFFSET /
+					 sizeof(*command),
+					 wc->num_cougars, &command_words);
+	if (ret)
+		return ret;
+	*drain = cpu_to_le32(0xa5a5a5a5);
+	*result = cpu_to_le32(0xa5a5a5a5);
+
+	wc_dma_build_cb(cb0, wc->dmabuf_bus,
+			command_words * sizeof(__le32),
+			WC_TBUS_FIFO, 0, cb1_bus);
+	wc_dma_build_cb(cb1,
+			wc->dmabuf_bus + WC_DEPTHVIS_DRAIN_OFFSET,
+			sizeof(*drain), WC_TBUS_DB_READ, WC_CB_READ, cb2_bus);
+	wc_dma_build_cb(cb2,
+			wc->dmabuf_bus + WC_DEPTHVIS_RESULT_OFFSET,
+			sizeof(*result), WC_TBUS_ALPHA_DEPTH,
+			WC_CB_READ | WC_CB_INT_EN, 0);
+
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					 "depth-visibility readback timeout");
+	if (ret) {
+		drm_err(&wc->drm,
+			"depthvis_probe: ordered DMA chain failed (%d)\n", ret);
+		return ret;
 	}
-	wc_write_gsr(wc, 0x010f01ff);			/* vendor broadcast (transient) */
-	wc_write_gsr(wc, wc->gsr_main);			/* re-assert known-good routing */
-	return result;
+	dma_rmb();
+	raw = le32_to_cpu(*result);
+	visibility = (raw & 0x00f00000) >> 20;
+	drm_info(&wc->drm,
+		 "depthvis_probe: DRAW seq %llu alpha/depth %08x visibility 0x%x (%s), drain %08x\n",
+		 (unsigned long long)seq, raw, visibility,
+		 visibility ? "samples passed" : "no samples passed",
+		 le32_to_cpu(*drain));
+	return 0;
 }
 
 #define WC_READBACK_MAX_WIDTH	2048u
@@ -1088,7 +1104,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	unsigned int slot;
 	u32 len, stream_words;
 	u64 seq;
-	bool clear_pbuffer, first_use;
+	bool clear_pbuffer, first_use, reset_depthvis;
 	int present_mode, readback_dim, ret;
 
 	*out_seq = 0;
@@ -1117,10 +1133,12 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		goto out;
 
 	clear_pbuffer = READ_ONCE(param_pbuffer_clear);
+	reset_depthvis = READ_ONCE(param_occlusion_probe) != 0;
 	wc_write_gsr(wc, wc->gsr_main);		/* known-good per-head route */
 	ret = wc_3d_build_stream_locked(wc, wc->slot_buf[slot],
 					WC_RING_SLOT_BYTES / sizeof(u32),
 					cmd_le, n_words, clear_pbuffer,
+					reset_depthvis,
 					&stream_words,
 					&first_use);
 	if (ret)
@@ -1146,6 +1164,21 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		drm_info(&wc->drm,
 			 "pbuffer_clear: DRAW seq %llu includes opaque-black full-target clear\n",
 			 (unsigned long long)seq);
+
+	if (reset_depthvis) {
+		/*
+		 * Explicit diagnostic exception: the Solaris visibility readback
+		 * must follow the DRAW in the same ordered engine timeline.
+		 */
+		wc_ring_drain(wc);
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		ret = wc_depthvis_probe_locked(wc, seq);
+		if (ret)
+			goto out;
+	}
 
 	readback_dim = READ_ONCE(param_readback_probe);
 	if (readback_dim > 0) {
@@ -1190,21 +1223,6 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 					       present_mode != 0);
 		if (ret)
 			goto out;
-	} else if (param_occlusion_probe) {
-		/*
-		 * Explicit debug exception: force this queue through the DMA
-		 * consumption boundary before issuing the vendor readback probe.
-		 * Neither the drain nor WC_STATUS is promoted to render-finished.
-		 */
-		wc_ring_drain(wc);
-		if (!wc_engine_is_wedged(wc)) {
-			u32 occ = wc_occlusion_probe(wc);
-
-			drm_info(&wc->drm,
-				 "occlusion_probe: DRAW seq %llu DMA-consumed; pixel-pass 0x%06x (%s)\n",
-				 (unsigned long long)seq, occ,
-				 occ ? "FRAGMENTS RASTERISED" : "no fragments");
-		}
 	}
 out:
 	mutex_unlock(&wc->dma_mutex);

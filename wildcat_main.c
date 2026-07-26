@@ -101,13 +101,12 @@ int param_dma_drain = 1;
 module_param_named(dma_drain, param_dma_drain, int, 0644);
 MODULE_PARM_DESC(dma_drain, "1=wc_rop_wait engine-drain around DMA scanout strips (default), 0=off (bisect)");
 
-/* occlusion_probe=1: after each native DRAW, read the geometry occlusion/pixel-
- * pass count (reg 0x20b7 & 0xf00000, per-cougar) via the vendor readback
- * sequence and dmesg it — a debug measurement to determine whether the raster
- * pipe generated ANY fragments (nonzero) or none (geometry overlay silent). */
+/* occlusion_probe=1: reset and read the geometry depth-visibility bits through
+ * Solaris' ordered DMA path.  This is a debug measurement of whether any
+ * samples passed; it is not a render-completion ABI. */
 int param_occlusion_probe;
 module_param_named(occlusion_probe, param_occlusion_probe, int, 0644);
-MODULE_PARM_DESC(occlusion_probe, "1=read+log the occlusion/pixel-pass count after each DRAW (debug)");
+MODULE_PARM_DESC(occlusion_probe, "1=reset and DMA-read depth visibility after each DRAW (debug)");
 
 /*
  * readback_probe=N: after each native DRAW, run the vendor's ordered

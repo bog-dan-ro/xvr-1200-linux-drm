@@ -307,8 +307,11 @@ void wc_3d_target_update(struct wildcat_device *wc);
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, bool clear_pbuffer,
+			      bool reset_depthvis,
 			      u32 *out_words,
 			      bool *out_first_use);
+int wc_3d_build_depthvis_flush(__le32 *dst, u32 capacity_words,
+			       u32 num_cougars, u32 *out_words);
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
