@@ -8,12 +8,11 @@
  * Solaris jfb ifb_dma_start/ifb_dma_intr/ifb_dma_link — the two OSes drive
  * the identical ring protocol).
  *
- * Two submission paths share the engine (never concurrently — the sync path
- * is probe-time only, the ring is runtime scanout):
+ * Two submission protocols share the engine and are serialized by dma_mutex:
  *  - wc_dma_submit_sync: ONE control block, synchronous — probe self-tests,
- *    ucode upload, the wait-all fence.
+ *    ucode upload, wait-all and the scanout A/B fallback.
  *  - the M11 chained ring (wc_ring_*): many CBs in flight, ISR-reaped — the
- *    async scanout path that replaced per-strip GO-wait-GO.
+ *    async scanout path plus Phase-2 kernel-owned geometry jobs.
  *
  * Interrupt policy: we arm ONLY the DMA-completion pair (status 0x60000).
  * The vendor also arms the routed-subsystem (VRT/pause, 0x80000) and
@@ -21,6 +20,29 @@
  * NOTE the vendor ISR's broadcast routing write 0x10f01ff is FATAL on
  * XVR-1200, so our future VRT service must iterate per-cougar routes. */
 
+static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
+{
+	if (atomic_cmpxchg(&wc->engine_wedged, 0, 1) == 0) {
+		unsigned long flags;
+		u32 pos;
+
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		for (pos = wc->ring_tail; pos != wc->ring_head; pos++) {
+			struct wc_job *job = &wc->ring_job[pos & WC_RING_MASK];
+
+			if (job->type == WC_JOB_GEOMETRY && !job->dma_consumed)
+				job->error = -EIO;
+		}
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		drm_err(&wc->drm,
+			"engine wedged after %s; rejecting new DMA/2D/3D work\n",
+			where);
+	}
+
+	/* WAIT and ring-space sleepers must observe the terminal error now. */
+	wake_up_all(&wc->ring_wq);
+	wake_up_all(&wc->submit_wq);
+}
 
 /* ---- DMA ring reaper (M11) ------------------------------------------------
  *
@@ -37,9 +59,11 @@
 static void wc_ring_reap(struct wildcat_device *wc)
 {
 	bool advanced = false;
+	bool submit_advanced = false;
 
 	while (wc->ring_tail != wc->ring_head) {
 		unsigned int slot = wc->ring_tail & WC_RING_MASK;
+		struct wc_job *job = &wc->ring_job[slot];
 		u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
 		u32 nextcb = readl(wc->regs + WC_DMA_NEXTCB);
 		u32 curcb  = readl(wc->regs + WC_DMA_CURCB);
@@ -66,12 +90,93 @@ static void wc_ring_reap(struct wildcat_device *wc)
 				readl(wc->regs + WC_DMA_CTRL);
 			}
 		}
+		if (job->type == WC_JOB_GEOMETRY && job->sequence) {
+			/*
+			 * This is the vendor-proved host event: the DMA engine has
+			 * consumed this slot's terminal CB, so its coherent source may
+			 * be reused.  It is not evidence that Cougar's resolver has
+			 * finished the draw.
+		 */
+			job->dma_consumed = true;
+			if (!job->error && !wc_engine_is_wedged(wc) &&
+			    job->sequence > READ_ONCE(wc->submit_seq_dma_done)) {
+				WRITE_ONCE(wc->submit_seq_dma_done, job->sequence);
+				submit_advanced = true;
+			}
+		}
 		WRITE_ONCE(wc->ring_tail, wc->ring_tail + 1);
 		wc->ring_reaped++;
 		advanced = true;
 	}
 	if (advanced)
-		wake_up(&wc->ring_wq);
+		wake_up_all(&wc->ring_wq);
+	if (submit_advanced)
+		wake_up_all(&wc->submit_wq);
+}
+
+/* Process-context fallback for a missed completion IRQ (not a render poll). */
+void wc_ring_poll(struct wildcat_device *wc)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(wc->ring_ok) || READ_ONCE(wc->dma_stopping))
+		return;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc_ring_reap(wc);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+/*
+ * Reserve ring_head's slot while the caller holds dma_mutex.  IRQ retirement
+ * is preferred, but the 10 ms wakeups also run wc_ring_reap so one lost IRQ
+ * cannot manufacture a permanent full ring.  A genuine 500 ms stall wedges
+ * the runtime engine and stops all new work.
+ */
+static int wc_ring_reserve_locked(struct wildcat_device *wc,
+				  unsigned int *slot)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+	unsigned long flags;
+	bool counted = false;
+
+	for (;;) {
+		if (READ_ONCE(wc->dma_stopping) || !READ_ONCE(wc->ring_ok))
+			return -ENODEV;
+		if (wc_engine_is_wedged(wc))
+			return -EIO;
+
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_reap(wc);
+		if ((u32)(wc->ring_head - wc->ring_tail) < WC_RING_SLOTS) {
+			*slot = wc->ring_head & WC_RING_MASK;
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			return 0;
+		}
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+		if (!counted) {
+			wc->ring_full_waits++;
+			counted = true;
+		}
+		if (time_after_eq(jiffies, deadline)) {
+			wc->ring_timeouts++;
+			drm_err_ratelimited(&wc->drm,
+				"DMA ring stall: %u in-flight, ctrl %08x next %08x cur %08x\n",
+				(u32)(READ_ONCE(wc->ring_head) -
+				      READ_ONCE(wc->ring_tail)),
+				readl(wc->regs + WC_DMA_CTRL),
+				readl(wc->regs + WC_DMA_NEXTCB),
+				readl(wc->regs + WC_DMA_CURCB));
+			wc_engine_wedge(wc, "ring-space timeout");
+			return -ETIMEDOUT;
+		}
+
+		wait_event_timeout(wc->ring_wq,
+			(u32)(READ_ONCE(wc->ring_head) -
+			      READ_ONCE(wc->ring_tail)) < WC_RING_SLOTS ||
+			READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc),
+			msecs_to_jiffies(10));
+	}
 }
 
 static irqreturn_t wc_irq(int irq, void *arg)
@@ -118,31 +223,21 @@ static irqreturn_t wc_irq(int irq, void *arg)
  * (findings/phase6_kms/drm_wildcat_endian_audit.tsv). */
 
 
-/* Submit one transfer described by a single control block and POLL for its
- * completion. bus/len describe the (coherent) host buffer, tbus the on-chip
- * destination, ctrl_extra ORs additional control bits (WC_CB_READ). Polling
- * (not the completion IRQ) is used so this is safe from ANY caller context —
- * the scanout flush runs from the atomic-commit/deferred-io path where a
- * wait_for_completion could sit with the completion IRQ effectively unserviced
- * and time out (observed: dma_scanout froze the console). The vendor's
- * synchronous path (CGStartDma) polls too. The IRQ handler still runs to ack
- * the interrupt; it just isn't the completion signal here. */
-int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
-			      u32 len, u32 tbus, u32 ctrl_extra)
+/*
+ * Build one legacy single control block for [bus,len] -> tbus, start the
+ * engine, and wait for DMA consumption (IRQ-signalled with a bounded register
+ * poll fallback). The caller holds dma_mutex and has drained the chained ring.
+ */
+static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
+			       u32 len, u32 tbus, u32 ctrl_extra)
 {
 	u32 *cb = (u32 *)wc->cb;
 	unsigned long flags;
 	u32 v;
 	int ret = 0, i;
 
-	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
-		return -ENODEV;
-
-	mutex_lock(&wc->dma_mutex);
-	if (READ_ONCE(wc->dma_stopping)) {
-		ret = -ENODEV;
-		goto out;
-	}
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
 
 	cb[0] = 0;					/* no scatter table */
 	cb[1] = cpu_to_le32((u32)bus);
@@ -165,8 +260,7 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 		 * update rather than block (a 3s busy-wait here turned the
 		 * occasional engine stall into a hard multi-second freeze). */
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
-		ret = -EBUSY;
-		goto out;
+		return -EBUSY;
 	}
 	writel(0, wc->regs + WC_DMA_CURCB);
 	writel(0, wc->regs + WC_DMA_STATUS1);
@@ -184,9 +278,8 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 	 * IRQ doesn't arrive in time, fall back to the register busy-poll so a
 	 * missed interrupt can never hang. */
 	if (param_dma_irq &&
-	    wait_for_completion_timeout(&wc->dma_done, msecs_to_jiffies(100))) {
-		goto done;		/* completed via interrupt */
-	}
+	    wait_for_completion_timeout(&wc->dma_done, msecs_to_jiffies(100)))
+		return 0;		/* completed via interrupt */
 	if (param_dma_irq) {
 		wc->poll_fallbacks++;
 		drm_dbg(&wc->drm, "DMA IRQ miss #%u, polling (status %08x)\n",
@@ -210,9 +303,45 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 			readl(wc->regs + WC_DMA_CURCB),
 			readl(wc->regs + WC_DMA_NEXTCB), (u32)wc->cb_bus);
 		ret = -ETIMEDOUT;
+		wc_engine_wedge(wc, "synchronous DMA timeout");
 	}
-done:
-out:
+	return ret;
+}
+
+/* Submit one transfer described by a single control block and wait for its
+ * completion (IRQ-signalled, register-poll fallback). bus/len describe the
+ * (coherent) host buffer, tbus the on-chip destination, ctrl_extra ORs
+ * additional control bits (WC_CB_READ). Serialized against every other engine
+ * producer by dma_mutex. Probe self-tests, ucode upload, wait-all and the
+ * synchronous scanout A/B path use this; it drains the async ring first.
+ */
+int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
+		       u32 len, u32 tbus, u32 ctrl_extra)
+{
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping))
+		ret = -ENODEV;
+	else if (wc_engine_is_wedged(wc))
+		ret = -EIO;
+	else {
+		/*
+		 * Runtime geometry now uses the shared ring asynchronously.  Drain
+		 * it before a legacy single-CB transfer so the two hardware queue
+		 * protocols can never overlap.
+		 */
+		wc_ring_drain(wc);
+		if (wc_engine_is_wedged(wc))
+			ret = -EIO;
+		else
+			ret = __wc_dma_run_locked(wc, bus, len, tbus, ctrl_extra);
+	}
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
 }
@@ -332,12 +461,18 @@ static u32 wc_build_image_write(void *buf, int x, int y, int w, int h,
  * previous slot's CB linkAddress to this CB, then re-check the race: if the
  * engine already drained (NEXTCB==0 and CURCB==prev CB) our link landed too
  * late, so restart at this CB; otherwise the engine follows the patched link. */
-static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus)
+static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
+				  enum wc_job_type type, u64 sequence)
 {
 	unsigned int slot = wc->ring_head & WC_RING_MASK;
+	struct wc_job *job = &wc->ring_job[slot];
 	u32 *cb = (u32 *)&wc->cbring[slot * WC_CB_WORDS];
 	u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
 
+	*job = (struct wc_job) {
+		.type = type,
+		.sequence = sequence,
+	};
 	cb[0] = 0;					/* no scatter-gather table */
 	cb[1] = cpu_to_le32((u32)wc->slot_bus[slot]);	/* source (payload) */
 	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) | WC_CB_INT_EN);
@@ -413,37 +548,18 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	}
 
 	mutex_lock(&wc->dma_mutex);		/* single producer for the ring */
-	if (READ_ONCE(wc->dma_stopping))
+	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
 		goto out;
 	for (ry = 0; ry < h; ry += rows_per) {
 		unsigned int sr = min(rows_per, h - ry), r, c, slot, i;
 		unsigned long flags;
 		u32 *b;
+		int ret;
 
 		/* 1. reserve a free slot: reap what's done, sleep only if full */
-		spin_lock_irqsave(&wc->irq_lock, flags);
-		wc_ring_reap(wc);
-		while ((u32)(wc->ring_head - wc->ring_tail) >= WC_RING_SLOTS) {
-			spin_unlock_irqrestore(&wc->irq_lock, flags);
-			wc->ring_full_waits++;
-			if (!wait_event_timeout(wc->ring_wq,
-				(u32)(wc->ring_head - READ_ONCE(wc->ring_tail)) <
-					WC_RING_SLOTS,
-				msecs_to_jiffies(500))) {
-				wc->ring_timeouts++;
-				drm_err_ratelimited(&wc->drm,
-					"dma ring stall: %u in-flight, ctrl %08x next %08x cur %08x\n",
-					(u32)(wc->ring_head - wc->ring_tail),
-					readl(wc->regs + WC_DMA_CTRL),
-					readl(wc->regs + WC_DMA_NEXTCB),
-					readl(wc->regs + WC_DMA_CURCB));
-				goto out;	/* drop rest; next redraw recovers */
-			}
-			spin_lock_irqsave(&wc->irq_lock, flags);
-			wc_ring_reap(wc);
-		}
-		slot = wc->ring_head & WC_RING_MASK;	/* free while in-flight<N */
-		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		ret = wc_ring_reserve_locked(wc, &slot);
+		if (ret)
+			goto out;
 
 		/* 2. build the strip's image-write into the slot bounce (CPU) */
 		b = wc->slot_buf[slot];
@@ -460,8 +576,11 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 		b[i++] = cpu_to_le32(0x5b000001);
 
 		/* 3. append to the chain — the engine pipelines it, no wait */
+		if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
+			goto out;
 		spin_lock_irqsave(&wc->irq_lock, flags);
-		wc_ring_append_locked(wc, i * 4, WC_TBUS_FIFO);
+		wc_ring_append_locked(wc, i * 4, WC_TBUS_FIFO,
+				      WC_JOB_SCANOUT, 0);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 	}
 	/* Drain THIS flush before returning so its bounce slots can't be reused
@@ -491,6 +610,8 @@ void wc_ring_drain(struct wildcat_device *wc)
 
 	if (!wc->ring_ok)
 		return;
+	if (wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping))
+		return;
 	for (spin = 500; spin; spin--) {		/* up to ~500 ms */
 		bool idle;
 		u32 ctrl, nextcb;
@@ -506,13 +627,16 @@ void wc_ring_drain(struct wildcat_device *wc)
 			break;
 		msleep(1);
 	}
-	if (!spin)
+	if (!spin) {
 		drm_warn(&wc->drm,
 			 "ring drain timeout: %u in-flight, ctrl %08x next %08x cur %08x\n",
 			 (u32)(wc->ring_head - wc->ring_tail),
 			 readl(wc->regs + WC_DMA_CTRL),
 			 readl(wc->regs + WC_DMA_NEXTCB),
 			 readl(wc->regs + WC_DMA_CURCB));
+		if (!READ_ONCE(wc->dma_stopping))
+			wc_engine_wedge(wc, "ring drain timeout");
+	}
 	wc_rop_wait(wc->regs);
 }
 
@@ -533,7 +657,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	unsigned int cap_px = (WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
 	unsigned int rows_per, ry;
 
-	if (!w || !h)
+	if (!w || !h || wc_engine_is_wedged(wc) ||
+	    READ_ONCE(wc->dma_stopping))
 		return;
 	if (!shadow->data[0].vaddr) {		/* nothing mapped -> would zero-fill */
 		drm_err_ratelimited(&wc->drm, "dma flush: no shadow vaddr\n");
@@ -569,11 +694,14 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 		b[i++] = cpu_to_le32(0x5a000001);
 		b[i++] = cpu_to_le32(0x5b000001);
 		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
-		if (ret)
+		if (ret) {
 			drm_err_ratelimited(&wc->drm,
 				"dma flush submit %d (rect %ux%u @%d,%d strip@%u/%u)\n",
 				ret, w, sr, x1, y1 + ry, ry, h);
-		if (param_dma_drain)
+			if (ret == -EIO || ret == -ENODEV)
+				break;
+		}
+		if (param_dma_drain && !wc_engine_is_wedged(wc))
 			wc_rop_wait(wc->regs);	/* let the engine drain the FIFO */
 	}
 	if (param_dma_scanout > 1)		/* verbose: log every flush */
@@ -616,18 +744,34 @@ void wc_flush_rect32_dma(struct wildcat_device *wc,
  * is used directly — the same path wc_fast_clear / the 8bpp heal-copy already
  * drive. `rlow_color` is the hardware red-low pixel value (FILL only). */
 int wc_2d_op(struct wildcat_device *wc, bool is_copy,
-	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color)
+	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color,
+	     u64 *out_seq)
 {
+	unsigned long flags;
 	int ret = 0;
+
+	if (out_seq)
+		*out_seq = 0;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
 
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
 	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
 	wc_ring_drain(wc);			/* no scanout DMA on the FIFO */
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
 	if (!wc_rop_wait(wc->regs)) {		/* engine idle before we push */
 		ret = -ETIMEDOUT;
+		wc_engine_wedge(wc, "2D pre-submit idle timeout");
 		goto out;
 	}
 	wc_write_gsr(wc, wc->gsr_main);		/* known-good routing (no-op if set) */
@@ -636,8 +780,181 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	else
 		wc_fill_jfb(wc->regs, dx, dy, w, h, rlow_color,
 			    WC_ROP_COPY, 0xffffffff);
-	if (!wc_rop_wait(wc->regs))		/* op retired */
+	if (!wc_rop_wait(wc->regs)) {		/* op retired */
 		ret = -ETIMEDOUT;
+		wc_engine_wedge(wc, "2D completion timeout");
+		goto out;
+	}
+	if (out_seq) {
+		u64 seq = ++wc->submit_seq_next;
+
+		/*
+		 * CLEAR is PIO rather than a ring job, but reaches the same ABI
+		 * source-consumed boundary synchronously after wc_rop_wait().
+		 * Serialize publication with the IRQ reaper's DRAW updates.
+		 */
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (seq > READ_ONCE(wc->submit_seq_dma_done))
+			WRITE_ONCE(wc->submit_seq_dma_done, seq);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		*out_seq = seq;
+		wake_up_all(&wc->submit_wq);
+	}
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/* DEBUG (occlusion_probe=1): after the DRAW's source DMA is consumed, read the
+ * geometry occlusion / pixel-pass count, replicating the vendor
+ * TCGetOcclusionResult@0x3596a exactly. This is a separate raster-pipe probe:
+ *   - PIO-emits a readback block to the vendor's command-FIFO RING at BAR1 byte
+ *     0x1000 (word 0x400) — a sequential-address ring, NOT our 0x6000 single-port
+ *     2D FIFO; polls GRFSTAT 0xc05 (byte 0x3014), triggers readback via 0xc06
+ *     (byte 0x3018), waits 0x1004 (byte 0x4010) bit2, reads the FIFO output dummy;
+ *   - then per-cougar routes the GSR (1<<(cougar+8)|0x1000000) and reads the
+ *     occlusion count reg 0x20b7 (byte 0x82dc) bits 0xf00000, OR-accumulating;
+ *   - restores gsr_main (vendor leaves 0x10f01ff; we re-assert known-good).
+ * Caller holds dma_mutex after wc_ring_drain. Bounded spins keep a stuck FIFO
+ * from hanging forever. Returns the OR of the per-cougar 0xf00000 fields
+ * (0 => no fragments latched).
+ */
+#define WC_OCC_FIFO	0x1000		/* vendor PIO command-FIFO ring (word 0x400) */
+#define WC_OCC_GRFSTAT	0x3014		/* reg 0xc05 */
+#define WC_OCC_READBACK	0x3018		/* reg 0xc06 (write 4 = trigger) */
+#define WC_OCC_STATUS	0x4010		/* reg 0x1004 */
+#define WC_OCC_COUNT	0x82dc		/* reg 0x20b7 (bits 0xf00000) */
+static u32 wc_occlusion_probe(struct wildcat_device *wc)
+{
+	static const u32 blk[14] = {
+		0x0040000d, 0x5b000002, 0x5a000000, 0x54ff03ff, 0x5c0000ff,
+		0x61000001, 0x00000000, 0x41001000, 0x00000000, 0x00010001,
+		0x51000000, 0x51000000, 0x51000000, 0x51000000,
+	};
+	void __iomem *r = wc->regs, *fifo = r + WC_OCC_FIFO;
+	u32 result = 0;
+	int i, t;
+
+	/* FIFO idle (input word-count baseline 0x100) before we push */
+	for (t = 200000; t && (readl(r + WC_OCC_GRFSTAT) & 0x3ff) != 0x100; t--)
+		cpu_relax();
+	for (i = 0; i < 14; i++)
+		writel(cpu_to_le32(blk[i]), fifo + i * 4);
+	/* drain + output-ready handshake (vendor's three spins) */
+	for (t = 200000; t && (readl(r + WC_OCC_GRFSTAT) & 0x3ff) != 0x100; t--)
+		cpu_relax();
+	for (t = 200000; t && !(readl(r + WC_OCC_GRFSTAT) & 0x8000); t--)
+		cpu_relax();
+	for (t = 200000; t && !(readl(r + WC_OCC_STATUS) & 4); t--)
+		cpu_relax();
+	writel(4, r + WC_OCC_READBACK);			/* trigger the readback */
+	for (t = 200000; t && (readl(r + WC_OCC_GRFSTAT) >> 16) == 0; t--)
+		cpu_relax();
+	(void)readl(fifo + 14 * 4);			/* dummy readback pop */
+	writel(cpu_to_le32(0x00400002), fifo + 14 * 4);	/* close the PassThrough block */
+	writel(cpu_to_le32(0x5a000001), fifo + 15 * 4);
+	writel(cpu_to_le32(0x5b000001), fifo + 16 * 4);
+	for (i = 0; i < (int)wc->num_cougars; i++) {
+		wc_write_gsr(wc, (1u << (i + 8)) | 0x01000000);	/* route to cougar i */
+		result |= readl(r + WC_OCC_COUNT) & 0x00f00000;
+	}
+	wc_write_gsr(wc, 0x010f01ff);			/* vendor broadcast (transient) */
+	wc_write_gsr(wc, wc->gsr_main);			/* re-assert known-good routing */
+	return result;
+}
+
+/*
+ * Native 3D command-stream submit (DRM_IOCTL_WILDCAT_SUBMIT / DRAW).
+ * `cmd_le` is an already-validated little-endian Tomcat stream.  The kernel
+ * copies it into one coherent ring slot, stamps a slot-bound geometry job and
+ * returns after linking the CB.  The IRQ-first reaper publishes out_sequence
+ * only when hardware has consumed that terminal CB and the source slot is safe
+ * to reuse.
+ *
+ * This intentionally does NOT call wc_rop_wait or call that DMA event a render
+ * finish: Solaris ifb_dma_intr and RHEL WCProcessDPCChain prove host-buffer
+ * retirement, while ordinary Solaris glFinish separately emits the shared
+ * 0x63800000 flush trailer.  A resolver-finished sequence remains future work.
+ *
+ * dma_mutex is the single producer lock across geometry, scanout, 2D and the
+ * legacy synchronous path.  GSR is reasserted before the slot is linked; a
+ * misrouted FIFO write is fatal.  Requires the resident geometry dispatcher.
+ */
+int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
+		 u64 *out_seq)
+{
+	unsigned long flags;
+	unsigned int slot;
+	u32 len, stream_words;
+	u64 seq;
+	bool first_use;
+	int ret;
+
+	*out_seq = 0;
+	if (!wc->dma_ok || !wc->ring_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked || wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+	if (!n_words ||
+	    n_words > WC_RING_SLOT_BYTES / sizeof(u32) - WC3D_FIRST_USE_WORDS)
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = wc_ring_reserve_locked(wc, &slot);
+	if (ret)
+		goto out;
+
+	wc_write_gsr(wc, wc->gsr_main);		/* known-good per-head route */
+	ret = wc_3d_build_stream_locked(wc, wc->slot_buf[slot],
+					WC_RING_SLOT_BYTES / sizeof(u32),
+					cmd_le, n_words, &stream_words,
+					&first_use);
+	if (ret)
+		goto out;
+	len = stream_words * sizeof(u32);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	seq = ++wc->submit_seq_next;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_GEOMETRY, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_3d_submit_queued_locked(wc, first_use);
+	*out_seq = seq;
+	ret = 0;
+
+	if (param_occlusion_probe) {
+		/*
+		 * Explicit debug exception: force this queue through the DMA
+		 * consumption boundary before issuing the vendor readback probe.
+		 * Neither the drain nor WC_STATUS is promoted to render-finished.
+		 */
+		wc_ring_drain(wc);
+		if (!wc_engine_is_wedged(wc)) {
+			u32 occ = wc_occlusion_probe(wc);
+
+			drm_info(&wc->drm,
+				 "occlusion_probe: DRAW seq %llu DMA-consumed; pixel-pass 0x%06x (%s)\n",
+				 (unsigned long long)seq, occ,
+				 occ ? "FRAGMENTS RASTERISED" : "no fragments");
+		}
+	}
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
@@ -958,6 +1275,8 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 	mutex_init(&wc->dma_mutex);
 	init_completion(&wc->dma_done);
 	init_waitqueue_head(&wc->ring_wq);
+	init_waitqueue_head(&wc->submit_wq);	/* native 3D DMA-consumed fence */
+	atomic_set(&wc->engine_wedged, 0);
 
 	if (!param_dma)
 		return;
@@ -1099,4 +1418,3 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	wc_ucode_clear_geometry(wc);
 	dev_info(&pdev->dev, "DMA shutdown complete; PCI bus master disabled\n");
 }
-

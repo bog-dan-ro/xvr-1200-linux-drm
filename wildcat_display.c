@@ -105,6 +105,8 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 
 	if (!fb)
 		return;
+	if (wc_engine_is_wedged(wc))
+		return;		/* no further FIFO or framebuffer traffic until reboot */
 
 	if (wc->truecolor) {
 		wc_flush_rect32(wc, state, rect);
@@ -150,6 +152,11 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
 	struct drm_rect full;
 
+	if (wc_engine_is_wedged(wc)) {
+		drm_err_ratelimited(&wc->drm,
+			"refusing modeset on wedged graphics engine\n");
+		return;
+	}
 	wc_ring_drain(wc);	/* finish any DMA to the old surface first */
 	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
 	if (wc_modeset(wc, &crtc_state->adjusted_mode)) {

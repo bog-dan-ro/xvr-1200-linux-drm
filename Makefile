@@ -11,7 +11,7 @@ ifneq ($(KERNELRELEASE),)
 obj-m := wildcat_kms.o
 wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
 		 wildcat_display.o wildcat_dma.o wildcat_ucode.o \
-		 wildcat_cursor.o
+		 wildcat_cursor.o wildcat_3d.o
 else
 
 KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-sparc64
@@ -19,12 +19,22 @@ ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
 BLADE         ?= root@192.168.0.195
 SSH_OPTS      ?= -i $(HOME)/.ssh/claude_netblade -o IdentitiesOnly=yes -o PKCS11Provider=none -o BatchMode=yes
+HOSTCC        ?= cc
+HOSTCFLAGS    ?= -O2 -std=gnu11 -Wall -Wextra -Werror
+ORACLE_BIN    := tests/wc3d_bootstrap_dump
 
 all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) modules
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
+	$(RM) $(ORACLE_BIN)
+
+$(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
+	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
+
+oracle: $(ORACLE_BIN)
+	python3 tests/check_wc3d_bootstrap.py ./$(ORACLE_BIN)
 
 # Cross-build and copy the module to the blade (does NOT load it).
 deploy: all
@@ -45,5 +55,5 @@ unload:
 image:
 	scp $(SSH_OPTS) $(KDIR)/arch/sparc/boot/image $(BLADE):/boot/vmlinux-6.12.95-blade
 
-.PHONY: all clean deploy load unload image
+.PHONY: all clean oracle deploy load unload image
 endif

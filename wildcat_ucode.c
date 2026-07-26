@@ -15,20 +15,19 @@
  *   "TCAT" | n_init(<=0x400) | n_init init-command words |
  *   "TCAT" | format_version | software_version | packed type/segment counts |
  *   segments: { id, class, load_addr, size_in_32B_units(<=0xfff) } + code
- * COLD-LOAD MODEL (RHEL3 TCLoadCode, corrected per
- * findings/tomcat_firmware_gl_dma_usage_2026-07-22.md — the newest authority):
- * the vendor validates the whole 13-segment container but uploads **segment 0
- * only** (the main resident dispatcher, id 0 / type 0 / addr 0). Segments 1..12
- * are two overlay groups sharing the two instruction-RAM windows (type 1 @0xf80,
- * type 2 @0xf00 — only ONE of each can be resident); TCLoadCode caches them
- * host-side and demand-loads one on the first imaging/pixel op that needs it.
- * The resident overlay IDs therefore begin {0,0,0}: ordinary geometry (and our
- * framed raw 2D) is dispatched by resident segment 0 with NO overlay. This
- * driver has no GL submit path, so it uploads segment 0 (enough to forward
- * PassThrough-framed raw 2D image-writes) and keeps 1..12 cached for a future
- * native-GL demand loader — it never forces an overlay resident.
- * Every non-zero segment (a future demand load) is preceded by {0x13c00001, 0}
- * (processor select); segment 0 has no prefix. Each chunk = frame word
+ * COLD-LOAD MODELS (closed against clean Solaris 9 and RHEL3 decompilation):
+ * RHEL3 TCLoadCode uploads segment 0 only, caches segments 1..12, and leaves
+ * both overlay slots empty until TCProcessRequestBuffer demand-loads one.
+ * Solaris jfbdaemon instead calls tomcat_load_ucode for segment 0 and then
+ * segment 12 before it reports IFB_UCODE_LOADED; it never cold-loads segment 8.
+ * The target is Solaris/SPARC, so the default below follows its resident state
+ * {type0=0, type1=0, type2=12}. overlays=0 deliberately selects the RHEL3
+ * segment-0-only policy for A/B diagnosis. Segment 12 residency is a proved
+ * Solaris readiness prerequisite, not proof that an ordinary triangle executes
+ * that overlay. Segments 1..12 remain cached for future demand loading.
+ *
+ * Every non-zero segment is preceded by {0x13c00001, 0} (processor select);
+ * segment 0 has no prefix. Each chunk = frame word
  * 0xa0000000|n_units|(unit_addr<<12) + n_units*32 bytes of code; after the
  * segment: the file's init commands + a fixed 9-word JFB tail. All words
  * LITTLE-ENDIAN in host memory: the LE file bytes are copied RAW (jfbdaemon's
@@ -44,6 +43,15 @@ static const u32 wc_ucode_tail[9] = {
 	0x00400008, 0x5b000002, 0x5a000000, 0x54ff01ff, 0x5c0000ff,
 	0x63010000, 0x00000000, 0x5a000001, 0x5b000001,
 };
+
+/* Preserve the existing bring-up switch, but give it the now-proved meaning:
+ * 1 follows Solaris cold readiness (segment 0 + group-B segment 12);
+ * 0 follows RHEL3 cold readiness (segment 0 only). Neither vendor cold-loads
+ * segment 8. */
+static int param_overlays = 1;
+module_param_named(overlays, param_overlays, int, 0444);
+MODULE_PARM_DESC(overlays,
+	"1=Solaris cold-load seg0+12 (default), 0=RHEL3 seg0-only");
 
 /* Send one segment: framed code chunks, then init commands + JFB tail
  * (jfbdaemon emits init+tail after EVERY segment; kept faithful). */
@@ -246,32 +254,42 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	 * under resident geometry, 2026-07-19). */
 	wc->raw_dma_blocked = true;
 
-	/* Upload SEGMENT 0 ONLY (the main resident dispatcher), exactly as RHEL3
-	 * TCLoadCode does (findings/tomcat_firmware_gl_dma_usage_2026-07-22.md).
-	 * Segments 1..12 stay cached in ucode_segments[] (the blob is pinned in
-	 * wc->geometry_fw) for a future native-GL demand loader; the two overlay
-	 * windows stay unoccupied and ucode_resident[] stays {0,0,0}. Ordinary
-	 * geometry and framed raw 2D are dispatched by segment 0 with NO overlay.
-	 * seg 0 has id 0 -> no {0x13c00001,0} processor-select prefix. */
+	/* Both vendor cold-load paths start with the resident segment-0 dispatcher.
+	 * Segment 0 has id 0, so it has no {0x13c00001,0} processor-select prefix. */
 	ret = wc_ucode_send_segment(wc, wc->ucode_segments[0].code,
 				    wc->ucode_segments[0].units,
 				    wc->ucode_segments[0].addr, false,
 				    wc->ucode_init, wc->ucode_n_init);
 	if (ret)
 		goto upload_failed;
-	/* ucode_resident[] deliberately left {0,0,0}: no overlay forced resident. */
+
+	/* Solaris jfbdaemon::sig_handler then cold-loads exactly group-B segment 12
+	 * with the processor-select prefix before publishing firmware readiness.
+	 * overlays=0 intentionally stops after segment 0, matching RHEL3. */
+	if (param_overlays) {
+		struct wc_ucode_segment *s = &wc->ucode_segments[12];
+
+		ret = wc_ucode_send_segment(wc, s->code, s->units, s->addr,
+					    true, wc->ucode_init,
+					    wc->ucode_n_init);
+		if (ret)
+			goto upload_failed;
+		wc->ucode_resident[s->type] = s->id;
+	}
 
 	wc->geometry_fw = fw;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
 	wc->raw_dma_blocked = false;
 	drm_info(&wc->drm,
-		 "Tomcat geometry ucode v0x%x: segment 0 resident (dispatcher), segments 1-12 cached for demand-load, no overlay resident; raw 2D DMA stays on\n",
-		 wc->ucode_version);
+		 "Tomcat geometry ucode v0x%x: resident segments grpA=%u grpB=%u%s; raw 2D DMA stays on\n",
+		 wc->ucode_version, wc->ucode_resident[1], wc->ucode_resident[2],
+		 param_overlays ? " (Solaris seg0+12)" :
+				  " (overlays=0: RHEL3 seg0-only)");
 	return 0;
 
-upload_failed:
+	upload_failed:
 	drm_err(&wc->drm,
-		"Tomcat geometry ucode: segment 0 upload failed (%d); raw DMA remains disabled\n",
+		"Tomcat geometry ucode upload failed (%d); raw DMA remains disabled\n",
 		ret);
 	release_firmware(fw);
 	wc->ucode_init = NULL;
@@ -323,4 +341,3 @@ void wc_ucode_load(struct wildcat_device *wc)
 			 "full geometry unavailable (%d); CPU scanout remains active\n",
 			 ret);
 }
-

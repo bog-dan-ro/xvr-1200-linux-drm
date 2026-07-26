@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	0
+#define DRM_WILDCAT_ABI_MINOR	2	/* ABI 1.2: kernel-owned 3D bootstrap/target */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -96,5 +96,99 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_2D		0x01
 #define DRM_IOCTL_WILDCAT_2D \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_2D, struct drm_wildcat_2d)
+
+/*
+ * Native 3D command submission (ABI 1.2, DRM_WILDCAT_FEATURE_SUBMIT).
+ *
+ * A narrow, evidence-backed extension of the 2D "kernel owns everything
+ * dangerous" model for the native Wildcat Gallium driver's first vertical
+ * slice: an untextured, flat-shaded RGB triangle into a kernel-owned tiled
+ * pbuffer, plus a solid clear of the live scanout.  Presentation/copy-out of
+ * that private pbuffer is deliberately not claimed by ABI 1.2.
+ *
+ *  - DRAW submits typed ordinary geometry/state/primitive words and the exact
+ *    7-word flush trailer in a file-owned GEM buffer object
+ *    (`command_handle`). The kernel prepends its trusted first-use context,
+ *    clip, color-mode and tiled-target frames in coherent DMA memory. Client
+ *    RC-select, BDU, SYSTEM and target words are rejected. No physical
+ *    addresses, pointers, firmware locations or arbitrary FIFO words cross
+ *    the boundary.
+ *  - CLEAR fills the whole live scanout with `clear_color` (canonical
+ *    XRGB8888) using the kernel's whitelisted solid-fill packet.
+ *  - SWAP queues no packet and does not present the private pbuffer in this
+ *    milestone; it snapshots the latest sequence so WAIT can order prior work.
+ *
+ * The kernel DMA-submits the stream to the command FIFO through the same
+ * serialized ring/lock as scanout and 2D. DRAW must end in the exact shared
+ * seven-word Solaris/RHEL flush trailer. `out_sequence` is an IRQ-first,
+ * monotonic source-consumed fence: for DRAW, WAIT completes after hardware has
+ * consumed the terminal DMA control block and the coherent source slot is
+ * reusable; CLEAR publishes after its synchronous kernel-built 2D operation;
+ * SWAP returns the latest prior point. This is deliberately NOT a promise that
+ * Tomcat/Cougar fragment resolution or display scanout has finished.
+ *
+ * DRM_MASTER only for now (a controlled primary-fd lab path); DRIVER_RENDER
+ * stays off until the validator is safe for unprivileged clients. Requires the
+ * geometry firmware (ucode=2) resident.
+ *
+ * All records are fixed-width, explicitly padded, __u64 8-aligned and
+ * byte-identical on i386 and sparc64 (no compat translation). flags/reserved
+ * fields and every field not used by `op` must be zero.
+ */
+#define DRM_WILDCAT_SUBMIT_DRAW		1
+#define DRM_WILDCAT_SUBMIT_CLEAR	2
+#define DRM_WILDCAT_SUBMIT_SWAP		3
+
+/* Typed command-entry classes: the validation descriptor for each contiguous
+ * word range of a DRAW command stream. The kernel checks the range's leading
+ * opcode against the class and rejects anything else. */
+#define DRM_WILDCAT_CMD_STATE_TRANSFORM	1	/* 0x1d000010 + 16 words */
+#define DRM_WILDCAT_CMD_STATE_VIEWPORT	2	/* 0x10808006 + 6 words */
+#define DRM_WILDCAT_CMD_STATE_CLIPCULL	3	/* 0x1c01xxxx family */
+#define DRM_WILDCAT_CMD_STATE_RASTER	4	/* 0x1c40/0x1c41/0x1c81xxxx family */
+#define DRM_WILDCAT_CMD_PRIM_TRIANGLES	5	/* begin framing + vertices + 0x61c00000 end */
+#define DRM_WILDCAT_CMD_FLUSH_TRAILER	6	/* 0x400006 7-word PassThrough trailer */
+/* ABI 1.2 keeps 7/9/10 reserved so old bring-up clients fail closed. */
+#define DRM_WILDCAT_CMD_SYSTEM_BLOCK	7	/* reserved: always rejected */
+#define DRM_WILDCAT_CMD_STATE_VMODES	8	/* 0x1080xxxx family (vertex modes/state frame) */
+#define DRM_WILDCAT_CMD_RC_SELECT	9	/* reserved: always rejected */
+#define DRM_WILDCAT_CMD_BDU_LOAD	10	/* reserved: always rejected */
+
+#define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	64
+
+struct drm_wildcat_cmd_entry {
+	__u32 type;		/* DRM_WILDCAT_CMD_* */
+	__u32 offset_words;	/* word offset within the command stream */
+	__u32 words;		/* word count of this entry */
+	__u32 flags;		/* must be 0 */
+};
+
+struct drm_wildcat_submit {
+	__u32 size;		/* = sizeof(struct drm_wildcat_submit) */
+	__u32 flags;		/* must be 0 */
+	__u32 op;		/* DRM_WILDCAT_SUBMIT_{DRAW,CLEAR,SWAP} */
+	__u32 command_handle;	/* DRAW: file-owned GEM BO with the LE command stream; else 0 */
+	__u32 command_offset;	/* DRAW: byte offset into the BO, 4-aligned; else 0 */
+	__u32 command_words;	/* DRAW: 32-bit word count, <= max_command_bytes/4; else 0 */
+	__u32 num_entries;	/* DRAW: <= DRM_WILDCAT_SUBMIT_MAX_ENTRIES; else 0 */
+	__u32 clear_color;	/* CLEAR: canonical XRGB8888; else 0 */
+	__u64 entries;		/* DRAW: user ptr to drm_wildcat_cmd_entry[num_entries]; else 0 */
+	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
+};
+
+struct drm_wildcat_wait {
+	__u32 size;		/* = sizeof(struct drm_wildcat_wait) */
+	__u32 flags;		/* must be 0 */
+	__u64 sequence;		/* source-consumed point from out_sequence */
+	__u64 timeout_ns;	/* bounded wait; 0 = poll once */
+};
+
+#define DRM_WILDCAT_SUBMIT	0x02
+#define DRM_IOCTL_WILDCAT_SUBMIT \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SUBMIT, struct drm_wildcat_submit)
+
+#define DRM_WILDCAT_WAIT	0x03
+#define DRM_IOCTL_WILDCAT_WAIT \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_WAIT, struct drm_wildcat_wait)
 
 #endif

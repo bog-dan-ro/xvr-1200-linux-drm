@@ -1,0 +1,503 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Solaris-derived, normal 32-bit/non-interlaced/non-MS first-use bootstrap.
+ *
+ * This file is deliberately portable: wildcat_3d.c uses it in the kernel and
+ * tests/wc3d_bootstrap_dump.c uses the same builder in the host oracle.  The
+ * caller supplies the sole endian-boundary callback; every emitted word passes
+ * through it.
+ */
+#ifndef _WILDCAT_3D_BOOTSTRAP_H_
+#define _WILDCAT_3D_BOOTSTRAP_H_
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+typedef u32 wc3d_u32;
+typedef u64 wc3d_u64;
+#else
+#include <stdint.h>
+typedef uint32_t wc3d_u32;
+typedef uint64_t wc3d_u64;
+#endif
+
+#define WC3D_SYSTEM_WORDS		702u
+#define WC3D_BDU_WORDS			203u
+#define WC3D_VERTEX_WORDS		898u
+#define WC3D_CLIP_FRAME_WORDS		15u
+#define WC3D_COLOR_FRAME_WORDS		9u
+#define WC3D_TARGET_FRAME_WORDS		22u
+#define WC3D_DYNAMIC_PREAMBLE_WORDS	46u
+#define WC3D_FIRST_USE_WORDS		1856u
+#define WC3D_IFB_INIT_ORPHAN_WORDS	63u
+#define WC3D_MAX_PREAMBLE_WORDS		(WC3D_IFB_INIT_ORPHAN_WORDS + \
+					 WC3D_FIRST_USE_WORDS)
+
+#define WC3D_TILE_BYTES			0x4000u
+#define WC3D_ROUTE_BOTH			0x54c00303u
+#define WC3D_COLOR_MODE_PBUFFER		0x02002184u
+
+struct wc3d_target {
+	wc3d_u32 valid;
+	wc3d_u32 width;
+	wc3d_u32 height;
+	wc3d_u32 stride;
+	wc3d_u32 num_cougars;
+	wc3d_u32 global_byte_offset;
+	wc3d_u32 per_cougar_byte_offset;
+	wc3d_u32 color_bytes_per_cougar;
+	wc3d_u32 accum_bytes_per_cougar;
+	wc3d_u32 total_bytes;
+	wc3d_u32 pitch32;
+	wc3d_u32 pitch64;
+	wc3d_u32 tile_rows;
+	wc3d_u32 pixel_pitch_base;
+	wc3d_u32 accum_pitch_base;
+	wc3d_u32 color_mode;
+	wc3d_u32 window_extent;
+	wc3d_u32 clip_enable;
+	wc3d_u32 clip_low[3];
+	wc3d_u32 clip_high[3];
+	wc3d_u32 plane_mask_control;
+	wc3d_u32 route;
+};
+
+typedef int (*wc3d_emit_word_fn)(void *opaque, wc3d_u32 word);
+
+struct wc3d_writer {
+	wc3d_emit_word_fn emit_word;
+	void *opaque;
+	wc3d_u32 capacity;
+	wc3d_u32 count;
+};
+
+/*
+ * Exact unreferenced ifb_init@0x0010bde4 packet from the canonical
+ * /solaris9/oglSUNWjfb.so.7.  This is host-oracle material, not the live
+ * Solaris initialization source.  The production builder never emits it;
+ * keeping the portable words beside the builder lets the host dump validate
+ * the exact orphan image and its four independently closed frames.
+ */
+static const wc3d_u32
+wc3d_ifb_init_orphan_state[WC3D_IFB_INIT_ORPHAN_WORDS] = {
+	0x00400001, 0x540101ff, 0x00400018, 0x617fffff,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0xffffffff, 0x00000000,
+	0x00000000, 0xffffffff, 0x00008000, 0x00008000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0xffffffff,
+	0xffff0000, 0xffffffff, 0x00000000, 0x00400012,
+	0x6301ffff, 0x00000000, 0xffffffff, 0x00000000,
+	0x00000000, 0x7fff7fff, 0x03000000, 0x03000000,
+	0x80070700, 0x00000000, 0x00000000, 0x00000000,
+	0xffffffff, 0xffffffff, 0xffffffff, 0x00030000,
+	0xffffffff, 0x00000000, 0x00400010, 0x64083fff,
+	0x00000000, 0x00000000, 0x00000000, 0x7fff7fff,
+	0x00000000, 0x7fff7fff, 0x00000000, 0x7fff7fff,
+	0x00030000, 0x02000104, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000,
+};
+
+static inline wc3d_u64 wc3d_align_u64(wc3d_u64 value, wc3d_u64 alignment)
+{
+	return (value + alignment - 1) & ~(alignment - 1);
+}
+
+/*
+ * Reserve one shared two-Cougar allocation after every buffer base installed
+ * by wc_modeset.  The extra `bytes` after INVALID conservatively reserves a
+ * full invalid-buffer span.  This is a single-context allocator: no client
+ * address and no userspace handle participates.
+ */
+static inline int
+wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
+		 wc3d_u32 height, wc3d_u32 stride, wc3d_u32 num_cougars,
+		 wc3d_u64 vram_bytes)
+{
+	wc3d_u64 bytes, image_span, image1, overlay0, overlay1;
+	wc3d_u64 depth, stencil, invalid, global_offset;
+	wc3d_u64 per_width, pitch32, pitch64, rows;
+	wc3d_u64 color_per_cougar, accum_per_cougar, total;
+	wc3d_u64 per_cougar_offset, accum_delta, accum_encoding;
+	wc3d_u64 allocation_alignment;
+
+	*target = (struct wc3d_target) { 0 };
+	if (!width || !height || stride < width || num_cougars != 2 ||
+	    width > 0x10000 || height > 0x10000 || stride > 0x10000)
+		return -1;
+
+	bytes = (wc3d_u64)stride * height;
+	image_span = bytes * 4;
+	image1 = wc3d_align_u64(image_span, 0x1000);
+	overlay0 = wc3d_align_u64(image1 + image_span, 0x1000);
+	overlay1 = wc3d_align_u64(overlay0 + bytes, 0x1000);
+	depth = wc3d_align_u64(overlay1 + bytes, 0x1000);
+	stencil = wc3d_align_u64(depth + image_span, 0x1000);
+	invalid = wc3d_align_u64(stencil + bytes, 0x1000);
+
+	allocation_alignment = (wc3d_u64)num_cougars * WC3D_TILE_BYTES;
+	global_offset = wc3d_align_u64(invalid + bytes,
+				      allocation_alignment);
+	per_cougar_offset = global_offset / num_cougars;
+	per_width = (width + num_cougars - 1) / num_cougars;
+	pitch32 = (per_width + 31) >> 5;
+	pitch64 = (per_width + 63) >> 6;
+	rows = (height + 31) >> 5;
+	color_per_cougar = pitch32 * rows * WC3D_TILE_BYTES;
+	accum_per_cougar = pitch64 * rows * WC3D_TILE_BYTES;
+	total = (color_per_cougar + accum_per_cougar) * num_cougars;
+
+	if (!pitch32 || !pitch64 || !rows ||
+	    pitch32 > 0xffff || pitch64 > 0xffff ||
+	    per_cougar_offset >> 14 > 0xffff ||
+	    global_offset > 0xffffffffu || total > 0xffffffffu ||
+	    global_offset + total > vram_bytes ||
+	    (per_cougar_offset & (WC3D_TILE_BYTES - 1)) ||
+	    (total & 0x1fff))
+		return -1;
+
+	/*
+	 * Exact ogl_ifb_eval_pbuffer@0x11a84c..0x11a8c8 encoding.
+	 * accum_delta is a vendor tile-count term added to a byte-offset handle;
+	 * its physical interpretation remains deliberately unresolved.
+	 */
+	accum_delta = (pitch32 / 2) * rows;
+	accum_encoding = ((per_cougar_offset + accum_delta) >> 6) << 8;
+	if (accum_encoding > 0xffffffffu)
+		return -1;
+
+	target->valid = 1;
+	target->width = width;
+	target->height = height;
+	target->stride = stride;
+	target->num_cougars = num_cougars;
+	target->global_byte_offset = (wc3d_u32)global_offset;
+	target->per_cougar_byte_offset = (wc3d_u32)per_cougar_offset;
+	target->color_bytes_per_cougar = (wc3d_u32)color_per_cougar;
+	target->accum_bytes_per_cougar = (wc3d_u32)accum_per_cougar;
+	target->total_bytes = (wc3d_u32)total;
+	target->pitch32 = (wc3d_u32)pitch32;
+	target->pitch64 = (wc3d_u32)pitch64;
+	target->tile_rows = (wc3d_u32)rows;
+	target->pixel_pitch_base = (wc3d_u32)(pitch32 << 16) |
+				  (wc3d_u32)(per_cougar_offset >> 14);
+	target->accum_pitch_base = (wc3d_u32)(pitch64 << 16) |
+				  (wc3d_u32)accum_encoding;
+	target->color_mode = WC3D_COLOR_MODE_PBUFFER;
+	target->window_extent = (height - 1) << 16;
+	target->clip_enable = 1;
+	target->clip_high[0] = (width - 1) | ((height - 1) << 16);
+	target->plane_mask_control = 0x00030000;
+	target->route = WC3D_ROUTE_BOTH;
+	return 0;
+}
+
+/*
+ * Zero-backed sparse system payload.  Designators correspond directly to
+ * aStateWords08[0x000..0x2bd] in kernel_3d_bootstrap_sparse_state.tsv.
+ */
+static const wc3d_u32 wc3d_system_state[WC3D_SYSTEM_WORDS] = {
+	[0x000] = 0x617fffff,
+	[0x001] = 0x80201000,
+	[0x005] = 0x00000f00,
+	[0x006] = 0xffffffff,
+	[0x008] = 0x050ffc00,
+	[0x00b] = 0x00080000,
+	[0x00c] = 0x00080000,
+	[0x00d] = 0x7fffffff,
+	[0x013] = 0x3f800000,
+	[0x014] = 0xffffffff,
+	[0x015] = 0xff000000,
+	[0x018] = 0x6400f3ff,
+	[0x01a] = 0x00000001,
+	[0x01c] = 0x04000400,
+	[0x01e] = 0x04000400,
+	[0x020] = 0x04000400,
+	[0x021] = 0x00030000,
+	[0x022] = 0x02000004,
+	[0x025] = 0x80000000,
+	[0x026] = 0xffffffff,
+	[0x027] = 0x6301fffc,
+	[0x02a] = 0x10001000,
+	[0x02c] = 0x07000000,
+	[0x02d] = 0x00010700,
+	[0x02e] = 0x0e00ff00,
+	[0x02f] = 0x0000ff00,
+	[0x030] = 0x00000011,
+	[0x033] = 0xffffffff,
+	[0x034] = 0x00330000,
+	[0x035] = 0xffffffff,
+	[0x037] = 0x67000000,
+	[0x038 ... 0x057] = 0xffffffff,
+	[0x058] = 0x68000000,
+	[0x079] = 0x66000000,
+	[0x07a] = 0x3f800000,
+	[0x07f] = 0x3f800000,
+	[0x084] = 0x3f800000,
+	[0x089] = 0x3f800000,
+	[0x08e] = 0x65020000,
+	[0x18f] = 0x65010000,
+	[0x290] = 0x6d00000f,
+	[0x291] = 0x00021021,
+	[0x292] = 0x00000021,
+	[0x293] = 0x00000021,
+	[0x295] = 0x6d01000f,
+	[0x296] = 0x00021021,
+	[0x297] = 0x00000021,
+	[0x298] = 0x00000021,
+	[0x29a] = 0x6d02000f,
+	[0x29f] = WC3D_ROUTE_BOTH,
+	[0x2a0] = 0x5c0000ff,
+	[0x2a1] = 0x64080c00,
+	[0x2a5] = 0x64080c00,
+	[0x2a9] = 0x6227ffff,
+	[0x2aa] = 0x20001600,
+	[0x2ac] = 0x7e000000,
+};
+
+/* Fixed 203-word first-use image; byte-equivalent to __TCDefaultBDUState. */
+static const wc3d_u32 wc3d_bdu_state[WC3D_BDU_WORDS] = {
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
+	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00001030, 0xffffffff, 0x01ffff81, 0xffffffff,
+	0x01ffff81, 0xffffffff, 0x01ffff81, 0xffffffff,
+	0x01ffff81, 0x0fffffff, 0x03f00000,
+};
+
+#define WC3D_VIDX(index)	((index) - 0x2d4)
+
+/* Zero-backed aStateWords08[0x2d4..0x655] vertex payload. */
+static const wc3d_u32 wc3d_vertex_state[WC3D_VERTEX_WORDS] = {
+	[WC3D_VIDX(0x2d4)] = 0x3f800000,
+	[WC3D_VIDX(0x2d9)] = 0x3f800000,
+	[WC3D_VIDX(0x2de)] = 0x3f800000,
+	[WC3D_VIDX(0x2e3)] = 0x3f800000,
+	[WC3D_VIDX(0x2f0)] = 0x000000b4,
+	[WC3D_VIDX(0x2f1)] = 0x000000b4,
+	[WC3D_VIDX(0x2f2)] = 0x0000008e,
+	[WC3D_VIDX(0x2f3)] = 0x0000008e,
+	[WC3D_VIDX(0x2f4)] = 0x000000da,
+	[WC3D_VIDX(0x2f6)] = 0x000000d0,
+	[WC3D_VIDX(0x2f7)] = 0x000000d1,
+	[WC3D_VIDX(0x2f8)] = 0x000000d1,
+	[WC3D_VIDX(0x2fa)] = 0x000000c4,
+	[WC3D_VIDX(0x2fb)] = 0x000000c4,
+	[WC3D_VIDX(0x2fc)] = 0x000036d8,
+	[WC3D_VIDX(0x2fd)] = 0x10410410,
+	[WC3D_VIDX(0x2fe)] = 0x3e4ccccd,
+	[WC3D_VIDX(0x2ff)] = 0x3e4ccccd,
+	[WC3D_VIDX(0x300)] = 0x3e4ccccd,
+	[WC3D_VIDX(0x301)] = 0x000000bc,
+	[WC3D_VIDX(0x308)] = 0x3f800000,
+	[WC3D_VIDX(0x30c)] = 0x00088000,
+	[WC3D_VIDX(0x30d)] = 0x00088000,
+	[WC3D_VIDX(0x30e)] = 0x0000001a,
+	[WC3D_VIDX(0x313)] = 0x3f000000,
+	[WC3D_VIDX(0x314)] = 0xffffffff,
+	[WC3D_VIDX(0x315)] = 0x00000001,
+	[WC3D_VIDX(0x316)] = 0x3f000000,
+	[WC3D_VIDX(0x317)] = 0x0000000c,
+	[WC3D_VIDX(0x318)] = 0x3f800000,
+	[WC3D_VIDX(0x31d)] = 0x3f800000,
+	[WC3D_VIDX(0x322)] = 0x3f800000,
+	[WC3D_VIDX(0x327)] = 0x3f800000,
+	[WC3D_VIDX(0x328)] = 0x3f800000,
+	[WC3D_VIDX(0x32c)] = 0x3f800000,
+	[WC3D_VIDX(0x330)] = 0x3f800000,
+	[WC3D_VIDX(0x332)] = 0x3f800000,
+	[WC3D_VIDX(0x337)] = 0x3f800000,
+	[WC3D_VIDX(0x33c)] = 0x3f800000,
+	[WC3D_VIDX(0x341)] = 0x3f800000,
+	[WC3D_VIDX(0x342)] = 0x000000a8,
+	[WC3D_VIDX(0x343)] = 0x000000a8,
+	[WC3D_VIDX(0x344)] = 0x000000a8,
+	[WC3D_VIDX(0x345)] = 0x000000a8,
+	[WC3D_VIDX(0x356)] = 0x3f800000,
+	[WC3D_VIDX(0x35b)] = 0x3f800000,
+	[WC3D_VIDX(0x360)] = 0x3f800000,
+	[WC3D_VIDX(0x365)] = 0x3f800000,
+	[WC3D_VIDX(0x366)] = 0x000000a8,
+	[WC3D_VIDX(0x367)] = 0x000000a8,
+	[WC3D_VIDX(0x368)] = 0x000000a8,
+	[WC3D_VIDX(0x369)] = 0x000000a8,
+	[WC3D_VIDX(0x37b)] = 0x00000008,
+	[WC3D_VIDX(0x394)] = 0x108602c0,
+	[WC3D_VIDX(0x655)] = 0x6e00007f,
+};
+
+#undef WC3D_VIDX
+
+static inline int wc3d_put(struct wc3d_writer *writer, wc3d_u32 word)
+{
+	int ret;
+
+	if (writer->count >= writer->capacity)
+		return -1;
+	ret = writer->emit_word(writer->opaque, word);
+	if (ret)
+		return ret;
+	writer->count++;
+	return 0;
+}
+
+static inline int
+wc3d_put_array(struct wc3d_writer *writer, const wc3d_u32 *words,
+	       wc3d_u32 count)
+{
+	wc3d_u32 i;
+
+	for (i = 0; i < count; i++)
+		if (wc3d_put(writer, words[i]))
+			return -1;
+	return 0;
+}
+
+static inline int wc3d_put_ifb_init_orphan(struct wc3d_writer *writer)
+{
+	return wc3d_put_array(writer, wc3d_ifb_init_orphan_state,
+			      WC3D_IFB_INIT_ORPHAN_WORDS);
+}
+
+static inline int
+wc3d_put_clip(struct wc3d_writer *writer, const struct wc3d_target *target)
+{
+	return wc3d_put(writer, 0x0040000e) ||
+	       wc3d_put(writer, 0x5b000002) ||
+	       wc3d_put(writer, 0x5a000000) ||
+	       wc3d_put(writer, 0x640001ff) ||
+	       wc3d_put(writer, target->window_extent) ||
+	       wc3d_put(writer, target->clip_enable) ||
+	       wc3d_put(writer, target->clip_low[0]) ||
+	       wc3d_put(writer, target->clip_high[0]) ||
+	       wc3d_put(writer, target->clip_low[1]) ||
+	       wc3d_put(writer, target->clip_high[1]) ||
+	       wc3d_put(writer, target->clip_low[2]) ||
+	       wc3d_put(writer, target->clip_high[2]) ||
+	       wc3d_put(writer, target->plane_mask_control) ||
+	       wc3d_put(writer, 0x5a000001) ||
+	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+}
+
+static inline int wc3d_put_first_use(struct wc3d_writer *writer)
+{
+	if (wc3d_put(writer, 0x004002c2) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put_array(writer, wc3d_system_state, WC3D_SYSTEM_WORDS) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, 0x48000000) ||
+	    wc3d_put_array(writer, wc3d_bdu_state, WC3D_BDU_WORDS) ||
+	    wc3d_put(writer, 0x10800382) ||
+	    wc3d_put_array(writer, wc3d_vertex_state, WC3D_VERTEX_WORDS))
+		return -1;
+	return 0;
+}
+
+static inline int
+wc3d_put_color_mode(struct wc3d_writer *writer,
+		    const struct wc3d_target *target)
+{
+	return wc3d_put(writer, 0x00400008) ||
+	       wc3d_put(writer, 0x5b000002) ||
+	       wc3d_put(writer, 0x5a000000) ||
+	       wc3d_put(writer, 0x64000200) ||
+	       wc3d_put(writer, target->color_mode) ||
+	       wc3d_put(writer, 0x63008000) ||
+	       wc3d_put(writer, 0xffffffff) ||
+	       wc3d_put(writer, 0x5a000001) ||
+	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+}
+
+static inline int
+wc3d_put_target(struct wc3d_writer *writer,
+		const struct wc3d_target *target)
+{
+	wc3d_u32 cougar;
+
+	if (wc3d_put(writer, 0x00400015) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000))
+		return -1;
+	for (cougar = 0; cougar < 2; cougar++) {
+		wc3d_u32 select = 0x54ff0300 | (1u << cougar);
+
+		if (wc3d_put(writer, select) ||
+		    wc3d_put(writer, 0x64000c00) ||
+		    wc3d_put(writer, target->accum_pitch_base) ||
+		    wc3d_put(writer, target->pixel_pitch_base) ||
+		    wc3d_put(writer, select) ||
+		    wc3d_put(writer, 0x64080200) ||
+		    wc3d_put(writer, target->color_mode) ||
+		    wc3d_put(writer, target->pixel_pitch_base))
+			return -1;
+	}
+	return wc3d_put(writer, target->route) ||
+	       wc3d_put(writer, 0x5a000001) ||
+	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+}
+
+static inline int
+wc3d_build_preamble(struct wc3d_writer *writer,
+		    const struct wc3d_target *target, int first_use)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 expected = first_use ? WC3D_FIRST_USE_WORDS :
+				       WC3D_DYNAMIC_PREAMBLE_WORDS;
+
+	if (!target->valid || target->num_cougars != 2 ||
+	    wc3d_put_clip(writer, target) ||
+	    (first_use && wc3d_put_first_use(writer)) ||
+	    wc3d_put_color_mode(writer, target) ||
+	    wc3d_put_target(writer, target) ||
+	    writer->count - start != expected)
+		return -1;
+	return 0;
+}
+
+#endif /* _WILDCAT_3D_BOOTSTRAP_H_ */

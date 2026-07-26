@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Independent word-for-word oracle for the kernel-owned 3D preamble."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+
+SYSTEM_WORDS = 702
+BDU_WORDS = 203
+VERTEX_WORDS = 898
+FIRST_USE_WORDS = 1856
+DYNAMIC_WORDS = 46
+IFB_INIT_WORDS = 63
+IFB_INIT_FIRST_WORDS = IFB_INIT_WORDS + FIRST_USE_WORDS
+IFB_INIT_FRAMES = ((0, 2), (2, 25), (27, 19), (46, 17))
+TILE_BYTES = 0x4000
+
+
+def align(value: int, alignment: int) -> int:
+    return (value + alignment - 1) & -alignment
+
+
+def parse_sparse_ledger(path: Path) -> tuple[list[int], list[int]]:
+    system = [0] * SYSTEM_WORDS
+    vertex = [0] * VERTEX_WORDS
+    value_re = re.compile(r"^0x[0-9a-fA-F]{8}$")
+    index_re = re.compile(r"^0x[0-9a-fA-F]+$")
+    range_re = re.compile(
+        r"^(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)$"
+    )
+
+    with path.open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source, delimiter="\t"):
+            block = row["block"]
+            source_index = row["source_index"]
+            value_text = row["normal_value"]
+            if block not in {"SYSTEM", "VERTEX"} or not value_re.match(
+                value_text
+            ):
+                continue
+            value = int(value_text, 16)
+            match = range_re.match(source_index)
+            if match:
+                if block != "SYSTEM":
+                    raise ValueError(f"unexpected vertex range {source_index}")
+                first, last = (int(item, 16) for item in match.groups())
+                system[first : last + 1] = [value] * (last - first + 1)
+                continue
+            if not index_re.match(source_index):
+                continue
+            index = int(source_index, 16)
+            if block == "SYSTEM":
+                system[index] = value
+            else:
+                vertex[index - 0x2D4] = value
+    return system, vertex
+
+
+def parse_bdu_oracle(path: Path) -> list[int]:
+    source = path.read_text(encoding="utf-8")
+    match = re.search(
+        r"static\s+const\s+uint32_t\s+bdu_state\s*\[\s*203\s*\]"
+        r"\s*=\s*\{(.*?)\};",
+        source,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError(f"could not find bdu_state[203] in {path}")
+    words = [
+        int(item, 16)
+        for item in re.findall(r"0x[0-9a-fA-F]{8}", match.group(1))
+    ]
+    if len(words) != BDU_WORDS:
+        raise ValueError(f"expected {BDU_WORDS} BDU words, found {len(words)}")
+    return words
+
+
+def parse_ifb_init_ledger(path: Path) -> list[int]:
+    words: list[int] = []
+    value_re = re.compile(r"^0x[0-9a-fA-F]{8}$")
+
+    with path.open(newline="", encoding="utf-8") as source:
+        for expected_index, row in enumerate(
+            csv.DictReader(source, delimiter="\t")
+        ):
+            if int(row["word_index"]) != expected_index:
+                raise ValueError(
+                    f"ifb_init ledger index {row['word_index']} at row "
+                    f"{expected_index}"
+                )
+            if not value_re.match(row["cpu_word"]):
+                raise ValueError(
+                    f"invalid ifb_init word {row['cpu_word']!r}"
+                )
+            if row["trust"] != "proved":
+                raise ValueError(
+                    f"unproved ifb_init word {expected_index}"
+                )
+            words.append(int(row["cpu_word"], 16))
+
+    if len(words) != IFB_INIT_WORDS:
+        raise ValueError(
+            f"expected {IFB_INIT_WORDS} ifb_init words, found {len(words)}"
+        )
+    return words
+
+
+def validate_ifb_init_frames(words: list[int]) -> None:
+    contents = (
+        (0x540101FF, None),
+        (0x617FFFFF, 0x7FFFFF),
+        (0x6301FFFF, 0x01FFFF),
+        (0x64083FFF, 0x083FFF),
+    )
+    for (offset, frame_words), (first_word, sparse_mask) in zip(
+        IFB_INIT_FRAMES, contents
+    ):
+        payload_words = frame_words - 1
+        header = words[offset]
+        if header != 0x00400000 | payload_words:
+            raise AssertionError(
+                f"ifb_init frame at {offset}: header 0x{header:08x}"
+            )
+        if words[offset + 1] != first_word:
+            raise AssertionError(
+                f"ifb_init frame at {offset}: first Cougar word "
+                f"0x{words[offset + 1]:08x}"
+            )
+        if sparse_mask is not None and 1 + sparse_mask.bit_count() != payload_words:
+            raise AssertionError(
+                f"ifb_init frame at {offset}: sparse mask/count mismatch"
+            )
+    if sum(frame_words for _, frame_words in IFB_INIT_FRAMES) != len(words):
+        raise AssertionError("ifb_init frames do not close at word 63")
+
+
+def canonical_target() -> dict[str, int]:
+    width, height, stride, cougars = 1280, 1024, 2048, 2
+    surface_bytes = stride * height
+    image_span = surface_bytes * 4
+    image1 = align(image_span, 0x1000)
+    overlay0 = align(image1 + image_span, 0x1000)
+    overlay1 = align(overlay0 + surface_bytes, 0x1000)
+    depth = align(overlay1 + surface_bytes, 0x1000)
+    stencil = align(depth + image_span, 0x1000)
+    invalid = align(stencil + surface_bytes, 0x1000)
+    global_offset = align(invalid + surface_bytes, cougars * TILE_BYTES)
+
+    per_cougar_offset = global_offset // cougars
+    per_width = (width + cougars - 1) // cougars
+    pitch32 = (per_width + 31) // 32
+    pitch64 = (per_width + 63) // 64
+    rows = (height + 31) // 32
+    color_per_cougar = pitch32 * rows * TILE_BYTES
+    accum_per_cougar = pitch64 * rows * TILE_BYTES
+    pixel_pb = (pitch32 << 16) | (per_cougar_offset >> 14)
+    accum_pb = (pitch64 << 16) | (
+        ((per_cougar_offset + (pitch32 // 2) * rows) >> 6) << 8
+    )
+
+    return {
+        "width": width,
+        "height": height,
+        "global_byte_offset": global_offset,
+        "per_cougar_byte_offset": per_cougar_offset,
+        "color_bytes_per_cougar": color_per_cougar,
+        "accum_bytes_per_cougar": accum_per_cougar,
+        "total_bytes": (color_per_cougar + accum_per_cougar) * cougars,
+        "pitch32": pitch32,
+        "pitch64": pitch64,
+        "tile_rows": rows,
+        "pixel_pitch_base": pixel_pb,
+        "accum_pitch_base": accum_pb,
+    }
+
+
+def dynamic_words(target: dict[str, int]) -> list[int]:
+    width, height = target["width"], target["height"]
+    pixel_pb = target["pixel_pitch_base"]
+    accum_pb = target["accum_pitch_base"]
+    color_mode = 0x02002184
+
+    words = [
+        0x0040000E,
+        0x5B000002,
+        0x5A000000,
+        0x640001FF,
+        (height - 1) << 16,
+        0x00000001,
+        0x00000000,
+        (width - 1) | ((height - 1) << 16),
+        0x00000000,
+        0x00000000,
+        0x00000000,
+        0x00000000,
+        0x00030000,
+        0x5A000001,
+        0x5B000001,
+        0x00400008,
+        0x5B000002,
+        0x5A000000,
+        0x64000200,
+        color_mode,
+        0x63008000,
+        0xFFFFFFFF,
+        0x5A000001,
+        0x5B000001,
+        0x00400015,
+        0x5B000002,
+        0x5A000000,
+    ]
+    for cougar in range(2):
+        select = 0x54FF0300 | (1 << cougar)
+        words.extend(
+            [
+                select,
+                0x64000C00,
+                accum_pb,
+                pixel_pb,
+                select,
+                0x64080200,
+                color_mode,
+                pixel_pb,
+            ]
+        )
+    words.extend([0x54C00303, 0x5A000001, 0x5B000001])
+    if len(words) != DYNAMIC_WORDS:
+        raise AssertionError(f"dynamic oracle has {len(words)} words")
+    return words
+
+
+def first_use_words(
+    system: list[int], bdu: list[int], vertex: list[int], target: dict[str, int]
+) -> list[int]:
+    clip = dynamic_words(target)[:15]
+    color_target = dynamic_words(target)[15:]
+    words = clip
+    words += [0x004002C2, 0x5B000002, 0x5A000000]
+    words += system
+    words += [0x5A000001, 0x5B000001]
+    words += [0x48000000]
+    words += bdu
+    words += [0x10800382]
+    words += vertex
+    words += color_target
+    if len(words) != FIRST_USE_WORDS:
+        raise AssertionError(f"first-use oracle has {len(words)} words")
+    return words
+
+
+def parse_metadata(stderr: bytes) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for key, value in re.findall(rb"([a-z0-9_]+)=([0-9a-fA-F]+)", stderr):
+        text = value.decode()
+        result[key.decode()] = (
+            int(text, 16)
+            if any(char in "abcdefABCDEF" for char in text)
+            or key
+            in {
+                b"global_byte_offset",
+                b"per_cougar_byte_offset",
+                b"color_bytes_per_cougar",
+                b"accum_bytes_per_cougar",
+                b"total_bytes",
+                b"pixel_pitch_base",
+                b"accum_pitch_base",
+            }
+            else int(text)
+        )
+    return result
+
+
+def run_dump(executable: Path, mode: str | None) -> tuple[list[int], bytes]:
+    command = [str(executable)]
+    if mode:
+        command.append(mode)
+    completed = subprocess.run(command, check=True, capture_output=True)
+    if len(completed.stdout) % 4:
+        raise ValueError("builder output is not a whole number of words")
+    words = list(struct.unpack(f"<{len(completed.stdout) // 4}I", completed.stdout))
+    return words, completed.stderr
+
+
+def compare(label: str, actual: list[int], expected: list[int]) -> None:
+    if len(actual) != len(expected):
+        raise AssertionError(
+            f"{label}: expected {len(expected)} words, got {len(actual)}"
+        )
+    mismatches = [
+        (index, got, want)
+        for index, (got, want) in enumerate(zip(actual, expected))
+        if got != want
+    ]
+    if mismatches:
+        index, got, want = mismatches[0]
+        raise AssertionError(
+            f"{label}: {len(mismatches)} mismatch(es); first at word {index}: "
+            f"builder 0x{got:08x}, oracle 0x{want:08x}"
+        )
+
+
+def main() -> int:
+    drm_root = Path(__file__).resolve().parents[1]
+    project_root = drm_root.parent
+    executable = (
+        Path(sys.argv[1]).resolve()
+        if len(sys.argv) > 1
+        else drm_root / "tests" / "wc3d_bootstrap_dump"
+    )
+    system, vertex = parse_sparse_ledger(
+        project_root
+        / "findings"
+        / "phase7_dri"
+        / "kernel_3d_bootstrap_sparse_state.tsv"
+    )
+    bdu = parse_bdu_oracle(drm_root / "tests" / "wc3dtest.c")
+    ifb_init = parse_ifb_init_ledger(
+        project_root
+        / "findings"
+        / "phase7_dri"
+        / "kernel_3d_ifb_init_orphan_words_2026-07-26.tsv"
+    )
+    validate_ifb_init_frames(ifb_init)
+    target = canonical_target()
+    expected_first = first_use_words(system, bdu, vertex, target)
+    expected_dynamic = dynamic_words(target)
+    expected_ifb_init_first = ifb_init + expected_first
+
+    actual_first, first_metadata_raw = run_dump(executable, None)
+    actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
+    actual_ifb_init, ifb_init_metadata_raw = run_dump(
+        executable, "ifb-init"
+    )
+    actual_ifb_init_first, ifb_init_first_metadata_raw = run_dump(
+        executable, "ifb-init-first"
+    )
+    actual_ifb_init_frames = [
+        run_dump(executable, f"ifb-init-frame-{index}")
+        for index in range(len(IFB_INIT_FRAMES))
+    ]
+    compare("first-use", actual_first, expected_first)
+    compare("dynamic", actual_dynamic, expected_dynamic)
+    compare("ifb_init orphan", actual_ifb_init, ifb_init)
+    compare(
+        "ifb_init plus first-use",
+        actual_ifb_init_first,
+        expected_ifb_init_first,
+    )
+    for index, ((offset, frame_words), (actual, _)) in enumerate(
+        zip(IFB_INIT_FRAMES, actual_ifb_init_frames)
+    ):
+        compare(
+            f"ifb_init frame {index}",
+            actual,
+            ifb_init[offset : offset + frame_words],
+        )
+
+    metadata_cases = [
+        ("first-use", first_metadata_raw, FIRST_USE_WORDS),
+        ("dynamic", dynamic_metadata_raw, DYNAMIC_WORDS),
+        ("ifb_init", ifb_init_metadata_raw, IFB_INIT_WORDS),
+        (
+            "ifb_init plus first-use",
+            ifb_init_first_metadata_raw,
+            IFB_INIT_FIRST_WORDS,
+        ),
+    ]
+    metadata_cases.extend(
+        (
+            f"ifb_init frame {index}",
+            actual_ifb_init_frames[index][1],
+            frame_words,
+        )
+        for index, (_, frame_words) in enumerate(IFB_INIT_FRAMES)
+    )
+    for label, raw, expected_words in metadata_cases:
+        metadata = parse_metadata(raw)
+        for key, expected in target.items():
+            if key in {"width", "height"}:
+                continue
+            if metadata.get(key) != expected:
+                raise AssertionError(
+                    f"{label} metadata {key}: builder "
+                    f"{metadata.get(key)!r}, oracle 0x{expected:x}"
+                )
+        if metadata.get("words") != expected_words:
+            raise AssertionError(
+                f"{label} metadata words: builder {metadata.get('words')!r}, "
+                f"oracle {expected_words}"
+            )
+
+    first_bytes = struct.pack(f"<{len(actual_first)}I", *actual_first)
+    dynamic_bytes = struct.pack(f"<{len(actual_dynamic)}I", *actual_dynamic)
+    ifb_init_bytes = struct.pack(
+        f"<{len(actual_ifb_init)}I", *actual_ifb_init
+    )
+    ifb_init_first_bytes = struct.pack(
+        f"<{len(actual_ifb_init_first)}I", *actual_ifb_init_first
+    )
+    frame_hashes = [
+        hashlib.sha256(
+            struct.pack(f"<{len(actual)}I", *actual)
+        ).hexdigest()
+        for actual, _ in actual_ifb_init_frames
+    ]
+    print(
+        "PASS: first-use 1856/1856, dynamic 46/46, ifb_init 63/63, "
+        "ifb_init frames 2/2+25/25+19/19+17/17, and "
+        "ifb_init+first-use 1919/1919 words match; "
+        f"target=0x{target['global_byte_offset']:08x}+"
+        f"0x{target['total_bytes']:08x}; "
+        f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
+        f"dynamic_sha256={hashlib.sha256(dynamic_bytes).hexdigest()} "
+        f"ifb_init_sha256={hashlib.sha256(ifb_init_bytes).hexdigest()} "
+        "ifb_init_first_sha256="
+        f"{hashlib.sha256(ifb_init_first_bytes).hexdigest()} "
+        + " ".join(
+            f"ifb_init_frame{index}_sha256={digest}"
+            for index, digest in enumerate(frame_hashes)
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

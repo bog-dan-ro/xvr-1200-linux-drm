@@ -47,6 +47,10 @@
  * udev cannot autoload it.
  */
 #include "wildcat_kms.h"
+#include <linux/math64.h>
+#include <linux/bitops.h>
+#include <linux/uaccess.h>
+#include <drm/drm_gem.h>
 
 /* heal=1 (default): after writing the converted rows to physical buffer 0,
  * broadcast them into buffer 1 with ONE JFB engine copy instead of a second
@@ -97,6 +101,14 @@ int param_dma_drain = 1;
 module_param_named(dma_drain, param_dma_drain, int, 0644);
 MODULE_PARM_DESC(dma_drain, "1=wc_rop_wait engine-drain around DMA scanout strips (default), 0=off (bisect)");
 
+/* occlusion_probe=1: after each native DRAW, read the geometry occlusion/pixel-
+ * pass count (reg 0x20b7 & 0xf00000, per-cougar) via the vendor readback
+ * sequence and dmesg it — a debug measurement to determine whether the raster
+ * pipe generated ANY fragments (nonzero) or none (geometry overlay silent). */
+int param_occlusion_probe;
+module_param_named(occlusion_probe, param_occlusion_probe, int, 0644);
+MODULE_PARM_DESC(occlusion_probe, "1=read+log the occlusion/pixel-pass count after each DRAW (debug)");
+
 /* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
  * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on
  * completion and drop data on fast follow-up transfers). */
@@ -127,6 +139,9 @@ module_param_named(ucode, param_ucode, int, 0444);
 MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildcat/jfb_pt.ucode (default; enables 2D-over-DMA), 2=full geometry wildcat/jfb.ucode (GL segment streams; PassThrough-framed raw 2D still passes). Soft-fails if firmware absent");
 
 /* ---- driver / fops ------------------------------------------------------- */
+
+#define WC_SUBMIT_MAX_WORDS	((WC_RING_SLOT_BYTES / 4) - \
+				 WC3D_FIRST_USE_WORDS)
 
 static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
@@ -161,6 +176,16 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		info->features |= DRM_WILDCAT_FEATURE_GEOMETRY_UCODE;
 	if (wc->truecolor)	/* engine FILL/COPY on the IMAGE-plane scanout */
 		info->features |= DRM_WILDCAT_FEATURE_ACCEL_2D;
+	/* Native 3D submit is available only when the DMA ring, geometry
+	 * dispatcher, two-Cougar topology and kernel-owned tiled target are ready. */
+	if (wc->ring_ok && wc->truecolor && !wc->raw_dma_blocked &&
+	    !READ_ONCE(wc->dma_stopping) &&
+	    !atomic_read(&wc->engine_wedged) &&
+	    wc->num_cougars == 2 && wc->context3d.target.valid &&
+	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY) {
+		info->features |= DRM_WILDCAT_FEATURE_SUBMIT;
+		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
+	}
 
 	return 0;
 }
@@ -229,15 +254,276 @@ static int wildcat_2d_ioctl(struct drm_device *dev, void *data,
 	}
 
 	ret = wc_2d_op(wc, is_copy, a->dst_x, a->dst_y, a->w, a->h,
-		       a->src_x, a->src_y, wc_xrgb_to_rlow(a->color));
+		       a->src_x, a->src_y, wc_xrgb_to_rlow(a->color), NULL);
 	drm_gem_object_put(obj);
 	return ret;
+}
+
+/* ---- native 3D submission (ABI 1.2) ------------------------------------- *
+ * The client supplies only typed ordinary state, a primitive and the exact
+ * finish trailer. The kernel prepends the Solaris-derived context bootstrap,
+ * clip, color mode and tiled target directly in coherent memory. Client RC
+ * select, BDU, SYSTEM and target packets are rejected.
+ */
+
+static inline u32 wc_cmd_word(const u32 *cmd, u32 idx)
+{
+	return le32_to_cpu(*(const __le32 *)&cmd[idx]);
+}
+
+static const u32 wc_flush_trailer[] = {
+	0x00400006,
+	0x5b000002,
+	0x5a000000,
+	0x63800000,
+	0x00000000,
+	0x5a000001,
+	0x5b000001,
+};
+
+/* Validate one typed command-entry against the little-endian command stream.
+ * Entries must tile the whole stream contiguously (cursor tracks coverage) so
+ * no undescribed word can smuggle an opcode. Each range's leading word must
+ * match its class; state packets carry their payload word count in bits[15:0]
+ * (proven framing rule, findings/phase7_dri/gl_post_2d_packet_words_ghidra). */
+static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
+			      const u32 *cmd, u32 words, u32 *cursor)
+{
+	u32 off = e->offset_words, n = e->words, hdr, top, i;
+
+	if (e->flags || off != *cursor || !n || off > words || n > words - off)
+		return -EINVAL;
+	hdr = le32_to_cpu(*(const __le32 *)&cmd[off]);
+
+	switch (e->type) {
+	case DRM_WILDCAT_CMD_STATE_TRANSFORM:		/* combined MVP */
+		if (hdr != 0x1d000010 || n != 17)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_VIEWPORT:
+		if (hdr != 0x10808006 || n != 7)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_CLIPCULL:		/* 0x1c01xxxx family */
+		/* payload word count is the LOW BYTE of the header (e.g. cull
+		 * 0x1c012801 has low-16 0x2801 = a register field, low-byte 1 =
+		 * one payload word); NOT the low 16 bits. */
+		if ((hdr >> 16) != 0x1c01 || n != 1 + (hdr & 0xff))
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c81 family */
+		top = hdr >> 16;
+		if ((top != 0x1c40 && top != 0x1c41 && top != 0x1c81) ||
+		    n != 1 + (hdr & 0xff))
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_VMODES:		/* 0x1080xxxx family */
+		/* Historical client bootstrap frames are now kernel-owned. */
+		if (hdr == 0x10800382 || hdr == 0x1080003c ||
+		    (hdr >> 16) != 0x1080 || n != 1 + (hdr & 0xff))
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:		/* begin + verts + 0x61c00000 */
+		if (n < 3 ||
+		    ((hdr & 0xff000000) != 0x62000000 &&
+		     (hdr & 0xff000000) != 0x61000000) ||
+		    le32_to_cpu(*(const __le32 *)&cmd[off + n - 1]) != 0x61c00000)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_FLUSH_TRAILER:		/* 7-word PassThrough trailer */
+		if (n != ARRAY_SIZE(wc_flush_trailer))
+			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(wc_flush_trailer); i++)
+			if (wc_cmd_word(cmd, off + i) != wc_flush_trailer[i])
+				return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+	*cursor = off + n;
+	return 0;
+}
+
+static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
+			       struct drm_wildcat_submit *a, u64 *seq)
+{
+	struct drm_wildcat_cmd_entry *entries;
+	struct drm_gem_object *obj;
+	struct iosys_map map;
+	u32 words = a->command_words, i, cursor = 0;
+	u32 *cmd;
+	int ret;
+
+	if (a->clear_color)
+		return -EINVAL;
+	if (!words || words > WC_SUBMIT_MAX_WORDS || (a->command_offset & 3))
+		return -EINVAL;
+	if (!a->command_handle || !a->entries ||
+	    !a->num_entries || a->num_entries > DRM_WILDCAT_SUBMIT_MAX_ENTRIES)
+		return -EINVAL;
+
+	entries = kmalloc_array(a->num_entries, sizeof(*entries), GFP_KERNEL);
+	if (!entries)
+		return -ENOMEM;
+	if (copy_from_user(entries, u64_to_user_ptr(a->entries),
+			   (size_t)a->num_entries * sizeof(*entries))) {
+		ret = -EFAULT;
+		goto free_entries;
+	}
+
+	obj = drm_gem_object_lookup(file, a->command_handle);
+	if (!obj) {
+		ret = -ENOENT;
+		goto free_entries;
+	}
+	if ((u64)a->command_offset + (u64)words * 4 > obj->size) {
+		ret = -EINVAL;
+		goto put_obj;
+	}
+	ret = drm_gem_vmap_unlocked(obj, &map);
+	if (ret)
+		goto put_obj;
+
+	cmd = kmalloc((size_t)words * 4, GFP_KERNEL);
+	if (!cmd) {
+		ret = -ENOMEM;
+		goto vunmap;
+	}
+	memcpy(cmd, (const u8 *)map.vaddr + a->command_offset, (size_t)words * 4);
+
+	for (i = 0; i < a->num_entries; i++) {
+		ret = wc_check_cmd_entry(&entries[i], cmd, words, &cursor);
+		if (ret)
+			goto free_cmd;
+	}
+	if (cursor != words ||
+	    entries[a->num_entries - 1].type != DRM_WILDCAT_CMD_FLUSH_TRAILER) {
+		/* Entries tile the stream, and every DRAW ends at the proved
+		 * Solaris/RHEL fragment flush/idle boundary. */
+		ret = -EINVAL;
+		goto free_cmd;
+	}
+
+	ret = wc_3d_submit(wc, cmd, words, seq);
+
+free_cmd:
+	kfree(cmd);
+vunmap:
+	drm_gem_vunmap_unlocked(obj, &map);
+put_obj:
+	drm_gem_object_put(obj);
+free_entries:
+	kfree(entries);
+	return ret;
+}
+
+static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
+				struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_submit *a = data;
+	u64 seq = 0;
+	int ret;
+
+	if (a->size != sizeof(*a) || a->flags)
+		return -EINVAL;
+	if (!wc->truecolor || !wc->width || !wc->height)
+		return -EOPNOTSUPP;	/* no established IMAGE0 surface */
+
+	switch (a->op) {
+	case DRM_WILDCAT_SUBMIT_DRAW:
+		ret = wildcat_submit_draw(wc, file, a, &seq);
+		break;
+	case DRM_WILDCAT_SUBMIT_CLEAR:
+		if (a->command_handle || a->command_offset || a->command_words ||
+		    a->num_entries || a->entries)
+			return -EINVAL;
+		ret = wc_2d_op(wc, false, 0, 0, wc->width, wc->height, 0, 0,
+			       wc_xrgb_to_rlow(a->clear_color), &seq);
+		break;
+	case DRM_WILDCAT_SUBMIT_SWAP:
+		/*
+		 * Single-surface primary-fd path: SWAP queues no hardware packet.
+		 * Snapshot the latest assigned sequence under the producer mutex;
+		 * WAIT supplies the asynchronous DMA-consumption barrier.
+		 */
+		if (a->command_handle || a->command_offset || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
+			return -EINVAL;
+		mutex_lock(&wc->dma_mutex);
+		if (READ_ONCE(wc->dma_stopping))
+			ret = -ENODEV;
+		else if (atomic_read(&wc->engine_wedged))
+			ret = -EIO;
+		else {
+			seq = wc->submit_seq_next;
+			ret = 0;
+		}
+		mutex_unlock(&wc->dma_mutex);
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (ret)
+		return ret;
+	a->out_sequence = seq;
+	return 0;
+}
+
+static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_wait *a = data;
+	unsigned long deadline;
+	long jt;
+
+	(void)file;
+	if (a->size != sizeof(*a) || a->flags)
+		return -EINVAL;
+	if (a->sequence > READ_ONCE(wc->submit_seq_next))
+		return -EINVAL;			/* fence never issued */
+
+	jt = a->timeout_ns ?
+	     max_t(long, 1,
+		   msecs_to_jiffies(min_t(u64,
+				div_u64(a->timeout_ns, NSEC_PER_MSEC), 10000))) : 0;
+	deadline = jiffies + jt;
+
+	/*
+	 * IRQ-first, 10 ms register-poll fallback.  Poll once even for timeout=0,
+	 * so a lost final IRQ cannot hide an already-consumed terminal CB.
+	 */
+	for (;;) {
+		unsigned long now;
+		long slice;
+
+		wc_ring_poll(wc);
+		if (READ_ONCE(wc->submit_seq_dma_done) >= a->sequence)
+			return 0;
+		if (atomic_read(&wc->engine_wedged))
+			return -EIO;
+		if (READ_ONCE(wc->dma_stopping))
+			return -ENODEV;
+		now = jiffies;
+		if (!jt || time_after_eq(now, deadline))
+			return -ETIMEDOUT;
+
+		slice = min_t(unsigned long, deadline - now,
+			      max_t(unsigned long, 1, msecs_to_jiffies(10)));
+		wait_event_timeout(wc->submit_wq,
+				READ_ONCE(wc->submit_seq_dma_done) >= a->sequence ||
+				READ_ONCE(wc->dma_stopping) ||
+				atomic_read(&wc->engine_wedged), slice);
+	}
 }
 
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
@@ -408,6 +694,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 
 	/* M10: IRQ + DMA engine (soft-fails into PIO-only mode) */
 	wc_dma_init(wc, pdev);
+	wc_3d_context_init(wc);
 
 	ret = drmm_mode_config_init(dev);
 	if (ret)

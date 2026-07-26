@@ -23,6 +23,7 @@
 #ifndef _WILDCAT_KMS_H_
 #define _WILDCAT_KMS_H_
 
+#include <linux/atomic.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/completion.h>
@@ -65,6 +66,7 @@
 
 #include "wildcat_regs.h"
 #include "wildcat_drm.h"
+#include "wildcat_3d_bootstrap.h"
 
 /* M11 scanout ring geometry. WC_RING_SLOTS must be a power of two (masked
  * indexing) and WC_RING_SLOTS * WC_CB_BYTES must fit one page (the CBs share a
@@ -104,6 +106,37 @@ struct wc_ucode_segment {
 	u32 type;
 	u32 addr;
 	u32 units;
+};
+
+enum wc_job_type {
+	WC_JOB_NONE,
+	WC_JOB_SCANOUT,
+	WC_JOB_GEOMETRY,
+};
+
+/*
+ * Phase-2 jobs have exactly the lifetime of their coherent ring slot.  DMA
+ * completion makes the source slot reusable; it is deliberately distinct
+ * from a future Tomcat/Cougar render-finished indication.
+ */
+struct wc_job {
+	enum wc_job_type type;
+	u64 sequence;
+	int error;
+	bool dma_consumed;
+	bool render_finished;
+};
+
+/*
+ * Phase-3 deliberately has one device context.  saved_bdu_valid preserves the
+ * proved Solaris virgin/save/restore distinction without pretending that
+ * multi-context switching exists yet.
+ */
+struct wc_3d_context {
+	bool bootstrap_emitted;
+	bool saved_bdu_valid;
+	u64 target_generation;
+	struct wc3d_target target;
 };
 
 struct wildcat_device {
@@ -150,8 +183,8 @@ struct wildcat_device {
 	bool raw_dma_blocked;
 
 	/* M10: DMA engine + IRQ. wc->cb/dmabuf back the single-CB SYNCHRONOUS
-	 * path (wc_dma_submit_sync): probe self-tests, ucode upload, wait-all
-	 * fence. The M11 ring below backs asynchronous scanout. */
+	 * path (wc_dma_submit_sync): probe self-tests, ucode upload and wait-all.
+	 * The M11 ring below backs asynchronous scanout and geometry jobs. */
 	bool dma_ok;
 	bool dma_stopping;		/* detach: reject new submissions */
 	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
@@ -166,11 +199,12 @@ struct wildcat_device {
 	u32 intrs, dma_intrs;		/* debug counters */
 	u32 poll_fallbacks;		/* submits where the IRQ did not complete in time */
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
+	atomic_t engine_wedged;		/* terminal runtime fault; reject new work */
 
-	/* M11: chained DMA ring for asynchronous scanout. The producer (flush,
-	 * process context) appends CBs to a hardware chain the engine walks
-	 * continuously; the ISR (and the producer opportunistically) reaps
-	 * completed slots. Port of WCQueueDmaDescriptor @0x3bafd /
+	/* M11/Phase-2: chained DMA ring for scanout and geometry jobs. The
+	 * process-context producer appends CBs to a hardware chain the engine
+	 * walks continuously; the ISR (and process-context polling fallback)
+	 * reaps completed slots. Port of WCQueueDmaDescriptor @0x3bafd /
 	 * WCRemoveCompletedDescriptors @0x3b63e with single-CB descriptors.
 	 * in-flight = (u32)(ring_head - ring_tail); slot = idx & WC_RING_MASK.
 	 * ring_head advances in the producer (under dma_mutex + irq_lock);
@@ -180,14 +214,33 @@ struct wildcat_device {
 	dma_addr_t cbring_bus;
 	void *slot_buf[WC_RING_SLOTS];	/* per-slot payload bounce (coherent) */
 	dma_addr_t slot_bus[WC_RING_SLOTS];
+	struct wc_job ring_job[WC_RING_SLOTS];	/* same lifetime as slot_buf[] */
 	u32 ring_head, ring_tail;	/* free-running submit / reap counters */
 	wait_queue_head_t ring_wq;	/* producer waits here for a free slot */
 	u32 ring_submitted, ring_reaped;/* debug counters */
 	u32 ring_restarts;		/* engine-drained-before-link race restarts */
 	u32 ring_full_waits, ring_timeouts;
+
+	/*
+	 * Native 3D submit (ABI 1.1).  DRAW returns after its slot is queued.
+	 * The IRQ-first ring reaper (with producer/poll fallback) advances
+	 * submit_seq_dma_done only after the terminal DMA control block has been
+	 * consumed and the source slot is reusable.  That is not a render/resolver
+	 * finish; submit_seq_render_done is reserved until that signal is proved.
+	 */
+	u64 submit_seq_next;		/* last assigned submit sequence (0 = none) */
+	u64 submit_seq_dma_done;	/* last source-buffer-reusable sequence */
+	u64 submit_seq_render_done;	/* reserved: do not advance from DMA IRQ */
+	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
+	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
+
+static inline bool wc_engine_is_wedged(struct wildcat_device *wc)
+{
+	return atomic_read(&wc->engine_wedged) != 0;
+}
 
 static inline u32 wc_xrgb_to_rlow(u32 v)
 {
@@ -197,7 +250,7 @@ static inline u32 wc_xrgb_to_rlow(u32 v)
 /* ---- module parameters (defined in wildcat_main.c) ---------------------- */
 extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
-extern int param_dmabench, param_ucode;
+extern int param_dmabench, param_ucode, param_occlusion_probe;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
 extern bool wc_cb_be, wc_data_be;
@@ -236,11 +289,24 @@ void wc_dma_image_test(struct wildcat_device *wc);
 void wc_dma_wide_test(struct wildcat_device *wc);
 void wc_dma_bench(struct wildcat_device *wc);
 void wc_ring_drain(struct wildcat_device *wc);
+void wc_ring_poll(struct wildcat_device *wc);
 void wc_flush_rect32_dma(struct wildcat_device *wc,
 			 struct drm_plane_state *state,
 			 const struct drm_rect *rect);
 int wc_2d_op(struct wildcat_device *wc, bool is_copy,
-	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color);
+	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color,
+	     u64 *out_seq);
+int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
+		 u64 *out_seq);
+
+/* ---- wildcat_3d.c ------------------------------------------------------- */
+void wc_3d_context_init(struct wildcat_device *wc);
+void wc_3d_target_update(struct wildcat_device *wc);
+int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
+			      u32 capacity_words, const u32 *client_le,
+			      u32 client_words, u32 *out_words,
+			      bool *out_first_use);
+void wc_3d_submit_queued_locked(struct wildcat_device *wc, bool first_use);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */
 void wc_ucode_load(struct wildcat_device *wc);

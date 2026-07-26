@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Kernel-owned Wildcat first-use context, target planner and preamble builder.
+ *
+ * The fixed images and portable builder live in wildcat_3d_bootstrap.h so a
+ * host oracle can exercise the exact same producer.  This translation unit
+ * owns the Linux boundary: all generated command words pass through
+ * wc_3d_emit_le() exactly once before entering coherent DMA memory.
+ */
+#include "wildcat_kms.h"
+#include "wildcat_3d_bootstrap.h"
+
+struct wc_3d_emit_state {
+	__le32 *dst;
+	u32 index;
+};
+
+static int wc_3d_emit_le(void *opaque, wc3d_u32 word)
+{
+	struct wc_3d_emit_state *state = opaque;
+
+	state->dst[state->index++] = cpu_to_le32(word);
+	return 0;
+}
+
+void wc_3d_context_init(struct wildcat_device *wc)
+{
+	wc->context3d = (struct wc_3d_context) {
+		.saved_bdu_valid = false,
+	};
+}
+
+/*
+ * Re-plan the sole milestone pbuffer after each modeset.  The display driver
+ * owns the whole device and there is no client-visible VRAM allocator, so this
+ * one range is a real kernel reservation: it starts after every programmed
+ * display/depth/stencil/invalid span and is bounded by BAR0.
+ */
+void wc_3d_target_update(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_target target;
+	u64 generation;
+	int ret;
+
+	ret = wc3d_plan_target(&target, wc->width, wc->height, wc->stride_px,
+			       wc->num_cougars, pci_resource_len(pdev, 0));
+
+	mutex_lock(&wc->dma_mutex);
+	wc->context3d.target = target;
+	wc->context3d.bootstrap_emitted = false;
+	wc->context3d.saved_bdu_valid = false;
+	generation = ++wc->context3d.target_generation;
+	mutex_unlock(&wc->dma_mutex);
+
+	if (ret) {
+		drm_info(&wc->drm,
+			 "3D target unavailable for %ux%u/%u-cougar layout; SUBMIT remains gated\n",
+			 wc->width, wc->height, wc->num_cougars);
+		return;
+	}
+	drm_dbg(&wc->drm,
+		"3D target gen %llu: BAR0 +%08x..+%08x, per-cougar +%08x, pitch %u/%u rows %u, PB %08x/%08x\n",
+		(unsigned long long)generation, target.global_byte_offset,
+		target.global_byte_offset + target.total_bytes,
+		target.per_cougar_byte_offset, target.pitch32, target.pitch64,
+		target.tile_rows, target.pixel_pitch_base,
+		target.accum_pitch_base);
+}
+
+/*
+ * Build the privileged prefix directly into a reserved coherent ring slot,
+ * then append the already-validated client state/primitive/trailer bytes.
+ * Caller holds dma_mutex.  The context is marked initialized only after the
+ * caller successfully links this slot into the hardware ring.
+ */
+int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
+			      u32 capacity_words, const u32 *client_le,
+			      u32 client_words, u32 *out_words,
+			      bool *out_first_use)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+	bool first_use = !wc->context3d.bootstrap_emitted;
+
+	static_assert(ARRAY_SIZE(wc3d_system_state) == WC3D_SYSTEM_WORDS);
+	static_assert(ARRAY_SIZE(wc3d_bdu_state) == WC3D_BDU_WORDS);
+	static_assert(ARRAY_SIZE(wc3d_vertex_state) == WC3D_VERTEX_WORDS);
+
+	*out_words = 0;
+	*out_first_use = false;
+	if (!wc->context3d.target.valid ||
+	    wc->context3d.target.width != wc->width ||
+	    wc->context3d.target.height != wc->height ||
+	    wc->context3d.target.stride != wc->stride_px ||
+	    wc->context3d.target.num_cougars != wc->num_cougars)
+		return -EOPNOTSUPP;
+	if (client_words > capacity_words)
+		return -E2BIG;
+	writer.capacity -= client_words;
+	if (wc3d_build_preamble(&writer, &wc->context3d.target, first_use))
+		return -E2BIG;
+	if (emit.index != writer.count ||
+	    writer.count + client_words > capacity_words)
+		return -EIO;
+
+	memcpy(dst + writer.count, client_le,
+	       (size_t)client_words * sizeof(*dst));
+	*out_words = writer.count + client_words;
+	*out_first_use = first_use;
+	return 0;
+}
+
+void wc_3d_submit_queued_locked(struct wildcat_device *wc, bool first_use)
+{
+	if (first_use)
+		wc->context3d.bootstrap_emitted = true;
+}

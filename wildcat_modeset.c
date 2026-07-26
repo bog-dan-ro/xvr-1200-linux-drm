@@ -438,6 +438,7 @@ int wc_modeset(struct wildcat_device *wc,
 	wc->img0 = img0 - wc->fb_base32;	/* == 0: IMAGE0 sits at BAR0+0 */
 	wc->buf0 = ovl0 - img0;
 	wc->buf1 = ovl1 - img0;
+	wc_3d_target_update(wc);
 	if (wc->scratch)
 		memset(wc->scratch, 0, WC_SCRATCH_SIZE);
 
