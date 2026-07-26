@@ -33,6 +33,9 @@ EXEC_FUNCTION_COUNT = 5
 EXEC_INSN_WORDS = 8
 EXEC_SECOND_HALF_BYTES = 0x800
 EXEC_ADDRESS_WORDS = 92
+FIRST_USE_CLEAR_DEPTHVIS_EXEC_WORDS = (
+    FIRST_USE_CLEAR_DEPTHVIS_WORDS + EXEC_ADDRESS_WORDS
+)
 TILE_BYTES = 0x4000
 
 
@@ -546,6 +549,13 @@ def main() -> int:
     actual_exec, exec_metadata_raw = run_dump(
         executable, "execute-address-table"
     )
+    expected_first_clear_depthvis_exec = (
+        expected_first_clear_depthvis + expected_exec
+    )
+    (
+        actual_first_clear_depthvis_exec,
+        first_clear_depthvis_exec_metadata_raw,
+    ) = run_dump(executable, "first-use-clear-depthvis-exec")
     actual_firmware_exec = None
     firmware_exec_metadata_raw = None
     firmware_path = project_root / "findings" / "jfb.ucode"
@@ -651,6 +661,11 @@ def main() -> int:
         expected_readback_1280x16,
     )
     compare("execute-address table", actual_exec, expected_exec)
+    compare(
+        "first-use plus clear, restore, depth visibility, and execute table",
+        actual_first_clear_depthvis_exec,
+        expected_first_clear_depthvis_exec,
+    )
 
     metadata_cases = [
         ("first-use", first_metadata_raw, FIRST_USE_WORDS),
@@ -694,6 +709,11 @@ def main() -> int:
             READBACK_WORDS,
         ),
         ("execute-address table", exec_metadata_raw, EXEC_ADDRESS_WORDS),
+        (
+            "first-use plus clear, restore, depth visibility, and execute table",
+            first_clear_depthvis_exec_metadata_raw,
+            FIRST_USE_CLEAR_DEPTHVIS_EXEC_WORDS,
+        ),
     ]
     if firmware_exec_metadata_raw is not None:
         metadata_cases.append(
@@ -761,6 +781,10 @@ def main() -> int:
         f"<{len(actual_readback_1280x16)}I", *actual_readback_1280x16
     )
     exec_bytes = struct.pack(f"<{len(actual_exec)}I", *actual_exec)
+    first_clear_depthvis_exec_bytes = struct.pack(
+        f"<{len(actual_first_clear_depthvis_exec)}I",
+        *actual_first_clear_depthvis_exec,
+    )
     firmware_exec_hash = (
         hashlib.sha256(
             struct.pack(
@@ -783,7 +807,8 @@ def main() -> int:
         "first-use+clear+restore+depthvis 1933/1933, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
-        "33/33, and execute-address table 92/92 words match; "
+        "33/33, execute-address table 92/92, and "
+        "first-use+clear+restore+depthvis+execute 2025/2025 words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
         f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
@@ -809,6 +834,8 @@ def main() -> int:
         f"{hashlib.sha256(readback_1280x16_bytes).hexdigest()} "
         "execute_address_sha256="
         f"{hashlib.sha256(exec_bytes).hexdigest()} "
+        "first_clear_depthvis_exec_sha256="
+        f"{hashlib.sha256(first_clear_depthvis_exec_bytes).hexdigest()} "
         f"firmware_execute_address_sha256={firmware_exec_hash} "
         + " ".join(
             f"ifb_init_frame{index}_sha256={digest}"

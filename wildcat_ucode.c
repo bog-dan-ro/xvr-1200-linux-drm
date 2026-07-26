@@ -64,19 +64,6 @@ module_param_named(indirect_exec, param_indirect_exec, bool, 0444);
 MODULE_PARM_DESC(indirect_exec,
 	"1=install the default five-entry Tomcat primitive execute table (experimental)");
 
-struct wc_ucode_emit_state {
-	__le32 *dst;
-	u32 index;
-};
-
-static int wc_ucode_emit_le(void *opaque, wc3d_u32 word)
-{
-	struct wc_ucode_emit_state *state = opaque;
-
-	state->dst[state->index++] = cpu_to_le32(word);
-	return 0;
-}
-
 /* Send one segment: framed code chunks, then init commands + JFB tail
  * (jfbdaemon emits init+tail after EVERY segment; kept faithful). */
 static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
@@ -113,40 +100,6 @@ static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
 	return wc_dma_submit_sync(wc, wc->dmabuf_bus,
 				  (n_init + ARRAY_SIZE(wc_ucode_tail)) * 4,
 				  WC_TBUS_FIFO, 0);
-}
-
-static int wc_ucode_send_default_execute_table(struct wildcat_device *wc)
-{
-	static const wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT] = {
-		0x10, 0x10, 0x10, 0x10, 0x10,
-	};
-	const struct wc_ucode_segment *segment0 = &wc->ucode_segments[0];
-	struct wc_ucode_emit_state emit = {
-		.dst = wc->dmabuf,
-	};
-	struct wc3d_writer writer = {
-		.emit_word = wc_ucode_emit_le,
-		.opaque = &emit,
-		.capacity = WC_DMABUF_SIZE / sizeof(*emit.dst),
-	};
-	int ret;
-
-	static_assert(WC3D_EXEC_ADDRESS_WORDS * sizeof(u32) <= WC_DMABUF_SIZE);
-
-	ret = wc3d_build_execute_address_table(&writer, segment0->code,
-					       segment0->units * 32,
-					       function_ids);
-	if (ret || emit.index != writer.count ||
-	    writer.count != WC3D_EXEC_ADDRESS_WORDS)
-		return -EINVAL;
-
-	ret = wc_dma_submit_sync(wc, wc->dmabuf_bus,
-				 writer.count * sizeof(u32), WC_TBUS_FIFO, 0);
-	if (!ret)
-		drm_info(&wc->drm,
-			 "Tomcat execute table: five primitive slots use segment-0 function 0x10 (%u words)\n",
-			 writer.count);
-	return ret;
 }
 
 /* Pass-through microcode: the tiny (17-unit) program that makes the Tomcat
@@ -232,6 +185,7 @@ void wc_ucode_clear_geometry(struct wildcat_device *wc)
 	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));
 	memset(wc->ucode_order, 0, sizeof(wc->ucode_order));
 	memset(wc->ucode_resident, 0, sizeof(wc->ucode_resident));
+	wc->indirect_exec_enabled = false;
 	if (wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY)
 		wc->ucode_mode = DRM_WILDCAT_UCODE_NONE;
 }
@@ -335,15 +289,13 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 		wc->ucode_resident[s->type] = s->id;
 	}
 
-	if (param_indirect_exec) {
-		ret = wc_ucode_send_default_execute_table(wc);
-		if (ret)
-			goto upload_failed;
-	}
-
 	wc->geometry_fw = fw;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
 	wc->raw_dma_blocked = false;
+	wc->indirect_exec_enabled = param_indirect_exec;
+	if (wc->indirect_exec_enabled)
+		drm_info(&wc->drm,
+			 "Tomcat execute table will be installed after the first context bootstrap\n");
 	drm_info(&wc->drm,
 		 "Tomcat geometry ucode v0x%x: resident segments grpA=%u grpB=%u%s; raw 2D DMA stays on\n",
 		 wc->ucode_version, wc->ucode_resident[1], wc->ucode_resident[2],
@@ -360,6 +312,7 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));
 	memset(wc->ucode_order, 0, sizeof(wc->ucode_order));
 	memset(wc->ucode_resident, 0, sizeof(wc->ucode_resident));
+	wc->indirect_exec_enabled = false;
 	wc->ucode_version = 0;
 	wc->ucode_n_init = 0;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_NONE;
@@ -373,6 +326,7 @@ bad:
 	memset(wc->ucode_segments, 0, sizeof(wc->ucode_segments));
 	memset(wc->ucode_order, 0, sizeof(wc->ucode_order));
 	memset(wc->ucode_resident, 0, sizeof(wc->ucode_resident));
+	wc->indirect_exec_enabled = false;
 	wc->ucode_version = 0;
 	wc->ucode_n_init = 0;
 	return -EINVAL;

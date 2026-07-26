@@ -1164,6 +1164,10 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		drm_info(&wc->drm,
 			 "pbuffer_clear: DRAW seq %llu includes opaque-black full-target clear\n",
 			 (unsigned long long)seq);
+	if (first_use && wc->indirect_exec_enabled)
+		drm_info(&wc->drm,
+			 "Tomcat execute table: first DRAW installed five primitive slots from segment-0 function 0x10 (%u words)\n",
+			 WC3D_EXEC_ADDRESS_WORDS);
 
 	if (reset_depthvis) {
 		/*

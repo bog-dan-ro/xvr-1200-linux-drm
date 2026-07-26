@@ -80,6 +80,7 @@ int main(int argc, char **argv)
 		DUMP_READBACK_16X16,
 		DUMP_READBACK_1280X16,
 		DUMP_EXEC_ADDRESS_TABLE,
+		DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC,
 	} mode = DUMP_FIRST_USE;
 	static const uint32_t frame_offset[] = { 0, 2, 27, 46 };
 	static const uint32_t frame_words[] = { 2, 25, 19, 17 };
@@ -138,6 +139,8 @@ int main(int argc, char **argv)
 			mode = DUMP_READBACK_1280X16;
 		else if (!strcmp(argv[1], "execute-address-table"))
 			mode = DUMP_EXEC_ADDRESS_TABLE;
+		else if (!strcmp(argv[1], "first-use-clear-depthvis-exec"))
+			mode = DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC;
 		else
 			return 1;
 	}
@@ -152,6 +155,17 @@ int main(int argc, char **argv)
 		return 2;
 	if (mode == DUMP_EXEC_ADDRESS_TABLE) {
 		if (wc3d_build_execute_address_table(&writer, exec_segment,
+						     exec_segment_bytes,
+						     function_ids)) {
+			free(loaded_segment);
+			return 3;
+		}
+	} else if (mode == DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC) {
+		if (wc3d_build_preamble(&writer, &target, 1) ||
+		    wc3d_build_pbuffer_clear(&writer, &target, 0xff000000) ||
+		    wc3d_build_preamble(&writer, &target, 0) ||
+		    wc3d_build_depthvis_reset(&writer, 0x80000000) ||
+		    wc3d_build_execute_address_table(&writer, exec_segment,
 						     exec_segment_bytes,
 						     function_ids)) {
 			free(loaded_segment);

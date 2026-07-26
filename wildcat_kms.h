@@ -181,6 +181,7 @@ struct wildcat_device {
 	u32 ucode_resident[WC_UCODE_TYPE_COUNT];
 	u32 ucode_mode;
 	bool raw_dma_blocked;
+	bool indirect_exec_enabled;
 
 	/* M10: DMA engine + IRQ. wc->cb/dmabuf back the single-CB SYNCHRONOUS
 	 * path (wc_dma_submit_sync): probe self-tests, ucode upload and wait-all.

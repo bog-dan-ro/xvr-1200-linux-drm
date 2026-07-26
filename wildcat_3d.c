@@ -81,6 +81,9 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 *out_words,
 			      bool *out_first_use)
 {
+	static const wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT] = {
+		0x10, 0x10, 0x10, 0x10, 0x10,
+	};
 	struct wc_3d_emit_state emit = {
 		.dst = dst,
 	};
@@ -115,6 +118,17 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 		return -E2BIG;
 	if (reset_depthvis &&
 	    wc3d_build_depthvis_reset(&writer, 0x80000000))
+		return -E2BIG;
+	/*
+	 * Both vendors patch live instruction slots only after context state is
+	 * resident and immediately before primitive commands.  RHEL3 processes
+	 * request-list type 3 after pBeginStatePacket; Solaris appends the
+	 * equivalent patch to its context/command sequence.
+	 */
+	if (first_use && wc->indirect_exec_enabled &&
+	    wc3d_build_execute_address_table(
+		    &writer, wc->ucode_segments[0].code,
+		    wc->ucode_segments[0].units * 32, function_ids))
 		return -E2BIG;
 	if (emit.index != writer.count ||
 	    writer.count + client_words > capacity_words)
