@@ -213,9 +213,15 @@ static void build_triangle(uint32_t exec_fn, int order)
 	emit(0x1c014001); emit(0x00000048);
 	end_entry();
 
-	/* polygon mode FILL (dwPolygonRasterMode=0) */
+	/* fresh-context raster state: polygon offset, mode and point defaults */
+	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
+	emit(0x1c01d801); emit(0x00000000);
+	end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
 	emit(0x1c41c002); emit(0x00000000); emit(0x00000000);
+	end_entry();
+	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
+	emit(0x1c421002); emit(0x3f000000); emit(0x0000000c);
 	end_entry();
 
 	/* vertex modes (front/back/frontNoLine/backNoLine/frontFill) */

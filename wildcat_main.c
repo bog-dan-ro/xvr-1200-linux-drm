@@ -338,9 +338,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if ((hdr >> 16) != 0x1c01 || n != 1 + (hdr & 0xff))
 			return -EINVAL;
 		break;
-	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c81 family */
+	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c42/0x1c81 */
 		top = hdr >> 16;
-		if ((top != 0x1c40 && top != 0x1c41 && top != 0x1c81) ||
+		if ((top != 0x1c40 && top != 0x1c41 &&
+		     top != 0x1c42 && top != 0x1c81) ||
 		    n != 1 + (hdr & 0xff))
 			return -EINVAL;
 		break;
