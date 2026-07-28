@@ -572,6 +572,26 @@ int main(int argc, char **argv)
 						strerror(errno));
 					exit(2);
 				}
+				/* Present the frame.  On a display target this is
+				 * the drain; nothing is copied or flipped. */
+				{
+					struct drm_wildcat_submit sw = {
+						.size = sizeof(sw),
+						.op = DRM_WILDCAT_SUBMIT_SWAP };
+					int sret = drmIoctl(fd,
+						DRM_IOCTL_WILDCAT_SUBMIT, &sw);
+					int swret = sret ? -1 :
+						wait_render(sw.out_sequence,
+							    1000000000ULL);
+
+					printf("  SWAP ret %d seq %llu, WAIT|RENDER ret %d\n",
+					       sret,
+					       (unsigned long long)sw.out_sequence,
+					       swret);
+					check(sret == 0 &&
+					      sw.out_sequence >= draw_seq,
+					      "SWAP presents and orders the frame");
+				}
 			}
 			if (repeat_tri) {
 				/*

@@ -35,6 +35,12 @@ typedef uint64_t wc3d_u64;
 #define WC3D_TARGET_FRAME_WORDS		22u
 #define WC3D_DYNAMIC_PREAMBLE_WORDS	46u
 #define WC3D_FIRST_USE_WORDS		1856u
+/* A display target emits no explicit per-Cougar pitch/base frame. */
+#define WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS \
+					(WC3D_DYNAMIC_PREAMBLE_WORDS - \
+					 WC3D_TARGET_FRAME_WORDS)
+#define WC3D_FIRST_USE_DISPLAY_WORDS	(WC3D_FIRST_USE_WORDS - \
+					 WC3D_TARGET_FRAME_WORDS)
 #define WC3D_IFB_INIT_ORPHAN_WORDS	63u
 #define WC3D_PBUFFER_CLEAR_WORDS	24u
 #define WC3D_DEPTHVIS_RESET_WORDS	7u
@@ -53,8 +59,35 @@ typedef uint64_t wc3d_u64;
 
 #define WC3D_TILE_BYTES			0x4000u
 #define WC3D_ROUTE_BOTH			0x54c00303u
+
+/*
+ * Colour-mode control words.  Bit 7 (0x80) is the explicit DRAW pixel-buffer
+ * base enable and bit 13 (0x2000) the explicit READ base enable; 0x104 is the
+ * 32-bit-colour draw/read buffer-0 selector pair and 0x02000000 belongs to the
+ * vendor default word.
+ *
+ * PBUFFER targets the kernel-owned tiled private buffer and therefore must
+ * accompany the per-Cougar pitch/base frame.  DISPLAY clears both explicit-base
+ * bits, which routes the fragment output at the live display buffer instead, so
+ * no base word is emitted at all and the result is directly scanned out.
+ *
+ * Evidence.  RHEL3 `TCProcessRequestBuffer@0x00033f2f` (fully typed) writes
+ * `dwStereoBufferOffset = pDrawable->pixelBufferPitchAndBase` only under
+ * `if ((char)dwColorModeControl < 0)` -- exactly bit 7 -- and, when that bit is
+ * set with `pixelBufferAllocation == 0`, deliberately forces an empty clip
+ * instead.  It also force-ORs 0x02000000.  Solaris
+ * `ogl_ifb_init_default_state@0x0016b0ac` initializes the live colour-mode word
+ * `aStateWords08[0x22]` to 0x02000004, and `ogl_ifb_init_mpg_info@0x00123cb8`
+ * fills a single-buffered 32-bit window's draw/read selector pair with
+ * {4, 0x100}, i.e. the same 0x104 the proved pbuffer path already uses.
+ *
+ * RHEL3's conditional 0x01000000 (a per-drawable flag bit) is deliberately left
+ * clear: the Solaris producer this state image mirrors never sets it.
+ */
 #define WC3D_COLOR_MODE_PBUFFER		0x02002184u
 #define WC3D_CLEAR_MODE_PBUFFER		0x02000084u
+#define WC3D_COLOR_MODE_DISPLAY		0x02000104u
+#define WC3D_CLEAR_MODE_DISPLAY		0x02000004u
 
 struct wc3d_target {
 	wc3d_u32 valid;
@@ -73,6 +106,8 @@ struct wc3d_target {
 	wc3d_u32 pixel_pitch_base;
 	wc3d_u32 accum_pitch_base;
 	wc3d_u32 color_mode;
+	wc3d_u32 clear_mode;
+	wc3d_u32 explicit_base;		/* 0 = live display buffer, 1 = private pbuffer */
 	wc3d_u32 window_extent;
 	wc3d_u32 clip_enable;
 	wc3d_u32 clip_low[3];
@@ -131,7 +166,7 @@ static inline wc3d_u64 wc3d_align_u64(wc3d_u64 value, wc3d_u64 alignment)
 static inline int
 wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 		 wc3d_u32 height, wc3d_u32 stride, wc3d_u32 num_cougars,
-		 wc3d_u64 vram_bytes)
+		 wc3d_u64 vram_bytes, int display_target)
 {
 	wc3d_u64 bytes, image_span, image1, overlay0, overlay1;
 	wc3d_u64 depth, stencil, invalid, global_offset;
@@ -202,7 +237,11 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 				  (wc3d_u32)(per_cougar_offset >> 14);
 	target->accum_pitch_base = (wc3d_u32)(pitch64 << 16) |
 				  (wc3d_u32)accum_encoding;
-	target->color_mode = WC3D_COLOR_MODE_PBUFFER;
+	target->explicit_base = display_target ? 0 : 1;
+	target->color_mode = display_target ? WC3D_COLOR_MODE_DISPLAY :
+					     WC3D_COLOR_MODE_PBUFFER;
+	target->clear_mode = display_target ? WC3D_CLEAR_MODE_DISPLAY :
+					     WC3D_CLEAR_MODE_PBUFFER;
 	target->window_extent = (height - 1) << 16;
 	target->clip_enable = 1;
 	target->clip_high[0] = (width - 1) | ((height - 1) << 16);
@@ -573,14 +612,28 @@ wc3d_build_preamble(struct wc3d_writer *writer,
 		    const struct wc3d_target *target, int first_use)
 {
 	wc3d_u32 start = writer->count;
-	wc3d_u32 expected = first_use ? WC3D_FIRST_USE_WORDS :
-				       WC3D_DYNAMIC_PREAMBLE_WORDS;
+	wc3d_u32 expected;
 
+	if (target->explicit_base)
+		expected = first_use ? WC3D_FIRST_USE_WORDS :
+				      WC3D_DYNAMIC_PREAMBLE_WORDS;
+	else
+		expected = first_use ? WC3D_FIRST_USE_DISPLAY_WORDS :
+				      WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS;
+
+	/*
+	 * Only an explicit-base (private pbuffer) target carries the per-Cougar
+	 * pitch/base frame.  A display target leaves the DRAW/READ pixel-buffer
+	 * base registers alone, exactly as the vendors do for a window: RHEL3
+	 * TCProcessRequestBuffer writes a base only when colour-mode bit 7 is
+	 * set, and Solaris ogl_ifb_eval_buffers emits the colour-mode frame
+	 * alone for a non-pbuffer drawable.
+	 */
 	if (!target->valid || target->num_cougars != 2 ||
 	    wc3d_put_clip(writer, target) ||
 	    (first_use && wc3d_put_first_use(writer)) ||
 	    wc3d_put_color_mode(writer, target) ||
-	    wc3d_put_target(writer, target) ||
+	    (target->explicit_base && wc3d_put_target(writer, target)) ||
 	    writer->count - start != expected)
 		return -1;
 	return 0;
@@ -621,7 +674,7 @@ wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, target->plane_mask_control) ||
-	    wc3d_put(writer, WC3D_CLEAR_MODE_PBUFFER) ||
+	    wc3d_put(writer, target->clear_mode) ||
 	    wc3d_put(writer, 0x11000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (target->height << 16) | target->width) ||
@@ -715,7 +768,12 @@ wc3d_build_readback_rect_setup(struct wc3d_writer *writer,
 	wc3d_u32 start = writer->count;
 	wc3d_u32 source;
 
-	if (!target->valid || target->num_cougars != 2 ||
+	/*
+	 * This request names an explicit READ pixel-buffer base, so it is only
+	 * meaningful for a private pbuffer.  A display target is read back by
+	 * looking at the scanout itself, not through this path.
+	 */
+	if (!target->valid || target->num_cougars != 2 || !target->explicit_base ||
 	    !width || !height || width > 0xffff || height > 0xffff ||
 	    x >= target->width || y >= target->height ||
 	    width > target->width - x || height > target->height - y)

@@ -130,6 +130,21 @@ module_param_named(present_probe, param_present_probe, int, 0644);
 MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy full pbuffer to IMAGE0 (debug)");
 
 /*
+ * display_target=1 binds the 3D render target to the live display buffer
+ * instead of the kernel-owned private tiled pbuffer, by clearing the two
+ * explicit-base enables in the colour-mode control word and emitting no
+ * per-Cougar pitch/base frame.  Fragments then land directly in the scanned-out
+ * IMAGE0 allocation, so presentation needs no readback or CPU copy.
+ *
+ * The readback/present probes describe the private pbuffer and are refused for
+ * a display target; observe the scanout itself instead.  Read only at target
+ * planning time (modeset), so it is 0444.
+ */
+int param_display_target;
+module_param_named(display_target, param_display_target, int, 0444);
+MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target (default), 1=render straight into the live display buffer");
+
+/*
  * pbuffer_clear=1: prepend the exact RHEL3 color-only CGClearPbuffer operation
  * and then restore the dynamic target state before each diagnostic DRAW.
  */
@@ -495,14 +510,24 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			       wc_xrgb_to_rlow(a->clear_color), &seq);
 		break;
 	case DRM_WILDCAT_SUBMIT_SWAP:
-		/*
-		 * Single-surface primary-fd path: SWAP queues no hardware packet.
-		 * Snapshot the latest assigned sequence under the producer mutex;
-		 * WAIT supplies the asynchronous DMA-consumption barrier.
-		 */
 		if (a->command_handle || a->command_offset || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
+		if (!wc->context3d.target.explicit_base) {
+			/*
+			 * A display target renders straight into the scanned-out
+			 * buffer, so there is nothing to copy or flip: once the
+			 * fragment pipeline has drained, the image is on screen.
+			 * SWAP is therefore exactly the render-finished boundary.
+			 */
+			ret = wc_3d_render_finish(wc, &seq);
+			break;
+		}
+		/*
+		 * A private pbuffer target is not presented by this milestone.
+		 * Snapshot the latest assigned sequence under the producer mutex;
+		 * WAIT supplies the asynchronous DMA-consumption barrier.
+		 */
 		mutex_lock(&wc->dma_mutex);
 		if (READ_ONCE(wc->dma_stopping))
 			ret = -ENODEV;

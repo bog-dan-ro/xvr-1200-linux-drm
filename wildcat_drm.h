@@ -115,8 +115,11 @@ struct drm_wildcat_2d {
  *    the boundary.
  *  - CLEAR fills the whole live scanout with `clear_color` (canonical
  *    XRGB8888) using the kernel's whitelisted solid-fill packet.
- *  - SWAP queues no packet and does not present the private pbuffer in this
- *    milestone; it snapshots the latest sequence so WAIT can order prior work.
+ *  - SWAP presents the frame.  When the kernel target is the live display
+ *    buffer, rendering already lands in the scanned-out allocation, so SWAP is
+ *    exactly the render-finished drain below and needs no copy or flip.  For
+ *    the private pbuffer target it queues no packet and presents nothing; it
+ *    only snapshots the latest sequence so WAIT can order prior work.
  *  - FINISH (ABI 1.3) drains the fragment pipeline and publishes a
  *    render-finished sequence for all work submitted so far.  It emits the
  *    vendor's one-pixel broadcast flush request followed by one ordered

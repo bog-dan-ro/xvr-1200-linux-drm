@@ -17,7 +17,10 @@ SYSTEM_WORDS = 702
 BDU_WORDS = 203
 VERTEX_WORDS = 898
 FIRST_USE_WORDS = 1856
+DISPLAY_FIRST_USE_WORDS = 1856 - 22
 DYNAMIC_WORDS = 46
+TARGET_FRAME_WORDS = 22
+DISPLAY_DYNAMIC_WORDS = DYNAMIC_WORDS - TARGET_FRAME_WORDS
 IFB_INIT_WORDS = 63
 IFB_INIT_FIRST_WORDS = IFB_INIT_WORDS + FIRST_USE_WORDS
 IFB_INIT_FRAMES = ((0, 2), (2, 25), (27, 19), (46, 17))
@@ -197,11 +200,16 @@ def canonical_target() -> dict[str, int]:
     }
 
 
-def dynamic_words(target: dict[str, int]) -> list[int]:
+def dynamic_words(
+    target: dict[str, int], display: bool = False
+) -> list[int]:
     width, height = target["width"], target["height"]
     pixel_pb = target["pixel_pitch_base"]
     accum_pb = target["accum_pitch_base"]
-    color_mode = 0x02002184
+    # Explicit DRAW/READ pixel-buffer base enables (0x80|0x2000) are set only
+    # for a private pbuffer; a display target keeps the 0x104 selector pair
+    # alone and emits no base frame at all.
+    color_mode = 0x02000104 if display else 0x02002184
 
     words = [
         0x0040000E,
@@ -228,35 +236,40 @@ def dynamic_words(target: dict[str, int]) -> list[int]:
         0xFFFFFFFF,
         0x5A000001,
         0x5B000001,
-        0x00400015,
-        0x5B000002,
-        0x5A000000,
     ]
-    for cougar in range(2):
-        select = 0x54FF0300 | (1 << cougar)
-        words.extend(
-            [
-                select,
-                0x64000C00,
-                accum_pb,
-                pixel_pb,
-                select,
-                0x64080200,
-                color_mode,
-                pixel_pb,
-            ]
-        )
-    words.extend([0x54C00303, 0x5A000001, 0x5B000001])
-    if len(words) != DYNAMIC_WORDS:
+    expected = DISPLAY_DYNAMIC_WORDS
+    if not display:
+        words.extend([0x00400015, 0x5B000002, 0x5A000000])
+        for cougar in range(2):
+            select = 0x54FF0300 | (1 << cougar)
+            words.extend(
+                [
+                    select,
+                    0x64000C00,
+                    accum_pb,
+                    pixel_pb,
+                    select,
+                    0x64080200,
+                    color_mode,
+                    pixel_pb,
+                ]
+            )
+        words.extend([0x54C00303, 0x5A000001, 0x5B000001])
+        expected = DYNAMIC_WORDS
+    if len(words) != expected:
         raise AssertionError(f"dynamic oracle has {len(words)} words")
     return words
 
 
 def first_use_words(
-    system: list[int], bdu: list[int], vertex: list[int], target: dict[str, int]
+    system: list[int],
+    bdu: list[int],
+    vertex: list[int],
+    target: dict[str, int],
+    display: bool = False,
 ) -> list[int]:
-    clip = dynamic_words(target)[:15]
-    color_target = dynamic_words(target)[15:]
+    clip = dynamic_words(target, display)[:15]
+    color_target = dynamic_words(target, display)[15:]
     words = clip
     words += [0x004002C2, 0x5B000002, 0x5A000000]
     words += system
@@ -266,13 +279,16 @@ def first_use_words(
     words += [0x10800382]
     words += vertex
     words += color_target
-    if len(words) != FIRST_USE_WORDS:
+    expected = DISPLAY_FIRST_USE_WORDS if display else FIRST_USE_WORDS
+    if len(words) != expected:
         raise AssertionError(f"first-use oracle has {len(words)} words")
     return words
 
 
 def pbuffer_clear_words(
-    target: dict[str, int], clear_color: int = 0xFF000000
+    target: dict[str, int],
+    clear_color: int = 0xFF000000,
+    display: bool = False,
 ) -> list[int]:
     words = [
         0x00400017,
@@ -293,7 +309,7 @@ def pbuffer_clear_words(
         0x00000000,
         0x00000000,
         0x00030000,
-        0x02000084,
+        0x02000004 if display else 0x02000084,
         0x11000000,
         0x00000000,
         (target["height"] << 16) | target["width"],
@@ -527,7 +543,13 @@ def main() -> int:
     )
     validate_ifb_init_frames(ifb_init)
     target = canonical_target()
+    display_target = canonical_target()
     expected_first = first_use_words(system, bdu, vertex, target)
+    expected_display_first = first_use_words(
+        system, bdu, vertex, display_target, display=True
+    )
+    expected_display_dynamic = dynamic_words(display_target, display=True)
+    expected_display_clear = pbuffer_clear_words(display_target, display=True)
     expected_dynamic = dynamic_words(target)
     expected_pbuffer_clear = pbuffer_clear_words(target)
     expected_first_clear = (
@@ -616,6 +638,15 @@ def main() -> int:
     actual_readback_1280x16, readback_1280x16_metadata_raw = run_dump(
         executable, "readback-1280x16"
     )
+    actual_display_first, display_first_metadata_raw = run_dump(
+        executable, "display-first-use"
+    )
+    actual_display_dynamic, display_dynamic_metadata_raw = run_dump(
+        executable, "display-dynamic"
+    )
+    actual_display_clear, display_clear_metadata_raw = run_dump(
+        executable, "display-clear"
+    )
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
     compare("pbuffer clear", actual_pbuffer_clear, expected_pbuffer_clear)
@@ -659,6 +690,17 @@ def main() -> int:
         "readback 1280x16",
         actual_readback_1280x16,
         expected_readback_1280x16,
+    )
+    compare(
+        "display-target first-use", actual_display_first, expected_display_first
+    )
+    compare(
+        "display-target dynamic",
+        actual_display_dynamic,
+        expected_display_dynamic,
+    )
+    compare(
+        "display-target clear", actual_display_clear, expected_display_clear
     )
     compare("execute-address table", actual_exec, expected_exec)
     compare(
@@ -707,6 +749,21 @@ def main() -> int:
             "readback 1280x16",
             readback_1280x16_metadata_raw,
             READBACK_WORDS,
+        ),
+        (
+            "display-target first-use",
+            display_first_metadata_raw,
+            DISPLAY_FIRST_USE_WORDS,
+        ),
+        (
+            "display-target dynamic",
+            display_dynamic_metadata_raw,
+            DISPLAY_DYNAMIC_WORDS,
+        ),
+        (
+            "display-target clear",
+            display_clear_metadata_raw,
+            PBUFFER_CLEAR_WORDS,
         ),
         ("execute-address table", exec_metadata_raw, EXEC_ADDRESS_WORDS),
         (
@@ -781,6 +838,15 @@ def main() -> int:
         f"<{len(actual_readback_1280x16)}I", *actual_readback_1280x16
     )
     exec_bytes = struct.pack(f"<{len(actual_exec)}I", *actual_exec)
+    display_first_bytes = struct.pack(
+        f"<{len(actual_display_first)}I", *actual_display_first
+    )
+    display_dynamic_bytes = struct.pack(
+        f"<{len(actual_display_dynamic)}I", *actual_display_dynamic
+    )
+    display_clear_bytes = struct.pack(
+        f"<{len(actual_display_clear)}I", *actual_display_clear
+    )
     first_clear_depthvis_exec_bytes = struct.pack(
         f"<{len(actual_first_clear_depthvis_exec)}I",
         *actual_first_clear_depthvis_exec,
@@ -808,7 +874,9 @@ def main() -> int:
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
         "33/33, execute-address table 92/92, and "
-        "first-use+clear+restore+depthvis+execute 2025/2025 words match; "
+        "first-use+clear+restore+depthvis+execute 2025/2025, and "
+        "display-target first-use 1834/1834, dynamic 24/24, clear 24/24 "
+        "words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
         f"first_sha256={hashlib.sha256(first_bytes).hexdigest()} "
@@ -832,6 +900,12 @@ def main() -> int:
         f"{hashlib.sha256(readback_16_bytes).hexdigest()} "
         "readback_1280x16_sha256="
         f"{hashlib.sha256(readback_1280x16_bytes).hexdigest()} "
+        "display_first_sha256="
+        f"{hashlib.sha256(display_first_bytes).hexdigest()} "
+        "display_dynamic_sha256="
+        f"{hashlib.sha256(display_dynamic_bytes).hexdigest()} "
+        "display_clear_sha256="
+        f"{hashlib.sha256(display_clear_bytes).hexdigest()} "
         "execute_address_sha256="
         f"{hashlib.sha256(exec_bytes).hexdigest()} "
         "first_clear_depthvis_exec_sha256="

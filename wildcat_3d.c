@@ -44,7 +44,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	int ret;
 
 	ret = wc3d_plan_target(&target, wc->width, wc->height, wc->stride_px,
-			       wc->num_cougars, pci_resource_len(pdev, 0));
+			       wc->num_cougars, pci_resource_len(pdev, 0),
+			       READ_ONCE(param_display_target));
 
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.target = target;

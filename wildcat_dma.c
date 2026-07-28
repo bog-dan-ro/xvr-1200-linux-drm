@@ -1307,6 +1307,15 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	}
 
 	readback_dim = READ_ONCE(param_readback_probe);
+	if (readback_dim > 0 && !wc->context3d.target.explicit_base) {
+		/*
+		 * The probes name an explicit READ pixel-buffer base, which a
+		 * display target does not have.  Its result is the scanout.
+		 */
+		drm_info_once(&wc->drm,
+			      "readback_probe: skipped for the display target; observe IMAGE0 directly\n");
+		readback_dim = 0;
+	}
 	if (readback_dim > 0) {
 		u32 size = readback_dim;
 		u32 width = size;

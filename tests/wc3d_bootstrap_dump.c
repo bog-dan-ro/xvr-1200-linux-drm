@@ -81,6 +81,9 @@ int main(int argc, char **argv)
 		DUMP_READBACK_1280X16,
 		DUMP_EXEC_ADDRESS_TABLE,
 		DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC,
+		DUMP_DISPLAY_FIRST_USE,
+		DUMP_DISPLAY_DYNAMIC,
+		DUMP_DISPLAY_CLEAR,
 	} mode = DUMP_FIRST_USE;
 	static const uint32_t frame_offset[] = { 0, 2, 27, 46 };
 	static const uint32_t frame_words[] = { 2, 25, 19, 17 };
@@ -141,6 +144,12 @@ int main(int argc, char **argv)
 			mode = DUMP_EXEC_ADDRESS_TABLE;
 		else if (!strcmp(argv[1], "first-use-clear-depthvis-exec"))
 			mode = DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC;
+		else if (!strcmp(argv[1], "display-first-use"))
+			mode = DUMP_DISPLAY_FIRST_USE;
+		else if (!strcmp(argv[1], "display-dynamic"))
+			mode = DUMP_DISPLAY_DYNAMIC;
+		else if (!strcmp(argv[1], "display-clear"))
+			mode = DUMP_DISPLAY_CLEAR;
 		else
 			return 1;
 	}
@@ -151,7 +160,10 @@ int main(int argc, char **argv)
 		mode = DUMP_EXEC_ADDRESS_TABLE;
 		exec_segment = loaded_segment;
 	}
-	if (wc3d_plan_target(&target, 1280, 1024, 2048, 2, 0x08000000))
+	if (wc3d_plan_target(&target, 1280, 1024, 2048, 2, 0x08000000,
+			     mode == DUMP_DISPLAY_FIRST_USE ||
+			     mode == DUMP_DISPLAY_DYNAMIC ||
+			     mode == DUMP_DISPLAY_CLEAR))
 		return 2;
 	if (mode == DUMP_EXEC_ADDRESS_TABLE) {
 		if (wc3d_build_execute_address_table(&writer, exec_segment,
@@ -171,6 +183,15 @@ int main(int argc, char **argv)
 			free(loaded_segment);
 			return 3;
 		}
+	} else if (mode == DUMP_DISPLAY_FIRST_USE) {
+		if (wc3d_build_preamble(&writer, &target, 1))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_DYNAMIC) {
+		if (wc3d_build_preamble(&writer, &target, 0))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_CLEAR) {
+		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
+			return 3;
 	} else if (mode == DUMP_PBUFFER_CLEAR) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
 			return 3;
