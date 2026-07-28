@@ -180,34 +180,7 @@ static void build_triangle(uint32_t exec_fn, int order)
 
 	ncmd = nent = 0;
 
-	/* --- ordinary function-dispatch + geometry-state packets --- */
-	/* vertex modes (front/back/frontNoLine/backNoLine/frontFill) */
-	begin_entry(DRM_WILDCAT_CMD_STATE_VMODES);
-	emit(0x1080b005);
-	emit(0x20004302); emit(0x20004302); emit(0x20004302);
-	emit(0x20004302); emit(0x20004300);
-	end_entry();
-	/* vertex output fn = 0xbc */
-	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
-	emit(0x1c016801); emit(0x000000bc);
-	end_entry();
-	/* raster output fn = 0xb4 */
-	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
-	emit(0x1c40e002); emit(0x000000b4); emit(0x000000b4);
-	end_entry();
-	/* clip output fn = 0x8f (SMOOTH default) */
-	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
-	emit(0x1c40f002); emit(0x0000008f); emit(0x0000008f);
-	end_entry();
-	/* packed-vertex selector = __TC3VertexFunctionTable[0x40] */
-	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
-	emit(0x1c01d001); emit(0x0000001a);
-	end_entry();
-	/* polygon mode FILL (dwPolygonRasterMode=0) */
-	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
-	emit(0x1c41c002); emit(0x00000000); emit(0x00000000);
-	end_entry();
-
+	/* --- ordinary geometry, raster and function-dispatch packets --- */
 	/* combined MVP transform = identity (transpose of identity = identity) */
 	begin_entry(DRM_WILDCAT_CMD_STATE_TRANSFORM);
 	emit(0x1d000010);
@@ -239,6 +212,35 @@ static void build_triangle(uint32_t exec_fn, int order)
 	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
 	emit(0x1c014001); emit(0x00000048);
 	end_entry();
+
+	/* polygon mode FILL (dwPolygonRasterMode=0) */
+	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
+	emit(0x1c41c002); emit(0x00000000); emit(0x00000000);
+	end_entry();
+
+	/* vertex modes (front/back/frontNoLine/backNoLine/frontFill) */
+	begin_entry(DRM_WILDCAT_CMD_STATE_VMODES);
+	emit(0x1080b005);
+	emit(0x20004302); emit(0x20004302); emit(0x20004302);
+	emit(0x20004302); emit(0x20004300);
+	end_entry();
+	/* vertex output fn = 0xbc */
+	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
+	emit(0x1c016801); emit(0x000000bc);
+	end_entry();
+	/* raster output fn = 0xb4 */
+	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
+	emit(0x1c40e002); emit(0x000000b4); emit(0x000000b4);
+	end_entry();
+	/* clip output fn = 0x8f (SMOOTH default) */
+	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
+	emit(0x1c40f002); emit(0x0000008f); emit(0x0000008f);
+	end_entry();
+	/* packed-vertex selector = __TC3VertexFunctionTable[0x40] */
+	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
+	emit(0x1c01d001); emit(0x0000001a);
+	end_entry();
+
 	/* cull functions (front/back), default 0xc4 (no cull) */
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
 	emit(0x1c413002); emit(0x000000c4); emit(0x000000c4);
