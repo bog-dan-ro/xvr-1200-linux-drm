@@ -143,7 +143,7 @@ struct drm_wildcat_2d {
  * word range of a DRAW command stream. The kernel checks the range's leading
  * opcode against the class and rejects anything else. */
 #define DRM_WILDCAT_CMD_STATE_TRANSFORM	1	/* 0x1d000010 + 16 words */
-#define DRM_WILDCAT_CMD_STATE_VIEWPORT	2	/* 0x10808006 + 6 words */
+#define DRM_WILDCAT_CMD_STATE_VIEWPORT	2	/* 7-word viewport + 12-word Solaris companion */
 #define DRM_WILDCAT_CMD_STATE_CLIPCULL	3	/* 0x1c01xxxx family */
 #define DRM_WILDCAT_CMD_STATE_RASTER	4	/* 0x1c40/0x1c41/0x1c81xxxx family */
 #define DRM_WILDCAT_CMD_PRIM_TRIANGLES	5	/* begin framing + vertices + 0x61c00000 end */

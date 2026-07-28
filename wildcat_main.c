@@ -308,13 +308,29 @@ static const u32 wc_flush_trailer[] = {
 	0x5b000001,
 };
 
+static const u32 wc_sol9_viewport_companion[] = {
+	0x0040000b,
+	0x5b000002,
+	0x5a000000,
+	0x61000006,
+	0xfffffc00,
+	0xfffffc00,
+	0x64000001,
+	0x00000000,	/* target-dependent window extent */
+	0x61000001,
+	0x80201000,
+	0x5a000001,
+	0x5b000001,
+};
+
 /* Validate one typed command-entry against the little-endian command stream.
  * Entries must tile the whole stream contiguously (cursor tracks coverage) so
  * no undescribed word can smuggle an opcode. Each range's leading word must
  * match its class; state packets carry their payload word count in bits[15:0]
  * (proven framing rule, findings/phase7_dri/gl_post_2d_packet_words_ghidra). */
 static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
-			      const u32 *cmd, u32 words, u32 *cursor)
+			      const u32 *cmd, u32 words,
+			      const struct wc3d_target *target, u32 *cursor)
 {
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
 
@@ -328,8 +344,15 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_VIEWPORT:
-		if (hdr != 0x10808006 || n != 7)
+		if (hdr != 0x10808006 ||
+		    !target->valid ||
+		    n != 7 + ARRAY_SIZE(wc_sol9_viewport_companion))
 			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(wc_sol9_viewport_companion); i++)
+			if (wc_cmd_word(cmd, off + 7 + i) !=
+			    (i == 7 ? target->window_extent :
+			     wc_sol9_viewport_companion[i]))
+				return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_CLIPCULL:		/* 0x1c01xxxx family */
 		/* payload word count is the LOW BYTE of the header (e.g. cull
@@ -420,7 +443,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	memcpy(cmd, (const u8 *)map.vaddr + a->command_offset, (size_t)words * 4);
 
 	for (i = 0; i < a->num_entries; i++) {
-		ret = wc_check_cmd_entry(&entries[i], cmd, words, &cursor);
+		ret = wc_check_cmd_entry(&entries[i], cmd, words,
+					 &wc->context3d.target, &cursor);
 		if (ret)
 			goto free_cmd;
 	}

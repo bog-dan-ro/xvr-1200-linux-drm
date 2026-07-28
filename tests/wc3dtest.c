@@ -169,6 +169,9 @@ static void build_triangle(uint32_t exec_fn, int order)
 	uint32_t exec_word = (exec_fn << 22) | 0x70000401;	/* §4: fn=0x10 -> 0x74000401 */
 	uint32_t iva = 0x70003400;				/* RGB3+XYZ3 format bits */
 	uint32_t begin1 = (exec_word & 0x8ffffbfe) | iva | 3;	/* count=3 in bits[8:0] */
+	float xscale = (float)W * 0.5f;
+	float yscale = (float)H * 0.5f;
+	float zscale = (float)(0.5 * 2147483647.0);
 	/* 3 verts: RGB colour + NDC position. order 0 = colour-first [r,g,b,x,y,z]
 	 * (§16); order 1 = position-first [x,y,z,r,g,b] (tests the IVA layout). */
 	static const float V[3][6] = {
@@ -187,12 +190,21 @@ static void build_triangle(uint32_t exec_fn, int order)
 	for (i = 0; i < 16; i++) emit_f((i % 5) == 0 ? 1.0f : 0.0f);
 	end_entry();
 
-	/* viewport / depth scale-bias: NDC[-1,1] -> screen (Y flipped) */
+	/* Exact Solaris ogl_ifb_eval_vp_xform hardware viewport at (0,0), depth
+	 * range [0,1]: positive Y, 4096.005 XY center bias, and a 0x7fffffff
+	 * fixed-depth scale.  The vendor performs the center add in double. */
 	begin_entry(DRM_WILDCAT_CMD_STATE_VIEWPORT);
 	emit(0x10808006);
-	emit_f(W / 2.0f); emit_f(W / 2.0f);		/* XScale, XCenter */
-	emit_f(-(float)H / 2.0f); emit_f(H / 2.0f);	/* YScale, YCenter */
-	emit_f(0.5f); emit_f(0.5f);			/* ZScale, ZCenter (NDC z -> [0,1]) */
+	emit_f(xscale); emit_f((float)((double)xscale + 4096.005));
+	emit_f(yscale); emit_f((float)((double)yscale + 4096.005));
+	emit_f(zscale); emit_f(zscale);
+	/* The same Solaris validator appends this exact PassThrough block:
+	 * fixed viewport origin, drawable extent, and live geometry mode. */
+	emit(0x0040000b); emit(0x5b000002); emit(0x5a000000);
+	emit(0x61000006); emit(0xfffffc00); emit(0xfffffc00);
+	emit(0x64000001); emit((H - 1) << 16);
+	emit(0x61000001); emit(0x80201000);
+	emit(0x5a000001); emit(0x5b000001);
 	end_entry();
 
 	/* clip mode disabled */
