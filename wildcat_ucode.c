@@ -44,6 +44,22 @@ static const u32 wc_ucode_tail[9] = {
 	0x63010000, 0x00000000, 0x5a000001, 0x5b000001,
 };
 
+/*
+ * RHEL3 TCInit -> TCLoadConstants submits this self-framed 25-word block
+ * unconditionally after loading the firmware and initializing Tomcat system
+ * memory.  The Solaris container carries the preceding 29-word TC3Constants
+ * block, but not this driver-resident point table.
+ */
+static const u32 wc_tc3_ms_point_table[25] = {
+	0x109e8018, 0x00000000, 0x3f800000, 0x3e05a8a8,
+	0x3f7dcf55, 0x3e8483ee, 0x3f7746ea, 0x3ec3ef15,
+	0x3f6c835e, 0x3f000000, 0x3f5db3d7, 0x3f1bd7ca,
+	0x3f4b1934, 0x3f3504f3, 0x3f3504f3, 0x3f4b1934,
+	0x3f1bd7ca, 0x3f5db3d7, 0x3f000000, 0x3f6c835e,
+	0x3ec3ef15, 0x3f7746ea, 0x3e8483ee, 0x3f7dcf55,
+	0x3e05a8a8,
+};
+
 /* Preserve the existing bring-up switch, but give it the now-proved meaning:
  * 1 follows Solaris cold readiness (segment 0 + group-B segment 12);
  * 0 follows RHEL3 cold readiness (segment 0 only). Neither vendor cold-loads
@@ -99,6 +115,19 @@ static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
 		b[n_init + i] = cpu_to_le32(wc_ucode_tail[i]);
 	return wc_dma_submit_sync(wc, wc->dmabuf_bus,
 				  (n_init + ARRAY_SIZE(wc_ucode_tail)) * 4,
+				  WC_TBUS_FIFO, 0);
+}
+
+static int wc_ucode_send_point_table(struct wildcat_device *wc)
+{
+	u32 *b = wc->dmabuf;
+	u32 i;
+
+	static_assert(ARRAY_SIZE(wc_tc3_ms_point_table) == 25);
+	for (i = 0; i < ARRAY_SIZE(wc_tc3_ms_point_table); i++)
+		b[i] = cpu_to_le32(wc_tc3_ms_point_table[i]);
+	return wc_dma_submit_sync(wc, wc->dmabuf_bus,
+				  sizeof(wc_tc3_ms_point_table),
 				  WC_TBUS_FIFO, 0);
 }
 
@@ -289,6 +318,10 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 		wc->ucode_resident[s->type] = s->id;
 	}
 
+	ret = wc_ucode_send_point_table(wc);
+	if (ret)
+		goto upload_failed;
+
 	wc->geometry_fw = fw;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
 	wc->raw_dma_blocked = false;
@@ -296,6 +329,8 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	if (wc->indirect_exec_enabled)
 		drm_info(&wc->drm,
 			 "Tomcat execute table will be installed after the first context bootstrap\n");
+	drm_info(&wc->drm,
+		 "Tomcat RHEL3 point constants loaded (25 words)\n");
 	drm_info(&wc->drm,
 		 "Tomcat geometry ucode v0x%x: resident segments grpA=%u grpB=%u%s; raw 2D DMA stays on\n",
 		 wc->ucode_version, wc->ucode_resident[1], wc->ucode_resident[2],
