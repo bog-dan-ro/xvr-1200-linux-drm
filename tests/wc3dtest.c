@@ -199,6 +199,10 @@ static void build_triangle(uint32_t exec_fn, int order)
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
 	emit(0x1c40f002); emit(0x0000008f); emit(0x0000008f);
 	end_entry();
+	/* packed-vertex selector = __TC3VertexFunctionTable[0x40] */
+	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
+	emit(0x1c01d001); emit(0x0000001a);
+	end_entry();
 	/* polygon mode FILL (dwPolygonRasterMode=0) */
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
 	emit(0x1c41c002); emit(0x00000000); emit(0x00000000);
