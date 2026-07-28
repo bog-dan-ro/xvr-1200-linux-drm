@@ -623,7 +623,21 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
 
 static const struct drm_driver wildcat_drm_driver = {
-	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+	/*
+	 * DRIVER_RENDER creates the render node, which is what makes this device
+	 * usable by a real GL client at all: Mesa's EGL device model assumes that
+	 * a device without one cannot render, and refuses to initialize (both
+	 * loader_is_device_render_capable() and EGL's own device enumeration skip
+	 * such a device).  It does NOT relax anything: WILDCAT_2D, WILDCAT_SUBMIT
+	 * and WILDCAT_WAIT stay DRM_MASTER, so command submission is still only
+	 * reachable from the master primary fd, and a GL client renders on the
+	 * same master fd it did its modeset on.  Only WILDCAT_GET_INFO, which is
+	 * a read-only device description, is DRM_RENDER_ALLOW, and the dumb-buffer
+	 * ioctls are not render-allowed by DRM core, so an unprivileged render-node
+	 * client cannot allocate, submit or touch the engine.
+	 */
+	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
+				  DRIVER_RENDER,
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-600/1200 (DRM/KMS)",
 	.major			= 0,
