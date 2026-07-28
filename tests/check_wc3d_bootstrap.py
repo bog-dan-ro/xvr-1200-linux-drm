@@ -24,7 +24,7 @@ IFB_INIT_FRAMES = ((0, 2), (2, 25), (27, 19), (46, 17))
 PBUFFER_CLEAR_WORDS = 24
 FIRST_USE_CLEAR_WORDS = FIRST_USE_WORDS + PBUFFER_CLEAR_WORDS + DYNAMIC_WORDS
 DEPTHVIS_RESET_WORDS = 7
-DEPTHVIS_FLUSH_WORDS = 9
+FRAGMENT_FLUSH_WORDS = 9
 FIRST_USE_CLEAR_DEPTHVIS_WORDS = FIRST_USE_CLEAR_WORDS + DEPTHVIS_RESET_WORDS
 READBACK_SETUP_WORDS = 30
 READBACK_CLOSE_WORDS = 3
@@ -322,7 +322,7 @@ def depthvis_reset_words(alpha_depth_control: int = 0x80000000) -> list[int]:
     return words
 
 
-def depthvis_flush_words(num_cougars: int = 2) -> list[int]:
+def fragment_flush_words(num_cougars: int = 2) -> list[int]:
     if not 1 <= num_cougars <= 8:
         raise ValueError("num_cougars must be in range 1..8")
     cougar_mask = (1 << num_cougars) - 1
@@ -337,9 +337,9 @@ def depthvis_flush_words(num_cougars: int = 2) -> list[int]:
         0x5A000001,
         0x5B000001,
     ]
-    if len(words) != DEPTHVIS_FLUSH_WORDS:
+    if len(words) != FRAGMENT_FLUSH_WORDS:
         raise AssertionError(
-            f"depth-visibility flush oracle has {len(words)} words"
+            f"fragment flush oracle has {len(words)} words"
         )
     return words
 
@@ -534,7 +534,7 @@ def main() -> int:
         expected_first + expected_pbuffer_clear + expected_dynamic
     )
     expected_depthvis_reset = depthvis_reset_words()
-    expected_depthvis_flush = depthvis_flush_words()
+    expected_fragment_flush = fragment_flush_words()
     expected_first_clear_depthvis = (
         expected_first_clear + expected_depthvis_reset
     )
@@ -590,8 +590,8 @@ def main() -> int:
     actual_depthvis_reset, depthvis_reset_metadata_raw = run_dump(
         executable, "depthvis-reset"
     )
-    actual_depthvis_flush, depthvis_flush_metadata_raw = run_dump(
-        executable, "depthvis-flush"
+    actual_fragment_flush, fragment_flush_metadata_raw = run_dump(
+        executable, "fragment-flush"
     )
     (
         actual_first_clear_depthvis,
@@ -630,9 +630,9 @@ def main() -> int:
         expected_depthvis_reset,
     )
     compare(
-        "depth-visibility flush",
-        actual_depthvis_flush,
-        expected_depthvis_flush,
+        "fragment flush/read",
+        actual_fragment_flush,
+        expected_fragment_flush,
     )
     compare(
         "first-use plus clear, restore, and depth-visibility reset",
@@ -686,9 +686,9 @@ def main() -> int:
             DEPTHVIS_RESET_WORDS,
         ),
         (
-            "depth-visibility flush",
-            depthvis_flush_metadata_raw,
-            DEPTHVIS_FLUSH_WORDS,
+            "fragment flush/read",
+            fragment_flush_metadata_raw,
+            FRAGMENT_FLUSH_WORDS,
         ),
         (
             "first-use plus clear, restore, and depth-visibility reset",
@@ -758,8 +758,8 @@ def main() -> int:
     depthvis_reset_bytes = struct.pack(
         f"<{len(actual_depthvis_reset)}I", *actual_depthvis_reset
     )
-    depthvis_flush_bytes = struct.pack(
-        f"<{len(actual_depthvis_flush)}I", *actual_depthvis_flush
+    fragment_flush_bytes = struct.pack(
+        f"<{len(actual_fragment_flush)}I", *actual_fragment_flush
     )
     first_clear_depthvis_bytes = struct.pack(
         f"<{len(actual_first_clear_depthvis)}I",
@@ -803,7 +803,7 @@ def main() -> int:
     print(
         "PASS: first-use 1856/1856, dynamic 46/46, pbuffer clear 24/24, "
         "first-use+clear+restore 1926/1926, ifb_init 63/63, "
-        "depthvis reset 7/7, flush 9/9, "
+        "depthvis reset 7/7, fragment flush 9/9, "
         "first-use+clear+restore+depthvis 1933/1933, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
@@ -819,8 +819,8 @@ def main() -> int:
         f"{hashlib.sha256(first_clear_bytes).hexdigest()} "
         "depthvis_reset_sha256="
         f"{hashlib.sha256(depthvis_reset_bytes).hexdigest()} "
-        "depthvis_flush_sha256="
-        f"{hashlib.sha256(depthvis_flush_bytes).hexdigest()} "
+        "fragment_flush_sha256="
+        f"{hashlib.sha256(fragment_flush_bytes).hexdigest()} "
         "first_clear_depthvis_sha256="
         f"{hashlib.sha256(first_clear_depthvis_bytes).hexdigest()} "
         f"ifb_init_sha256={hashlib.sha256(ifb_init_bytes).hexdigest()} "

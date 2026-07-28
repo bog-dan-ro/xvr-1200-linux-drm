@@ -141,7 +141,7 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	return 0;
 }
 
-int wc_3d_build_depthvis_flush(__le32 *dst, u32 capacity_words,
+int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words)
 {
 	struct wc_3d_emit_state emit = {
@@ -154,12 +154,12 @@ int wc_3d_build_depthvis_flush(__le32 *dst, u32 capacity_words,
 	};
 
 	*out_words = 0;
-	if (capacity_words < WC3D_DEPTHVIS_FLUSH_WORDS)
+	if (capacity_words < WC3D_FRAGMENT_FLUSH_WORDS)
 		return -E2BIG;
-	if (wc3d_build_depthvis_flush(&writer, num_cougars))
+	if (wc3d_build_fragment_flush_read(&writer, num_cougars))
 		return -EINVAL;
 	if (emit.index != writer.count ||
-	    writer.count != WC3D_DEPTHVIS_FLUSH_WORDS)
+	    writer.count != WC3D_FRAGMENT_FLUSH_WORDS)
 		return -EIO;
 	*out_words = writer.count;
 	return 0;

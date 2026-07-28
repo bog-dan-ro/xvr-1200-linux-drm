@@ -856,11 +856,11 @@ static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
 	u32 command_words, raw, visibility;
 	int ret;
 
-	BUILD_BUG_ON(WC3D_DEPTHVIS_FLUSH_WORDS * sizeof(__le32) >
+	BUILD_BUG_ON(WC3D_FRAGMENT_FLUSH_WORDS * sizeof(__le32) >
 		     WC_DEPTHVIS_DRAIN_OFFSET);
 	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
 
-	ret = wc_3d_build_depthvis_flush(command,
+	ret = wc_3d_build_fragment_flush(command,
 					 WC_DEPTHVIS_DRAIN_OFFSET /
 					 sizeof(*command),
 					 wc->num_cougars, &command_words);
@@ -896,6 +896,125 @@ static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
 		 visibility ? "samples passed" : "no samples passed",
 		 le32_to_cpu(*drain));
 	return 0;
+}
+
+/*
+ * Production render-finished boundary (DRM_WILDCAT_SUBMIT_FINISH).
+ *
+ * Every DRAW already ends in the validator-enforced seven-word
+ * `0x63800000, 0` trailer, which both vendors emit at their GL flush/finish and
+ * DDX idle boundaries (proved producer semantics, findings
+ * kernel_3d_completion_semantics 2.2/6).  That trailer alone is a host-invisible
+ * command; retiring its DMA proves only that the source slot is reusable.
+ *
+ * This adds the second half of the vendor's strongest finish shape, Solaris
+ * `ogl_ifb_flush_cache_sync`: a device-to-host read whose data the engine can
+ * only produce after the preceding fragment work has drained.  The command side
+ * is `jfb_flush_one_screen`'s one-pixel broadcast request; the payload side is
+ * one 32-bit ordered read from TBus 0x8000.  Only the read descriptor
+ * interrupts, so the completion cannot be reported before its bytes land.
+ *
+ * Honest limits: this is a fragment-pipeline drain, observed on hardware to
+ * order after rasterization (the same chain reads post-draw visibility state).
+ * It says nothing about display scanout having shown the result.
+ *
+ * Caller holds dma_mutex and has drained the asynchronous ring.
+ */
+#define WC_FINISH_DRAIN_OFFSET	0x100
+static int wc_3d_render_finish_locked(struct wildcat_device *wc)
+{
+	__le32 *command = wc->dmabuf;
+	__le32 *drain = (__le32 *)((u8 *)wc->dmabuf + WC_FINISH_DRAIN_OFFSET);
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	u32 command_words;
+	int ret;
+
+	BUILD_BUG_ON(WC3D_FRAGMENT_FLUSH_WORDS * sizeof(__le32) >
+		     WC_FINISH_DRAIN_OFFSET);
+	BUILD_BUG_ON(2 * WC_CB_BYTES > PAGE_SIZE);
+
+	ret = wc_3d_build_fragment_flush(command,
+					 WC_FINISH_DRAIN_OFFSET /
+					 sizeof(*command),
+					 wc->num_cougars, &command_words);
+	if (ret)
+		return ret;
+	*drain = cpu_to_le32(0xa5a5a5a5);
+
+	wc_dma_build_cb(cb0, wc->dmabuf_bus,
+			command_words * sizeof(__le32),
+			WC_TBUS_FIFO, 0, cb1_bus);
+	wc_dma_build_cb(cb1, wc->dmabuf_bus + WC_FINISH_DRAIN_OFFSET,
+			sizeof(*drain), WC_TBUS_DB_READ,
+			WC_CB_READ | WC_CB_INT_EN, 0);
+
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					"render-finish drain timeout");
+	if (ret) {
+		drm_err(&wc->drm,
+			"render finish: ordered flush/read chain failed (%d)\n",
+			ret);
+		return ret;
+	}
+	dma_rmb();
+	return 0;
+}
+
+/*
+ * Drain the fragment pipeline and publish the render-finished sequence for all
+ * work submitted so far.  Serialized against every other engine producer.
+ */
+int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq)
+{
+	unsigned long flags;
+	u64 seq;
+	int ret;
+
+	*out_seq = 0;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked || wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	seq = wc->submit_seq_next;
+	if (!seq) {			/* nothing was ever submitted */
+		ret = 0;
+		goto out;
+	}
+	wc_ring_drain(wc);		/* prior source DMA retired first */
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);	/* known-good per-head route */
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (seq > wc->submit_seq_render_done)
+		WRITE_ONCE(wc->submit_seq_render_done, seq);
+	if (seq > READ_ONCE(wc->submit_seq_dma_done))
+		WRITE_ONCE(wc->submit_seq_dma_done, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	*out_seq = seq;
+	wake_up_all(&wc->submit_wq);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
 }
 
 #define WC_READBACK_MAX_WIDTH	2048u

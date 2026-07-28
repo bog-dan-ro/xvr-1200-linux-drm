@@ -514,6 +514,17 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		}
 		mutex_unlock(&wc->dma_mutex);
 		break;
+	case DRM_WILDCAT_SUBMIT_FINISH:
+		/*
+		 * Drain the fragment pipeline for everything submitted so far and
+		 * publish the render-finished point.  The returned sequence is what
+		 * WAIT | DRM_WILDCAT_WAIT_RENDER must be given.
+		 */
+		if (a->command_handle || a->command_offset || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
+			return -EINVAL;
+		ret = wc_3d_render_finish(wc, &seq);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -529,13 +540,16 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_wait *a = data;
 	unsigned long deadline;
+	const u64 *fence;
 	long jt;
 
 	(void)file;
-	if (a->size != sizeof(*a) || a->flags)
+	if (a->size != sizeof(*a) || (a->flags & ~DRM_WILDCAT_WAIT_RENDER))
 		return -EINVAL;
 	if (a->sequence > READ_ONCE(wc->submit_seq_next))
 		return -EINVAL;			/* fence never issued */
+	fence = (a->flags & DRM_WILDCAT_WAIT_RENDER) ?
+		&wc->submit_seq_render_done : &wc->submit_seq_dma_done;
 
 	jt = a->timeout_ns ?
 	     max_t(long, 1,
@@ -546,13 +560,15 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 	/*
 	 * IRQ-first, 10 ms register-poll fallback.  Poll once even for timeout=0,
 	 * so a lost final IRQ cannot hide an already-consumed terminal CB.
+	 * DRM_WILDCAT_WAIT_RENDER watches the separate render-finished point,
+	 * which only DRM_WILDCAT_SUBMIT_FINISH ever advances.
 	 */
 	for (;;) {
 		unsigned long now;
 		long slice;
 
 		wc_ring_poll(wc);
-		if (READ_ONCE(wc->submit_seq_dma_done) >= a->sequence)
+		if (READ_ONCE(*fence) >= a->sequence)
 			return 0;
 		if (atomic_read(&wc->engine_wedged))
 			return -EIO;
@@ -565,7 +581,7 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 		slice = min_t(unsigned long, deadline - now,
 			      max_t(unsigned long, 1, msecs_to_jiffies(10)));
 		wait_event_timeout(wc->submit_wq,
-				READ_ONCE(wc->submit_seq_dma_done) >= a->sequence ||
+				READ_ONCE(*fence) >= a->sequence ||
 				READ_ONCE(wc->dma_stopping) ||
 				atomic_read(&wc->engine_wedged), slice);
 	}

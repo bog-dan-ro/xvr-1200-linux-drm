@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	2	/* ABI 1.2: kernel-owned 3D bootstrap/target */
+#define DRM_WILDCAT_ABI_MINOR	3	/* ABI 1.3: render-finished completion boundary */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -117,6 +117,14 @@ struct drm_wildcat_2d {
  *    XRGB8888) using the kernel's whitelisted solid-fill packet.
  *  - SWAP queues no packet and does not present the private pbuffer in this
  *    milestone; it snapshots the latest sequence so WAIT can order prior work.
+ *  - FINISH (ABI 1.3) drains the fragment pipeline and publishes a
+ *    render-finished sequence for all work submitted so far.  It emits the
+ *    vendor's one-pixel broadcast flush request followed by one ordered
+ *    device-to-host read: the engine can only return that word after the
+ *    preceding fragment work has drained (Solaris ogl_ifb_flush_cache_sync
+ *    trailer-then-dependent-read shape; command side jfb_flush_one_screen).
+ *    This is a fragment-pipeline drain, NOT a promise that display scanout has
+ *    shown the result.
  *
  * The kernel DMA-submits the stream to the command FIFO through the same
  * serialized ring/lock as scanout and 2D. DRAW must end in the exact shared
@@ -138,6 +146,7 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_SUBMIT_DRAW		1
 #define DRM_WILDCAT_SUBMIT_CLEAR	2
 #define DRM_WILDCAT_SUBMIT_SWAP		3
+#define DRM_WILDCAT_SUBMIT_FINISH	4	/* ABI 1.3: fragment-pipeline drain */
 
 /* Typed command-entry classes: the validation descriptor for each contiguous
  * word range of a DRAW command stream. The kernel checks the range's leading
@@ -176,9 +185,18 @@ struct drm_wildcat_submit {
 	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
 };
 
+/*
+ * WAIT flags.  By default WAIT completes at the source-consumed point.  With
+ * DRM_WILDCAT_WAIT_RENDER it instead completes only once a FINISH has published
+ * the render-finished point at or past `sequence`; it never submits work itself,
+ * so a client that wants the stronger boundary issues FINISH and waits on the
+ * sequence FINISH returned.
+ */
+#define DRM_WILDCAT_WAIT_RENDER		(1u << 0)
+
 struct drm_wildcat_wait {
 	__u32 size;		/* = sizeof(struct drm_wildcat_wait) */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* 0 or DRM_WILDCAT_WAIT_RENDER */
 	__u64 sequence;		/* source-consumed point from out_sequence */
 	__u64 timeout_ns;	/* bounded wait; 0 = poll once */
 };

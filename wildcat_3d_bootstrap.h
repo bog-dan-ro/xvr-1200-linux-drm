@@ -38,7 +38,7 @@ typedef uint64_t wc3d_u64;
 #define WC3D_IFB_INIT_ORPHAN_WORDS	63u
 #define WC3D_PBUFFER_CLEAR_WORDS	24u
 #define WC3D_DEPTHVIS_RESET_WORDS	7u
-#define WC3D_DEPTHVIS_FLUSH_WORDS	9u
+#define WC3D_FRAGMENT_FLUSH_WORDS	9u
 #define WC3D_READBACK_SETUP_WORDS	30u
 #define WC3D_READBACK_CLOSE_WORDS	3u
 #define WC3D_READBACK_WORDS		(WC3D_READBACK_SETUP_WORDS + \
@@ -657,12 +657,23 @@ wc3d_build_depthvis_reset(struct wc3d_writer *writer,
 
 /*
  * Exact Solaris jfb_flush_one_screen command side for a command sent to
- * TBus 0x6000.  The DMA layer follows it with one 32-bit read from TBus
- * 0x8000, then the alpha/depth register read at TBus 0x82dc.
+ * TBus 0x6000: a one-pixel read request broadcast to every Cougar, wrapped in
+ * the ordinary PassThrough frame.
+ *
+ * This is not depth-visibility-specific.  It is the vendor's generic fragment
+ * flush/idle command, and the device-to-host read that the DMA layer must place
+ * after it is the *fragment-dependent* half: the engine can only return that
+ * word once the preceding fragment work has drained.  Two callers use it:
+ *
+ *   - the render-finished completion boundary, which follows it with one
+ *     32-bit read from TBus 0x8000 (source: ogl_ifb_flush_cache_sync's
+ *     trailer-then-dependent-readback shape);
+ *   - the depth-visibility diagnostic, which appends a second read of the
+ *     Cougar alpha/depth register at TBus 0x82dc.
  */
 static inline int
-wc3d_build_depthvis_flush(struct wc3d_writer *writer,
-			  wc3d_u32 num_cougars)
+wc3d_build_fragment_flush_read(struct wc3d_writer *writer,
+			       wc3d_u32 num_cougars)
 {
 	wc3d_u32 start = writer->count;
 	wc3d_u32 cougar_mask;
@@ -680,7 +691,7 @@ wc3d_build_depthvis_flush(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x00010001) ||
 	    wc3d_put(writer, 0x5a000001) ||
 	    wc3d_put(writer, 0x5b000001) ||
-	    writer->count - start != WC3D_DEPTHVIS_FLUSH_WORDS)
+	    writer->count - start != WC3D_FRAGMENT_FLUSH_WORDS)
 		return -1;
 	return 0;
 }

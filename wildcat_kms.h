@@ -226,12 +226,16 @@ struct wildcat_device {
 	 * Native 3D submit (ABI 1.1).  DRAW returns after its slot is queued.
 	 * The IRQ-first ring reaper (with producer/poll fallback) advances
 	 * submit_seq_dma_done only after the terminal DMA control block has been
-	 * consumed and the source slot is reusable.  That is not a render/resolver
-	 * finish; submit_seq_render_done is reserved until that signal is proved.
+	 * consumed and the source slot is reusable.  That is not a render finish.
+	 *
+	 * submit_seq_render_done is the separate fragment-pipeline-drained point
+	 * (ABI 1.3).  Only DRM_WILDCAT_SUBMIT_FINISH advances it, after its
+	 * ordered flush command plus fragment-dependent device-to-host read has
+	 * returned; the raw DMA IRQ must never advance it.
 	 */
 	u64 submit_seq_next;		/* last assigned submit sequence (0 = none) */
 	u64 submit_seq_dma_done;	/* last source-buffer-reusable sequence */
-	u64 submit_seq_render_done;	/* reserved: do not advance from DMA IRQ */
+	u64 submit_seq_render_done;	/* last fragment-drained sequence (FINISH) */
 	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
 };
@@ -301,6 +305,7 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	     u64 *out_seq);
 int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
+int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 
 /* ---- wildcat_3d.c ------------------------------------------------------- */
 void wc_3d_context_init(struct wildcat_device *wc);
@@ -311,7 +316,7 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      bool reset_depthvis,
 			      u32 *out_words,
 			      bool *out_first_use);
-int wc_3d_build_depthvis_flush(__le32 *dst, u32 capacity_words,
+int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,

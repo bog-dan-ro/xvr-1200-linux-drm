@@ -46,6 +46,8 @@ struct drm_wildcat_get_info {
 #define DRM_WILDCAT_SUBMIT_DRAW  1
 #define DRM_WILDCAT_SUBMIT_CLEAR 2
 #define DRM_WILDCAT_SUBMIT_SWAP  3
+#define DRM_WILDCAT_SUBMIT_FINISH 4		/* ABI 1.3 fragment-pipeline drain */
+#define DRM_WILDCAT_WAIT_RENDER  (1u << 0)	/* ABI 1.3 render-finished fence */
 #define DRM_WILDCAT_CMD_STATE_TRANSFORM 1
 #define DRM_WILDCAT_CMD_STATE_VIEWPORT  2
 #define DRM_WILDCAT_CMD_STATE_CLIPCULL  3
@@ -332,6 +334,27 @@ static int clear(uint32_t color)
 	return submit_wait(&s);
 }
 
+/* Wait on the separate render-finished fence (never advanced by the DMA IRQ). */
+static int wait_render(uint64_t seq, uint64_t timeout_ns)
+{
+	struct drm_wildcat_wait w = { .size = sizeof(w),
+		.flags = DRM_WILDCAT_WAIT_RENDER, .sequence = seq,
+		.timeout_ns = timeout_ns };
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &w);
+}
+
+/* ABI 1.3 FINISH: drain the fragment pipeline, return the render-finished
+ * sequence.  Zero on success means nothing had been submitted yet. */
+static int finish(uint64_t *seq)
+{
+	struct drm_wildcat_submit s = { .size = sizeof(s),
+		.op = DRM_WILDCAT_SUBMIT_FINISH };
+	int r = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s);
+
+	*seq = r ? 0 : s.out_sequence;
+	return r;
+}
+
 int main(int argc, char **argv)
 {
 	const char *card = argc > 1 ? argv[1] : "/dev/dri/card0";
@@ -433,6 +456,29 @@ int main(int argc, char **argv)
 		check(ret == 0 && r == 0x00 && g == 0x3f && b == 0x7f, "clear fills teal");
 	}
 
+	/* 1b. ABI 1.3 render-finished boundary with NO 3D target ever bound.
+	 * OPT-IN ("./wc3dtest card pci finish"): the fragment flush/read chain is
+	 * only hardware-proved after a DRAW has bound the pbuffer target, so a
+	 * cold FINISH is a separate experiment and is kept out of the safe gate. */
+	printf("\n== cold render finish (SUBMIT/FINISH + WAIT|RENDER) %s ==\n",
+	       (argc > 3 && !strcmp(argv[3], "finish")) ? "" :
+	       "[skipped — pass 'finish' to opt in]");
+	if (argc > 3 && !strcmp(argv[3], "finish")) {
+		uint64_t fin_seq = 0;
+		int ret = finish(&fin_seq);
+		int wret = ret ? -1 : wait_render(fin_seq, 1000000000ULL);
+
+		printf("  FINISH ret %d seq %llu, WAIT|RENDER ret %d\n",
+		       ret, (unsigned long long)fin_seq, wret);
+		check(ret == 0 && fin_seq != 0 && wret == 0,
+		      "cold FINISH drains fragments and publishes the render fence");
+		if (ret) {
+			fprintf(stderr, "  *** cold FINISH failed (%s): possible engine fault — sync and REBOOT before further engine ops ***\n",
+				strerror(errno));
+			exit(2);
+		}
+	}
+
 	/* 2. native triangle through SUBMIT/DRAW.
 	 * OPT-IN only ("./wc3dtest card pci triangle"). Userspace emits ordinary
 	 * state/primitive/trailer words only; ABI 1.2 prepends the oracle-verified
@@ -500,6 +546,33 @@ int main(int argc, char **argv)
 					ret, strerror(draw_errno));
 				exit(2);
 			}
+			/* The two fences must be distinct: source-DMA consumption
+			 * (already proved by submit_wait above) must NOT advance the
+			 * render-finished point; only FINISH may. */
+			{
+				uint64_t draw_seq = s.out_sequence, fin_seq = 0;
+				int early = wait_render(draw_seq, 0);
+				int fret, wret;
+
+				printf("  WAIT|RENDER before FINISH: ret %d (errno %d %s)\n",
+				       early, early ? errno : 0,
+				       early ? strerror(errno) : "-");
+				check(early != 0,
+				      "DMA consumption does not advance the render fence");
+				fret = finish(&fin_seq);
+				wret = fret ? -1 :
+				       wait_render(fin_seq, 1000000000ULL);
+				printf("  FINISH ret %d seq %llu (draw seq %llu), WAIT|RENDER ret %d\n",
+				       fret, (unsigned long long)fin_seq,
+				       (unsigned long long)draw_seq, wret);
+				check(fret == 0 && fin_seq >= draw_seq && wret == 0,
+				      "FINISH drains the triangle and publishes its render fence");
+				if (fret) {
+					fprintf(stderr, "  *** post-DRAW FINISH failed (%s): sync and REBOOT before further engine ops ***\n",
+						strerror(errno));
+					exit(2);
+				}
+			}
 			if (repeat_tri) {
 				/*
 				 * Same userspace object and context, no intervening
@@ -558,6 +631,21 @@ int main(int argc, char **argv)
 			.command_handle = 0x0badf00d, .command_words = 8, .num_entries = 1,
 			.entries = (uintptr_t)ent };
 		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject invalid command handle");
+		/* ABI 1.3 surface */
+		s = (struct drm_wildcat_submit){ .size = sizeof(s),
+			.op = DRM_WILDCAT_SUBMIT_FINISH, .clear_color = 1 };
+		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0,
+		      "reject clear_color set on FINISH");
+		s = (struct drm_wildcat_submit){ .size = sizeof(s),
+			.op = DRM_WILDCAT_SUBMIT_FINISH, .command_handle = fb_handle };
+		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0,
+		      "reject handle set on FINISH");
+		{
+			struct drm_wildcat_wait w = { .size = sizeof(w),
+				.flags = ~DRM_WILDCAT_WAIT_RENDER, .sequence = 0 };
+			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &w) != 0,
+			      "reject unknown WAIT flags");
+		}
 	}
 
 	printf("\n== summary: %d passed, %d failed ==\n", pass_count, fail_count);
