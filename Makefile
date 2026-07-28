@@ -22,19 +22,34 @@ SSH_OPTS      ?= -i $(HOME)/.ssh/claude_netblade -o IdentitiesOnly=yes -o PKCS11
 HOSTCC        ?= cc
 HOSTCFLAGS    ?= -O2 -std=gnu11 -Wall -Wextra -Werror
 ORACLE_BIN    := tests/wc3d_bootstrap_dump
+CLIENT_ORACLE := tests/check_wc3d_client
+# The Mesa Gallium driver carries a byte-identical copy of the client emitter.
+MESA_CLIENT   := ../mesa/src/gallium/drivers/wildcat/wildcat_3d_client.h
 
 all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) modules
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
-	$(RM) $(ORACLE_BIN)
+	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE)
 
 $(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
-oracle: $(ORACLE_BIN)
+$(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h
+	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
+
+# The kernel-prefix oracle, the client-emitter oracle, and a check that Mesa's
+# vendored copy of the client emitter has not drifted.
+oracle: $(ORACLE_BIN) $(CLIENT_ORACLE)
 	python3 tests/check_wc3d_bootstrap.py ./$(ORACLE_BIN)
+	./$(CLIENT_ORACLE)
+	@if [ -f $(MESA_CLIENT) ]; then \
+		cmp wildcat_3d_client.h $(MESA_CLIENT) && \
+		echo "PASS: Mesa's vendored client emitter matches"; \
+	else \
+		echo "SKIP: $(MESA_CLIENT) is absent"; \
+	fi
 
 # Cross-build and copy the module to the blade (does NOT load it).
 deploy: all
