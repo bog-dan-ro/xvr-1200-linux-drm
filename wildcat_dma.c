@@ -909,16 +909,18 @@ static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
  */
 static int wc_present_readback_locked(struct wildcat_device *wc,
 				      const u8 *pixel,
+				      u32 x, u32 y,
 				      u32 width, u32 height)
 {
 	u32 dst_x, dst_y, row, column;
 	size_t flush_offset;
 
 	if (!wc->truecolor || !wc->linebuf ||
-	    width > wc->width || height > wc->height)
+	    x >= wc->width || y >= wc->height ||
+	    width > wc->width - x || height > wc->height - y)
 		return -EOPNOTSUPP;
-	dst_x = wc->width / 2 - width / 2;
-	dst_y = wc->height / 2 - height / 2;
+	dst_x = x;
+	dst_y = wc->height - y - height;
 
 	for (row = 0; row < height; row++) {
 		const u8 *source =
@@ -1070,7 +1072,8 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 		 middle[0], middle[1], middle[2], middle[3],
 		 last[0], last[1], last[2], last[3]);
 	if (present) {
-		ret = wc_present_readback_locked(wc, pixel, width, height);
+		ret = wc_present_readback_locked(wc, pixel, x, y,
+						 width, height);
 		if (ret) {
 			drm_err(&wc->drm,
 				"present_probe: IMAGE0 copy failed (%d)\n", ret);
@@ -1188,7 +1191,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	if (readback_dim > 0) {
 		u32 size = readback_dim;
 		u32 width = size;
-		u32 x, y;
+		u32 x, y, height;
 
 		/*
 		 * Explicit debug exception: retire the DRAW source DMA before
@@ -1196,14 +1199,14 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 * is logged only; no render-finished sequence is published.
 		 */
 		present_mode = READ_ONCE(param_present_probe);
-		if (present_mode < 0 || present_mode > 2) {
+		if (present_mode < 0 || present_mode > 3) {
 			drm_err(&wc->drm,
-				"present_probe: invalid mode %d (expected 0..2)\n",
+				"present_probe: invalid mode %d (expected 0..3)\n",
 				present_mode);
 			ret = -EINVAL;
 			goto out;
 		}
-		if (present_mode == 2)
+		if (present_mode >= 2)
 			width = wc->context3d.target.width;
 		if (width > WC_READBACK_MAX_WIDTH ||
 		    size > WC_READBACK_MAX_HEIGHT ||
@@ -1217,16 +1220,26 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 			goto out;
 		}
 		x = wc->context3d.target.width / 2 - width / 2;
-		y = wc->context3d.target.height / 2 - size / 2;
+		y = present_mode == 3 ? 0 :
+		    wc->context3d.target.height / 2 - size / 2;
 		wc_ring_drain(wc);
 		if (wc_engine_is_wedged(wc)) {
 			ret = -EIO;
 			goto out;
 		}
-		ret = wc_readback_probe_locked(wc, x, y, width, size, seq,
-					       present_mode != 0);
-		if (ret)
-			goto out;
+		do {
+			height = present_mode == 3 ?
+				 min(size,
+				     wc->context3d.target.height - y) :
+				 size;
+			ret = wc_readback_probe_locked(wc, x, y, width,
+						       height, seq,
+						       present_mode != 0);
+			if (ret)
+				goto out;
+			y += height;
+		} while (present_mode == 3 &&
+			 y < wc->context3d.target.height);
 	}
 out:
 	mutex_unlock(&wc->dma_mutex);

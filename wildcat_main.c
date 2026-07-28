@@ -112,21 +112,22 @@ MODULE_PARM_DESC(occlusion_probe, "1=reset and DMA-read depth visibility after e
  * readback_probe=N: after each native DRAW, run the vendor's ordered
  * setup -> contiguous DB read -> close sequence against a centred NxN square
  * of the kernel-owned pbuffer (1..32).  present_probe=2 expands the width to
- * one scanline while retaining N rows.  This is a bounded bring-up diagnostic,
- * not a render-completion ABI.
+ * one scanline while retaining N rows; mode 3 walks the full target in N-row
+ * strips.  This is a bounded bring-up diagnostic, not a render-completion ABI.
  */
 int param_readback_probe;
 module_param_named(readback_probe, param_readback_probe, int, 0644);
-MODULE_PARM_DESC(readback_probe, "N=read a centered NxN square, or N-row strip with present_probe=2 (1..32, debug)");
+MODULE_PARM_DESC(readback_probe, "N=read an NxN square or N-row presentation strips (1..32, debug)");
 
 /*
  * After a successful readback_probe, copy the returned rectangle into the
- * matching centre of linear IMAGE0 through the proved CPU aperture.  Mode 1
- * keeps the square; mode 2 expands it to one full-width, at-most-32-row strip.
+ * matching part of linear IMAGE0 through the proved CPU aperture.  Mode 1
+ * keeps the square, mode 2 expands it to one full-width strip, and mode 3
+ * walks all pbuffer rows in at-most-32-row strips.
  */
 int param_present_probe;
 module_param_named(present_probe, param_present_probe, int, 0644);
-MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy one full-width centered strip to IMAGE0 (debug)");
+MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy full pbuffer to IMAGE0 (debug)");
 
 /*
  * pbuffer_clear=1: prepend the exact RHEL3 color-only CGClearPbuffer operation
