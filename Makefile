@@ -51,6 +51,14 @@ oracle: $(ORACLE_BIN) $(CLIENT_ORACLE)
 		echo "SKIP: $(MESA_CLIENT) is absent"; \
 	fi
 
+# Gate the command streams the Mesa Gallium driver emits.  DUMP is the output of
+#   WILDCAT_NATIVE=1 WILDCAT_NO_SUBMIT=1 WILDCAT_DUMP_STREAM=1 \
+#       wildcat-triangle-probe /dev/dri/card0 modeset
+# captured on the blade.  That run reaches no engine, so it is always safe.
+mesa-stream-check:
+	@test -n "$(DUMP)" || { echo "usage: make mesa-stream-check DUMP=<file>"; exit 2; }
+	python3 tests/check_mesa_draw_stream.py $(DUMP)
+
 # Cross-build and copy the module to the blade (does NOT load it).
 deploy: all
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat'
@@ -70,5 +78,5 @@ unload:
 image:
 	scp $(SSH_OPTS) $(KDIR)/arch/sparc/boot/image $(BLADE):/boot/vmlinux-6.12.95-blade
 
-.PHONY: all clean oracle deploy load unload image
+.PHONY: all clean oracle mesa-stream-check deploy load unload image
 endif

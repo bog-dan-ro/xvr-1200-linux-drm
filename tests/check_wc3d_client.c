@@ -126,6 +126,63 @@ int main(void)
 	check(wc3c_build_draw(&stream, 0, 1024, vertices, 3) != 0,
 	      "reject a zero-width surface");
 
+	/*
+	 * The state block is what a multi-primitive submission shares.  It must
+	 * be the proved stream's own prefix, and WC3C_STATE_ENTRIES must be the
+	 * count the Mesa backend budgets its primitive entries against.
+	 */
+	check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+	      "state block builds");
+	check(stream.entry_count == WC3C_STATE_ENTRIES,
+	      "state block is WC3C_STATE_ENTRIES entries");
+	{
+		const uint32_t state_words = stream.count;
+
+		ok = 1;
+		for (i = 0; i < state_words; i++) {
+			if (words[i] == proved[i])
+				continue;
+			ok = 0;
+			printf("    state word %u: emitter %08x, hardware %08x\n",
+			       i, words[i], proved[i]);
+			break;
+		}
+		check(ok, "state block is the proved stream's prefix");
+
+		/* Two primitives after one state block: the shape the draw
+		 * module produces when a batch exceeds one begin packet. */
+		wc3c_emit_triangles(&stream, vertices, 3);
+		wc3c_emit_triangles(&stream, vertices, 3);
+		wc3c_emit_flush_trailer(&stream);
+		check(!stream.failed &&
+		      stream.entry_count == WC3C_STATE_ENTRIES + 3,
+		      "two primitives share one state block");
+
+		cursor = 0;
+		ok = 1;
+		for (i = 0; i < stream.entry_count; i++) {
+			if (entries[i].offset_words != cursor ||
+			    !entries[i].words || entries[i].flags) {
+				ok = 0;
+				break;
+			}
+			cursor += entries[i].words;
+		}
+		check(ok && cursor == stream.count,
+		      "the multi-primitive stream is tiled by its entries");
+
+		/* Both primitive packets must be byte-identical to the proved
+		 * one, which starts right after the state block. */
+		ok = stream.count == state_words + 2 * 21 + 7;
+		for (i = 0; ok && i < 21; i++) {
+			if (words[state_words + i] != proved[state_words + i] ||
+			    words[state_words + 21 + i] !=
+			    proved[state_words + i])
+				ok = 0;
+		}
+		check(ok, "each primitive packet matches the proved packet");
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

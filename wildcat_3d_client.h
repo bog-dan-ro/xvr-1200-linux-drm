@@ -43,7 +43,19 @@
 #define WC3C_EXEC_FUNCTION		0x10u
 /* One begin packet carries its vertex count in bits[8:0]. */
 #define WC3C_MAX_PRIM_VERTICES		511u
+/* Largest triangle-list chunk one begin packet can carry (170 triangles). */
+#define WC3C_MAX_PRIM_TRI_VERTICES	510u
 #define WC3C_FLOATS_PER_VERTEX		6u	/* r,g,b,x,y,z */
+
+/*
+ * Entries consumed by wc3c_emit_state_block() plus the trailer; the remainder
+ * of the kernel's 64-entry budget is available to primitive packets.
+ */
+#define WC3C_STATE_ENTRIES		15u
+#define WC3C_TRAILER_ENTRIES		1u
+#define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES - \
+					 WC3C_STATE_ENTRIES - \
+					 WC3C_TRAILER_ENTRIES)
 
 struct wc3c_entry {
 	uint32_t type;
@@ -298,13 +310,15 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
 }
 
 /*
- * Complete single-primitive DRAW stream.  Returns 0 on success.  This is the
- * exact 101-word/17-entry stream proved on hardware for a three-vertex
- * primitive at 1280x1024.
+ * Everything a DRAW needs before its first primitive: the identity combined
+ * transform, the hardware viewport for the live target, and the fresh-context
+ * dynamic state.  Exactly WC3C_STATE_ENTRIES entries.  Returns 0 on success.
+ *
+ * Split out of wc3c_build_draw so one state block can be shared by several
+ * primitive packets in a single submission; the word sequence is unchanged.
  */
-static inline int wc3c_build_draw(struct wc3c_stream *s,
-				  uint32_t width, uint32_t height,
-				  const float *vertices, uint32_t n_vertices)
+static inline int wc3c_emit_state_block(struct wc3c_stream *s,
+					uint32_t width, uint32_t height)
 {
 	s->count = 0;
 	s->entry_count = 0;
@@ -315,6 +329,21 @@ static inline int wc3c_build_draw(struct wc3c_stream *s,
 	wc3c_emit_transform_identity(s);
 	wc3c_emit_viewport(s, width, height);
 	wc3c_emit_default_state(s);
+	return s->failed ? -1 : 0;
+}
+
+/*
+ * Complete single-primitive DRAW stream.  Returns 0 on success.  This is the
+ * exact 101-word/17-entry stream proved on hardware for a three-vertex
+ * primitive at 1280x1024.
+ */
+static inline int wc3c_build_draw(struct wc3c_stream *s,
+				  uint32_t width, uint32_t height,
+				  const float *vertices, uint32_t n_vertices)
+{
+	if (wc3c_emit_state_block(s, width, height))
+		return -1;
+
 	wc3c_emit_triangles(s, vertices, n_vertices);
 	wc3c_emit_flush_trailer(s);
 	return s->failed ? -1 : 0;
