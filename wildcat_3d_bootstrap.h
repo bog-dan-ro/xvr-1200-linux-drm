@@ -88,6 +88,7 @@ typedef uint64_t wc3d_u64;
 #define WC3D_CLEAR_MODE_PBUFFER		0x02000084u
 #define WC3D_COLOR_MODE_DISPLAY		0x02000104u
 #define WC3D_CLEAR_MODE_DISPLAY		0x02000004u
+#define WC3D_COLOR_MODE_BIT24		0x01000000u
 
 struct wc3d_target {
 	wc3d_u32 valid;

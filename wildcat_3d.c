@@ -46,6 +46,9 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	ret = wc3d_plan_target(&target, wc->width, wc->height, wc->stride_px,
 			       wc->num_cougars, pci_resource_len(pdev, 0),
 			       READ_ONCE(param_display_target));
+	if (!ret && READ_ONCE(param_display_target) &&
+	    READ_ONCE(param_color_mode_bit24))
+		target.color_mode |= WC3D_COLOR_MODE_BIT24;
 
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.target = target;
@@ -60,6 +63,10 @@ void wc_3d_target_update(struct wildcat_device *wc)
 			 wc->width, wc->height, wc->num_cougars);
 		return;
 	}
+	if (target.color_mode & WC3D_COLOR_MODE_BIT24)
+		drm_info(&wc->drm,
+			 "3D display-target diagnostic: colour mode bit 24 set (%08x)\n",
+			 target.color_mode);
 	drm_dbg(&wc->drm,
 		"3D target gen %llu: BAR0 +%08x..+%08x, per-cougar +%08x, pitch %u/%u rows %u, PB %08x/%08x\n",
 		(unsigned long long)generation, target.global_byte_offset,

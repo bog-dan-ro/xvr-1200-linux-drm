@@ -145,6 +145,15 @@ module_param_named(display_target, param_display_target, int, 0444);
 MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target (default), 1=render straight into the live display buffer");
 
 /*
+ * Hardware-isolation knob for the one remaining display-target colour-mode
+ * difference between the RHEL3 and Solaris producers.  This deliberately
+ * carries no buffer-selection name until BAR0 readback proves its effect.
+ */
+bool param_color_mode_bit24;
+module_param_named(color_mode_bit24, param_color_mode_bit24, bool, 0444);
+MODULE_PARM_DESC(color_mode_bit24, "OR unproven bit 24 into the display-target 3D colour mode (debug)");
+
+/*
  * pbuffer_clear=1: prepend the exact RHEL3 color-only CGClearPbuffer operation
  * and then restore the dynamic target state before each diagnostic DRAW.
  */
