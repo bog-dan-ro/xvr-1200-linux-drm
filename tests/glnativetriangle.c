@@ -223,7 +223,7 @@ static void undo_modeset(void)
 	}
 }
 
-/* ---- IMAGE0 verdict, the same view /root/wildcat/fbpix uses -------------- */
+/* ---- IMAGE verdict, the same BAR0 view /root/wildcat/fbpix uses ---------- */
 
 struct sample { unsigned x, y; uint8_t r, g, b; };
 
@@ -235,27 +235,94 @@ static unsigned next_pow2(unsigned v)
 	return r;
 }
 
-static int read_samples(struct sample *s, unsigned n)
+static int read_samples(unsigned image, struct sample *s, unsigned n)
 {
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = next_pow2(W);
-	size_t size = (size_t)stride * H * 4;
+	size_t image_size = (size_t)stride * H * 4;
+	size_t map_size = (image + 1) * image_size;
 	volatile const uint8_t *bar;
 	int bar_fd = open(path, O_RDONLY);
 	unsigned i;
 
+	if (image > 1)
+		return 0;
 	if (bar_fd < 0) { perror(path); return 0; }
-	bar = mmap(NULL, size, PROT_READ, MAP_SHARED, bar_fd, 0);
+	bar = mmap(NULL, map_size, PROT_READ, MAP_SHARED, bar_fd, 0);
 	close(bar_fd);
 	if (bar == MAP_FAILED) { perror("mmap resource0"); return 0; }
 
 	for (i = 0; i < n; i++) {
-		size_t off = ((size_t)s[i].y * stride + s[i].x) * 4;
+		size_t off = image * image_size +
+			     ((size_t)s[i].y * stride + s[i].x) * 4;
 
 		s[i].r = bar[off]; s[i].g = bar[off + 1]; s[i].b = bar[off + 2];
 	}
-	munmap((void *)bar, size);
+	munmap((void *)bar, map_size);
 	return 1;
+}
+
+/*
+ * Optional, observation-only physical-target differential.  It snapshots the
+ * same coordinates in IMAGE0 and IMAGE1 before and after the GL frame.  The
+ * mode layout puts IMAGE1 immediately after the stride*height*4 IMAGE0 span.
+ * This neither writes BAR0 nor changes GL/DRM state.
+ */
+#define DB_PROBE_SAMPLES 8
+static const unsigned db_probe_xy[DB_PROBE_SAMPLES][2] = {
+	{ W / 2, H / 2 },
+	{ W / 2, H * 3 / 20 },
+	{ W * 5 / 32, H * 7 / 8 },
+	{ W * 27 / 32, H * 7 / 8 },
+	{ 240, 205 },
+	{ W / 64, H / 64 },
+	{ W - 8, H / 64 },
+	{ W / 2, H - 8 },
+};
+static struct sample db_before[2][DB_PROBE_SAMPLES];
+static int db_probe_valid;
+
+static void db_probe_begin(void)
+{
+	unsigned image, i;
+
+	for (image = 0; image < 2; image++) {
+		for (i = 0; i < DB_PROBE_SAMPLES; i++) {
+			db_before[image][i].x = db_probe_xy[i][0];
+			db_before[image][i].y = db_probe_xy[i][1];
+		}
+		if (!read_samples(image, db_before[image], DB_PROBE_SAMPLES))
+			return;
+	}
+	db_probe_valid = 1;
+}
+
+static void db_probe_end(void)
+{
+	struct sample after[2][DB_PROBE_SAMPLES];
+	unsigned changed[2] = { 0, 0 };
+	unsigned image, i;
+
+	if (!db_probe_valid)
+		return;
+	for (image = 0; image < 2; image++) {
+		memcpy(after[image], db_before[image], sizeof(after[image]));
+		if (!read_samples(image, after[image], DB_PROBE_SAMPLES))
+			return;
+		for (i = 0; i < DB_PROBE_SAMPLES; i++) {
+			const struct sample *a = &db_before[image][i];
+			const struct sample *b = &after[image][i];
+
+			if (a->r == b->r && a->g == b->g && a->b == b->b)
+				continue;
+			changed[image]++;
+			printf("  IMAGE%u (%4u,%4u) %02x%02x%02x -> %02x%02x%02x\n",
+			       image, b->x, b->y, a->r, a->g, a->b,
+			       b->r, b->g, b->b);
+		}
+	}
+	printf("  DB_TARGET_DIFF: IMAGE0 %u/%u changed, IMAGE1 %u/%u changed\n",
+	       changed[0], DB_PROBE_SAMPLES, changed[1], DB_PROBE_SAMPLES);
 }
 
 /* Rounded 8-bit value of a float clear component, as the driver converts it. */
@@ -277,7 +344,7 @@ static void check_scanout(void)
 	unsigned i;
 	int clear_ok = 1;
 
-	if (!read_samples(s, n)) { failures++; return; }
+	if (!read_samples(0, s, n)) { failures++; return; }
 	for (i = 0; i < n; i++)
 		printf("  IMAGE0 (%4u,%4u) R=%02x G=%02x B=%02x\n",
 		       s[i].x, s[i].y, s[i].r, s[i].g, s[i].b);
@@ -439,7 +506,11 @@ int main(int argc, char **argv)
 		return 1;
 
 	printf("\n== real GL: glDrawElements(GL_TRIANGLES, GL_UNSIGNED_SHORT) ==\n");
+	if (getenv("GLNATIVE_DB_TARGET"))
+		db_probe_begin();
 	draw_frame();
+	if (getenv("GLNATIVE_DB_TARGET"))
+		db_probe_end();
 	gl_error = glGetError();
 	printf("  gl_error=0x%x\n", gl_error);
 	check(gl_error == GL_NO_ERROR, "the GL frame raised no error");
