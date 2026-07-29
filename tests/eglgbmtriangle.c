@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <EGL/egl.h>
@@ -29,10 +31,11 @@ int main(int argc, char **argv)
 	struct gbm_device *gbm;
 	struct gbm_surface *gbm_surface;
 	EGLDisplay display;
-	EGLConfig config;
+	EGLConfig config = NULL;
+	EGLConfig *configs;
 	EGLContext context;
 	EGLSurface surface;
-	EGLint major, minor, count;
+	EGLint major, minor, count, native_visual;
 	int fd;
 
 	fd = open(path, O_RDWR | O_CLOEXEC);
@@ -52,9 +55,34 @@ int main(int argc, char **argv)
 		return egl_fail("eglInitialize");
 	if (!eglBindAPI(EGL_OPENGL_API))
 		return egl_fail("eglBindAPI(OpenGL)");
-	if (!eglChooseConfig(display, config_attribs, &config, 1, &count) ||
-	    count != 1) {
-		fprintf(stderr, "eglChooseConfig returned %d configs\n", count);
+	if (!eglChooseConfig(display, config_attribs, NULL, 0, &count) ||
+	    count < 1) {
+		fprintf(stderr, "eglChooseConfig counted %d configs\n", count);
+		return 1;
+	}
+	configs = calloc((size_t)count, sizeof(*configs));
+	if (!configs) {
+		perror("calloc EGLConfigs");
+		return 1;
+	}
+	if (!eglChooseConfig(display, config_attribs, configs, count, &count)) {
+		free(configs);
+		return egl_fail("eglChooseConfig");
+	}
+	for (EGLint i = 0; i < count; i++) {
+		if (!eglGetConfigAttrib(display, configs[i], EGL_NATIVE_VISUAL_ID,
+					&native_visual)) {
+			free(configs);
+			return egl_fail("eglGetConfigAttrib(EGL_NATIVE_VISUAL_ID)");
+		}
+		if ((uint32_t)native_visual == GBM_FORMAT_XRGB8888) {
+			config = configs[i];
+			break;
+		}
+	}
+	free(configs);
+	if (!config) {
+		fprintf(stderr, "no XR24 EGLConfig among %d candidates\n", count);
 		return 1;
 	}
 
@@ -75,7 +103,7 @@ int main(int argc, char **argv)
 	if (!eglMakeCurrent(display, surface, surface, context))
 		return egl_fail("eglMakeCurrent");
 
-	printf("egl=%d.%d vendor=%s version=%s apis=%s\n",
+	printf("egl=%d.%d visual=XR24 vendor=%s version=%s apis=%s\n",
 	       major, minor, eglQueryString(display, EGL_VENDOR),
 	       eglQueryString(display, EGL_VERSION),
 	       eglQueryString(display, EGL_CLIENT_APIS));
