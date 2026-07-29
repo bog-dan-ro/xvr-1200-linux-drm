@@ -516,8 +516,13 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (a->command_handle || a->command_offset || a->command_words ||
 		    a->num_entries || a->entries)
 			return -EINVAL;
-		ret = wc_2d_op(wc, false, 0, 0, wc->width, wc->height, 0, 0,
-			       wc_xrgb_to_rlow(a->clear_color), &seq);
+		if (READ_ONCE(wc->context3d.double_buffered))
+			ret = wc_3d_clear(wc, wc_xrgb_to_rlow(a->clear_color),
+					  &seq);
+		else
+			ret = wc_2d_op(wc, false, 0, 0,
+				       wc->width, wc->height, 0, 0,
+				       wc_xrgb_to_rlow(a->clear_color), &seq);
 		break;
 	case DRM_WILDCAT_SUBMIT_SWAP:
 		if (a->command_handle || a->command_offset || a->command_words ||

@@ -332,6 +332,55 @@ static void db_probe_end(void)
 	       db_changed[1], DB_PROBE_SAMPLES);
 }
 
+static void check_image_color(unsigned image, uint8_t r, uint8_t g, uint8_t b)
+{
+	struct sample samples[DB_PROBE_SAMPLES];
+	unsigned i;
+	int exact = 1;
+	char verdict[96];
+
+	for (i = 0; i < DB_PROBE_SAMPLES; i++) {
+		samples[i].x = db_probe_xy[i][0];
+		samples[i].y = db_probe_xy[i][1];
+	}
+	if (!read_samples(image, samples, DB_PROBE_SAMPLES)) {
+		failures++;
+		return;
+	}
+	for (i = 0; i < DB_PROBE_SAMPLES; i++)
+		if (samples[i].r != r || samples[i].g != g || samples[i].b != b)
+			exact = 0;
+	snprintf(verdict, sizeof(verdict),
+		 "IMAGE%u samples equal clear colour %02x%02x%02x",
+		 image, r, g, b);
+	check(exact, verdict);
+}
+
+static void check_image_background(unsigned image,
+				   uint8_t r, uint8_t g, uint8_t b)
+{
+	struct sample samples[DB_PROBE_SAMPLES];
+	unsigned i;
+	int exact = 1;
+	char verdict[96];
+
+	for (i = 0; i < DB_PROBE_SAMPLES; i++) {
+		samples[i].x = db_probe_xy[i][0];
+		samples[i].y = db_probe_xy[i][1];
+	}
+	if (!read_samples(image, samples, DB_PROBE_SAMPLES)) {
+		failures++;
+		return;
+	}
+	for (i = 5; i < DB_PROBE_SAMPLES; i++)
+		if (samples[i].r != r || samples[i].g != g || samples[i].b != b)
+			exact = 0;
+	snprintf(verdict, sizeof(verdict),
+		 "IMAGE%u background samples equal clear colour %02x%02x%02x",
+		 image, r, g, b);
+	check(exact, verdict);
+}
+
 /* Rounded 8-bit value of a float clear component, as the driver converts it. */
 #define CLEAR8(f) ((int)((f) * 255.0f + 0.5f))
 
@@ -496,8 +545,11 @@ static void run_double_swap(void)
 	unsigned cycle;
 	const char *hold_text = getenv("GLNATIVE_SWAP_HOLD");
 	unsigned hold = hold_text ? strtoul(hold_text, NULL, 0) : 0;
+	int with_clear = !getenv("GLNATIVE_NO_CLEAR");
 
 	for (cycle = 0; cycle < 2; cycle++) {
+		unsigned image = cycle ? 0 : 1;
+
 		printf("\n== double-buffer cycle %u: DRAW -> SWAP ==\n",
 		       cycle + 1);
 		db_probe_begin();
@@ -506,11 +558,19 @@ static void run_double_swap(void)
 		check(glGetError() == GL_NO_ERROR,
 		      "the GL frame raised no error");
 		if (!cycle)
-			check(db_changed[0] == 0 && db_changed[1] >= 5,
+			check(db_changed[0] == 0 &&
+			      db_changed[1] >= (with_clear ?
+					       DB_PROBE_SAMPLES : 5),
 			      "cycle 1 renders only into hidden IMAGE1");
 		else
-			check(db_changed[0] >= 5 && db_changed[1] == 0,
+			check(db_changed[0] >= (with_clear ?
+					       DB_PROBE_SAMPLES : 5) &&
+			      db_changed[1] == 0,
 			      "cycle 2 renders only into hidden IMAGE0");
+		if (with_clear)
+			check_image_background(image, CLEAR8(CLEAR_R),
+					       CLEAR8(CLEAR_G),
+					       CLEAR8(CLEAR_B));
 		check(submit_swap(), "SWAP and its render fence complete");
 		if (cycle == 1 && getenv("GLNATIVE_SWAP_PAUSE")) {
 			printf("  displayed IMAGE0 paused; press Enter to release CRTC\n");
@@ -528,6 +588,42 @@ static void run_double_swap(void)
 			while (nanosleep(&remaining, &remaining) && errno == EINTR)
 				;
 		}
+	}
+}
+
+static void run_double_clear(void)
+{
+	static const uint8_t color[2][3] = {
+		{ 0x12, 0x34, 0x56 },
+		{ 0x9a, 0xbc, 0xde },
+	};
+	unsigned cycle;
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		unsigned image = cycle ? 0 : 1;
+
+		printf("\n== double-buffer clear cycle %u: CLEAR -> SWAP ==\n",
+		       cycle + 1);
+		db_probe_begin();
+		glClearColor(color[cycle][0] / 255.0f,
+			     color[cycle][1] / 255.0f,
+			     color[cycle][2] / 255.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glFinish();
+		db_probe_end();
+		check(glGetError() == GL_NO_ERROR,
+		      "the GL clear raised no error");
+		if (!cycle)
+			check(db_changed[0] == 0 &&
+			      db_changed[1] == DB_PROBE_SAMPLES,
+			      "cold clear changes only hidden IMAGE1");
+		else
+			check(db_changed[0] == DB_PROBE_SAMPLES &&
+			      db_changed[1] == 0,
+			      "second clear changes only hidden IMAGE0");
+		check_image_color(image, color[cycle][0],
+				  color[cycle][1], color[cycle][2]);
+		check(submit_swap(), "SWAP and its render fence complete");
 	}
 }
 
@@ -591,15 +687,12 @@ int main(int argc, char **argv)
 		return 1;
 
 	printf("\n== real GL: glDrawElements(GL_TRIANGLES, GL_UNSIGNED_SHORT) ==\n");
+	if (getenv("GLNATIVE_DOUBLE_CLEAR")) {
+		run_double_clear();
+		goto verdict;
+	}
 	if (getenv("GLNATIVE_DOUBLE_SWAP")) {
-		if (!getenv("GLNATIVE_NO_CLEAR")) {
-			fprintf(stderr,
-				"GLNATIVE_DOUBLE_SWAP requires GLNATIVE_NO_CLEAR=1 "
-				"until double-buffer clear is proved\n");
-			failures++;
-		} else {
-			run_double_swap();
-		}
+		run_double_swap();
 		goto verdict;
 	}
 	if (getenv("GLNATIVE_DB_TARGET"))

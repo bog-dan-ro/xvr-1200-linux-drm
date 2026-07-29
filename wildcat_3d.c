@@ -55,6 +55,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.target = target;
 	wc->context3d.bootstrap_emitted = false;
+	wc->context3d.execute_table_emitted = false;
 	wc->context3d.saved_bdu_valid = false;
 	wc->context3d.double_buffered =
 		!ret && READ_ONCE(param_display_target) &&
@@ -95,7 +96,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 client_words, bool clear_pbuffer,
 			      bool reset_depthvis,
 			      u32 *out_words,
-			      bool *out_first_use)
+			      bool *out_first_use,
+			      bool *out_execute_table)
 {
 	static const wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT] = {
 		0x10, 0x10, 0x10, 0x10, 0x10,
@@ -109,6 +111,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 		.capacity = capacity_words,
 	};
 	bool first_use = !wc->context3d.bootstrap_emitted;
+	bool execute_table = wc->indirect_exec_enabled &&
+			     !wc->context3d.execute_table_emitted;
 
 	static_assert(ARRAY_SIZE(wc3d_system_state) == WC3D_SYSTEM_WORDS);
 	static_assert(ARRAY_SIZE(wc3d_bdu_state) == WC3D_BDU_WORDS);
@@ -116,6 +120,7 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 
 	*out_words = 0;
 	*out_first_use = false;
+	*out_execute_table = false;
 	if (!wc->context3d.target.valid ||
 	    wc->context3d.target.width != wc->width ||
 	    wc->context3d.target.height != wc->height ||
@@ -141,7 +146,7 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	 * request-list type 3 after pBeginStatePacket; Solaris appends the
 	 * equivalent patch to its context/command sequence.
 	 */
-	if (first_use && wc->indirect_exec_enabled &&
+	if (execute_table &&
 	    wc3d_build_execute_address_table(
 		    &writer, wc->ucode_segments[0].code,
 		    wc->ucode_segments[0].units * 32, function_ids))
@@ -153,6 +158,40 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	memcpy(dst + writer.count, client_le,
 	       (size_t)client_words * sizeof(*dst));
 	*out_words = writer.count + client_words;
+	*out_first_use = first_use;
+	*out_execute_table = execute_table;
+	return 0;
+}
+
+int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
+			     u32 capacity_words, u32 clear_color,
+			     u32 *out_words, bool *out_first_use)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+	bool first_use = !wc->context3d.bootstrap_emitted;
+	const struct wc3d_target *target = &wc->context3d.target;
+
+	*out_words = 0;
+	*out_first_use = false;
+	if (!target->valid || target->width != wc->width ||
+	    target->height != wc->height ||
+	    target->stride != wc->stride_px ||
+	    target->num_cougars != wc->num_cougars)
+		return -EOPNOTSUPP;
+	if (wc3d_build_preamble(&writer, target, first_use) ||
+	    wc3d_build_pbuffer_clear(&writer, target, clear_color) ||
+	    wc3d_build_preamble(&writer, target, false))
+		return -E2BIG;
+	if (emit.index != writer.count)
+		return -EIO;
+	*out_words = writer.count;
 	*out_first_use = first_use;
 	return 0;
 }
@@ -261,8 +300,11 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 	return 0;
 }
 
-void wc_3d_submit_queued_locked(struct wildcat_device *wc, bool first_use)
+void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
+			       bool execute_table)
 {
 	if (first_use)
 		wc->context3d.bootstrap_emitted = true;
+	if (execute_table)
+		wc->context3d.execute_table_emitted = true;
 }

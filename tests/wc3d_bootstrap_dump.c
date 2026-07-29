@@ -84,6 +84,8 @@ int main(int argc, char **argv)
 		DUMP_DISPLAY_FIRST_USE,
 		DUMP_DISPLAY_DYNAMIC,
 		DUMP_DISPLAY_CLEAR,
+		DUMP_DISPLAY_CLEAR_IMAGE1,
+		DUMP_DISPLAY_FIRST_CLEAR_IMAGE1,
 		DUMP_SWAP_IMAGE0,
 		DUMP_SWAP_IMAGE1,
 	} mode = DUMP_FIRST_USE;
@@ -152,6 +154,10 @@ int main(int argc, char **argv)
 			mode = DUMP_DISPLAY_DYNAMIC;
 		else if (!strcmp(argv[1], "display-clear"))
 			mode = DUMP_DISPLAY_CLEAR;
+		else if (!strcmp(argv[1], "display-clear-image1"))
+			mode = DUMP_DISPLAY_CLEAR_IMAGE1;
+		else if (!strcmp(argv[1], "display-first-clear-image1"))
+			mode = DUMP_DISPLAY_FIRST_CLEAR_IMAGE1;
 		else if (!strcmp(argv[1], "swap-image0"))
 			mode = DUMP_SWAP_IMAGE0;
 		else if (!strcmp(argv[1], "swap-image1"))
@@ -169,8 +175,15 @@ int main(int argc, char **argv)
 	if (wc3d_plan_target(&target, 1280, 1024, 2048, 2, 0x08000000,
 			     mode == DUMP_DISPLAY_FIRST_USE ||
 			     mode == DUMP_DISPLAY_DYNAMIC ||
-			     mode == DUMP_DISPLAY_CLEAR))
+			     mode == DUMP_DISPLAY_CLEAR ||
+			     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
+			     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1))
 		return 2;
+	if (mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
+	    mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1) {
+		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
+		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
+	}
 	if (mode == DUMP_EXEC_ADDRESS_TABLE) {
 		if (wc3d_build_execute_address_table(&writer, exec_segment,
 						     exec_segment_bytes,
@@ -197,6 +210,14 @@ int main(int argc, char **argv)
 			return 3;
 	} else if (mode == DUMP_DISPLAY_CLEAR) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_CLEAR_IMAGE1) {
+		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1) {
+		if (wc3d_build_preamble(&writer, &target, 1) ||
+		    wc3d_build_pbuffer_clear(&writer, &target, 0xff000000) ||
+		    wc3d_build_preamble(&writer, &target, 0))
 			return 3;
 	} else if (mode == DUMP_SWAP_IMAGE0 || mode == DUMP_SWAP_IMAGE1) {
 		if (wc3d_build_swap(&writer, mode == DUMP_SWAP_IMAGE1,

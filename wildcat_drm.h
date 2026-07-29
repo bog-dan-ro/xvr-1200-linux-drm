@@ -113,8 +113,10 @@ struct drm_wildcat_2d {
  *    RC-select, BDU, SYSTEM and target words are rejected. No physical
  *    addresses, pointers, firmware locations or arbitrary FIFO words cross
  *    the boundary.
- *  - CLEAR fills the whole live scanout with `clear_color` (canonical
- *    XRGB8888) using the kernel's whitelisted solid-fill packet.
+ *  - CLEAR fills the whole current draw image with `clear_color` (canonical
+ *    XRGB8888).  A single-buffer target uses the whitelisted 2D solid fill; a
+ *    double-buffer target uses the vendor fragment-clear packet so the hidden
+ *    physical IMAGE buffer, not the displayed front buffer, is changed.
  *  - SWAP presents the frame.  A double-buffered display target drains
  *    fragments, selects the completed physical IMAGE buffer through the
  *    vendor control-plane packet, and routes the next DRAW into the newly

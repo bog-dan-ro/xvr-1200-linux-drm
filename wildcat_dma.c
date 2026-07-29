@@ -825,6 +825,83 @@ out:
 }
 
 /*
+ * Double-buffer-aware full-target clear.  The ordinary 2D fill is tied to
+ * IMAGE0, so a hidden IMAGE1 frame uses the vendor's fragment clear instead.
+ * A clear may be the first 3D command: in that case the builder installs the
+ * context/target bootstrap but deliberately leaves the primitive execute table
+ * for the first DRAW.
+ */
+int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq)
+{
+	unsigned long flags;
+	u32 command_words;
+	u64 seq;
+	bool first_use;
+	int ret;
+
+	*out_seq = 0;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (!wc->context3d.double_buffered ||
+	    wc->context3d.target.explicit_base ||
+	    wc->context3d.draw_image > 1) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_build_clear_locked(
+		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+		0xff000000 | (clear_color & 0x00ffffff),
+		&command_words, &first_use);
+	if (ret)
+		goto out;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  command_words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		goto out;
+
+	wc_3d_state_queued_locked(wc, first_use, false);
+	seq = ++wc->submit_seq_next;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (seq > READ_ONCE(wc->submit_seq_dma_done))
+		WRITE_ONCE(wc->submit_seq_dma_done, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	*out_seq = seq;
+	wake_up_all(&wc->submit_wq);
+	drm_info(&wc->drm,
+		 "CLEAR seq %llu: draw IMAGE%u colour %08x%s\n",
+		 (unsigned long long)seq, wc->context3d.draw_image,
+		 0xff000000 | (clear_color & 0x00ffffff),
+		 first_use ? " (context bootstrap)" : "");
+	ret = 0;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/*
  * DEBUG (occlusion_probe=1): safe Solaris depth-visibility measurement.
  *
  * The DRAW prefix first emits ogl_ifb_eval_occlusion_test's exact reset
@@ -1328,7 +1405,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	unsigned int slot;
 	u32 len, stream_words;
 	u64 seq;
-	bool clear_pbuffer, first_use, reset_depthvis;
+	bool clear_pbuffer, execute_table, first_use, reset_depthvis;
 	int present_mode, readback_dim, ret;
 
 	*out_seq = 0;
@@ -1364,7 +1441,8 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 					cmd_le, n_words, clear_pbuffer,
 					reset_depthvis,
 					&stream_words,
-					&first_use);
+					&first_use,
+					&execute_table);
 	if (ret)
 		goto out;
 	len = stream_words * sizeof(u32);
@@ -1381,16 +1459,16 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_GEOMETRY, seq);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
-	wc_3d_submit_queued_locked(wc, first_use);
+	wc_3d_state_queued_locked(wc, first_use, execute_table);
 	*out_seq = seq;
 	ret = 0;
 	if (clear_pbuffer)
 		drm_info(&wc->drm,
 			 "pbuffer_clear: DRAW seq %llu includes opaque-black full-target clear\n",
 			 (unsigned long long)seq);
-	if (first_use && wc->indirect_exec_enabled)
+	if (execute_table)
 		drm_info(&wc->drm,
-			 "Tomcat execute table: first DRAW installed five primitive slots from segment-0 function 0x10 (%u words)\n",
+			 "Tomcat execute table: DRAW installed five primitive slots from segment-0 function 0x10 (%u words)\n",
 			 WC3D_EXEC_ADDRESS_WORDS);
 
 	if (reset_depthvis) {

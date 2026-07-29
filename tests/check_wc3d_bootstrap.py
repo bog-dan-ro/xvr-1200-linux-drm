@@ -26,6 +26,9 @@ IFB_INIT_FIRST_WORDS = IFB_INIT_WORDS + FIRST_USE_WORDS
 IFB_INIT_FRAMES = ((0, 2), (2, 25), (27, 19), (46, 17))
 PBUFFER_CLEAR_WORDS = 24
 FIRST_USE_CLEAR_WORDS = FIRST_USE_WORDS + PBUFFER_CLEAR_WORDS + DYNAMIC_WORDS
+DISPLAY_FIRST_CLEAR_WORDS = (
+    DISPLAY_FIRST_USE_WORDS + PBUFFER_CLEAR_WORDS + DISPLAY_DYNAMIC_WORDS
+)
 DEPTHVIS_RESET_WORDS = 7
 FRAGMENT_FLUSH_WORDS = 9
 SWAP_WORDS = 17
@@ -202,7 +205,7 @@ def canonical_target() -> dict[str, int]:
 
 
 def dynamic_words(
-    target: dict[str, int], display: bool = False
+    target: dict[str, int], display: bool = False, image1: bool = False
 ) -> list[int]:
     width, height = target["width"], target["height"]
     pixel_pb = target["pixel_pitch_base"]
@@ -211,6 +214,8 @@ def dynamic_words(
     # for a private pbuffer; a display target keeps the 0x104 selector pair
     # alone and emits no base frame at all.
     color_mode = 0x02000104 if display else 0x02002184
+    if display and image1:
+        color_mode |= 0x01000000
 
     words = [
         0x0040000E,
@@ -268,9 +273,10 @@ def first_use_words(
     vertex: list[int],
     target: dict[str, int],
     display: bool = False,
+    image1: bool = False,
 ) -> list[int]:
-    clip = dynamic_words(target, display)[:15]
-    color_target = dynamic_words(target, display)[15:]
+    clip = dynamic_words(target, display, image1)[:15]
+    color_target = dynamic_words(target, display, image1)[15:]
     words = list(clip)
     words += [0x004002C2, 0x5B000002, 0x5A000000]
     words += system
@@ -293,7 +299,11 @@ def pbuffer_clear_words(
     target: dict[str, int],
     clear_color: int = 0xFF000000,
     display: bool = False,
+    image1: bool = False,
 ) -> list[int]:
+    clear_mode = 0x02000004 if display else 0x02000084
+    if display and image1:
+        clear_mode |= 0x01000000
     words = [
         0x00400017,
         0x5B000002,
@@ -313,7 +323,7 @@ def pbuffer_clear_words(
         0x00000000,
         0x00000000,
         0x00030000,
-        0x02000004 if display else 0x02000084,
+        clear_mode,
         0x11000000,
         0x00000000,
         (target["height"] << 16) | target["width"],
@@ -583,6 +593,25 @@ def main() -> int:
     )
     expected_display_dynamic = dynamic_words(display_target, display=True)
     expected_display_clear = pbuffer_clear_words(display_target, display=True)
+    expected_display_clear_image1 = pbuffer_clear_words(
+        display_target, display=True, image1=True
+    )
+    expected_display_first_image1 = first_use_words(
+        system,
+        bdu,
+        vertex,
+        display_target,
+        display=True,
+        image1=True,
+    )
+    expected_display_dynamic_image1 = dynamic_words(
+        display_target, display=True, image1=True
+    )
+    expected_display_first_clear_image1 = (
+        expected_display_first_image1
+        + expected_display_clear_image1
+        + expected_display_dynamic_image1
+    )
     expected_dynamic = dynamic_words(target)
     expected_pbuffer_clear = pbuffer_clear_words(target)
     expected_first_clear = (
@@ -688,6 +717,14 @@ def main() -> int:
     actual_display_clear, display_clear_metadata_raw = run_dump(
         executable, "display-clear"
     )
+    (
+        actual_display_clear_image1,
+        display_clear_image1_metadata_raw,
+    ) = run_dump(executable, "display-clear-image1")
+    (
+        actual_display_first_clear_image1,
+        display_first_clear_image1_metadata_raw,
+    ) = run_dump(executable, "display-first-clear-image1")
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
     compare("pbuffer clear", actual_pbuffer_clear, expected_pbuffer_clear)
@@ -744,6 +781,16 @@ def main() -> int:
     )
     compare(
         "display-target clear", actual_display_clear, expected_display_clear
+    )
+    compare(
+        "display-target IMAGE1 clear",
+        actual_display_clear_image1,
+        expected_display_clear_image1,
+    )
+    compare(
+        "display-target IMAGE1 first clear",
+        actual_display_first_clear_image1,
+        expected_display_first_clear_image1,
     )
     compare("execute-address table", actual_exec, expected_exec)
     compare(
@@ -809,6 +856,16 @@ def main() -> int:
             "display-target clear",
             display_clear_metadata_raw,
             PBUFFER_CLEAR_WORDS,
+        ),
+        (
+            "display-target IMAGE1 clear",
+            display_clear_image1_metadata_raw,
+            PBUFFER_CLEAR_WORDS,
+        ),
+        (
+            "display-target IMAGE1 first clear",
+            display_first_clear_image1_metadata_raw,
+            DISPLAY_FIRST_CLEAR_WORDS,
         ),
         ("execute-address table", exec_metadata_raw, EXEC_ADDRESS_WORDS),
         (
@@ -898,6 +955,14 @@ def main() -> int:
     display_clear_bytes = struct.pack(
         f"<{len(actual_display_clear)}I", *actual_display_clear
     )
+    display_clear_image1_bytes = struct.pack(
+        f"<{len(actual_display_clear_image1)}I",
+        *actual_display_clear_image1,
+    )
+    display_first_clear_image1_bytes = struct.pack(
+        f"<{len(actual_display_first_clear_image1)}I",
+        *actual_display_first_clear_image1,
+    )
     first_clear_depthvis_exec_bytes = struct.pack(
         f"<{len(actual_first_clear_depthvis_exec)}I",
         *actual_first_clear_depthvis_exec,
@@ -927,7 +992,8 @@ def main() -> int:
         "ifb_init+first-use 1934/1934, readback 1x1, 16x16, and 1280x16 "
         "33/33, execute-address table 92/92, and "
         "first-use+clear+restore+depthvis+execute 2040/2040, and "
-        "display-target first-use 1849/1849, dynamic 24/24, clear 24/24 "
+        "display-target first-use 1849/1849, dynamic 24/24, clear 24/24, "
+        "IMAGE1 first-clear 1897/1897 "
         "words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
@@ -962,6 +1028,10 @@ def main() -> int:
         f"{hashlib.sha256(display_dynamic_bytes).hexdigest()} "
         "display_clear_sha256="
         f"{hashlib.sha256(display_clear_bytes).hexdigest()} "
+        "display_clear_image1_sha256="
+        f"{hashlib.sha256(display_clear_image1_bytes).hexdigest()} "
+        "display_first_clear_image1_sha256="
+        f"{hashlib.sha256(display_first_clear_image1_bytes).hexdigest()} "
         "execute_address_sha256="
         f"{hashlib.sha256(exec_bytes).hexdigest()} "
         "first_clear_depthvis_exec_sha256="

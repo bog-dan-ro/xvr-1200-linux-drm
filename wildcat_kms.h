@@ -134,6 +134,7 @@ struct wc_job {
  */
 struct wc_3d_context {
 	bool bootstrap_emitted;
+	bool execute_table_emitted;
 	bool saved_bdu_valid;
 	bool double_buffered;
 	u8 display_image;
@@ -308,6 +309,7 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	     u64 *out_seq);
 int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
+int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);
 
@@ -319,7 +321,11 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 client_words, bool clear_pbuffer,
 			      bool reset_depthvis,
 			      u32 *out_words,
-			      bool *out_first_use);
+			      bool *out_first_use,
+			      bool *out_execute_table);
+int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
+			     u32 capacity_words, u32 clear_color,
+			     u32 *out_words, bool *out_first_use);
 int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
 int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
@@ -329,7 +335,8 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
 				u32 *setup_words, u32 *close_words);
-void wc_3d_submit_queued_locked(struct wildcat_device *wc, bool first_use);
+void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
+			       bool execute_table);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */
 void wc_ucode_load(struct wildcat_device *wc);
