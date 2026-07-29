@@ -1017,6 +1017,108 @@ out:
 	return ret;
 }
 
+/*
+ * Present one completed physical IMAGE buffer without copying it.
+ *
+ * DRAW and SWAP share dma_mutex, so the target colour mode cannot change while
+ * a stream is being built or queued.  The asynchronous geometry ring is
+ * drained first, then the production fragment-dependent read establishes the
+ * render-finished boundary.  Only after that read completes do we submit the
+ * exact vendor bank-0x64/control-plane packet selecting the completed draw
+ * image.  State toggles only after that packet's DMA has retired.
+ */
+int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
+{
+	unsigned long flags;
+	u32 completed_image, next_image, swap_words;
+	u64 seq;
+	int ret;
+
+	*out_seq = 0;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (!wc->context3d.double_buffered ||
+	    wc->context3d.target.explicit_base ||
+	    !wc->context3d.target.valid ||
+	    wc->context3d.target.width != wc->width ||
+	    wc->context3d.target.height != wc->height ||
+	    wc->context3d.draw_image > 1 ||
+	    wc->context3d.display_image > 1 ||
+	    wc->context3d.draw_image == wc->context3d.display_image) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	completed_image = wc->context3d.draw_image;
+	next_image = completed_image ^ 1;
+	seq = wc->submit_seq_next;
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	if (seq) {
+		ret = wc_3d_render_finish_locked(wc);
+		if (ret)
+			goto out;
+	}
+
+	ret = wc_3d_build_swap(wc->dmabuf,
+			       WC_DMABUF_SIZE / sizeof(__le32),
+			       completed_image, wc->width, wc->height,
+			       &swap_words);
+	if (ret)
+		goto out;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  swap_words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		goto out;
+
+	wc->context3d.display_image = completed_image;
+	wc->context3d.draw_image = next_image;
+	wc->context3d.target.color_mode &= ~WC3D_COLOR_MODE_IMAGE1;
+	wc->context3d.target.clear_mode &= ~WC3D_COLOR_MODE_IMAGE1;
+	if (next_image) {
+		wc->context3d.target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
+		wc->context3d.target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
+	}
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (seq > READ_ONCE(wc->submit_seq_render_done))
+		WRITE_ONCE(wc->submit_seq_render_done, seq);
+	if (seq > READ_ONCE(wc->submit_seq_dma_done))
+		WRITE_ONCE(wc->submit_seq_dma_done, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	*out_seq = seq;
+	wake_up_all(&wc->submit_wq);
+	drm_info(&wc->drm,
+		 "SWAP seq %llu: display IMAGE%u, next DRAW IMAGE%u (%08x)\n",
+		 (unsigned long long)seq, completed_image, next_image,
+		 wc->context3d.target.color_mode);
+	ret = 0;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 #define WC_READBACK_MAX_WIDTH	2048u
 #define WC_READBACK_MAX_HEIGHT	32u
 

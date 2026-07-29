@@ -84,6 +84,8 @@ int main(int argc, char **argv)
 		DUMP_DISPLAY_FIRST_USE,
 		DUMP_DISPLAY_DYNAMIC,
 		DUMP_DISPLAY_CLEAR,
+		DUMP_SWAP_IMAGE0,
+		DUMP_SWAP_IMAGE1,
 	} mode = DUMP_FIRST_USE;
 	static const uint32_t frame_offset[] = { 0, 2, 27, 46 };
 	static const uint32_t frame_words[] = { 2, 25, 19, 17 };
@@ -150,6 +152,10 @@ int main(int argc, char **argv)
 			mode = DUMP_DISPLAY_DYNAMIC;
 		else if (!strcmp(argv[1], "display-clear"))
 			mode = DUMP_DISPLAY_CLEAR;
+		else if (!strcmp(argv[1], "swap-image0"))
+			mode = DUMP_SWAP_IMAGE0;
+		else if (!strcmp(argv[1], "swap-image1"))
+			mode = DUMP_SWAP_IMAGE1;
 		else
 			return 1;
 	}
@@ -191,6 +197,10 @@ int main(int argc, char **argv)
 			return 3;
 	} else if (mode == DUMP_DISPLAY_CLEAR) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
+			return 3;
+	} else if (mode == DUMP_SWAP_IMAGE0 || mode == DUMP_SWAP_IMAGE1) {
+		if (wc3d_build_swap(&writer, mode == DUMP_SWAP_IMAGE1,
+				    target.width, target.height))
 			return 3;
 	} else if (mode == DUMP_PBUFFER_CLEAR) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))

@@ -47,13 +47,21 @@ void wc_3d_target_update(struct wildcat_device *wc)
 			       wc->num_cougars, pci_resource_len(pdev, 0),
 			       READ_ONCE(param_display_target));
 	if (!ret && READ_ONCE(param_display_target) &&
-	    READ_ONCE(param_color_mode_bit24))
-		target.color_mode |= WC3D_COLOR_MODE_BIT24;
+	    READ_ONCE(param_double_buffer)) {
+		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
+		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
+	}
 
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.target = target;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.saved_bdu_valid = false;
+	wc->context3d.double_buffered =
+		!ret && READ_ONCE(param_display_target) &&
+		READ_ONCE(param_double_buffer);
+	wc->context3d.display_image = 0;
+	wc->context3d.draw_image =
+		wc->context3d.double_buffered ? 1 : 0;
 	generation = ++wc->context3d.target_generation;
 	mutex_unlock(&wc->dma_mutex);
 
@@ -63,9 +71,9 @@ void wc_3d_target_update(struct wildcat_device *wc)
 			 wc->width, wc->height, wc->num_cougars);
 		return;
 	}
-	if (target.color_mode & WC3D_COLOR_MODE_BIT24)
+	if (target.color_mode & WC3D_COLOR_MODE_IMAGE1)
 		drm_info(&wc->drm,
-			 "3D display-target diagnostic: colour mode bit 24 set (%08x)\n",
+			 "3D double buffer: display IMAGE0, draw IMAGE1 (colour mode %08x)\n",
 			 target.color_mode);
 	drm_dbg(&wc->drm,
 		"3D target gen %llu: BAR0 +%08x..+%08x, per-cougar +%08x, pitch %u/%u rows %u, PB %08x/%08x\n",
@@ -168,6 +176,29 @@ int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 		return -EINVAL;
 	if (emit.index != writer.count ||
 	    writer.count != WC3D_FRAGMENT_FLUSH_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
+		     u32 width, u32 height, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (capacity_words < WC3D_SWAP_WORDS)
+		return -E2BIG;
+	if (wc3d_build_swap(&writer, buffer, width, height))
+		return -EINVAL;
+	if (emit.index != writer.count || writer.count != WC3D_SWAP_WORDS)
 		return -EIO;
 	*out_words = writer.count;
 	return 0;

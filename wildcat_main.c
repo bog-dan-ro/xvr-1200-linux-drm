@@ -133,8 +133,8 @@ MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy fu
  * display_target=1 binds the 3D render target to the live display buffer
  * instead of the kernel-owned private tiled pbuffer, by clearing the two
  * explicit-base enables in the colour-mode control word and emitting no
- * per-Cougar pitch/base frame.  Fragments then land directly in the scanned-out
- * IMAGE0 allocation, so presentation needs no readback or CPU copy.
+ * per-Cougar pitch/base frame.  Fragments then land directly in one of the two
+ * physical IMAGE allocations, so presentation needs no readback or CPU copy.
  *
  * The readback/present probes describe the private pbuffer and are refused for
  * a display target; observe the scanout itself instead.  Read only at target
@@ -145,13 +145,14 @@ module_param_named(display_target, param_display_target, int, 0444);
 MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target (default), 1=render straight into the live display buffer");
 
 /*
- * Hardware-isolation knob for the one remaining display-target colour-mode
- * difference between the RHEL3 and Solaris producers.  This deliberately
- * carries no buffer-selection name until BAR0 readback proves its effect.
+ * double_buffer=1 starts with IMAGE0 displayed and routes 3D into hidden
+ * IMAGE1.  SWAP drains fragments, selects that image through the proved
+ * control-plane packet, then routes the next DRAW into the newly hidden image.
+ * Meaningful only with display_target=1.
  */
-bool param_color_mode_bit24;
-module_param_named(color_mode_bit24, param_color_mode_bit24, bool, 0444);
-MODULE_PARM_DESC(color_mode_bit24, "OR unproven bit 24 into the display-target 3D colour mode (debug)");
+bool param_double_buffer;
+module_param_named(double_buffer, param_double_buffer, bool, 0444);
+MODULE_PARM_DESC(double_buffer, "use the two physical IMAGE buffers for display-target DRAW/SWAP");
 
 /*
  * pbuffer_clear=1: prepend the exact RHEL3 color-only CGClearPbuffer operation
@@ -522,6 +523,10 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (a->command_handle || a->command_offset || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
+		if (READ_ONCE(wc->context3d.double_buffered)) {
+			ret = wc_3d_swap(wc, &seq);
+			break;
+		}
 		if (!wc->context3d.target.explicit_base) {
 			/*
 			 * A display target renders straight into the scanned-out

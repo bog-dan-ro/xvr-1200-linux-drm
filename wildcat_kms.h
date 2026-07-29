@@ -135,6 +135,9 @@ struct wc_job {
 struct wc_3d_context {
 	bool bootstrap_emitted;
 	bool saved_bdu_valid;
+	bool double_buffered;
+	u8 display_image;
+	u8 draw_image;
 	u64 target_generation;
 	struct wc3d_target target;
 };
@@ -229,7 +232,7 @@ struct wildcat_device {
 	 * consumed and the source slot is reusable.  That is not a render finish.
 	 *
 	 * submit_seq_render_done is the separate fragment-pipeline-drained point
-	 * (ABI 1.3).  Only DRM_WILDCAT_SUBMIT_FINISH advances it, after its
+	 * (ABI 1.3).  FINISH and display-target SWAP advance it only after their
 	 * ordered flush command plus fragment-dependent device-to-host read has
 	 * returned; the raw DMA IRQ must never advance it.
 	 */
@@ -257,7 +260,7 @@ extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
-extern bool param_pbuffer_clear, param_color_mode_bit24;
+extern bool param_pbuffer_clear, param_double_buffer;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
 extern bool wc_cb_be, wc_data_be;
@@ -306,6 +309,7 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
+int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);
 
 /* ---- wildcat_3d.c ------------------------------------------------------- */
 void wc_3d_context_init(struct wildcat_device *wc);
@@ -318,6 +322,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      bool *out_first_use);
 int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
+int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
+		     u32 width, u32 height, u32 *out_words);
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,

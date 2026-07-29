@@ -28,6 +28,7 @@ PBUFFER_CLEAR_WORDS = 24
 FIRST_USE_CLEAR_WORDS = FIRST_USE_WORDS + PBUFFER_CLEAR_WORDS + DYNAMIC_WORDS
 DEPTHVIS_RESET_WORDS = 7
 FRAGMENT_FLUSH_WORDS = 9
+SWAP_WORDS = 17
 FIRST_USE_CLEAR_DEPTHVIS_WORDS = FIRST_USE_CLEAR_WORDS + DEPTHVIS_RESET_WORDS
 READBACK_SETUP_WORDS = 30
 READBACK_CLOSE_WORDS = 3
@@ -363,6 +364,35 @@ def fragment_flush_words(num_cougars: int = 2) -> list[int]:
     return words
 
 
+def swap_words(buffer: int, width: int = 1280, height: int = 1024) -> list[int]:
+    if buffer not in {0, 1}:
+        raise ValueError("swap buffer must be 0 or 1")
+    if not 1 <= width <= 0xFFFF or not 1 <= height <= 0xFFFF:
+        raise ValueError("swap extent is outside the packet encoding")
+    words = [
+        0x00400006,
+        0x5B000002,
+        0x5A000000,
+        0x64000002,
+        0x00000000,
+        0x5A000001,
+        0x5B000001,
+        0x00400009,
+        0x5B000002,
+        0x5A000000,
+        0x51000000,
+        0x13010000 | (buffer << 8),
+        0x00000000,
+        (height << 16) | width,
+        0x5C0000FF,
+        0x5A000001,
+        0x5B000001,
+    ]
+    if len(words) != SWAP_WORDS:
+        raise AssertionError(f"swap oracle has {len(words)} words")
+    return words
+
+
 def readback_words(
     target: dict[str, int], x: int, y: int, width: int = 1, height: int = 1
 ) -> list[int]:
@@ -560,6 +590,8 @@ def main() -> int:
     )
     expected_depthvis_reset = depthvis_reset_words()
     expected_fragment_flush = fragment_flush_words()
+    expected_swap_image0 = swap_words(0)
+    expected_swap_image1 = swap_words(1)
     expected_first_clear_depthvis = (
         expected_first_clear + expected_depthvis_reset
     )
@@ -618,6 +650,12 @@ def main() -> int:
     actual_fragment_flush, fragment_flush_metadata_raw = run_dump(
         executable, "fragment-flush"
     )
+    actual_swap_image0, swap_image0_metadata_raw = run_dump(
+        executable, "swap-image0"
+    )
+    actual_swap_image1, swap_image1_metadata_raw = run_dump(
+        executable, "swap-image1"
+    )
     (
         actual_first_clear_depthvis,
         first_clear_depthvis_metadata_raw,
@@ -668,6 +706,8 @@ def main() -> int:
         actual_fragment_flush,
         expected_fragment_flush,
     )
+    compare("swap IMAGE0", actual_swap_image0, expected_swap_image0)
+    compare("swap IMAGE1", actual_swap_image1, expected_swap_image1)
     compare(
         "first-use plus clear, restore, and depth-visibility reset",
         actual_first_clear_depthvis,
@@ -735,6 +775,8 @@ def main() -> int:
             fragment_flush_metadata_raw,
             FRAGMENT_FLUSH_WORDS,
         ),
+        ("swap IMAGE0", swap_image0_metadata_raw, SWAP_WORDS),
+        ("swap IMAGE1", swap_image1_metadata_raw, SWAP_WORDS),
         (
             "first-use plus clear, restore, and depth-visibility reset",
             first_clear_depthvis_metadata_raw,
@@ -821,6 +863,12 @@ def main() -> int:
     fragment_flush_bytes = struct.pack(
         f"<{len(actual_fragment_flush)}I", *actual_fragment_flush
     )
+    swap_image0_bytes = struct.pack(
+        f"<{len(actual_swap_image0)}I", *actual_swap_image0
+    )
+    swap_image1_bytes = struct.pack(
+        f"<{len(actual_swap_image1)}I", *actual_swap_image1
+    )
     first_clear_depthvis_bytes = struct.pack(
         f"<{len(actual_first_clear_depthvis)}I",
         *actual_first_clear_depthvis,
@@ -873,6 +921,7 @@ def main() -> int:
         "PASS: first-use 1871/1871, dynamic 46/46, pbuffer clear 24/24, "
         "first-use+clear+restore 1941/1941, ifb_init 63/63, "
         "depthvis reset 7/7, fragment flush 9/9, "
+        "swap IMAGE0/IMAGE1 17/17, "
         "first-use+clear+restore+depthvis 1948/1948, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1934/1934, readback 1x1, 16x16, and 1280x16 "
@@ -892,6 +941,10 @@ def main() -> int:
         f"{hashlib.sha256(depthvis_reset_bytes).hexdigest()} "
         "fragment_flush_sha256="
         f"{hashlib.sha256(fragment_flush_bytes).hexdigest()} "
+        "swap_image0_sha256="
+        f"{hashlib.sha256(swap_image0_bytes).hexdigest()} "
+        "swap_image1_sha256="
+        f"{hashlib.sha256(swap_image1_bytes).hexdigest()} "
         "first_clear_depthvis_sha256="
         f"{hashlib.sha256(first_clear_depthvis_bytes).hexdigest()} "
         f"ifb_init_sha256={hashlib.sha256(ifb_init_bytes).hexdigest()} "

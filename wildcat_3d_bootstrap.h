@@ -45,6 +45,7 @@ typedef uint64_t wc3d_u64;
 #define WC3D_PBUFFER_CLEAR_WORDS	24u
 #define WC3D_DEPTHVIS_RESET_WORDS	7u
 #define WC3D_FRAGMENT_FLUSH_WORDS	9u
+#define WC3D_SWAP_WORDS			17u
 #define WC3D_READBACK_SETUP_WORDS	30u
 #define WC3D_READBACK_CLOSE_WORDS	3u
 #define WC3D_READBACK_WORDS		(WC3D_READBACK_SETUP_WORDS + \
@@ -88,7 +89,7 @@ typedef uint64_t wc3d_u64;
 #define WC3D_CLEAR_MODE_PBUFFER		0x02000084u
 #define WC3D_COLOR_MODE_DISPLAY		0x02000104u
 #define WC3D_CLEAR_MODE_DISPLAY		0x02000004u
-#define WC3D_COLOR_MODE_BIT24		0x01000000u
+#define WC3D_COLOR_MODE_IMAGE1		0x01000000u
 
 struct wc3d_target {
 	wc3d_u32 valid;
@@ -756,6 +757,44 @@ wc3d_build_fragment_flush_read(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x5a000001) ||
 	    wc3d_put(writer, 0x5b000001) ||
 	    writer->count - start != WC3D_FRAGMENT_FLUSH_WORDS)
+		return -1;
+	return 0;
+}
+
+/*
+ * Exact ordinary-RGB, one-rectangle vendor swap sequence.  Solaris
+ * ogl_ifb_swap_buffers emits the bank-0x64 bit-1 frame first, then
+ * ogl_ifb_fill_control_planes selects physical IMAGE buffer 0 or 1 over the
+ * full drawable.  RHEL3 independently uses the same 0x13010000/0x13010100
+ * header pair.  Hardware proved both selections at 1280x1024.
+ */
+static inline int
+wc3d_build_swap(struct wc3d_writer *writer, wc3d_u32 buffer,
+		wc3d_u32 width, wc3d_u32 height)
+{
+	wc3d_u32 start = writer->count;
+
+	if (buffer > 1 || !width || !height ||
+	    width > 0xffff || height > 0xffff)
+		return -1;
+	if (wc3d_put(writer, 0x00400006) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x64000002) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, 0x00400009) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x13010000 | (buffer << 8)) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, (height << 16) | width) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_SWAP_WORDS)
 		return -1;
 	return 0;
 }

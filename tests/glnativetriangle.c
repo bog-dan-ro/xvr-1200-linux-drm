@@ -63,6 +63,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/mman.h>
@@ -73,6 +74,8 @@
 #include <gbm.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+
+#include "../wildcat_drm.h"
 
 /* The geometry the kernel bootstrap oracle covers; see tests/wc3dtest.c.  This
  * is the scanout, which is also the kernel's render target. */
@@ -281,11 +284,15 @@ static const unsigned db_probe_xy[DB_PROBE_SAMPLES][2] = {
 };
 static struct sample db_before[2][DB_PROBE_SAMPLES];
 static int db_probe_valid;
+static unsigned db_changed[2];
 
 static void db_probe_begin(void)
 {
 	unsigned image, i;
 
+	db_probe_valid = 0;
+	db_changed[0] = 0;
+	db_changed[1] = 0;
 	for (image = 0; image < 2; image++) {
 		for (i = 0; i < DB_PROBE_SAMPLES; i++) {
 			db_before[image][i].x = db_probe_xy[i][0];
@@ -300,7 +307,6 @@ static void db_probe_begin(void)
 static void db_probe_end(void)
 {
 	struct sample after[2][DB_PROBE_SAMPLES];
-	unsigned changed[2] = { 0, 0 };
 	unsigned image, i;
 
 	if (!db_probe_valid)
@@ -315,14 +321,15 @@ static void db_probe_end(void)
 
 			if (a->r == b->r && a->g == b->g && a->b == b->b)
 				continue;
-			changed[image]++;
+			db_changed[image]++;
 			printf("  IMAGE%u (%4u,%4u) %02x%02x%02x -> %02x%02x%02x\n",
 			       image, b->x, b->y, a->r, a->g, a->b,
 			       b->r, b->g, b->b);
 		}
 	}
 	printf("  DB_TARGET_DIFF: IMAGE0 %u/%u changed, IMAGE1 %u/%u changed\n",
-	       changed[0], DB_PROBE_SAMPLES, changed[1], DB_PROBE_SAMPLES);
+	       db_changed[0], DB_PROBE_SAMPLES,
+	       db_changed[1], DB_PROBE_SAMPLES);
 }
 
 /* Rounded 8-bit value of a float clear component, as the driver converts it. */
@@ -406,6 +413,18 @@ static const struct vertex vertices2[] = {
 	{ -0.625f, 0.900f, 0.0f, 255, 255, 0, 255 },
 };
 
+/* Distinct second-cycle colours make a stale-buffer false positive obvious. */
+static const struct vertex vertices_alt[] = {
+	{  0.0f,  0.8f, 0.0f,   0, 255, 255, 255 },
+	{ -0.8f, -0.8f, 0.0f,   0, 255, 255, 255 },
+	{  0.8f, -0.8f, 0.0f,   0, 255, 255, 255 },
+};
+static const struct vertex vertices2_alt[] = {
+	{ -0.900f, 0.450f, 0.0f, 255,   0, 255, 255 },
+	{ -0.350f, 0.450f, 0.0f, 255,   0, 255, 255 },
+	{ -0.625f, 0.900f, 0.0f, 255,   0, 255, 255 },
+};
+
 static void draw_one(const struct vertex *v)
 {
 	glVertexPointer(3, GL_FLOAT, sizeof(*v), &v[0].x);
@@ -413,7 +432,7 @@ static void draw_one(const struct vertex *v)
 	glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
 }
 
-static void draw_frame(void)
+static void draw_frame(unsigned variant)
 {
 	glViewport(0, 0, FBO_W, FBO_H);
 	glMatrixMode(GL_PROJECTION);
@@ -438,12 +457,78 @@ static void draw_frame(void)
 	 * gates the kernel's virgin-state clip restore.  The second draw then
 	 * proves that a frame is no longer erased between GL draw calls.
 	 */
-	draw_one(vertices);
-	draw_one(vertices2);
+	draw_one(variant ? vertices_alt : vertices);
+	draw_one(variant ? vertices2_alt : vertices2);
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_VERTEX_ARRAY);
 
 	glFinish();
+}
+
+static int submit_swap(void)
+{
+	struct drm_wildcat_submit submit = {
+		.size = sizeof(submit),
+		.op = DRM_WILDCAT_SUBMIT_SWAP,
+	};
+	struct drm_wildcat_wait wait = {
+		.size = sizeof(wait),
+		.flags = DRM_WILDCAT_WAIT_RENDER,
+		.timeout_ns = 1000000000ull,
+	};
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit)) {
+		perror("DRM_WILDCAT_SUBMIT_SWAP");
+		return 0;
+	}
+	printf("  SWAP sequence=%llu\n",
+	       (unsigned long long)submit.out_sequence);
+	wait.sequence = submit.out_sequence;
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &wait)) {
+		perror("DRM_WILDCAT_WAIT_RENDER after SWAP");
+		return 0;
+	}
+	return 1;
+}
+
+static void run_double_swap(void)
+{
+	unsigned cycle;
+	const char *hold_text = getenv("GLNATIVE_SWAP_HOLD");
+	unsigned hold = hold_text ? strtoul(hold_text, NULL, 0) : 0;
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		printf("\n== double-buffer cycle %u: DRAW -> SWAP ==\n",
+		       cycle + 1);
+		db_probe_begin();
+		draw_frame(cycle);
+		db_probe_end();
+		check(glGetError() == GL_NO_ERROR,
+		      "the GL frame raised no error");
+		if (!cycle)
+			check(db_changed[0] == 0 && db_changed[1] >= 5,
+			      "cycle 1 renders only into hidden IMAGE1");
+		else
+			check(db_changed[0] >= 5 && db_changed[1] == 0,
+			      "cycle 2 renders only into hidden IMAGE0");
+		check(submit_swap(), "SWAP and its render fence complete");
+		if (cycle == 1 && getenv("GLNATIVE_SWAP_PAUSE")) {
+			printf("  displayed IMAGE0 paused; press Enter to release CRTC\n");
+			fflush(stdout);
+			(void)getchar();
+		}
+		if (hold) {
+			struct timespec remaining = {
+				.tv_sec = hold,
+			};
+
+			printf("  holding displayed IMAGE%u for %u second(s)\n",
+			       cycle ? 0 : 1, hold);
+			fflush(stdout);
+			while (nanosleep(&remaining, &remaining) && errno == EINTR)
+				;
+		}
+	}
 }
 
 int main(int argc, char **argv)
@@ -506,9 +591,20 @@ int main(int argc, char **argv)
 		return 1;
 
 	printf("\n== real GL: glDrawElements(GL_TRIANGLES, GL_UNSIGNED_SHORT) ==\n");
+	if (getenv("GLNATIVE_DOUBLE_SWAP")) {
+		if (!getenv("GLNATIVE_NO_CLEAR")) {
+			fprintf(stderr,
+				"GLNATIVE_DOUBLE_SWAP requires GLNATIVE_NO_CLEAR=1 "
+				"until double-buffer clear is proved\n");
+			failures++;
+		} else {
+			run_double_swap();
+		}
+		goto verdict;
+	}
 	if (getenv("GLNATIVE_DB_TARGET"))
 		db_probe_begin();
-	draw_frame();
+	draw_frame(0);
 	if (getenv("GLNATIVE_DB_TARGET"))
 		db_probe_end();
 	gl_error = glGetError();
@@ -516,6 +612,7 @@ int main(int argc, char **argv)
 	check(gl_error == GL_NO_ERROR, "the GL frame raised no error");
 
 	check_scanout();
+verdict:
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 

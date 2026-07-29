@@ -115,11 +115,13 @@ struct drm_wildcat_2d {
  *    the boundary.
  *  - CLEAR fills the whole live scanout with `clear_color` (canonical
  *    XRGB8888) using the kernel's whitelisted solid-fill packet.
- *  - SWAP presents the frame.  When the kernel target is the live display
- *    buffer, rendering already lands in the scanned-out allocation, so SWAP is
- *    exactly the render-finished drain below and needs no copy or flip.  For
- *    the private pbuffer target it queues no packet and presents nothing; it
- *    only snapshots the latest sequence so WAIT can order prior work.
+ *  - SWAP presents the frame.  A double-buffered display target drains
+ *    fragments, selects the completed physical IMAGE buffer through the
+ *    vendor control-plane packet, and routes the next DRAW into the newly
+ *    hidden image.  A single-buffered display target needs only the same
+ *    render-finished drain.  For the private pbuffer target SWAP queues no
+ *    packet and presents nothing; it only snapshots the latest sequence so
+ *    WAIT can order prior work.
  *  - FINISH (ABI 1.3) drains the fragment pipeline and publishes a
  *    render-finished sequence for all work submitted so far.  It emits the
  *    vendor's one-pixel broadcast flush request followed by one ordered
@@ -135,12 +137,13 @@ struct drm_wildcat_2d {
  * monotonic source-consumed fence: for DRAW, WAIT completes after hardware has
  * consumed the terminal DMA control block and the coherent source slot is
  * reusable; CLEAR publishes after its synchronous kernel-built 2D operation;
- * SWAP returns the latest prior point. This is deliberately NOT a promise that
- * Tomcat/Cougar fragment resolution or display scanout has finished.
+ * SWAP returns the latest prior point.  Display-target SWAP drains fragment
+ * resolution before changing the control planes; it is still not a promise
+ * that a later display scanout has shown the new buffer.
  *
- * DRM_MASTER only for now (a controlled primary-fd lab path); DRIVER_RENDER
- * stays off until the validator is safe for unprivileged clients. Requires the
- * geometry firmware (ucode=2) resident.
+ * SUBMIT remains DRM_MASTER-only (a controlled primary-fd lab path).
+ * DRIVER_RENDER exists for Mesa device discovery but relaxes no submission or
+ * modeset ioctl.  Requires the geometry firmware (ucode=2) resident.
  *
  * All records are fixed-width, explicitly padded, __u64 8-aligned and
  * byte-identical on i386 and sparc64 (no compat translation). flags/reserved
