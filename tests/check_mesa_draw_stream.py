@@ -52,13 +52,26 @@ DEFAULT_STATE = [
     0x1C413002, 0x000000C4, 0x000000C4,
 ]
 
+# ABI 1.5 explicitly restores disabled depth after the baseline state.  This
+# prevents stale depth state when a context turns GL_DEPTH_TEST off.
+DEPTH_DISABLED = [
+    0x00400008, 0x5B000002, 0x5A000000, 0x53000000,
+    0x54FF00FF, 0x63000080, 0x00000000, 0x61000001,
+    0x80201000, 0x00400002, 0x5A000001, 0x5B000001,
+    0x1080B005, 0x20004302, 0x20004302, 0x20004302,
+    0x20004302, 0x20004300,
+]
+
 PRIM_HEADER = 0x6201433A
 PRIM_END = 0x61C00000
 TRAILER = [0x00400006, 0x5B000002, 0x5A000000, 0x63800000, 0x00000000,
            0x5A000001, 0x5B000001]
 
 # Entry classes, in the order wildcat_3d_client.h emits them.
-EXPECTED_ENTRY_TYPES = [1, 2, 3, 3, 4, 3, 3, 4, 4, 8, 3, 4, 4, 3, 4]
+EXPECTED_ENTRY_TYPES = [
+    1, 2, 3, 3, 4, 3, 3, 4, 4, 8, 3, 4, 4, 3, 4,
+    11, 8,
+]
 ENTRY_PRIM = 5
 ENTRY_TRAILER = 6
 
@@ -158,7 +171,10 @@ def check(condition, what, detail=""):
 
 def check_stream(index, stream, target):
     width, height = target
-    expected = TRANSFORM + expected_viewport(width, height) + DEFAULT_STATE
+    expected = (
+        TRANSFORM + expected_viewport(width, height) +
+        DEFAULT_STATE + DEPTH_DISABLED
+    )
     words = stream["words"]
 
     print("stream %d (%u words, %u entries)" % (index, stream["n_words"],

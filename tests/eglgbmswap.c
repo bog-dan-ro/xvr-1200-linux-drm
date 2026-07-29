@@ -3,10 +3,12 @@
  * Real EGL/GBM window-surface double-buffer gate for the native Wildcat path.
  *
  * The process owns DRM master, establishes the 1280x1024 scanout, creates an
- * exact-XR24 GBM window surface of the same size, and renders two distinct GL
- * frames.  eglSwapBuffers must reach Mesa's PIPE_FLUSH_END_OF_FRAME hook; no
- * direct Wildcat SWAP ioctl is issued here.  BAR0 snapshots prove which
- * physical IMAGE buffer each frame changed.
+ * exact-XR24 GBM window surface with a depth buffer, and renders two distinct
+ * depth-tested GL frames.  eglSwapBuffers must reach Mesa's
+ * PIPE_FLUSH_END_OF_FRAME hook; no direct Wildcat CLEAR, DRAW, FINISH or SWAP
+ * ioctl is issued here.  BAR0 snapshots prove which physical IMAGE buffer each
+ * frame changed: a far blue challenger must leave the red triangle intact,
+ * then a near green challenger must replace it.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -49,6 +51,11 @@ static const unsigned sample_xy[SAMPLE_COUNT][2] = {
 static const uint8_t clear_rgb[2][3] = {
 	{ 0x21, 0x43, 0x65 },
 	{ 0x87, 0xa9, 0xcb },
+};
+
+static const uint8_t centre_rgb[2][3] = {
+	{ 0xff, 0x00, 0x00 },
+	{ 0x00, 0xff, 0x00 },
 };
 
 static int fd;
@@ -213,6 +220,7 @@ static void check_frame(unsigned cycle,
 	unsigned image, i;
 	unsigned target = cycle ? 0 : 1;
 	int background_ok = 1;
+	int triangle_ok = 1;
 
 	memcpy(after, before, sizeof(after));
 	for (image = 0; image < 2; image++) {
@@ -237,14 +245,24 @@ static void check_frame(unsigned cycle,
 	       "IMAGE1 %u/%u changed\n",
 	       changed[0], SAMPLE_COUNT, changed[1], SAMPLE_COUNT);
 	if (!cycle)
-		check(changed[0] == 0 && changed[1] == SAMPLE_COUNT,
+		check(changed[0] == 0 && changed[1] > 0,
 		      "eglSwapBuffers frame 1 changed only hidden IMAGE1");
 	else
-		check(changed[0] == SAMPLE_COUNT && changed[1] == 0,
+		check(changed[0] > 0 && changed[1] == 0,
 		      "eglSwapBuffers frame 2 changed only hidden IMAGE0");
 
-	/* The four corner samples are outside the triangle. */
-	for (i = 4; i < SAMPLE_COUNT; i++)
+	/* The first two samples are inside the triangle. */
+	for (i = 0; i < 2; i++)
+		if (after[target][i].r != centre_rgb[cycle][0] ||
+		    after[target][i].g != centre_rgb[cycle][1] ||
+		    after[target][i].b != centre_rgb[cycle][2])
+			triangle_ok = 0;
+	check(triangle_ok, cycle ?
+	      "near GL_LESS challenger replaced red with green" :
+	      "far GL_LESS challenger was rejected and red remained");
+
+	/* The remaining samples are outside the triangle. */
+	for (i = 2; i < SAMPLE_COUNT; i++)
 		if (after[target][i].r != clear_rgb[cycle][0] ||
 		    after[target][i].g != clear_rgb[cycle][1] ||
 		    after[target][i].b != clear_rgb[cycle][2])
@@ -260,24 +278,40 @@ static void draw_frame(unsigned cycle)
 	const float b = clear_rgb[cycle][2] / 255.0f;
 
 	glViewport(0, 0, W, H);
-	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_DEPTH_TEST);
+	glDepthMask(GL_TRUE);
 	glDisable(GL_CULL_FACE);
 	glClearColor(r, g, b, 1.0f);
-	glClear(GL_COLOR_BUFFER_BIT);
+	glClearDepth(1.0);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+	glDepthFunc(GL_ALWAYS);
 	glBegin(GL_TRIANGLES);
-	if (!cycle) {
-		glColor3f(1.0f, 0.1f, 0.1f);
-		glVertex2f(-0.75f, -0.65f);
-		glColor3f(0.1f, 1.0f, 0.1f);
-		glVertex2f(0.75f, -0.65f);
-		glColor3f(0.1f, 0.2f, 1.0f);
-		glVertex2f(0.0f, 0.75f);
-	} else {
-		glColor3f(0.0f, 1.0f, 1.0f);
-		glVertex2f(-0.75f, -0.65f);
-		glVertex2f(0.75f, -0.65f);
-		glVertex2f(0.0f, 0.75f);
-	}
+	glColor3f(1.0f, 0.0f, 0.0f);
+	glVertex3f(-0.75f, -0.65f, 0.0f);
+	glColor3f(1.0f, 0.0f, 0.0f);
+	glVertex3f(0.75f, -0.65f, 0.0f);
+	glColor3f(1.0f, 0.0f, 0.0f);
+	glVertex3f(0.0f, 0.75f, 0.0f);
+	glEnd();
+
+	glDepthFunc(GL_LESS);
+	glBegin(GL_TRIANGLES);
+	if (cycle)
+		glColor3f(0.0f, 1.0f, 0.0f);
+	else
+		glColor3f(0.0f, 0.0f, 1.0f);
+	glVertex3f(-0.75f, -0.65f, cycle ? -0.5f : 0.5f);
+	if (cycle)
+		glColor3f(0.0f, 1.0f, 0.0f);
+	else
+		glColor3f(0.0f, 0.0f, 1.0f);
+	glVertex3f(0.75f, -0.65f, cycle ? -0.5f : 0.5f);
+	if (cycle)
+		glColor3f(0.0f, 1.0f, 0.0f);
+	else
+		glColor3f(0.0f, 0.0f, 1.0f);
+	glVertex3f(0.0f, 0.75f, cycle ? -0.5f : 0.5f);
 	glEnd();
 }
 
@@ -289,6 +323,7 @@ int main(int argc, char **argv)
 		EGL_RED_SIZE, 8,
 		EGL_GREEN_SIZE, 8,
 		EGL_BLUE_SIZE, 8,
+		EGL_DEPTH_SIZE, 16,
 		EGL_NONE,
 	};
 	const char *path = argc > 1 ? argv[1] : "/dev/dri/card0";
@@ -299,7 +334,7 @@ int main(int argc, char **argv)
 	EGLConfig *configs;
 	EGLContext context;
 	EGLSurface surface;
-	EGLint major, minor, count, native_visual, render_buffer;
+	EGLint major, minor, count, native_visual, render_buffer, depth_size;
 	unsigned cycle;
 	int trace_only = getenv("WILDCAT_EGL_SWAP_TRACE_ONLY") != NULL;
 
@@ -374,14 +409,18 @@ int main(int argc, char **argv)
 		return egl_fail("eglMakeCurrent");
 	if (!eglQuerySurface(display, surface, EGL_RENDER_BUFFER, &render_buffer))
 		return egl_fail("eglQuerySurface(EGL_RENDER_BUFFER)");
+	if (!eglGetConfigAttrib(display, config, EGL_DEPTH_SIZE, &depth_size))
+		return egl_fail("eglGetConfigAttrib(EGL_DEPTH_SIZE)");
 
-	printf("egl=%d.%d visual=XR24 render_buffer=0x%x vendor=%s\n",
-	       major, minor, render_buffer, eglQueryString(display, EGL_VENDOR));
+	printf("egl=%d.%d visual=XR24 depth=%d render_buffer=0x%x vendor=%s\n",
+	       major, minor, depth_size, render_buffer,
+	       eglQueryString(display, EGL_VENDOR));
 	printf("gl_vendor=%s\n", glGetString(GL_VENDOR));
 	printf("gl_renderer=%s\n", glGetString(GL_RENDERER));
 	printf("gl_version=%s\n", glGetString(GL_VERSION));
 	check(render_buffer == EGL_BACK_BUFFER,
 	      "the EGL window surface is double-buffered");
+	check(depth_size >= 16, "the EGL window surface has a depth buffer");
 	if (trace_only)
 		printf("trace-only: skipping physical IMAGE assertions\n");
 

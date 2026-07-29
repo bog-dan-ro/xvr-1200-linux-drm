@@ -37,6 +37,7 @@
 #define WC3C_CMD_PRIM_TRIANGLES		5u
 #define WC3C_CMD_FLUSH_TRAILER		6u
 #define WC3C_CMD_STATE_VMODES		8u
+#define WC3C_CMD_STATE_DEPTH		11u
 
 #define WC3C_MAX_ENTRIES		64u
 /* The kernel's default unlit/untextured primitive function is 0x10. */
@@ -256,6 +257,65 @@ static inline void wc3c_emit_default_state(struct wc3c_stream *s)
 	wc3c_put(s, 0x1c413002);
 	wc3c_put(s, 0x000000c4);
 	wc3c_put(s, 0x000000c4);
+	wc3c_end(s);
+}
+
+/*
+ * Exact depth subset of RHEL3 __CGValidateFragmentRegisters followed by the
+ * __TC3ValidateFunctions vertex-mode dependency.
+ *
+ * `function` is the low three bits shared by GL_NEVER..GL_ALWAYS and
+ * PIPE_FUNC_NEVER..PIPE_FUNC_ALWAYS.  The fragment register carries the depth
+ * write mask even while the test is disabled, but the geometry-mode enable
+ * controls whether depth is effective.  The depth-output vertex mode is an
+ * optimization only when the test can consume or write depth: NEVER and
+ * read-only ALWAYS retain the default mode exactly as the vendor does.
+ */
+static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
+					 uint32_t function,
+					 int depth_write,
+					 int depth_test)
+{
+	uint32_t alpha_depth;
+	uint32_t geometry_mode;
+	uint32_t vertex_mode;
+	int depth_output;
+
+	if (function > 7) {
+		s->failed = 1;
+		return;
+	}
+
+	alpha_depth = depth_write ? 0x80000000 : 0;
+	if (depth_test)
+		alpha_depth |= function << 16;
+	geometry_mode = 0x80201000 | (depth_test ? 0x02000000 : 0);
+	depth_output = depth_test && function != 0 &&
+		       (depth_write || function != 7);
+	vertex_mode = 0x20004300 | (depth_output ? 0x00000800 : 0);
+
+	wc3c_begin(s, WC3C_CMD_STATE_DEPTH);
+	wc3c_put(s, 0x00400008);
+	wc3c_put(s, 0x5b000002);
+	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, 0x53000000);
+	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, 0x63000080);
+	wc3c_put(s, alpha_depth);
+	wc3c_put(s, 0x61000001);
+	wc3c_put(s, geometry_mode);
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
+	wc3c_put(s, 0x1080b005);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode);
 	wc3c_end(s);
 }
 

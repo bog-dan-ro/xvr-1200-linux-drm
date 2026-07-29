@@ -56,6 +56,15 @@ static const float vertices[3 * WC3C_FLOATS_PER_VERTEX] = {
 	0, 0, 1,   0.8f, -0.8f, 0,	/* blue  bottom-right */
 };
 
+/* Hardware-proved GL_LESS/write depth state and dependent vertex modes. */
+static const uint32_t proved_depth_less[] = {
+	0x00400008, 0x5b000002, 0x5a000000, 0x53000000,
+	0x54ff00ff, 0x63000080, 0x80010000, 0x61000001,
+	0x82201000, 0x00400002, 0x5a000001, 0x5b000001,
+	0x1080b005, 0x20004b02, 0x20004b02, 0x20004b02,
+	0x20004b02, 0x20004b00,
+};
+
 static int failures;
 
 static void check(int condition, const char *what)
@@ -182,6 +191,62 @@ int main(void)
 		}
 		check(ok, "each primitive packet matches the proved packet");
 	}
+
+	/*
+	 * Depth is appended after the baseline state block.  The enabled LESS
+	 * case is a literal hardware-proved vector; the disabled/degenerate cases
+	 * gate the exact RHEL3 state transitions that prevent stale depth output.
+	 */
+	check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+	      "depth-state base builds");
+	{
+		const uint32_t depth_start = stream.count;
+		const uint32_t entry_start = stream.entry_count;
+
+		wc3c_emit_depth_state(&stream, 1, 1, 1);
+		check(!stream.failed &&
+		      stream.count == depth_start +
+				      sizeof(proved_depth_less) /
+				      sizeof(proved_depth_less[0]) &&
+		      stream.entry_count == entry_start + 2,
+		      "GL_LESS/write depth state has 18 words and two entries");
+		ok = 1;
+		for (i = 0; i < sizeof(proved_depth_less) /
+				    sizeof(proved_depth_less[0]); i++) {
+			if (words[depth_start + i] == proved_depth_less[i])
+				continue;
+			ok = 0;
+			printf("    depth word %u: emitter %08x, hardware %08x\n",
+			       i, words[depth_start + i],
+			       proved_depth_less[i]);
+			break;
+		}
+		check(ok, "GL_LESS/write matches the hardware-proved depth state");
+	}
+
+	check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+	      "disabled-depth base builds");
+	wc3c_emit_depth_state(&stream, 7, 1, 0);
+	check(!stream.failed && words[stream.count - 12] == 0x80000000 &&
+	      words[stream.count - 10] == 0x80201000 &&
+	      words[stream.count - 5] == 0x20004302,
+	      "disabled depth restores geometry and default vertex modes");
+
+	check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+	      "degenerate-depth base builds");
+	wc3c_emit_depth_state(&stream, 0, 1, 1);
+	check(!stream.failed && words[stream.count - 10] == 0x82201000 &&
+	      words[stream.count - 5] == 0x20004302,
+	      "GL_NEVER keeps depth geometry but needs no depth output");
+	wc3c_emit_depth_state(&stream, 7, 0, 1);
+	check(!stream.failed && words[stream.count - 12] == 0x00070000 &&
+	      words[stream.count - 5] == 0x20004302,
+	      "read-only GL_ALWAYS needs no depth output");
+
+	check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+	      "invalid-depth base builds");
+	wc3c_emit_depth_state(&stream, 8, 1, 1);
+	check(stream.failed, "reject an out-of-range depth function");
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
