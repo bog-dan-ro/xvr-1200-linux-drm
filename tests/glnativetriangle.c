@@ -40,17 +40,19 @@
  * wildcat-triangle-probe and drawing the same triangle, so the two clients must
  * produce the same pixels.
  *
- * Two things this deliberately does NOT do:
+ * The frame holds two draws and a real glClear, which is the point: with the
+ * kernel adding its own opaque-black clear to every DRAW (pbuffer_clear=1) a
+ * frame can only ever show its last draw, so this needs pbuffer_clear=0.
+ * The checks are written so that configuration mistake fails with a message
+ * saying so rather than looking like a driver bug.
  *
- *  - present.  The kernel renders into the live scanout, so the frame is
- *    already displayed; there is nothing to flip.
- *  - expect glClear's colour to be visible.  Clears still go to softpipe, into
- *    the FBO texture, and the kernel's own per-DRAW opaque-black clear
- *    (pbuffer_clear=1) is what the background comes from.
+ * This deliberately does not present.  The kernel renders into the live
+ * scanout, so the frame is already displayed; there is nothing to flip.
  *
  * Build and run on the blade:
- *   cc -O2 -o glnativetriangle glnativetriangle.c -ldrm -lgbm -lEGL -lGL \
- *      $(pkg-config --cflags libdrm)
+ *   cc -O2 -Wall -Wextra -Werror -Wno-unused-const-variable \
+ *      -o glnativetriangle glnativetriangle.c \
+ *      $(pkg-config --cflags --libs libdrm gbm egl gl)
  *   cd /root/mesa && meson devenv -C b-wildcat \
  *      env WILDCAT_NATIVE=2 /root/wildcat/glnativetriangle
  */
@@ -80,6 +82,11 @@
 /* The GL framebuffer.  Power of two; see the note above. */
 #define FBO_W 1024
 #define FBO_H 1024
+
+/* The clear colour, which must be what shows through outside both triangles. */
+#define CLEAR_R 0.20f
+#define CLEAR_G 0.10f
+#define CLEAR_B 0.40f
 
 
 static int fd;
@@ -251,19 +258,24 @@ static int read_samples(struct sample *s, unsigned n)
 	return 1;
 }
 
+/* Rounded 8-bit value of a float clear component, as the driver converts it. */
+#define CLEAR8(f) ((int)((f) * 255.0f + 0.5f))
+
 static void check_scanout(void)
 {
 	struct sample s[] = {
-		{ W / 2, H / 2 },		/* centre, weight (.5,.25,.25) */
-		{ W / 2, H * 3 / 20 },		/* below the red apex         */
-		{ W * 5 / 32, H * 7 / 8 },	/* green bottom-left          */
-		{ W * 27 / 32, H * 7 / 8 },	/* blue bottom-right          */
-		{ W / 64, H / 64 },		/* outside                    */
-		{ W - 8, H / 64 },		/* outside                    */
-		{ W / 2, H - 8 },		/* outside                    */
+		{ W / 2, H / 2, 0, 0, 0 },	 /* centre, weight (.5,.25,.25) */
+		{ W / 2, H * 3 / 20, 0, 0, 0 }, /* below the red apex         */
+		{ W * 5 / 32, H * 7 / 8, 0, 0, 0 }, /* green bottom-left      */
+		{ W * 27 / 32, H * 7 / 8, 0, 0, 0 }, /* blue bottom-right      */
+		{ 240, 205, 0, 0, 0 },		 /* inside the yellow triangle */
+		{ W / 64, H / 64, 0, 0, 0 },	 /* outside both               */
+		{ W - 8, H / 64, 0, 0, 0 },	 /* outside both               */
+		{ W / 2, H - 8, 0, 0, 0 },	 /* outside both               */
 	};
 	const unsigned n = sizeof(s) / sizeof(s[0]);
 	unsigned i;
+	int clear_ok = 1;
 
 	if (!read_samples(s, n)) { failures++; return; }
 	for (i = 0; i < n; i++)
@@ -278,9 +290,26 @@ static void check_scanout(void)
 	      "the bottom-left corner is green");
 	check(s[3].b > s[3].r && s[3].b > s[3].g,
 	      "the bottom-right corner is blue");
-	check(!s[4].r && !s[4].g && !s[4].b && !s[5].r && !s[5].g && !s[5].b &&
-	      !s[6].r && !s[6].g && !s[6].b,
-	      "everything outside the triangle is the kernel's own clear");
+
+	/* The second draw must not have erased the first, and vice versa. */
+	check(s[4].r > 0xc0 && s[4].g > 0xc0 && s[4].b < 0x30,
+	      "the second triangle in the same frame is yellow");
+
+	for (i = 5; i < n; i++) {
+		if (s[i].r != CLEAR8(CLEAR_R) ||
+		    s[i].g != CLEAR8(CLEAR_G) ||
+		    s[i].b != CLEAR8(CLEAR_B))
+			clear_ok = 0;
+	}
+	check(clear_ok, "outside both triangles is glClear's own colour");
+	/* This is the first DRAW, so its x>1024 corner gates the kernel's
+	 * first-use live-clip restore. */
+	check(s[3].b > 0x80, "the wide triangle reaches past x=1024");
+	if (!clear_ok)
+		printf("        expected R=%02x G=%02x B=%02x; a black background "
+		       "means the kernel is still adding its per-DRAW clear "
+		       "(reload with pbuffer_clear=0)\n",
+		       CLEAR8(CLEAR_R), CLEAR8(CLEAR_G), CLEAR8(CLEAR_B));
 }
 
 /* ---- the GL frame -------------------------------------------------------- */
@@ -299,6 +328,24 @@ static const struct vertex vertices[] = {
 };
 static const GLushort indices[] = { 0, 1, 2 };
 
+/*
+ * A second, solid-yellow triangle in the top-left corner, which the first one
+ * does not reach: at y = 0.7 the big triangle spans only x in [-0.05, 0.05].
+ * Its whole point is that BOTH triangles have to survive the frame.
+ */
+static const struct vertex vertices2[] = {
+	{ -0.900f, 0.450f, 0.0f, 255, 255, 0, 255 },
+	{ -0.350f, 0.450f, 0.0f, 255, 255, 0, 255 },
+	{ -0.625f, 0.900f, 0.0f, 255, 255, 0, 255 },
+};
+
+static void draw_one(const struct vertex *v)
+{
+	glVertexPointer(3, GL_FLOAT, sizeof(*v), &v[0].x);
+	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(*v), &v[0].r);
+	glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+}
+
 static void draw_frame(void)
 {
 	glViewport(0, 0, FBO_W, FBO_H);
@@ -311,18 +358,21 @@ static void draw_frame(void)
 	glDisable(GL_CULL_FACE);
 	glShadeModel(GL_SMOOTH);
 
-	/* Not visible yet: clears still go to softpipe and the background comes
-	 * from the kernel's per-DRAW clear.  Issued anyway because a real
-	 * program does, and it must not break the draw that follows. */
-	glClearColor(0.04f, 0.06f, 0.10f, 1.0f);
-	glClear(GL_COLOR_BUFFER_BIT);
+	glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1.0f);
+	/* GLNATIVE_NO_CLEAR isolates the clear from the draw: whatever was on the
+	 * screen before stays as the background. */
+	if (!getenv("GLNATIVE_NO_CLEAR"))
+		glClear(GL_COLOR_BUFFER_BIT);
 
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
-	glVertexPointer(3, GL_FLOAT, sizeof(struct vertex), &vertices[0].x);
-	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(struct vertex),
-		       &vertices[0].r);
-	glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+	/*
+	 * Keep the wide triangle first: its right corner is beyond x=1024, so it
+	 * gates the kernel's virgin-state clip restore.  The second draw then
+	 * proves that a frame is no longer erased between GL draw calls.
+	 */
+	draw_one(vertices);
+	draw_one(vertices2);
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_VERTEX_ARRAY);
 
