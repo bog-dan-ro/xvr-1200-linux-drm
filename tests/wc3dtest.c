@@ -597,7 +597,7 @@ int main(int argc, char **argv)
 				/*
 				 * Same userspace object and context, no intervening
 				 * modeset: this must take the kernel's 46-word
-				 * later-submit prefix rather than the 1856-word virgin
+				 * later-submit prefix rather than the 1871-word virgin
 				 * bootstrap.
 				 */
 				s.out_sequence = 0;

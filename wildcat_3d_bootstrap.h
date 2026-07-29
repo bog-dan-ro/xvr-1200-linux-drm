@@ -34,7 +34,7 @@ typedef uint64_t wc3d_u64;
 #define WC3D_COLOR_FRAME_WORDS		9u
 #define WC3D_TARGET_FRAME_WORDS		22u
 #define WC3D_DYNAMIC_PREAMBLE_WORDS	46u
-#define WC3D_FIRST_USE_WORDS		1856u
+#define WC3D_FIRST_USE_WORDS		1871u
 /* A display target emits no explicit per-Cougar pitch/base frame. */
 #define WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS \
 					(WC3D_DYNAMIC_PREAMBLE_WORDS - \
@@ -630,9 +630,19 @@ wc3d_build_preamble(struct wc3d_writer *writer,
 	 * alone for a non-pbuffer drawable.
 	 */
 	if (!target->valid || target->num_cougars != 2 ||
-	    wc3d_put_clip(writer, target) ||
-	    (first_use && wc3d_put_first_use(writer)) ||
-	    wc3d_put_color_mode(writer, target) ||
+	    wc3d_put_clip(writer, target))
+		return -1;
+	/*
+	 * The virgin SYSTEM image contains the default 1024x1024 clip highs
+	 * (three 0x04000400 operands in its bank-0x64 frame), after the live
+	 * clip frame above.  Restore the current drawable clip after that image
+	 * so a first DRAW is not limited to inclusive x == 1024.  This is the
+	 * same dynamic clip frame used by every later DRAW.
+	 */
+	if (first_use &&
+	    (wc3d_put_first_use(writer) || wc3d_put_clip(writer, target)))
+		return -1;
+	if (wc3d_put_color_mode(writer, target) ||
 	    (target->explicit_base && wc3d_put_target(writer, target)) ||
 	    writer->count - start != expected)
 		return -1;

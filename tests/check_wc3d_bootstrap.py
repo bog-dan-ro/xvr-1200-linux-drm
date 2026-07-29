@@ -16,8 +16,8 @@ from pathlib import Path
 SYSTEM_WORDS = 702
 BDU_WORDS = 203
 VERTEX_WORDS = 898
-FIRST_USE_WORDS = 1856
-DISPLAY_FIRST_USE_WORDS = 1856 - 22
+FIRST_USE_WORDS = 1871
+DISPLAY_FIRST_USE_WORDS = FIRST_USE_WORDS - 22
 DYNAMIC_WORDS = 46
 TARGET_FRAME_WORDS = 22
 DISPLAY_DYNAMIC_WORDS = DYNAMIC_WORDS - TARGET_FRAME_WORDS
@@ -270,7 +270,7 @@ def first_use_words(
 ) -> list[int]:
     clip = dynamic_words(target, display)[:15]
     color_target = dynamic_words(target, display)[15:]
-    words = clip
+    words = list(clip)
     words += [0x004002C2, 0x5B000002, 0x5A000000]
     words += system
     words += [0x5A000001, 0x5B000001]
@@ -278,6 +278,9 @@ def first_use_words(
     words += bdu
     words += [0x10800382]
     words += vertex
+    # The virgin SYSTEM image restores its literal 1024x1024 clip highs.
+    # Re-emit the live drawable clip before colour/target state.
+    words += clip
     words += color_target
     expected = DISPLAY_FIRST_USE_WORDS if display else FIRST_USE_WORDS
     if len(words) != expected:
@@ -867,15 +870,15 @@ def main() -> int:
         for actual, _ in actual_ifb_init_frames
     ]
     print(
-        "PASS: first-use 1856/1856, dynamic 46/46, pbuffer clear 24/24, "
-        "first-use+clear+restore 1926/1926, ifb_init 63/63, "
+        "PASS: first-use 1871/1871, dynamic 46/46, pbuffer clear 24/24, "
+        "first-use+clear+restore 1941/1941, ifb_init 63/63, "
         "depthvis reset 7/7, fragment flush 9/9, "
-        "first-use+clear+restore+depthvis 1933/1933, "
+        "first-use+clear+restore+depthvis 1948/1948, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
-        "ifb_init+first-use 1919/1919, readback 1x1, 16x16, and 1280x16 "
+        "ifb_init+first-use 1934/1934, readback 1x1, 16x16, and 1280x16 "
         "33/33, execute-address table 92/92, and "
-        "first-use+clear+restore+depthvis+execute 2025/2025, and "
-        "display-target first-use 1834/1834, dynamic 24/24, clear 24/24 "
+        "first-use+clear+restore+depthvis+execute 2040/2040, and "
+        "display-target first-use 1849/1849, dynamic 24/24, clear 24/24 "
         "words match; "
         f"target=0x{target['global_byte_offset']:08x}+"
         f"0x{target['total_bytes']:08x}; "
