@@ -300,6 +300,7 @@ def pbuffer_clear_words(
     clear_color: int = 0xFF000000,
     display: bool = False,
     image1: bool = False,
+    clear_depth: bool = False,
 ) -> list[int]:
     clear_mode = 0x02000004 if display else 0x02000084
     if display and image1:
@@ -312,10 +313,10 @@ def pbuffer_clear_words(
         0x5C0000FF,
         0x61081001,
         0x00000000,
-        0x00000000,
+        0xFFFFFF00 if clear_depth else 0x00000000,
         clear_color,
         0x6300C280,
-        0x00000000,
+        0x80000000 if clear_depth else 0x00000000,
         0x00000000,
         0x00330000,
         0xFFFFFFFF,
@@ -593,6 +594,9 @@ def main() -> int:
     )
     expected_display_dynamic = dynamic_words(display_target, display=True)
     expected_display_clear = pbuffer_clear_words(display_target, display=True)
+    expected_display_depth_clear = pbuffer_clear_words(
+        display_target, display=True, clear_depth=True
+    )
     expected_display_clear_image1 = pbuffer_clear_words(
         display_target, display=True, image1=True
     )
@@ -718,6 +722,10 @@ def main() -> int:
         executable, "display-clear"
     )
     (
+        actual_display_depth_clear,
+        display_depth_clear_metadata_raw,
+    ) = run_dump(executable, "display-depth-clear")
+    (
         actual_display_clear_image1,
         display_clear_image1_metadata_raw,
     ) = run_dump(executable, "display-clear-image1")
@@ -781,6 +789,11 @@ def main() -> int:
     )
     compare(
         "display-target clear", actual_display_clear, expected_display_clear
+    )
+    compare(
+        "display-target colour+depth clear",
+        actual_display_depth_clear,
+        expected_display_depth_clear,
     )
     compare(
         "display-target IMAGE1 clear",
@@ -855,6 +868,11 @@ def main() -> int:
         (
             "display-target clear",
             display_clear_metadata_raw,
+            PBUFFER_CLEAR_WORDS,
+        ),
+        (
+            "display-target colour+depth clear",
+            display_depth_clear_metadata_raw,
             PBUFFER_CLEAR_WORDS,
         ),
         (
@@ -992,7 +1010,8 @@ def main() -> int:
         "ifb_init+first-use 1934/1934, readback 1x1, 16x16, and 1280x16 "
         "33/33, execute-address table 92/92, and "
         "first-use+clear+restore+depthvis+execute 2040/2040, and "
-        "display-target first-use 1849/1849, dynamic 24/24, clear 24/24, "
+        "display-target first-use 1849/1849, dynamic 24/24, "
+        "colour and colour+depth clears 24/24, "
         "IMAGE1 first-clear 1897/1897 "
         "words match; "
         f"target=0x{target['global_byte_offset']:08x}+"

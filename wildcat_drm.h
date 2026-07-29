@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	3	/* ABI 1.3: render-finished completion boundary */
+#define DRM_WILDCAT_ABI_MINOR	4	/* ABI 1.4: whitelisted depth-test state */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -170,6 +170,7 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_CMD_STATE_VMODES	8	/* 0x1080xxxx family (vertex modes/state frame) */
 #define DRM_WILDCAT_CMD_RC_SELECT	9	/* reserved: always rejected */
 #define DRM_WILDCAT_CMD_BDU_LOAD	10	/* reserved: always rejected */
+#define DRM_WILDCAT_CMD_STATE_DEPTH	11	/* framed depth control + geometry-mode enable */
 
 #define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	64
 

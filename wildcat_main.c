@@ -155,12 +155,13 @@ module_param_named(double_buffer, param_double_buffer, bool, 0444);
 MODULE_PARM_DESC(double_buffer, "use the two physical IMAGE buffers for display-target DRAW/SWAP");
 
 /*
- * pbuffer_clear=1: prepend the exact RHEL3 color-only CGClearPbuffer operation
- * and then restore the dynamic target state before each diagnostic DRAW.
+ * pbuffer_clear=1: prepend the exact RHEL3 colour-only CGClear operation.
+ * pbuffer_clear=2 adds the vendor depth clear at 0xffffff00.  Both restore the
+ * dynamic target state before each diagnostic DRAW.
  */
-bool param_pbuffer_clear;
-module_param_named(pbuffer_clear, param_pbuffer_clear, bool, 0644);
-MODULE_PARM_DESC(pbuffer_clear, "prepend an opaque-black RHEL3 pbuffer clear before each DRAW (debug)");
+int param_pbuffer_clear;
+module_param_named(pbuffer_clear, param_pbuffer_clear, int, 0644);
+MODULE_PARM_DESC(pbuffer_clear, "0=none, 1=opaque-black colour, 2=colour+maximum-depth clear before each DRAW (debug)");
 
 /* dma_irq=1 (default): wait for the completion interrupt (hardware ground truth)
  * with a busy-poll fallback. 0 = register busy-poll only (can false-positive on
@@ -398,6 +399,36 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/* Historical client bootstrap frames are now kernel-owned. */
 		if (hdr == 0x10800382 || hdr == 0x1080003c ||
 		    (hdr >> 16) != 0x1080 || n != 1 + (hdr & 0xff))
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_DEPTH:
+		/*
+		 * Exact RHEL3 __CGValidateSystem /
+		 * __CGValidateFragmentRegisters depth-only transition:
+		 *
+		 *   PassThrough open + both-Cougar route
+		 *   0x63000080: bit 31 depth write, bits 18:16 function
+		 *   0x61000001: Solaris live geometry mode, optionally
+		 *               with bit 25 depth test enabled
+		 *   PassThrough close
+		 *
+		 * Alpha reference/function, depth-visibility reset bits and
+		 * every other geometry-mode bit remain unavailable to clients.
+		 */
+		if (n != 12 ||
+		    hdr != 0x00400008 ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    wc_cmd_word(cmd, off + 5) != 0x63000080 ||
+		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
+		    wc_cmd_word(cmd, off + 7) != 0x61000001 ||
+		    (wc_cmd_word(cmd, off + 8) != 0x80201000 &&
+		     wc_cmd_word(cmd, off + 8) != 0x82201000) ||
+		    wc_cmd_word(cmd, off + 9) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + 10) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + 11) != 0x5b000001)
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:		/* begin + verts + 0x61c00000 */

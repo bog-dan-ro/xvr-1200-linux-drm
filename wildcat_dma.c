@@ -1405,8 +1405,8 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	unsigned int slot;
 	u32 len, stream_words;
 	u64 seq;
-	bool clear_pbuffer, execute_table, first_use, reset_depthvis;
-	int present_mode, readback_dim, ret;
+	bool execute_table, first_use, reset_depthvis;
+	int clear_probe, present_mode, readback_dim, ret;
 
 	*out_seq = 0;
 	if (!wc->dma_ok || !wc->ring_ok || READ_ONCE(wc->dma_stopping))
@@ -1433,12 +1433,16 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	if (ret)
 		goto out;
 
-	clear_pbuffer = READ_ONCE(param_pbuffer_clear);
+	clear_probe = READ_ONCE(param_pbuffer_clear);
+	if (clear_probe < 0 || clear_probe > 2) {
+		ret = -EINVAL;
+		goto out;
+	}
 	reset_depthvis = READ_ONCE(param_occlusion_probe) != 0;
 	wc_write_gsr(wc, wc->gsr_main);		/* known-good per-head route */
 	ret = wc_3d_build_stream_locked(wc, wc->slot_buf[slot],
 					WC_RING_SLOT_BYTES / sizeof(u32),
-					cmd_le, n_words, clear_pbuffer,
+					cmd_le, n_words, clear_probe,
 					reset_depthvis,
 					&stream_words,
 					&first_use,
@@ -1462,10 +1466,11 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	wc_3d_state_queued_locked(wc, first_use, execute_table);
 	*out_seq = seq;
 	ret = 0;
-	if (clear_pbuffer)
+	if (clear_probe)
 		drm_info(&wc->drm,
-			 "pbuffer_clear: DRAW seq %llu includes opaque-black full-target clear\n",
-			 (unsigned long long)seq);
+			 "pbuffer_clear: DRAW seq %llu includes opaque-black full-target %s clear\n",
+			 (unsigned long long)seq,
+			 clear_probe == 2 ? "colour+depth" : "colour");
 	if (execute_table)
 		drm_info(&wc->drm,
 			 "Tomcat execute table: DRAW installed five primitive slots from segment-0 function 0x10 (%u words)\n",

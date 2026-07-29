@@ -60,6 +60,8 @@ typedef uint64_t wc3d_u64;
 
 #define WC3D_TILE_BYTES			0x4000u
 #define WC3D_ROUTE_BOTH			0x54c00303u
+#define WC3D_CLEAR_COLOR		0x1u
+#define WC3D_CLEAR_DEPTH		0x2u
 
 /*
  * Colour-mode control words.  Bit 7 (0x80) is the explicit DRAW pixel-buffer
@@ -652,21 +654,25 @@ wc3d_build_preamble(struct wc3d_writer *writer,
 }
 
 /*
- * Exact RHEL3 ICDClear -> CGClearPbuffer color-only operation.  The pbuffer
- * target must already be bound.  clear_color uses the vendor's packed
- * AABBGGRR value; 0xff000000 is opaque black.  The clear changes routing and
- * clear state, so the caller must restore the dynamic target preamble before
- * ordinary geometry.
+ * Exact RHEL3 ICDClear -> CGClear/CGClearPbuffer operation.  The target must
+ * already be bound.  clear_color uses the vendor's packed AABBGGRR value;
+ * 0xff000000 is opaque black.  clear_depth uses the vendor's unsigned depth
+ * representation; the GL 1.x maximum is 0xffffff00.
+ *
+ * The clear changes routing and fragment state, so the caller must restore the
+ * dynamic target preamble before ordinary geometry.
  */
 static inline int
-wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
-			 const struct wc3d_target *target,
-			 wc3d_u32 clear_color)
+wc3d_build_fragment_clear(struct wc3d_writer *writer,
+			  const struct wc3d_target *target,
+			  wc3d_u32 buffers, wc3d_u32 clear_color,
+			  wc3d_u32 clear_depth)
 {
 	wc3d_u32 start = writer->count;
 
 	if (!target->valid || target->num_cougars != 2 ||
 	    !target->width || !target->height ||
+	    !buffers || (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)) ||
 	    target->width > 0xffff || target->height > 0xffff ||
 	    wc3d_put(writer, 0x00400017) ||
 	    wc3d_put(writer, 0x5b000002) ||
@@ -675,13 +681,17 @@ wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x5c0000ff) ||
 	    wc3d_put(writer, 0x61081001) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, clear_color) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
+		      clear_depth : 0x00000000) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
+		      clear_color : 0x00000000) ||
 	    wc3d_put(writer, 0x6300c280) ||
-	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
+		      0x80000000 : 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00330000) ||
-	    wc3d_put(writer, 0xffffffff) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
+		      0xffffffff : 0x00000000) ||
 	    wc3d_put(writer, 0x64000303) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
@@ -695,6 +705,15 @@ wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
 	    writer->count - start != WC3D_PBUFFER_CLEAR_WORDS)
 		return -1;
 	return 0;
+}
+
+static inline int
+wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
+			 const struct wc3d_target *target,
+			 wc3d_u32 clear_color)
+{
+	return wc3d_build_fragment_clear(writer, target, WC3D_CLEAR_COLOR,
+					 clear_color, 0);
 }
 
 /*
