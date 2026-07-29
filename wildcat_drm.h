@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	4	/* ABI 1.4: whitelisted depth-test state */
+#define DRM_WILDCAT_ABI_MINOR	5	/* ABI 1.5: typed color/depth clear */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -19,6 +19,7 @@
 #define DRM_WILDCAT_FEATURE_GEOMETRY_UCODE	(1ULL << 1)
 #define DRM_WILDCAT_FEATURE_SUBMIT	(1ULL << 2)
 #define DRM_WILDCAT_FEATURE_ACCEL_2D	(1ULL << 3)	/* DRM_IOCTL_WILDCAT_2D */
+#define DRM_WILDCAT_FEATURE_DEPTH	(1ULL << 4)	/* depth state + CLEAR_DEPTH */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -217,5 +218,35 @@ struct drm_wildcat_wait {
 #define DRM_WILDCAT_WAIT	0x03
 #define DRM_IOCTL_WILDCAT_WAIT \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_WAIT, struct drm_wildcat_wait)
+
+/*
+ * Kernel-built full-drawable fragment clear (ABI 1.5).
+ *
+ * Unlike legacy SUBMIT_CLEAR, this operation can clear color, depth, or both
+ * and follows the current 3D draw target, including hidden IMAGE1 in a
+ * double-buffered window.  No command words or target addresses cross UAPI.
+ *
+ * `color` is canonical XRGB8888.  `depth` is unsigned normalized [0, 1]:
+ * 0 maps to the native 0x00000000 depth word and UINT32_MAX maps exactly to
+ * the vendor's 0xffffff00 maximum.  A value whose buffer bit is absent must
+ * be zero.  The operation covers the complete drawable; masked/scissored
+ * clears remain a userspace fallback.
+ */
+#define DRM_WILDCAT_CLEAR_COLOR		(1u << 0)
+#define DRM_WILDCAT_CLEAR_DEPTH		(1u << 1)
+
+struct drm_wildcat_clear {
+	__u32 size;		/* = sizeof(struct drm_wildcat_clear) */
+	__u32 flags;		/* must be 0 */
+	__u32 buffers;		/* DRM_WILDCAT_CLEAR_{COLOR,DEPTH} */
+	__u32 color;		/* COLOR: canonical XRGB8888; else 0 */
+	__u32 depth;		/* DEPTH: UNORM32; else 0 */
+	__u32 pad0;		/* must be 0 */
+	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
+};
+
+#define DRM_WILDCAT_CLEAR	0x04
+#define DRM_IOCTL_WILDCAT_CLEAR \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_CLEAR, struct drm_wildcat_clear)
 
 #endif

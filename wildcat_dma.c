@@ -825,13 +825,14 @@ out:
 }
 
 /*
- * Double-buffer-aware full-target clear.  The ordinary 2D fill is tied to
- * IMAGE0, so a hidden IMAGE1 frame uses the vendor's fragment clear instead.
- * A clear may be the first 3D command: in that case the builder installs the
- * context/target bootstrap but deliberately leaves the primitive execute table
- * for the first DRAW.
+ * Full-target fragment clear.  It follows the current 3D target, so it covers
+ * private pbuffers, single-buffered IMAGE0 and hidden IMAGE1 without exposing
+ * a target address to userspace.  A clear may be the first 3D command: in that
+ * case the builder installs the context/target bootstrap but deliberately
+ * leaves the primitive execute table for the first DRAW.
  */
-int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq)
+int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
+		u32 clear_depth, u64 *out_seq)
 {
 	unsigned long flags;
 	u32 command_words;
@@ -847,6 +848,8 @@ int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq)
 	if (wc->raw_dma_blocked ||
 	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
 		return -EOPNOTSUPP;
+	if (!buffers || (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)))
+		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->dma_stopping)) {
@@ -857,9 +860,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq)
 		ret = -EIO;
 		goto out;
 	}
-	if (!wc->context3d.double_buffered ||
-	    wc->context3d.target.explicit_base ||
-	    wc->context3d.draw_image > 1) {
+	if (wc->context3d.draw_image > 1) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
@@ -872,7 +873,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq)
 	wc_write_gsr(wc, wc->gsr_main);
 	ret = wc_3d_build_clear_locked(
 		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
-		0xff000000 | (clear_color & 0x00ffffff),
+		buffers, 0xff000000 | (clear_color & 0x00ffffff), clear_depth,
 		&command_words, &first_use);
 	if (ret)
 		goto out;
@@ -891,9 +892,10 @@ int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq)
 	*out_seq = seq;
 	wake_up_all(&wc->submit_wq);
 	drm_info(&wc->drm,
-		 "CLEAR seq %llu: draw IMAGE%u colour %08x%s\n",
-		 (unsigned long long)seq, wc->context3d.draw_image,
+		 "CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x depth %08x%s\n",
+		 (unsigned long long)seq, buffers, wc->context3d.draw_image,
 		 0xff000000 | (clear_color & 0x00ffffff),
+		 clear_depth,
 		 first_use ? " (context bootstrap)" : "");
 	ret = 0;
 out:

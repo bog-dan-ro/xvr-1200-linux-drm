@@ -301,6 +301,8 @@ def pbuffer_clear_words(
     display: bool = False,
     image1: bool = False,
     clear_depth: bool = False,
+    color: bool = True,
+    clear_depth_value: int = 0xFFFFFF00,
 ) -> list[int]:
     clear_mode = 0x02000004 if display else 0x02000084
     if display and image1:
@@ -313,13 +315,13 @@ def pbuffer_clear_words(
         0x5C0000FF,
         0x61081001,
         0x00000000,
-        0xFFFFFF00 if clear_depth else 0x00000000,
-        clear_color,
+        clear_depth_value if clear_depth else 0x00000000,
+        clear_color if color else 0x00000000,
         0x6300C280,
         0x80000000 if clear_depth else 0x00000000,
         0x00000000,
         0x00330000,
-        0xFFFFFFFF,
+        0xFFFFFFFF if color else 0x00000000,
         0x64000303,
         0x00000000,
         0x00000000,
@@ -597,6 +599,13 @@ def main() -> int:
     expected_display_depth_clear = pbuffer_clear_words(
         display_target, display=True, clear_depth=True
     )
+    expected_display_depth_only = pbuffer_clear_words(
+        display_target,
+        display=True,
+        clear_depth=True,
+        color=False,
+        clear_depth_value=0x7FFFFF80,
+    )
     expected_display_clear_image1 = pbuffer_clear_words(
         display_target, display=True, image1=True
     )
@@ -726,6 +735,10 @@ def main() -> int:
         display_depth_clear_metadata_raw,
     ) = run_dump(executable, "display-depth-clear")
     (
+        actual_display_depth_only,
+        display_depth_only_metadata_raw,
+    ) = run_dump(executable, "display-depth-only")
+    (
         actual_display_clear_image1,
         display_clear_image1_metadata_raw,
     ) = run_dump(executable, "display-clear-image1")
@@ -794,6 +807,11 @@ def main() -> int:
         "display-target colour+depth clear",
         actual_display_depth_clear,
         expected_display_depth_clear,
+    )
+    compare(
+        "display-target depth-only clear",
+        actual_display_depth_only,
+        expected_display_depth_only,
     )
     compare(
         "display-target IMAGE1 clear",
@@ -873,6 +891,11 @@ def main() -> int:
         (
             "display-target colour+depth clear",
             display_depth_clear_metadata_raw,
+            PBUFFER_CLEAR_WORDS,
+        ),
+        (
+            "display-target depth-only clear",
+            display_depth_only_metadata_raw,
             PBUFFER_CLEAR_WORDS,
         ),
         (
@@ -1011,7 +1034,7 @@ def main() -> int:
         "33/33, execute-address table 92/92, and "
         "first-use+clear+restore+depthvis+execute 2040/2040, and "
         "display-target first-use 1849/1849, dynamic 24/24, "
-        "colour and colour+depth clears 24/24, "
+        "colour, colour+depth, and depth-only clears 24/24, "
         "IMAGE1 first-clear 1897/1897 "
         "words match; "
         f"target=0x{target['global_byte_offset']:08x}+"

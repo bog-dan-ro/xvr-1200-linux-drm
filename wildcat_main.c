@@ -237,7 +237,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	    !atomic_read(&wc->engine_wedged) &&
 	    wc->num_cougars == 2 && wc->context3d.target.valid &&
 	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY) {
-		info->features |= DRM_WILDCAT_FEATURE_SUBMIT;
+		info->features |= DRM_WILDCAT_FEATURE_SUBMIT |
+				  DRM_WILDCAT_FEATURE_DEPTH;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 	}
 
@@ -548,7 +549,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		    a->num_entries || a->entries)
 			return -EINVAL;
 		if (READ_ONCE(wc->context3d.double_buffered))
-			ret = wc_3d_clear(wc, wc_xrgb_to_rlow(a->clear_color),
+			ret = wc_3d_clear(wc, WC3D_CLEAR_COLOR,
+					  wc_xrgb_to_rlow(a->clear_color), 0,
 					  &seq);
 		else
 			ret = wc_2d_op(wc, false, 0, 0,
@@ -603,6 +605,50 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	default:
 		return -EINVAL;
 	}
+	if (ret)
+		return ret;
+	a->out_sequence = seq;
+	return 0;
+}
+
+static u32 wc_depth_unorm_to_native(u32 depth)
+{
+	/*
+	 * RHEL3 initializes both dwDepthMaxValue and dDepthScale to
+	 * 0xffffff00, independent of the requested visual depth size.
+	 * Round a UAPI UNORM32 value to that exact native range without FP.
+	 */
+	return div_u64((u64)depth * 0xffffff00ULL + 0x7fffffffULL,
+		       0xffffffffU);
+}
+
+static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
+			       struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_clear *a = data;
+	u32 valid = DRM_WILDCAT_CLEAR_COLOR | DRM_WILDCAT_CLEAR_DEPTH;
+	u32 color = 0;
+	u32 depth = 0;
+	u64 seq = 0;
+	int ret;
+
+	(void)file;
+	if (a->size != sizeof(*a) || a->flags || a->pad0 ||
+	    !a->buffers || (a->buffers & ~valid))
+		return -EINVAL;
+	if (!(a->buffers & DRM_WILDCAT_CLEAR_COLOR) && a->color)
+		return -EINVAL;
+	if (!(a->buffers & DRM_WILDCAT_CLEAR_DEPTH) && a->depth)
+		return -EINVAL;
+	if (!wc->truecolor || !wc->width || !wc->height)
+		return -EOPNOTSUPP;
+
+	if (a->buffers & DRM_WILDCAT_CLEAR_COLOR)
+		color = wc_xrgb_to_rlow(a->color);
+	if (a->buffers & DRM_WILDCAT_CLEAR_DEPTH)
+		depth = wc_depth_unorm_to_native(a->depth);
+	ret = wc_3d_clear(wc, a->buffers, color, depth, &seq);
 	if (ret)
 		return ret;
 	a->out_sequence = seq;
@@ -668,6 +714,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);

@@ -167,7 +167,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 }
 
 int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
-			     u32 capacity_words, u32 clear_color,
+			     u32 capacity_words, u32 buffers,
+			     u32 clear_color, u32 clear_depth,
 			     u32 *out_words, bool *out_first_use)
 {
 	struct wc_3d_emit_state emit = {
@@ -189,7 +190,8 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
 	if (wc3d_build_preamble(&writer, target, first_use) ||
-	    wc3d_build_pbuffer_clear(&writer, target, clear_color) ||
+	    wc3d_build_fragment_clear(&writer, target, buffers,
+				      clear_color, clear_depth) ||
 	    wc3d_build_preamble(&writer, target, false))
 		return -E2BIG;
 	if (emit.index != writer.count)

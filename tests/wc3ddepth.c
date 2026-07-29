@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
- * Direct ABI 1.4 depth-test gate for the XVR-1200 display target.
+ * Direct ABI 1.5 depth-test and typed-clear gate for the XVR-1200 display
+ * target.
  *
  * Each cycle draws one red triangle with GL_ALWAYS and depth writes enabled,
  * then draws the same triangle with GL_LESS.  A farther blue challenger must
@@ -9,11 +10,11 @@
  * kernel before any engine operation.
  *
  * Run only with:
- *   display_target=1 double_buffer=0 pbuffer_clear=2
+ *   display_target=1 double_buffer=0 pbuffer_clear=0
  *
- * pbuffer_clear=2 prepends the exact vendor colour+maximum-depth fragment
- * clear to each DRAW.  This is deliberately part of the gate: a 2D colour
- * fill does not initialize the global depth plane.
+ * Each cycle uses DRM_IOCTL_WILDCAT_CLEAR to initialize both color and depth;
+ * no debug clear is hidden in DRAW.  The gate also proves a half-range
+ * depth-only clear leaves color unchanged.
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -242,6 +243,16 @@ static void print_depth_raw(unsigned x, unsigned y, const char *name)
 	       bar0[offset + 2], bar0[offset + 3]);
 }
 
+static uint32_t read_depth_raw(unsigned x, unsigned y)
+{
+	size_t offset = depth_offset + ((size_t)y * stride_px + x) * 4;
+
+	return (uint32_t)bar0[offset] |
+	       (uint32_t)bar0[offset + 1] << 8 |
+	       (uint32_t)bar0[offset + 2] << 16 |
+	       (uint32_t)bar0[offset + 3] << 24;
+}
+
 static void emit_depth_state(unsigned function, int write, int enabled)
 {
 	wc3c_begin(&stream, DRM_WILDCAT_CMD_STATE_DEPTH);
@@ -374,6 +385,22 @@ static int wait_sequence(uint64_t sequence, uint32_t flags)
 	return drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &wait);
 }
 
+static int clear_buffers(uint32_t buffers, uint32_t color, uint32_t depth,
+			 uint64_t *sequence)
+{
+	struct drm_wildcat_clear clear = {
+		.size = sizeof(clear),
+		.buffers = buffers,
+		.color = color,
+		.depth = depth,
+	};
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_CLEAR, &clear))
+		return -1;
+	*sequence = clear.out_sequence;
+	return wait_sequence(clear.out_sequence, 0);
+}
+
 static int submit_draw(struct command_bo bo, uint64_t *sequence)
 {
 	struct drm_wildcat_submit submit = {
@@ -463,6 +490,100 @@ static int validator_negative(void)
 	return ret == 0 || saved_errno != EINVAL;
 }
 
+static int clear_validator_negative(void)
+{
+	struct drm_wildcat_clear invalid[] = {
+		{
+			.size = sizeof(struct drm_wildcat_clear) - 4,
+			.buffers = DRM_WILDCAT_CLEAR_COLOR,
+		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.flags = 1,
+			.buffers = DRM_WILDCAT_CLEAR_COLOR,
+		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.buffers = 4,
+		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.buffers = DRM_WILDCAT_CLEAR_DEPTH,
+			.color = 1,
+		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.buffers = DRM_WILDCAT_CLEAR_COLOR,
+			.depth = 1,
+		},
+	};
+	static const char * const names[] = {
+		"short size",
+		"nonzero flags",
+		"unknown buffer bit",
+		"color without COLOR",
+		"depth without DEPTH",
+	};
+	unsigned i;
+
+	for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		int ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_CLEAR, &invalid[i]);
+		int saved_errno = ret ? errno : 0;
+
+		printf("%s: ret=%d errno=%d (%s)\n",
+		       names[i], ret, saved_errno, strerror(saved_errno));
+		check(ret != 0 && saved_errno == EINVAL, names[i]);
+		if (!ret) {
+			if (wait_sequence(invalid[i].out_sequence, 0) ||
+			    finish_draw(invalid[i].out_sequence)) {
+				fprintf(stderr,
+					"unexpectedly accepted CLEAR did not drain: sync and REBOOT\n");
+				return 2;
+			}
+		}
+	}
+	return failures ? 1 : 0;
+}
+
+static int run_clear_gate(void)
+{
+	uint64_t sequence;
+	uint8_t red, green, blue;
+	int ret;
+
+	printf("\n== production clear gate ==\n");
+	ret = clear_buffers(DRM_WILDCAT_CLEAR_COLOR |
+			    DRM_WILDCAT_CLEAR_DEPTH,
+			    0x00112233, UINT32_MAX, &sequence);
+	if (ret)
+		goto failed;
+	if (finish_draw(sequence))
+		goto failed;
+
+	ret = clear_buffers(DRM_WILDCAT_CLEAR_DEPTH, 0, 0x80000000,
+			    &sequence);
+	if (ret)
+		goto failed;
+	if (finish_draw(sequence))
+		goto failed;
+
+	read_rgb(W / 2, H / 2, &red, &green, &blue);
+	printf("  color after depth-only clear = %02x/%02x/%02x\n",
+	       red, green, blue);
+	print_depth_raw(W / 2, H / 2, "half");
+	check(red == 0x11 && green == 0x22 && blue == 0x33,
+	      "depth-only clear preserved color");
+	check(read_depth_raw(W / 2, H / 2) == 0x7fffff80,
+	      "UNORM32 0x80000000 mapped to native 0x7fffff80");
+	return failures ? 1 : 0;
+
+failed:
+	fprintf(stderr,
+		"CLEAR/FINISH failed (%s): sync and REBOOT before another engine operation\n",
+		strerror(errno));
+	return errno == EINVAL || errno == EOPNOTSUPP ? 3 : 2;
+}
+
 static int check_pixels(unsigned cycle)
 {
 	unsigned i;
@@ -498,6 +619,7 @@ static int check_pixels(unsigned cycle)
 static int run_cycle(unsigned cycle)
 {
 	struct command_bo bo;
+	uint64_t clear_sequence = 0;
 	uint64_t draw_sequence = 0;
 	float z = cycle ? -0.5f : 0.5f;
 	float red = 0.0f;
@@ -507,6 +629,19 @@ static int run_cycle(unsigned cycle)
 
 	printf("\n== depth cycle %u: red ALWAYS, %s GL_LESS ==\n",
 	       cycle + 1, cycle ? "near green" : "far blue");
+	ret = clear_buffers(DRM_WILDCAT_CLEAR_COLOR |
+			    DRM_WILDCAT_CLEAR_DEPTH,
+			    0x00000000, UINT32_MAX, &clear_sequence);
+	if (ret) {
+		int saved_errno = errno;
+
+		fprintf(stderr, "CLEAR failed: %s\n", strerror(saved_errno));
+		if (saved_errno == EINVAL || saved_errno == EOPNOTSUPP)
+			return 3;
+		fprintf(stderr,
+			"sync and REBOOT before another engine operation\n");
+		return 2;
+	}
 	if (build_depth_pair(z, red, green, blue)) {
 		fprintf(stderr, "command build failed\n");
 		return 1;
@@ -558,7 +693,7 @@ int main(int argc, char **argv)
 	}
 	if (!require_parameter("display_target", "1") ||
 	    !require_parameter("double_buffer", "N") ||
-	    !require_parameter("pbuffer_clear", "2"))
+	    !require_parameter("pbuffer_clear", "0"))
 		return 1;
 
 	fd = open(path, O_RDWR | O_CLOEXEC);
@@ -577,10 +712,12 @@ int main(int argc, char **argv)
 	printf("ABI=%u.%u features=%#llx firmware=%u\n",
 	       info.abi_major, info.abi_minor,
 	       (unsigned long long)info.features, info.firmware_mode);
-	check(info.abi_major == 1 && info.abi_minor >= 4,
-	      "ABI 1.4 depth-state class is advertised");
+	check(info.abi_major == 1 && info.abi_minor >= 5,
+	      "ABI 1.5 typed color/depth clear is advertised");
 	check(info.features & DRM_WILDCAT_FEATURE_SUBMIT,
 	      "native submission is available");
+	check(info.features & DRM_WILDCAT_FEATURE_DEPTH,
+	      "native depth state and clear are available");
 	if (failures || map_bar0())
 		return 1;
 
@@ -589,13 +726,18 @@ int main(int argc, char **argv)
 		ret = validator_negative();
 		if (ret)
 			goto out;
+		ret = clear_validator_negative();
+		if (ret)
+			goto out;
 	}
 	if (!strcmp(mode, "negative-only")) {
 		ret = 0;
 		goto out;
 	}
 
-	ret = run_cycle(0);
+	ret = run_clear_gate();
+	if (!ret)
+		ret = run_cycle(0);
 	if (!ret)
 		ret = run_cycle(1);
 

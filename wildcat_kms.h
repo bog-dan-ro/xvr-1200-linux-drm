@@ -310,7 +310,8 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	     u64 *out_seq);
 int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
-int wc_3d_clear(struct wildcat_device *wc, u32 clear_color, u64 *out_seq);
+int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
+		u32 clear_depth, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);
 
@@ -325,7 +326,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      bool *out_first_use,
 			      bool *out_execute_table);
 int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
-			     u32 capacity_words, u32 clear_color,
+			     u32 capacity_words, u32 buffers,
+			     u32 clear_color, u32 clear_depth,
 			     u32 *out_words, bool *out_first_use);
 int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
