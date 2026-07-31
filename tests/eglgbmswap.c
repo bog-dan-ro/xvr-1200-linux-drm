@@ -4,7 +4,9 @@
  *
  * The process owns DRM master, establishes the 1280x1024 scanout, creates an
  * exact-XR24 GBM window surface with a depth buffer, and renders two distinct
- * depth-tested GL frames.  eglSwapBuffers must reach Mesa's
+ * GL frames.  The optional `blend` mode replaces the established depth gate
+ * with alpha-test enable/disable and GL_SRC_ALPHA/GL_ONE additive blending.
+ * eglSwapBuffers must reach Mesa's
  * PIPE_FLUSH_END_OF_FRAME hook; no direct Wildcat CLEAR, DRAW, FINISH or SWAP
  * ioctl is issued here.  BAR0 snapshots prove which physical IMAGE buffer each
  * frame changed: a far blue challenger must leave the red triangle intact,
@@ -61,6 +63,7 @@ static const uint8_t centre_rgb[2][3] = {
 static int fd;
 static uint32_t fb_id, fb_handle;
 static int failures;
+static int blend_mode;
 
 static void check(int condition, const char *what)
 {
@@ -252,14 +255,28 @@ static void check_frame(unsigned cycle,
 		      "eglSwapBuffers frame 2 changed only hidden IMAGE0");
 
 	/* The first two samples are inside the triangle. */
-	for (i = 0; i < 2; i++)
-		if (after[target][i].r != centre_rgb[cycle][0] ||
-		    after[target][i].g != centre_rgb[cycle][1] ||
-		    after[target][i].b != centre_rgb[cycle][2])
+	for (i = 0; i < 2; i++) {
+		if (blend_mode && cycle) {
+			/* Blue base plus half-strength green additive source. */
+			if (after[target][i].r > 0x02 ||
+			    after[target][i].g < 0x70 ||
+			    after[target][i].g > 0x90 ||
+			    after[target][i].b < 0xf0)
+				triangle_ok = 0;
+		} else if (after[target][i].r != centre_rgb[cycle][0] ||
+			   after[target][i].g != centre_rgb[cycle][1] ||
+			   after[target][i].b != centre_rgb[cycle][2]) {
 			triangle_ok = 0;
-	check(triangle_ok, cycle ?
-	      "near GL_LESS challenger replaced red with green" :
-	      "far GL_LESS challenger was rejected and red remained");
+		}
+	}
+	if (blend_mode)
+		check(triangle_ok, cycle ?
+		      "SRC_ALPHA/ONE produced blue plus half-strength green" :
+		      "GL_GREATER accepted alpha .75 and rejected alpha .25");
+	else
+		check(triangle_ok, cycle ?
+		      "near GL_LESS challenger replaced red with green" :
+		      "far GL_LESS challenger was rejected and red remained");
 
 	/* The remaining samples are outside the triangle. */
 	for (i = 2; i < SAMPLE_COUNT; i++)
@@ -271,6 +288,16 @@ static void check_frame(unsigned cycle,
 	      "the swapped image carries the exact GL clear background");
 }
 
+static void draw_triangle_color(float r, float g, float b, float a, float z)
+{
+	glBegin(GL_TRIANGLES);
+	glColor4f(r, g, b, a);
+	glVertex3f(-0.75f, -0.65f, z);
+	glVertex3f(0.75f, -0.65f, z);
+	glVertex3f(0.0f, 0.75f, z);
+	glEnd();
+}
+
 static void draw_frame(unsigned cycle)
 {
 	const float r = clear_rgb[cycle][0] / 255.0f;
@@ -278,13 +305,41 @@ static void draw_frame(unsigned cycle)
 	const float b = clear_rgb[cycle][2] / 255.0f;
 
 	glViewport(0, 0, W, H);
-	glEnable(GL_DEPTH_TEST);
-	glDepthMask(GL_TRUE);
 	glDisable(GL_CULL_FACE);
 	glClearColor(r, g, b, 1.0f);
 	glClearDepth(1.0);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+	if (blend_mode) {
+		glDisable(GL_DEPTH_TEST);
+		glDepthMask(GL_FALSE);
+		if (!cycle) {
+			glDisable(GL_BLEND);
+			glAlphaFunc(GL_GREATER, 0.5f);
+			glEnable(GL_ALPHA_TEST);
+			draw_triangle_color(1.0f, 0.0f, 0.0f, 0.75f, 0.0f);
+			draw_triangle_color(0.0f, 1.0f, 0.0f, 0.25f, 0.0f);
+		} else {
+			/* Alpha zero proves the prior enabled test was cleared. */
+			glDisable(GL_BLEND);
+			glAlphaFunc(GL_NEVER, 0.0f);
+			glDisable(GL_ALPHA_TEST);
+			draw_triangle_color(0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+			/* AVP's primary translucent mode. */
+			glAlphaFunc(GL_GREATER, 0.0f);
+			glEnable(GL_ALPHA_TEST);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+			glEnable(GL_BLEND);
+			draw_triangle_color(0.0f, 1.0f, 0.0f, 0.5f, 0.0f);
+		}
+		return;
+	}
+
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_BLEND);
+	glEnable(GL_DEPTH_TEST);
+	glDepthMask(GL_TRUE);
 	glDepthFunc(GL_ALWAYS);
 	glBegin(GL_TRIANGLES);
 	glColor3f(1.0f, 0.0f, 0.0f);
@@ -337,6 +392,8 @@ int main(int argc, char **argv)
 	EGLint major, minor, count, native_visual, render_buffer, depth_size;
 	unsigned cycle;
 	int trace_only = getenv("WILDCAT_EGL_SWAP_TRACE_ONLY") != NULL;
+
+	blend_mode = argc > 2 && !strcmp(argv[2], "blend");
 
 	fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
@@ -418,6 +475,7 @@ int main(int argc, char **argv)
 	printf("gl_vendor=%s\n", glGetString(GL_VENDOR));
 	printf("gl_renderer=%s\n", glGetString(GL_RENDERER));
 	printf("gl_version=%s\n", glGetString(GL_VERSION));
+	printf("mode=%s\n", blend_mode ? "blend-alpha" : "depth");
 	check(render_buffer == EGL_BACK_BUFFER,
 	      "the EGL window surface is double-buffered");
 	check(depth_size >= 16, "the EGL window surface has a depth buffer");
@@ -427,8 +485,9 @@ int main(int argc, char **argv)
 	for (cycle = 0; cycle < 2; cycle++) {
 		struct sample before[2][SAMPLE_COUNT];
 
-		printf("\n== EGL window frame %u: clear + draw + "
-		       "eglSwapBuffers ==\n", cycle + 1);
+		printf("\n== EGL %s frame %u: clear + draw + "
+		       "eglSwapBuffers ==\n",
+		       blend_mode ? "blend-alpha" : "depth", cycle + 1);
 		if (!trace_only && !snapshot(before)) {
 			failures++;
 			break;

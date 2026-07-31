@@ -38,6 +38,7 @@
 #define WC3C_CMD_FLUSH_TRAILER		6u
 #define WC3C_CMD_STATE_VMODES		8u
 #define WC3C_CMD_STATE_DEPTH		11u
+#define WC3C_CMD_STATE_FRAGMENT		12u
 
 #define WC3C_MAX_ENTRIES		64u
 /* The kernel's default unlit/untextured primitive function is 0x10. */
@@ -47,15 +48,40 @@
 /* Largest triangle-list chunk one begin packet can carry (170 triangles). */
 #define WC3C_MAX_PRIM_TRI_VERTICES	510u
 #define WC3C_FLOATS_PER_VERTEX		6u	/* r,g,b,x,y,z */
+#define WC3C_RGBA_FLOATS_PER_VERTEX	7u	/* r,g,b,a,x,y,z */
+#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_RGBA_FLOATS_PER_VERTEX
+
+/* __CGBlendFactorTable hardware selectors.  Constant factors (10-13) need
+ * the separate blend-colour register and are intentionally not exposed yet. */
+#define WC3C_BLEND_ZERO			0u
+#define WC3C_BLEND_ONE			1u
+#define WC3C_BLEND_SRC_COLOR		2u
+#define WC3C_BLEND_INV_SRC_COLOR	3u
+#define WC3C_BLEND_DST_COLOR		4u
+#define WC3C_BLEND_INV_DST_COLOR	5u
+#define WC3C_BLEND_SRC_ALPHA		6u
+#define WC3C_BLEND_INV_SRC_ALPHA	7u
+#define WC3C_BLEND_DST_ALPHA		8u
+#define WC3C_BLEND_INV_DST_ALPHA	9u
+#define WC3C_BLEND_SRC_ALPHA_SATURATE	14u
+
+/* These deliberately match PIPE_BLEND_* and the vendor equation switch. */
+#define WC3C_BLEND_ADD			0u
+#define WC3C_BLEND_SUBTRACT		1u
+#define WC3C_BLEND_REVERSE_SUBTRACT	2u
+#define WC3C_BLEND_MIN			3u
+#define WC3C_BLEND_MAX			4u
 
 /*
  * Entries consumed by wc3c_emit_state_block() plus the trailer; the remainder
  * of the kernel's 64-entry budget is available to primitive packets.
  */
 #define WC3C_STATE_ENTRIES		15u
+#define WC3C_FRAGMENT_STATE_ENTRIES	2u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES - \
 					 WC3C_STATE_ENTRIES - \
+					 WC3C_FRAGMENT_STATE_ENTRIES - \
 					 WC3C_TRAILER_ENTRIES)
 
 struct wc3c_entry {
@@ -74,6 +100,27 @@ struct wc3c_stream {
 	uint32_t entry_count;
 	uint32_t entry_start;		/* word offset of the open entry */
 	int failed;
+};
+
+/*
+ * Effective GL fragment state.  Function values are the common low three bits
+ * of GL_NEVER..GL_ALWAYS and PIPE_FUNC_NEVER..PIPE_FUNC_ALWAYS.  alpha_ref is
+ * the already-rounded UNORM8 reference.  Blend factors are WC3C_BLEND_* table
+ * selectors, not GL or Gallium enums.
+ */
+struct wc3c_fragment_state {
+	uint32_t depth_func;
+	uint32_t alpha_func;
+	uint32_t alpha_ref;
+	uint32_t blend_func;
+	uint32_t src_rgb;
+	uint32_t dst_rgb;
+	uint32_t src_alpha;
+	uint32_t dst_alpha;
+	int depth_write;
+	int depth_test;
+	int alpha_test;
+	int blend;
 };
 
 static inline void wc3c_put(struct wc3c_stream *s, uint32_t word)
@@ -319,6 +366,137 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 	wc3c_end(s);
 }
 
+static inline int wc3c_blend_factor_valid(uint32_t factor)
+{
+	return factor <= WC3C_BLEND_INV_DST_ALPHA ||
+	       factor == WC3C_BLEND_SRC_ALPHA_SATURATE;
+}
+
+/*
+ * RHEL3 only asks the vertex path to output alpha when fragments consume it:
+ * blending always does, while GL_NEVER and GL_ALWAYS alpha tests do not.
+ */
+static inline int
+wc3c_fragment_needs_alpha(const struct wc3c_fragment_state *state)
+{
+	return state && (state->blend ||
+	       (state->alpha_test && state->alpha_func != 0 &&
+		state->alpha_func != 7));
+}
+
+/*
+ * Exact combined RHEL3 __CGValidateFragmentRegisters transaction followed by
+ * the dependent __TC3ValidateFunctions vertex modes.
+ *
+ * Alpha test GL_ALWAYS is optimized away.  GL_NEVER keeps the alpha-test
+ * geometry enable but needs no alpha vertex output.  Blend MIN/MAX use the
+ * producer's fixed factor word; ADD/SUBTRACT/REVERSE_SUBTRACT carry the four
+ * hardware factor selectors in their low nibbles.
+ */
+static inline void
+wc3c_emit_fragment_state(struct wc3c_stream *s,
+			 const struct wc3c_fragment_state *state)
+{
+	uint32_t alpha_depth;
+	uint32_t blend_control = 0;
+	uint32_t geometry_mode;
+	uint32_t vertex_mode;
+	int alpha_effective;
+	int alpha_output;
+	int depth_output;
+
+	if (!state || state->depth_func > 7 || state->alpha_func > 7 ||
+	    state->alpha_ref > 255 || state->blend_func > WC3C_BLEND_MAX) {
+		s->failed = 1;
+		return;
+	}
+
+	if (state->blend) {
+		switch (state->blend_func) {
+		case WC3C_BLEND_ADD:
+			break;
+		case WC3C_BLEND_SUBTRACT:
+			blend_control = 0x10100000;
+			break;
+		case WC3C_BLEND_REVERSE_SUBTRACT:
+			blend_control = 0x20200000;
+			break;
+		case WC3C_BLEND_MIN:
+			blend_control = 0x30301111;
+			break;
+		case WC3C_BLEND_MAX:
+			blend_control = 0x40401111;
+			break;
+		}
+		if (state->blend_func <= WC3C_BLEND_REVERSE_SUBTRACT) {
+			if (!wc3c_blend_factor_valid(state->src_rgb) ||
+			    !wc3c_blend_factor_valid(state->dst_rgb) ||
+			    !wc3c_blend_factor_valid(state->src_alpha) ||
+			    !wc3c_blend_factor_valid(state->dst_alpha)) {
+				s->failed = 1;
+				return;
+			}
+			blend_control |= state->src_rgb |
+					 state->src_alpha << 4 |
+					 state->dst_rgb << 8 |
+					 state->dst_alpha << 12;
+		}
+	}
+
+	alpha_effective = state->alpha_test && state->alpha_func != 7;
+	alpha_output = wc3c_fragment_needs_alpha(state);
+	depth_output = state->depth_test && state->depth_func != 0 &&
+		       (state->depth_write || state->depth_func != 7);
+
+	alpha_depth = state->depth_write ? 0x80000000 : 0;
+	if (state->depth_test)
+		alpha_depth |= state->depth_func << 16;
+	if (alpha_effective)
+		alpha_depth |= state->alpha_ref | state->alpha_func << 8;
+
+	geometry_mode = 0x80201000;
+	if (state->depth_test)
+		geometry_mode |= 0x02000000;
+	if (alpha_effective)
+		geometry_mode |= 0x00800000;
+	if (state->blend)
+		geometry_mode |= 0x0c000000;
+
+	vertex_mode = 0x20004300;
+	if (depth_output)
+		vertex_mode |= 0x00000800;
+	if (alpha_output)
+		vertex_mode |= 0x00008000;
+
+	wc3c_begin(s, WC3C_CMD_STATE_FRAGMENT);
+	wc3c_put(s, state->blend ? 0x0040000a : 0x00400008);
+	wc3c_put(s, 0x5b000002);
+	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, 0x53000000);
+	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, 0x63000080);
+	wc3c_put(s, alpha_depth);
+	if (state->blend) {
+		wc3c_put(s, 0x63000400);
+		wc3c_put(s, blend_control);
+	}
+	wc3c_put(s, 0x61000001);
+	wc3c_put(s, geometry_mode);
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
+	wc3c_put(s, 0x1080b005);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode);
+	wc3c_end(s);
+}
+
 /*
  * One packed RGB3+XYZ3 triangle-list primitive.  `vertices` holds
  * n_vertices * 6 floats in colour-first order (r,g,b,x,y,z) with clip-space
@@ -346,6 +524,35 @@ static inline void wc3c_emit_triangles(struct wc3c_stream *s,
 	wc3c_put(s, 0x6201433a);
 	wc3c_put(s, begin);
 	for (i = 0; i < n_vertices * WC3C_FLOATS_PER_VERTEX; i++)
+		wc3c_put_f(s, vertices[i]);
+	wc3c_put(s, 0x61c00000);
+	wc3c_end(s);
+}
+
+/*
+ * Alpha-consuming fragment state uses the RHEL3 RGBA4+XYZ3 packed layout:
+ * r,g,b,a,x,y,z.  Its begin selector is the only framing difference from the
+ * RGB path; the execution function and triangle-list limits are unchanged.
+ */
+static inline void wc3c_emit_triangles_rgba(struct wc3c_stream *s,
+					    const float *vertices,
+					    uint32_t n_vertices)
+{
+	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
+	uint32_t iva = 0x70004400;	/* packed RGBA4 + XYZ3 */
+	uint32_t begin;
+	uint32_t i;
+
+	if (!n_vertices || n_vertices % 3 || n_vertices > WC3C_MAX_PRIM_VERTICES) {
+		s->failed = 1;
+		return;
+	}
+	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
+
+	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
+	wc3c_put(s, 0x6201433a);
+	wc3c_put(s, begin);
+	for (i = 0; i < n_vertices * WC3C_RGBA_FLOATS_PER_VERTEX; i++)
 		wc3c_put_f(s, vertices[i]);
 	wc3c_put(s, 0x61c00000);
 	wc3c_end(s);

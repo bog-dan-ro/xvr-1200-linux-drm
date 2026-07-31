@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	5	/* ABI 1.5: typed color/depth clear */
+#define DRM_WILDCAT_ABI_MINOR	6	/* ABI 1.6: blend/alpha fragment state */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -20,6 +20,7 @@
 #define DRM_WILDCAT_FEATURE_SUBMIT	(1ULL << 2)
 #define DRM_WILDCAT_FEATURE_ACCEL_2D	(1ULL << 3)	/* DRM_IOCTL_WILDCAT_2D */
 #define DRM_WILDCAT_FEATURE_DEPTH	(1ULL << 4)	/* depth state + CLEAR_DEPTH */
+#define DRM_WILDCAT_FEATURE_BLEND	(1ULL << 5)	/* blend/alpha state + RGBA vertices */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -172,6 +173,7 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_CMD_RC_SELECT	9	/* reserved: always rejected */
 #define DRM_WILDCAT_CMD_BDU_LOAD	10	/* reserved: always rejected */
 #define DRM_WILDCAT_CMD_STATE_DEPTH	11	/* framed depth control + geometry-mode enable */
+#define DRM_WILDCAT_CMD_STATE_FRAGMENT	12	/* combined depth, alpha-test and blend state */
 
 #define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	64
 

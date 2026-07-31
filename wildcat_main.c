@@ -238,7 +238,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	    wc->num_cougars == 2 && wc->context3d.target.valid &&
 	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY) {
 		info->features |= DRM_WILDCAT_FEATURE_SUBMIT |
-				  DRM_WILDCAT_FEATURE_DEPTH;
+				  DRM_WILDCAT_FEATURE_DEPTH |
+				  DRM_WILDCAT_FEATURE_BLEND;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 	}
 
@@ -351,6 +352,35 @@ static const u32 wc_sol9_viewport_companion[] = {
 	0x5b000001,
 };
 
+struct wc_cmd_validation {
+	u32 cursor;
+	u32 vertex_stride;
+	u32 expected_vertex_mode;
+};
+
+static bool wc_blend_selector_valid(u32 selector)
+{
+	return selector <= 9 || selector == 14;
+}
+
+static bool wc_blend_control_valid(u32 control)
+{
+	u32 equation = control & 0xffff0000;
+	u32 i;
+
+	if (control == 0x30301111 || control == 0x40401111)
+		return true;
+	if (equation != 0x00000000 &&
+	    equation != 0x10100000 &&
+	    equation != 0x20200000)
+		return false;
+
+	for (i = 0; i < 4; i++)
+		if (!wc_blend_selector_valid((control >> (i * 4)) & 0xf))
+			return false;
+	return true;
+}
+
 /* Validate one typed command-entry against the little-endian command stream.
  * Entries must tile the whole stream contiguously (cursor tracks coverage) so
  * no undescribed word can smuggle an opcode. Each range's leading word must
@@ -358,11 +388,21 @@ static const u32 wc_sol9_viewport_companion[] = {
  * (proven framing rule, findings/phase7_dri/gl_post_2d_packet_words_ghidra). */
 static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			      const u32 *cmd, u32 words,
-			      const struct wc3d_target *target, u32 *cursor)
+			      const struct wc3d_target *target,
+			      struct wc_cmd_validation *validation)
 {
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
+	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
+	u32 begin, count, stride, depth_func, alpha_func;
+	bool blend, depth_test, alpha_test, depth_output, alpha_output;
 
-	if (e->flags || off != *cursor || !n || off > words || n > words - off)
+	if (e->flags || off != validation->cursor ||
+	    !n || off > words || n > words - off)
+		return -EINVAL;
+	/* Fragment registers and their dependent vertex modes are one producer
+	 * transition; accepting an intervening packet could leave stale modes. */
+	if (validation->expected_vertex_mode &&
+	    e->type != DRM_WILDCAT_CMD_STATE_VMODES)
 		return -EINVAL;
 	hdr = le32_to_cpu(*(const __le32 *)&cmd[off]);
 
@@ -396,11 +436,29 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    n != 1 + (hdr & 0xff))
 			return -EINVAL;
 		break;
-	case DRM_WILDCAT_CMD_STATE_VMODES:		/* 0x1080xxxx family */
-		/* Historical client bootstrap frames are now kernel-owned. */
-		if (hdr == 0x10800382 || hdr == 0x1080003c ||
-		    (hdr >> 16) != 0x1080 || n != 1 + (hdr & 0xff))
+	case DRM_WILDCAT_CMD_STATE_VMODES:
+		/*
+		 * The only client vertex-mode transition is the five-copy RHEL3
+		 * unlit/untextured function table.  Bits 15 and 11 select alpha
+		 * and depth outputs respectively.
+		 */
+		if (hdr != 0x1080b005 || n != 6)
 			return -EINVAL;
+		vertex_mode = wc_cmd_word(cmd, off + 5);
+		if (vertex_mode != 0x20004300 &&
+		    vertex_mode != 0x20004b00 &&
+		    vertex_mode != 0x2000c300 &&
+		    vertex_mode != 0x2000cb00)
+			return -EINVAL;
+		for (i = 1; i < 5; i++)
+			if (wc_cmd_word(cmd, off + i) != (vertex_mode | 2))
+				return -EINVAL;
+		if (validation->expected_vertex_mode &&
+		    validation->expected_vertex_mode != vertex_mode)
+			return -EINVAL;
+		validation->expected_vertex_mode = 0;
+		validation->vertex_stride =
+			(vertex_mode & 0x00008000) ? 7 : 6;
 		break;
 	case DRM_WILDCAT_CMD_STATE_DEPTH:
 		/*
@@ -431,12 +489,89 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 10) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + 11) != 0x5b000001)
 			return -EINVAL;
+		alpha_depth = wc_cmd_word(cmd, off + 6);
+		geometry_mode = wc_cmd_word(cmd, off + 8);
+		depth_test = geometry_mode == 0x82201000;
+		depth_func = (alpha_depth >> 16) & 7;
+		if (!depth_test && depth_func)
+			return -EINVAL;
+		depth_output = depth_test && depth_func != 0 &&
+			       ((alpha_depth & 0x80000000) || depth_func != 7);
+		validation->expected_vertex_mode =
+			0x20004300 | (depth_output ? 0x00000800 : 0);
+		break;
+	case DRM_WILDCAT_CMD_STATE_FRAGMENT:
+		/*
+		 * ABI 1.6's combined __CGValidateFragmentRegisters transition.
+		 * It extends the proved depth frame with alpha bits[10:0] and,
+		 * when enabled, one 0x63000400 blend-control pair.  No blend
+		 * colour, logic operation or other fragment register is exposed.
+		 */
+		if (n != 12 && n != 14)
+			return -EINVAL;
+		blend = n == 14;
+		if (hdr != (blend ? 0x0040000a : 0x00400008) ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    wc_cmd_word(cmd, off + 5) != 0x63000080)
+			return -EINVAL;
+		alpha_depth = wc_cmd_word(cmd, off + 6);
+		if (alpha_depth & ~0x800707ff)
+			return -EINVAL;
+		i = blend ? 9 : 7;
+		if (blend) {
+			if (wc_cmd_word(cmd, off + 7) != 0x63000400)
+				return -EINVAL;
+			blend_control = wc_cmd_word(cmd, off + 8);
+			if (!wc_blend_control_valid(blend_control))
+				return -EINVAL;
+		}
+		if (wc_cmd_word(cmd, off + i) != 0x61000001 ||
+		    wc_cmd_word(cmd, off + i + 2) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + i + 3) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
+			return -EINVAL;
+		geometry_mode = wc_cmd_word(cmd, off + i + 1);
+		if ((geometry_mode & ~0x0e800000) != 0x80201000 ||
+		    (geometry_mode & 0x0c000000) !=
+		    (blend ? 0x0c000000 : 0))
+			return -EINVAL;
+
+		depth_test = geometry_mode & 0x02000000;
+		alpha_test = geometry_mode & 0x00800000;
+		depth_func = (alpha_depth >> 16) & 7;
+		alpha_func = (alpha_depth >> 8) & 7;
+		if ((!depth_test && depth_func) ||
+		    (!alpha_test && (alpha_depth & 0x7ff)) ||
+		    (alpha_test && alpha_func == 7))
+			return -EINVAL;
+
+		depth_output = depth_test && depth_func != 0 &&
+			       ((alpha_depth & 0x80000000) || depth_func != 7);
+		alpha_output = blend || (alpha_test && alpha_func != 0);
+		validation->expected_vertex_mode =
+			0x20004300 |
+			(depth_output ? 0x00000800 : 0) |
+			(alpha_output ? 0x00008000 : 0);
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:		/* begin + verts + 0x61c00000 */
-		if (n < 3 ||
-		    ((hdr & 0xff000000) != 0x62000000 &&
-		     (hdr & 0xff000000) != 0x61000000) ||
-		    le32_to_cpu(*(const __le32 *)&cmd[off + n - 1]) != 0x61c00000)
+		if (n < 3 || hdr != 0x6201433a ||
+		    wc_cmd_word(cmd, off + n - 1) != 0x61c00000)
+			return -EINVAL;
+		begin = wc_cmd_word(cmd, off + 1);
+		count = begin & 0x1ff;
+		top = begin & ~0x1ff;
+		if (top == 0x74003400)
+			stride = 6;
+		else if (top == 0x74004400)
+			stride = 7;
+		else
+			return -EINVAL;
+		if (!count || count % 3 || count > 510 ||
+		    n != 3 + count * stride ||
+		    stride != validation->vertex_stride)
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_FLUSH_TRAILER:		/* 7-word PassThrough trailer */
@@ -449,7 +584,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	default:
 		return -EINVAL;
 	}
-	*cursor = off + n;
+	validation->cursor = off + n;
 	return 0;
 }
 
@@ -459,7 +594,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	struct drm_wildcat_cmd_entry *entries;
 	struct drm_gem_object *obj;
 	struct iosys_map map;
-	u32 words = a->command_words, i, cursor = 0;
+	struct wc_cmd_validation validation = {};
+	u32 words = a->command_words, i;
 	u32 *cmd;
 	int ret;
 
@@ -502,11 +638,12 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 
 	for (i = 0; i < a->num_entries; i++) {
 		ret = wc_check_cmd_entry(&entries[i], cmd, words,
-					 &wc->context3d.target, &cursor);
+					 &wc->context3d.target, &validation);
 		if (ret)
 			goto free_cmd;
 	}
-	if (cursor != words ||
+	if (validation.cursor != words ||
+	    validation.expected_vertex_mode ||
 	    entries[a->num_entries - 1].type != DRM_WILDCAT_CMD_FLUSH_TRAILER) {
 		/* Entries tile the stream, and every DRAW ends at the proved
 		 * Solaris/RHEL fragment flush/idle boundary. */
