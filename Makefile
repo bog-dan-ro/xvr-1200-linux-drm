@@ -59,6 +59,53 @@ mesa-stream-check:
 	@test -n "$(DUMP)" || { echo "usage: make mesa-stream-check DUMP=<file>"; exit 2; }
 	python3 tests/check_mesa_draw_stream.py $(DUMP)
 
+# ---- test framework -----------------------------------------------------
+#
+# ONLY PROVEN TESTS LIVE HERE.  These are the regression gate: everything a
+# `make test` runs has passed on hardware and is expected to keep passing.
+# Bring-up scratchpads for unimplemented functionality live in tests/probe/
+# and are deliberately NOT wired into make -- see tests/probe/README.md.  Run
+# them by hand on the blade with `/root/wildcat/tests/run-suite.sh probe`.
+#
+#   make test-host   dev-host only: command-stream oracles, no hardware
+#   make test-drm    on the blade: kernel ABI + engine (2D, 3D submit, texture)
+#   make test-fb     on the blade: /dev/fb0 console path
+#   make test        test-host + test-drm + test-fb  -- the full gate
+#
+# The on-target groups SKIP cleanly when the module is not loaded.
+# test-deploy pushes and natively rebuilds the test binaries on the blade
+# (they link libdrm, so they are built there rather than cross-compiled).
+#
+# run-suite.sh also carries an XFAIL list, so a regression test that becomes
+# known-broken stays visible instead of being deleted: it reports XFAIL when it
+# fails and XPASS -- which fails the gate -- if it starts passing again.  The
+# list is empty today.
+
+ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex
+TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS)))
+TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h
+
+test-host: oracle
+
+test-deploy:
+	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests'
+	scp $(SSH_OPTS) $(TEST_SRCS) tests/run-suite.sh tests/fbgrad.py \
+		$(BLADE):/root/wildcat/tests/
+	scp $(SSH_OPTS) $(TEST_HDRS) $(BLADE):/root/wildcat/
+	ssh $(SSH_OPTS) $(BLADE) 'cd /root/wildcat && chmod +x tests/run-suite.sh && \
+		for t in $(ON_TARGET_TESTS); do \
+			gcc -O2 -Wall -Wno-unused-const-variable \
+			    -I/usr/include/libdrm -o $$t tests/$$t.c -ldrm || exit 1; \
+		done && echo "test binaries rebuilt"'
+
+test-drm test-fb: test-%: test-deploy
+	ssh $(SSH_OPTS) $(BLADE) '/root/wildcat/tests/run-suite.sh $*'
+
+test: test-host test-deploy
+	ssh $(SSH_OPTS) $(BLADE) '/root/wildcat/tests/run-suite.sh regression'
+
+.PHONY: test test-host test-deploy test-drm test-fb
+
 # Cross-build and copy the module to the blade (does NOT load it).
 deploy: all
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat'
