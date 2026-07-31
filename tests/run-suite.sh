@@ -37,7 +37,7 @@ NODE=${NODE:-/dev/dri/card0}
 # commit the failure was last reproduced at, so it cannot become a dumping
 # ground.
 #
-# (empty today -- wc3ddepth moved to tests/probe/, see that README)
+# (empty today)
 XFAIL=""
 
 PASS=0; FAIL=0; SKIP=0; XFAIL_N=0; PROBE_FAIL=0
@@ -115,14 +115,18 @@ group_xorg() {
 	probe x11typestress  120 ./probe/x11typestress
 }
 
-# wc3ddepth is a PREVIOUSLY-PROVEN test that now fails AND corrupts display
-# state for every pixel-comparing test after it, surviving a module reload.
-# It must not share a session with group_drm/group_fb -- run it alone, then
-# reboot.  See tests/probe/README.md.
+# wc3ddepth PASSES, but it is deliberately NOT in `regression`: it does its own
+# modeset to 1280x1024@75 and undo_modeset(), and afterwards every
+# pixel-comparing test fails (wc2dtest 12/21) until a REBOOT -- a module reload
+# does not recover it.  That is an open DRIVER bug in the modeset/restore path,
+# not a fault of this test: it reproduces after a fully successful run, so it is
+# not a side effect of an aborted one, and no DRAW is needed to trigger it.
+# Keeping it out of `regression` is what makes `make test` re-runnable.
+# Run it with `make test-depth`, then reboot.
 group_depth() {
 	have_module || { emit depth SKIP "no $NODE"; return; }
-	probe wc3ddepth 240 ./probe/wc3ddepth
-	echo "NOTE: wc3ddepth corrupts display state; REBOOT before running the gate."
+	reg wc3ddepth 240 ./wc3ddepth
+	echo "NOTE: wc3ddepth leaves the display wrong; REBOOT before the gate."
 }
 
 group_mesa() {

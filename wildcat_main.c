@@ -358,7 +358,21 @@ struct wc_cmd_validation {
 	u32 cursor;
 	u32 vertex_stride;
 	u32 expected_vertex_mode;
+	u32 vertex_mode;	/* last mode a VMODES entry established; 0 = none */
 };
+
+/*
+ * Arm the "next entry must be VMODES" requirement, but only when the fragment
+ * transition actually implies a different vertex mode than the stream has
+ * already established.  `vertex_mode` is 0 until the first VMODES entry, so a
+ * stream that never establishes one is still forced to before it can draw.
+ */
+static void wc_cmd_require_vertex_mode(struct wc_cmd_validation *validation,
+				       u32 required)
+{
+	validation->expected_vertex_mode =
+		(required == validation->vertex_mode) ? 0 : required;
+}
 
 static bool wc_blend_selector_valid(u32 selector)
 {
@@ -401,8 +415,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	if (e->flags || off != validation->cursor ||
 	    !n || off > words || n > words - off)
 		return -EINVAL;
-	/* Fragment registers and their dependent vertex modes are one producer
-	 * transition; accepting an intervening packet could leave stale modes. */
+	/*
+	 * Fragment registers and their dependent vertex modes are one producer
+	 * transition; accepting an intervening packet could leave stale modes.
+	 * The expectation is only armed when the required mode DIFFERS from the
+	 * one already established (see wc_cmd_require_vertex_mode), so a stream
+	 * that changes, say, the depth compare while the implied mode is
+	 * unchanged does not have to re-send an identical VMODES packet -- no
+	 * real producer does, and demanding it rejected the vendor-shaped
+	 * depth sequence outright.
+	 */
 	if (validation->expected_vertex_mode &&
 	    e->type != DRM_WILDCAT_CMD_STATE_VMODES)
 		return -EINVAL;
@@ -459,6 +481,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    validation->expected_vertex_mode != vertex_mode)
 			return -EINVAL;
 		validation->expected_vertex_mode = 0;
+		validation->vertex_mode = vertex_mode;
 		validation->vertex_stride =
 			(vertex_mode & 0x00008000) ? 7 : 6;
 		break;
@@ -499,8 +522,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		depth_output = depth_test && depth_func != 0 &&
 			       ((alpha_depth & 0x80000000) || depth_func != 7);
-		validation->expected_vertex_mode =
-			0x20004300 | (depth_output ? 0x00000800 : 0);
+		wc_cmd_require_vertex_mode(validation,
+			0x20004300 | (depth_output ? 0x00000800 : 0));
 		break;
 	case DRM_WILDCAT_CMD_STATE_FRAGMENT:
 		/*
@@ -553,10 +576,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		depth_output = depth_test && depth_func != 0 &&
 			       ((alpha_depth & 0x80000000) || depth_func != 7);
 		alpha_output = blend || (alpha_test && alpha_func != 0);
-		validation->expected_vertex_mode =
+		wc_cmd_require_vertex_mode(validation,
 			0x20004300 |
 			(depth_output ? 0x00000800 : 0) |
-			(alpha_output ? 0x00008000 : 0);
+			(alpha_output ? 0x00008000 : 0));
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:		/* begin + verts + 0x61c00000 */
 		if (n < 3 || hdr != 0x6201433a ||
