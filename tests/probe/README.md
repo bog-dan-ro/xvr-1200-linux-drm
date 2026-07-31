@@ -15,6 +15,7 @@ Run them by hand on the blade:
 
 | Probe | Needs | What it is for |
 |---|---|---|
+| `wcclear.c` | module loaded | reproducer for the open "any 3D op kills 2D" bug — see `findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md`. Issues one `WILDCAT_CLEAR` and nothing else; run `wc2dtest` before and after |
 | `x11scancheck.c` | a live X server | X11 scanout integrity vs the IMAGE0 aperture |
 | `x11windowcheck.c` | a live X server + xterm | compare a window's server-side pixels with IMAGE0 |
 | `x11typestress.c` | a live X server + xterm | XTEST type/backspace storm; catches stale glyphs |

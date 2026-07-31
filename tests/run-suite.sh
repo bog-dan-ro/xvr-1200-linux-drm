@@ -115,13 +115,18 @@ group_xorg() {
 	probe x11typestress  120 ./probe/x11typestress
 }
 
-# wc3ddepth PASSES, but it is deliberately NOT in `regression`: it does its own
-# modeset to 1280x1024@75 and undo_modeset(), and afterwards every
-# pixel-comparing test fails (wc2dtest 12/21) until a REBOOT -- a module reload
-# does not recover it.  That is an open DRIVER bug in the modeset/restore path,
-# not a fault of this test: it reproduces after a fully successful run, so it is
-# not a side effect of an aborted one, and no DRAW is needed to trigger it.
-# Keeping it out of `regression` is what makes `make test` re-runnable.
+# wc3ddepth PASSES, but it is deliberately NOT in `regression`.
+#
+# ANY 3D operation silently kills the 2D engine until a POWER CYCLE -- one bare
+# DRM_IOCTL_WILDCAT_CLEAR is enough, no modeset and no DRAW required, and a
+# module reload does not recover it.  So every pixel-comparing test after a 3D
+# op fails (wc2dtest 33/0 -> 11/22), fbcon stops repainting, and nothing reports
+# an error.  Open driver bug, not a fault of this test:
+# findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md, reproducer
+# tests/probe/wcclear.c.
+#
+# Consequence for the suite: the gate must run BEFORE anything that touches 3D,
+# and wc3ddepth has to stay out of `make test` for it to be re-runnable.
 # Run it with `make test-depth`, then reboot.
 group_depth() {
 	have_module || { emit depth SKIP "no $NODE"; return; }
