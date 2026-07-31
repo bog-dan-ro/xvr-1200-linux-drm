@@ -101,6 +101,18 @@ group_drm() {
 	reg wc3dtex_rb   90 ./wc3dtex "$NODE" 64x64 rb
 }
 
+# P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the
+# DRAW completes, but no correct textured pixel has been produced yet, and the
+# disable path breaks an otherwise-proven untextured triangle.  See
+# findings/phase7_dri/p3_texture_sampling_first_hardware_2026-07-31.md.
+# Both sub-gates can be run alone ("sample" / "restore") to keep the two
+# independent.
+group_texdraw() {
+	have_module || { emit texdraw SKIP "no $NODE"; return; }
+	probe wc3dtexdraw_sample  120 ./probe/wc3dtexdraw "$NODE" sample
+	probe wc3dtexdraw_restore 120 ./probe/wc3dtexdraw "$NODE" restore
+}
+
 group_fb() {
 	[ -e /dev/fb0 ] || { emit fb SKIP "no /dev/fb0"; return; }
 	reg fbgrad 60 python3 tests/fbgrad.py
@@ -150,10 +162,11 @@ probe)      group_depth; group_xorg; group_mesa ;;
 drm)        group_drm ;;
 fb)         group_fb ;;
 depth)      group_depth ;;
+texdraw)    group_texdraw ;;
 xorg)       group_xorg ;;
 mesa)       group_mesa ;;
 all)        group_drm; group_fb; group_depth; group_xorg; group_mesa ;;
-*) echo "usage: $0 [regression|probe|drm|fb|depth|xorg|mesa|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [regression|probe|drm|fb|depth|texdraw|xorg|mesa|all]" >&2; exit 2 ;;
 esac
 
 echo

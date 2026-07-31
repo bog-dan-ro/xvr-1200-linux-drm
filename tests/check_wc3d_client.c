@@ -469,6 +469,167 @@ int main(void)
 		check(stream.failed, "reject an out-of-range alpha reference");
 	}
 
+	/*
+	 * P3 texture sampling.  Every constant below is cited word-by-word in
+	 * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md
+	 * sections 5a-5i, 8 and 9.
+	 */
+	{
+		static const uint32_t bind[] = {
+			0x00400011, 0x5b000002, 0x5a000000, 0x53000000,
+			0x54ff00ff, 0x5c000003, 0x62380007, 0x20001000,
+			0x00000000, 0x7c008400, 0x00000000, 0x00000000,
+			0x00000000, 0x62000008, 0x00000000, 0x5c0000ff,
+			0x61000001, 0x80221000, 0x00400002, 0x5a000001,
+			0x5b000001,
+		};
+		const struct wc3c_texture_state tex = {
+			.width = 64, .height = 64, .address = 0, .enabled = 1,
+		};
+		float st[3 * WC3C_ST_FLOATS_PER_VERTEX];
+		uint32_t start, i;
+		int ok = 1;
+
+		for (i = 0; i < 3 * WC3C_ST_FLOATS_PER_VERTEX; i++)
+			st[i] = (float)i;
+
+		check(wc3c_build_draw_textured(&stream, 1280, 1024, &tex, NULL,
+					       st, 3) == 0,
+		      "textured draw builds");
+		check(stream.entry_count == WC3C_STATE_ENTRIES +
+		      WC3C_TEXTURE_STATE_ENTRIES + 2,
+		      "textured draw uses the expected entry count");
+
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(stream.entries[WC3C_STATE_ENTRIES].type ==
+		      WC3C_CMD_STATE_TEXTURE &&
+		      stream.entries[WC3C_STATE_ENTRIES].words ==
+		      sizeof(bind) / sizeof(bind[0]),
+		      "the bind block is one 21-word STATE_TEXTURE entry");
+		for (i = 0; i < sizeof(bind) / sizeof(bind[0]); i++) {
+			if (words[start + i] != bind[i]) {
+				printf("  texture bind word %u: %08x != %08x\n",
+				       i, words[start + i], bind[i]);
+				ok = 0;
+			}
+		}
+		check(ok, "the bind block matches the vendor use-frame words");
+
+		/* The eight geometry-side registers, in producer order. */
+		start = stream.entries[WC3C_STATE_ENTRIES + 1].offset_words;
+		check(words[start] == 0x1c453002 && words[start + 1] == 0x30 &&
+		      words[start + 2] == 8, "wrap control is 0x30 plus its 8");
+		check(words[start + 3] == 0x1c019801 && words[start + 4] == 0xa0,
+		      "texcoord function is 0xa0");
+		check(words[start + 5] == 0x1080b005 &&
+		      words[start + 6] == 0x20064302 &&
+		      words[start + 10] == 0x20064300,
+		      "vertex modes carry the 0x60000 GL_TEXTURE_2D field");
+		check(words[start + 11] == 0x1c016801 &&
+		      words[start + 12] == 0xbe,
+		      "vertex output function is 0xbe");
+		check(words[start + 13] == 0x1c40f002 &&
+		      words[start + 14] == 0x91 && words[start + 15] == 0x91,
+		      "clip output function is 0x91");
+		check(words[start + 16] == 0x1c01d001 &&
+		      words[start + 17] == 0x1b,
+		      "packed-vertex selector is 0x1b");
+		check(words[start + 18] == 0x1c00d801 &&
+		      words[start + 19] == 0x30,
+		      "geometry lighting control takes the wrap nibble");
+		check(words[start + 20] == 0x1c413002 &&
+		      words[start + 21] == 0xc5 && words[start + 22] == 0xc5,
+		      "cull functions follow vertex output 0xbe to 0xc5");
+
+		/* The primitive: ST2+RGB3+XYZ3, 8 floats per vertex. */
+		start = stream.entries[stream.entry_count - 2].offset_words;
+		check(stream.entries[stream.entry_count - 2].type ==
+		      WC3C_CMD_PRIM_TRIANGLES &&
+		      words[start] == 0x6201433a &&
+		      words[start + 1] == 0x74013403,
+		      "textured begin word is 0x74013403");
+		check(stream.entries[stream.entry_count - 2].words ==
+		      3 + 3 * WC3C_ST_FLOATS_PER_VERTEX,
+		      "textured vertices carry eight floats each");
+		for (i = 0; i < 3 * WC3C_ST_FLOATS_PER_VERTEX; i++) {
+			union { float f; uint32_t u; } bits;
+
+			bits.f = st[i];
+			if (words[start + 2 + i] != bits.u)
+				ok = 0;
+		}
+		check(ok, "the s,t,r,g,b,x,y,z payload is emitted verbatim");
+	}
+
+	{
+		/* Texturing composes with depth on the shared registers. */
+		const struct wc3c_texture_state tex = {
+			.width = 32, .height = 128, .address = 0x200,
+			.enabled = 1,
+		};
+		struct wc3c_fragment_state frag = {
+			.depth_func = 1,	/* GL_LESS */
+			.depth_test = 1,
+			.depth_write = 1,
+			.alpha_func = 7,
+			.texture = 1,
+		};
+		uint32_t start;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "textured+depth base builds");
+		wc3c_emit_texture_state(&stream, &tex, &frag);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 14] == 0x200 &&
+		      words[start + 17] == 0x82221000,
+		      "the bind block carries the allocation address and depth bit");
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed &&
+		      words[stream.count - 10] == 0x82221000 &&
+		      words[stream.count - 6] == 0x1080b005 &&
+		      words[stream.count - 5] == 0x20064b02 &&
+		      words[stream.count - 1] == 0x20064b00,
+		      "fragment state composes the same texture and depth bits");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "texture/fragment disagreement base builds");
+		frag.texture = 0;
+		wc3c_emit_texture_state(&stream, &tex, &frag);
+		check(stream.failed,
+		      "reject a fragment state that disagrees about texturing");
+	}
+
+	{
+		/* The disable form restores every register the enable form moved. */
+		const struct wc3c_texture_state off = { .enabled = 0 };
+		const struct wc3c_texture_state bad = {
+			.width = 63, .height = 64, .enabled = 1,
+		};
+		uint32_t start;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "texture disable base builds");
+		wc3c_emit_texture_state(&stream, &off, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed &&
+		      stream.entries[WC3C_STATE_ENTRIES].words == 10 &&
+		      words[start] == 0x00400006 &&
+		      words[start + 5] == 0x61000001 &&
+		      words[start + 6] == 0x80201000,
+		      "disable restores the geometry mode with bit 17 clear");
+		start = stream.entries[WC3C_STATE_ENTRIES + 1].offset_words;
+		check(words[start + 1] == 0 && words[start + 4] == 0 &&
+		      words[start + 6] == 0x20004302 &&
+		      words[start + 12] == 0xbc && words[start + 14] == 0x8f &&
+		      words[start + 17] == 0x1a && words[start + 21] == 0xc4,
+		      "disable restores wrap, texcoord, modes and the selectors");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "invalid-extent base builds");
+		wc3c_emit_texture_state(&stream, &bad, NULL);
+		check(stream.failed, "reject a non-power-of-two texture extent");
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

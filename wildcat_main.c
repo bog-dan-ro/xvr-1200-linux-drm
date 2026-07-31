@@ -241,7 +241,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		info->features |= DRM_WILDCAT_FEATURE_SUBMIT |
 				  DRM_WILDCAT_FEATURE_DEPTH |
 				  DRM_WILDCAT_FEATURE_BLEND |
-				  DRM_WILDCAT_FEATURE_TEXTURE;
+				  DRM_WILDCAT_FEATURE_TEXTURE |
+				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 	}
 
@@ -359,7 +360,22 @@ struct wc_cmd_validation {
 	u32 vertex_stride;
 	u32 expected_vertex_mode;
 	u32 vertex_mode;	/* last mode a VMODES entry established; 0 = none */
+	bool texture_bound;	/* a STATE_TEXTURE enable is in effect */
 };
+
+/*
+ * Vertex stride implied by a vertex-mode word, in floats.
+ *
+ * The IVA packer lays a vertex out texcoord -> colour -> normal -> position, so
+ * the mode's output bits select exactly which components the client must supply:
+ * bit 0x8000 adds the colour alpha and the 0x60000 field adds a 2-component
+ * texcoord (findings p3_texture_state_frame_registers section 9).
+ */
+static u32 wc_vertex_mode_stride(u32 vertex_mode)
+{
+	return 6 + ((vertex_mode & 0x00008000) ? 1 : 0) +
+		   ((vertex_mode & 0x00070000) ? 2 : 0);
+}
 
 /*
  * Arm the "next entry must be VMODES" requirement, but only when the fragment
@@ -405,12 +421,14 @@ static bool wc_blend_control_valid(u32 control)
 static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			      const u32 *cmd, u32 words,
 			      const struct wc3d_target *target,
+			      const struct wc_tex_state *tex,
 			      struct wc_cmd_validation *validation)
 {
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
 	u32 begin, count, stride, depth_func, alpha_func;
 	bool blend, depth_test, alpha_test, depth_output, alpha_output;
+	bool texture;
 
 	if (e->flags || off != validation->cursor ||
 	    !n || off > words || n > words - off)
@@ -447,32 +465,45 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_CLIPCULL:		/* 0x1c01xxxx family */
-		/* payload word count is the LOW BYTE of the header (e.g. cull
-		 * 0x1c012801 has low-16 0x2801 = a register field, low-byte 1 =
-		 * one payload word); NOT the low 16 bits. */
-		if ((hdr >> 16) != 0x1c01 || n != 1 + (hdr & 0xff))
+		/*
+		 * The header is <class[31:22]><register index[21:11]><payload
+		 * count[10:0]>; the driver itself builds these from two separate
+		 * immediates, e.g. `MOV 0x53000` + `OR 0x1c400002`
+		 * (__TC3ValidateTexturing@00139561).  Class 0x1c0 always carries
+		 * count 1, so the low byte and the count field agree here.
+		 * 0x1c00d801 is register 27, the geometry lighting control, which
+		 * sits below the 0x1c01 range only because bit 16 of the register
+		 * field is clear.
+		 */
+		if (((hdr >> 16) != 0x1c01 && hdr != 0x1c00d801) ||
+		    n != 1 + (hdr & 0xff))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c42/0x1c81 */
 		top = hdr >> 16;
 		if ((top != 0x1c40 && top != 0x1c41 &&
-		     top != 0x1c42 && top != 0x1c81) ||
+		     top != 0x1c42 && top != 0x1c81 &&
+		     hdr != 0x1c453002) ||	/* register 166: texture wrap control */
 		    n != 1 + (hdr & 0xff))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_VMODES:
 		/*
-		 * The only client vertex-mode transition is the five-copy RHEL3
-		 * unlit/untextured function table.  Bits 15 and 11 select alpha
-		 * and depth outputs respectively.
+		 * The five-copy RHEL3 unlit vertex-mode table.  Bit 11 selects
+		 * depth output, bit 15 alpha output, and the 0x70000 field the
+		 * texture target class: 0x60000 is GL_TEXTURE_2D and is the only
+		 * one exposed (0x50000 1D, 0x70000 3D/4D, 0x30000 cube map are
+		 * not implemented).  Everything else must match the proved base.
 		 */
 		if (hdr != 0x1080b005 || n != 6)
 			return -EINVAL;
 		vertex_mode = wc_cmd_word(cmd, off + 5);
-		if (vertex_mode != 0x20004300 &&
-		    vertex_mode != 0x20004b00 &&
-		    vertex_mode != 0x2000c300 &&
-		    vertex_mode != 0x2000cb00)
+		if ((vertex_mode & ~0x00078800u) != 0x20004300)
+			return -EINVAL;
+		top = vertex_mode & 0x00070000;
+		if (top != 0 && top != 0x00060000)
+			return -EINVAL;
+		if (top && !validation->texture_bound)
 			return -EINVAL;
 		for (i = 1; i < 5; i++)
 			if (wc_cmd_word(cmd, off + i) != (vertex_mode | 2))
@@ -482,8 +513,69 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		validation->expected_vertex_mode = 0;
 		validation->vertex_mode = vertex_mode;
-		validation->vertex_stride =
-			(vertex_mode & 0x00008000) ? 7 : 6;
+		validation->vertex_stride = wc_vertex_mode_stride(vertex_mode);
+		break;
+	case DRM_WILDCAT_CMD_STATE_TEXTURE:
+		/*
+		 * ABI 1.8.  Texture unit 0 bind, transcribed from the vendor's
+		 * use/bind frame (C3FillTextureFrame@00026220 fed by
+		 * __CGAddUsingTextureFrame, findings p3_texture_word_level_spec
+		 * section 7) restricted to the bounded case, plus the geometry-mode
+		 * enable that __C3ValidateTexturing@001037d6 ORs in:
+		 *
+		 *   0x62380007  target mode 0x20001000 (2D, NEAREST/NEAREST, no
+		 *               colour table, zero LOD bias), address mode 0
+		 *               (GL_REPEAT on every axis), LOD clamp 0x7c008400
+		 *               (the GL default [-1000,1000] saturates both ends),
+		 *               colour key 0, misc control 0, border colour 0
+		 *   0x62000008  the level-0 base address, which must be the live
+		 *               allocation this file's TEXTURE ioctl handed out --
+		 *               that is what stops a client pointing the sampler at
+		 *               an address it does not own
+		 *   0x61000001  geometry mode with bit 17 set
+		 *
+		 * The disable form restores the geometry mode only; texturing needs
+		 * the same explicit teardown as depth and blend because the vendor
+		 * clears bit 17 (& 0xfffdffff) when no unit is active.
+		 */
+		if (n != 21 && n != 10)
+			return -EINVAL;
+		texture = n == 21;
+		if (hdr != (texture ? 0x00400011 : 0x00400006) ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+			return -EINVAL;
+		if (texture) {
+			if (!tex->live)
+				return -EINVAL;
+			if (wc_cmd_word(cmd, off + 5) != 0x5c000003 ||
+			    wc_cmd_word(cmd, off + 6) != 0x62380007 ||
+			    wc_cmd_word(cmd, off + 7) != 0x20001000 ||
+			    wc_cmd_word(cmd, off + 8) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 9) != 0x7c008400 ||
+			    wc_cmd_word(cmd, off + 10) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 11) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 12) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 13) != 0x62000008 ||
+			    wc_cmd_word(cmd, off + 14) != tex->address ||
+			    wc_cmd_word(cmd, off + 15) != 0x5c0000ff ||
+			    wc_cmd_word(cmd, off + 16) != 0x61000001)
+				return -EINVAL;
+			geometry_mode = wc_cmd_word(cmd, off + 17);
+		} else {
+			if (wc_cmd_word(cmd, off + 5) != 0x61000001)
+				return -EINVAL;
+			geometry_mode = wc_cmd_word(cmd, off + 6);
+		}
+		if ((geometry_mode & ~0x0e800000u) !=
+		    (texture ? 0x80221000 : 0x80201000))
+			return -EINVAL;
+		validation->texture_bound = texture;
 		break;
 	case DRM_WILDCAT_CMD_STATE_DEPTH:
 		/*
@@ -508,22 +600,23 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 5) != 0x63000080 ||
 		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
 		    wc_cmd_word(cmd, off + 7) != 0x61000001 ||
-		    (wc_cmd_word(cmd, off + 8) != 0x80201000 &&
-		     wc_cmd_word(cmd, off + 8) != 0x82201000) ||
+		    (wc_cmd_word(cmd, off + 8) & ~0x02000000u) !=
+		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    wc_cmd_word(cmd, off + 9) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + 10) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + 11) != 0x5b000001)
 			return -EINVAL;
 		alpha_depth = wc_cmd_word(cmd, off + 6);
 		geometry_mode = wc_cmd_word(cmd, off + 8);
-		depth_test = geometry_mode == 0x82201000;
+		depth_test = geometry_mode & 0x02000000;
 		depth_func = (alpha_depth >> 16) & 7;
 		if (!depth_test && depth_func)
 			return -EINVAL;
 		depth_output = depth_test && depth_func != 0 &&
 			       ((alpha_depth & 0x80000000) || depth_func != 7);
 		wc_cmd_require_vertex_mode(validation,
-			0x20004300 | (depth_output ? 0x00000800 : 0));
+			0x20004300 | (depth_output ? 0x00000800 : 0) |
+			(validation->texture_bound ? 0x00060000 : 0));
 		break;
 	case DRM_WILDCAT_CMD_STATE_FRAGMENT:
 		/*
@@ -559,7 +652,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
 			return -EINVAL;
 		geometry_mode = wc_cmd_word(cmd, off + i + 1);
-		if ((geometry_mode & ~0x0e800000) != 0x80201000 ||
+		if ((geometry_mode & ~0x0e800000) !=
+		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    (geometry_mode & 0x0c000000) !=
 		    (blend ? 0x0c000000 : 0))
 			return -EINVAL;
@@ -579,7 +673,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		wc_cmd_require_vertex_mode(validation,
 			0x20004300 |
 			(depth_output ? 0x00000800 : 0) |
-			(alpha_output ? 0x00008000 : 0));
+			(alpha_output ? 0x00008000 : 0) |
+			(validation->texture_bound ? 0x00060000 : 0));
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:		/* begin + verts + 0x61c00000 */
 		if (n < 3 || hdr != 0x6201433a ||
@@ -588,10 +683,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		begin = wc_cmd_word(cmd, off + 1);
 		count = begin & 0x1ff;
 		top = begin & ~0x1ff;
+		/*
+		 * (exec & 0x8ffffbfe) | IVA, with the count in bits[8:0].  The IVA
+		 * word's texcoord field is bits[17:15] (2 components = 0x10000) and
+		 * its colour field bits[14:12] (RGB 0x3000, RGBA 0x4000), so these
+		 * four are the exposed layouts.  The execution selector 0x74000401
+		 * is common to all of them.
+		 */
 		if (top == 0x74003400)
-			stride = 6;
+			stride = 6;	/* RGB3  + XYZ3 */
 		else if (top == 0x74004400)
-			stride = 7;
+			stride = 7;	/* RGBA4 + XYZ3 */
+		else if (top == 0x74013400)
+			stride = 8;	/* ST2 + RGB3  + XYZ3 */
+		else if (top == 0x74014400)
+			stride = 9;	/* ST2 + RGBA4 + XYZ3 */
 		else
 			return -EINVAL;
 		if (!count || count % 3 || count > 510 ||
@@ -663,7 +769,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 
 	for (i = 0; i < a->num_entries; i++) {
 		ret = wc_check_cmd_entry(&entries[i], cmd, words,
-					 &wc->context3d.target, &validation);
+					 &wc->context3d.target, &wc->tex,
+					 &validation);
 		if (ret)
 			goto free_cmd;
 	}

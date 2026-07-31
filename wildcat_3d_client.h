@@ -39,6 +39,7 @@
 #define WC3C_CMD_STATE_VMODES		8u
 #define WC3C_CMD_STATE_DEPTH		11u
 #define WC3C_CMD_STATE_FRAGMENT		12u
+#define WC3C_CMD_STATE_TEXTURE		13u
 
 #define WC3C_MAX_ENTRIES		64u
 /* The kernel's default unlit/untextured primitive function is 0x10. */
@@ -49,7 +50,16 @@
 #define WC3C_MAX_PRIM_TRI_VERTICES	510u
 #define WC3C_FLOATS_PER_VERTEX		6u	/* r,g,b,x,y,z */
 #define WC3C_RGBA_FLOATS_PER_VERTEX	7u	/* r,g,b,a,x,y,z */
-#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_RGBA_FLOATS_PER_VERTEX
+/*
+ * Textured layouts.  The IVA packer places attributes texcoord -> colour ->
+ * normal -> position, so a 2-component texcoord occupies the two LEADING floats
+ * (__TCBeginTests@00218748 and __TCCheckForIVAModeTransition@001b71ac build the
+ * identical layout; the decoder __TCDetermineIVAStateFromTomcatHeader@001b70b2
+ * reads the same fields back).
+ */
+#define WC3C_ST_FLOATS_PER_VERTEX	8u	/* s,t,r,g,b,x,y,z */
+#define WC3C_ST_RGBA_FLOATS_PER_VERTEX	9u	/* s,t,r,g,b,a,x,y,z */
+#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_ST_RGBA_FLOATS_PER_VERTEX
 
 /* __CGBlendFactorTable hardware selectors.  Constant factors (10-13) need
  * the separate blend-colour register and are intentionally not exposed yet. */
@@ -78,10 +88,12 @@
  */
 #define WC3C_STATE_ENTRIES		15u
 #define WC3C_FRAGMENT_STATE_ENTRIES	2u
+#define WC3C_TEXTURE_STATE_ENTRIES	9u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES - \
 					 WC3C_STATE_ENTRIES - \
 					 WC3C_FRAGMENT_STATE_ENTRIES - \
+					 WC3C_TEXTURE_STATE_ENTRIES - \
 					 WC3C_TRAILER_ENTRIES)
 
 struct wc3c_entry {
@@ -121,7 +133,82 @@ struct wc3c_fragment_state {
 	int depth_test;
 	int alpha_test;
 	int blend;
+	/*
+	 * Texturing is not fragment state, but the geometry-mode and vertex-mode
+	 * registers are shared: every validator ORs its own bit into the same
+	 * word.  Carrying the flag here lets wc3c_emit_fragment_state and
+	 * wc3c_emit_texture_state compose identical values, so the two blocks are
+	 * order-independent and idempotent, exactly as the vendor's are.
+	 */
+	int texture;
 };
+
+/*
+ * Effective texture state for the bounded sampling case: one 2D RGBA8 level on
+ * unit 0, GL_MODULATE, GL_REPEAT on every axis, GL_NEAREST min and mag, identity
+ * texture matrix, no texgen and no colour table.
+ *
+ * `address` is the texture-memory address DRM_WILDCAT_TEX_ALLOC returned; the
+ * kernel validates it, and the extent, against its own live allocation.
+ */
+struct wc3c_texture_state {
+	uint32_t width;
+	uint32_t height;
+	uint32_t address;
+	int enabled;
+};
+
+/* The configuration register carries log2 of each extent, so only powers of two
+ * up to the 2048 the format table's fields can express are representable. */
+static inline int wc3c_tex_extent_valid(uint32_t v)
+{
+	return v && v <= 2048u && !(v & (v - 1u));
+}
+
+/*
+ * The three shared registers, composed in one place.
+ *
+ * Vertex mode (frame registers 22..26, packet 0x1080b005), from
+ * __TC3ValidateFunctions@00139acc: base 0x20000300, | 0x4000 for the ordinary
+ * fresh-context term, | 0x800 depth output, | 0x8000 alpha output, and
+ * | 0x60000 for a GL_TEXTURE_2D unit (0x50000 1D, 0x70000 3D/4D, 0x30000 cube --
+ * the OR at 00139bd1).  Polygon mode FILL adds 2 except in the ...Fill copy.
+ *
+ * Geometry mode (frame register for packet 0x61000001): proved base 0x80201000,
+ * | 0x02000000 depth test, | 0x00800000 alpha test, | 0x0c000000 blend, and
+ * | 0x00020000 texturing -- __C3ValidateTexturing@001037d6 sets that bit on its
+ * enabled path and clears it (& 0xfffdffff) when no unit is active, so it needs
+ * the same explicit restore discipline as depth and blend.
+ */
+static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
+				       int texture_2d)
+{
+	uint32_t mode = 0x20004300;
+
+	if (depth_output)
+		mode |= 0x00000800;
+	if (alpha_output)
+		mode |= 0x00008000;
+	if (texture_2d)
+		mode |= 0x00060000;
+	return mode;
+}
+
+static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
+					  int blend, int texture)
+{
+	uint32_t mode = 0x80201000;
+
+	if (depth_test)
+		mode |= 0x02000000;
+	if (alpha_test)
+		mode |= 0x00800000;
+	if (blend)
+		mode |= 0x0c000000;
+	if (texture)
+		mode |= 0x00020000;
+	return mode;
+}
 
 static inline void wc3c_put(struct wc3c_stream *s, uint32_t word)
 {
@@ -385,6 +472,18 @@ wc3c_fragment_needs_alpha(const struct wc3c_fragment_state *state)
 }
 
 /*
+ * The matching depth predicate: RHEL3 only asks for depth vertex output when the
+ * test can consume or write depth, so GL_NEVER and read-only GL_ALWAYS keep the
+ * default mode.
+ */
+static inline int
+wc3c_fragment_needs_depth(const struct wc3c_fragment_state *state)
+{
+	return state && state->depth_test && state->depth_func != 0 &&
+	       (state->depth_write || state->depth_func != 7);
+}
+
+/*
  * Exact combined RHEL3 __CGValidateFragmentRegisters transaction followed by
  * the dependent __TC3ValidateFunctions vertex modes.
  *
@@ -445,8 +544,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 
 	alpha_effective = state->alpha_test && state->alpha_func != 7;
 	alpha_output = wc3c_fragment_needs_alpha(state);
-	depth_output = state->depth_test && state->depth_func != 0 &&
-		       (state->depth_write || state->depth_func != 7);
+	depth_output = wc3c_fragment_needs_depth(state);
 
 	alpha_depth = state->depth_write ? 0x80000000 : 0;
 	if (state->depth_test)
@@ -454,19 +552,10 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (alpha_effective)
 		alpha_depth |= state->alpha_ref | state->alpha_func << 8;
 
-	geometry_mode = 0x80201000;
-	if (state->depth_test)
-		geometry_mode |= 0x02000000;
-	if (alpha_effective)
-		geometry_mode |= 0x00800000;
-	if (state->blend)
-		geometry_mode |= 0x0c000000;
-
-	vertex_mode = 0x20004300;
-	if (depth_output)
-		vertex_mode |= 0x00000800;
-	if (alpha_output)
-		vertex_mode |= 0x00008000;
+	geometry_mode = wc3c_geometry_mode(state->depth_test, alpha_effective,
+					  state->blend, state->texture);
+	vertex_mode = wc3c_vertex_mode(depth_output, alpha_output,
+				       state->texture);
 
 	wc3c_begin(s, WC3C_CMD_STATE_FRAGMENT);
 	wc3c_put(s, state->blend ? 0x0040000a : 0x00400008);
@@ -494,6 +583,184 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, vertex_mode | 2);
 	wc3c_put(s, vertex_mode | 2);
 	wc3c_put(s, vertex_mode);
+	wc3c_end(s);
+}
+
+/*
+ * Texture unit 0: the sampler/target bind block plus the eight geometry-side
+ * registers a textured draw changes.  Emitted in the RHEL3 producer order --
+ * sampler (__C3ValidateTexturing, reached through __C3ValidateSystem), then
+ * __TC3ValidateTexturing's wrap/texcoord, then __TC3ValidateFunctions' vertex
+ * modes and output-function selectors, then __TC3ValidateSystem's own tail.
+ *
+ * MUST BE EMITTED BEFORE wc3c_emit_fragment_state.  The kernel arms a "next
+ * entry must be VMODES" requirement when a fragment transition implies a new
+ * vertex mode, so the fragment block has to be the last thing that moves the
+ * mode.  Emitting texturing first also matches the vendor, whose sampler
+ * validator runs before the fragment registers are published.
+ *
+ * `frag` may be NULL (no depth/alpha/blend); when non-NULL its `texture` flag
+ * must agree with `tex->enabled` so both blocks compose the same geometry and
+ * vertex modes.
+ *
+ * Word-level evidence for every value:
+ * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md sections
+ * 5a-5i and 8, and the load/use frame of p3_texture_word_level_spec section 7.
+ */
+static inline void
+wc3c_emit_texture_state(struct wc3c_stream *s,
+			const struct wc3c_texture_state *tex,
+			const struct wc3c_fragment_state *frag)
+{
+	uint32_t geometry_mode;
+	uint32_t vertex_mode;
+	uint32_t wrap;
+	int enabled;
+
+	if (!tex) {
+		s->failed = 1;
+		return;
+	}
+	enabled = tex->enabled ? 1 : 0;
+	if (frag && !!frag->texture != enabled) {
+		s->failed = 1;
+		return;
+	}
+	if (enabled) {
+		if (!wc3c_tex_extent_valid(tex->width) ||
+		    !wc3c_tex_extent_valid(tex->height) ||
+		    (tex->address & 0x80000000u)) {
+			s->failed = 1;
+			return;
+		}
+	} else if (tex->width || tex->height || tex->address) {
+		s->failed = 1;
+		return;
+	}
+
+	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,
+					  frag && frag->alpha_test &&
+					  frag->alpha_func != 7,
+					  frag && frag->blend, enabled);
+	vertex_mode = wc3c_vertex_mode(wc3c_fragment_needs_depth(frag),
+				       wc3c_fragment_needs_alpha(frag), enabled);
+	/* Unit 0 REPEAT on S and T; bit 0x40 is 3D's R and 0x80 is 4D. */
+	wrap = enabled ? 0x00000030 : 0;
+
+	wc3c_begin(s, WC3C_CMD_STATE_TEXTURE);
+	if (enabled) {
+		wc3c_put(s, 0x00400011);
+		wc3c_put(s, 0x5b000002);
+		wc3c_put(s, 0x5a000000);
+		wc3c_put(s, 0x53000000);
+		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, 0x5c000003);		/* both Cougars */
+		wc3c_put(s, 0x62380007);		/* 6 sampler registers */
+		wc3c_put(s, 0x20001000);		/* target mode: 2D, NEAREST/NEAREST */
+		wc3c_put(s, 0x00000000);		/* address mode: REPEAT on every axis */
+		wc3c_put(s, 0x7c008400);		/* LOD clamp: default [-1000,1000] saturates */
+		wc3c_put(s, 0x00000000);		/* colour key (the vendor leaves this stale) */
+		wc3c_put(s, 0x00000000);		/* misc control: SGIS colour mask */
+		wc3c_put(s, 0x00000000);		/* border colour */
+		wc3c_put(s, 0x62000008);		/* level-0 base address */
+		wc3c_put(s, tex->address);
+		wc3c_put(s, 0x5c0000ff);
+		wc3c_put(s, 0x61000001);
+		wc3c_put(s, geometry_mode);
+	} else {
+		wc3c_put(s, 0x00400006);
+		wc3c_put(s, 0x5b000002);
+		wc3c_put(s, 0x5a000000);
+		wc3c_put(s, 0x53000000);
+		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, 0x61000001);
+		wc3c_put(s, geometry_mode);
+	}
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* wrap control + its constant */
+	wc3c_put(s, 0x1c453002);
+	wc3c_put(s, wrap);
+	wc3c_put(s, 0x00000008);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* texcoord function */
+	wc3c_put(s, 0x1c019801);
+	wc3c_put(s, enabled ? 0x000000a0 : 0x00000000);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
+	wc3c_put(s, 0x1080b005);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode | 2);
+	wc3c_put(s, vertex_mode);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
+	wc3c_put(s, 0x1c016801);
+	wc3c_put(s, enabled ? 0x000000be : 0x000000bc);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
+	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, enabled ? 0x00000091 : 0x0000008f);
+	wc3c_put(s, enabled ? 0x00000091 : 0x0000008f);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
+	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, enabled ? 0x0000001b : 0x0000001a);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* geometry lighting control */
+	wc3c_put(s, 0x1c00d801);
+	wc3c_put(s, wrap);
+	wc3c_end(s);
+
+	/* Cull functions follow the vertex output function: 0xc5 when it is 0xbe. */
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c413002);
+	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
+	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
+	wc3c_end(s);
+}
+
+/*
+ * One packed ST2+RGB3+XYZ3 triangle-list primitive.  `vertices` holds
+ * n_vertices * 8 floats as s,t,r,g,b,x,y,z with clip-space positions.
+ *
+ * The only framing difference from the untextured path is the texcoord field of
+ * the IVA word: 2 components encode 0x10000, so the packed attribute word is
+ * 0x70013400 rather than 0x70003400.  The execution selector is unchanged --
+ * a textured triangle's vertex state mask is 4 and
+ * __TC3VertexFunctionTable[4] == __TC3VertexFunctionTable[0] == 0x10.
+ */
+static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
+					  const float *vertices,
+					  uint32_t n_vertices)
+{
+	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
+	uint32_t iva = 0x70013400;	/* packed ST2 + RGB3 + XYZ3 */
+	uint32_t begin;
+	uint32_t i;
+
+	if (!n_vertices || n_vertices % 3 || n_vertices > WC3C_MAX_PRIM_VERTICES) {
+		s->failed = 1;
+		return;
+	}
+	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
+
+	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
+	wc3c_put(s, 0x6201433a);
+	wc3c_put(s, begin);
+	for (i = 0; i < n_vertices * WC3C_ST_FLOATS_PER_VERTEX; i++)
+		wc3c_put_f(s, vertices[i]);
+	wc3c_put(s, 0x61c00000);
 	wc3c_end(s);
 }
 
@@ -612,6 +879,33 @@ static inline int wc3c_build_draw(struct wc3c_stream *s,
 		return -1;
 
 	wc3c_emit_triangles(s, vertices, n_vertices);
+	wc3c_emit_flush_trailer(s);
+	return s->failed ? -1 : 0;
+}
+
+/*
+ * Complete single-primitive textured DRAW stream: state block, texture unit 0,
+ * optional fragment state, one ST2+RGB3+XYZ3 triangle list, trailer.
+ *
+ * `vertices` holds n_vertices * 8 floats (s,t,r,g,b,x,y,z).  `frag` may be NULL;
+ * when non-NULL the caller must have set frag->texture, since the geometry and
+ * vertex modes are shared registers.  Texture state precedes fragment state for
+ * the reason documented on wc3c_emit_texture_state.
+ */
+static inline int wc3c_build_draw_textured(struct wc3c_stream *s,
+					   uint32_t width, uint32_t height,
+					   const struct wc3c_texture_state *tex,
+					   const struct wc3c_fragment_state *frag,
+					   const float *vertices,
+					   uint32_t n_vertices)
+{
+	if (wc3c_emit_state_block(s, width, height))
+		return -1;
+
+	wc3c_emit_texture_state(s, tex, frag);
+	if (frag)
+		wc3c_emit_fragment_state(s, frag);
+	wc3c_emit_triangles_st(s, vertices, n_vertices);
 	wc3c_emit_flush_trailer(s);
 	return s->failed ? -1 : 0;
 }
