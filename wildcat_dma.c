@@ -629,7 +629,25 @@ void wc_ring_drain(struct wildcat_device *wc)
 
 	if (!wc->ring_ok)
 		return;
-	if (wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping))
+	/*
+	 * NEVER touch engine registers once the engine is wedged -- not even on
+	 * the teardown path.  A wedged Wildcat can stop answering MMIO
+	 * altogether, and the reads below then take a Cheetah deferred error
+	 * trap ("Bus error response from system bus"), which is an unrecoverable
+	 * kernel panic:
+	 *
+	 *   wc_ring_drain+0x120 <- wildcat_pipe_disable <- drm_simple_kms_crtc_disable
+	 *   <- drm_atomic_helper_shutdown <- wildcat_pci_shutdown
+	 *
+	 * Hardware-hit 2026-07-31 while bringing up P3 textures: a wedge turned
+	 * every subsequent `reboot` into a panic needing a manual power cycle.
+	 * This used to run anyway when dma_stopping was set, on the theory that
+	 * teardown must drain so no in-flight CB still reads coherent slot
+	 * memory.  A wedged engine cannot be drained by definition -- the drain
+	 * always times out -- and what actually protects that memory is
+	 * wc_dma_shutdown() clearing PCI bus mastering immediately afterwards.
+	 */
+	if (wc_engine_is_wedged(wc))
 		return;
 	for (spin = 500; spin; spin--) {		/* up to ~500 ms */
 		bool idle;
@@ -1091,6 +1109,178 @@ int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq)
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	*out_seq = seq;
 	wake_up_all(&wc->submit_wq);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/* ---- P3 texture memory, gate 1 ----------------------------------------- *
+ *
+ * Upload:   one CB.  Command words and texel dwords are contiguous in the
+ *           bounce buffer and both go to WC_TBUS_FIFO, exactly as RHEL3
+ *           C3RestoreMap does it (dwFlags 8: immediate words and dwByteCount
+ *           payload both land on TBus 0x6000 because bit 0 and bit 0x8000 are
+ *           clear -- WCDmaTransfer @00036db4).
+ * Readback: two CBs.  Command words to WC_TBUS_FIFO, then a device-to-host
+ *           read of width*height*4 bytes from WC_TBUS_DB_READ, which is the
+ *           target C3SaveMap's second CGStartDma selects with dwFlags 0x125
+ *           (bit 0 set -> 0x8000, bit 2 set -> read).  Same ordered chain
+ *           shape as wc_depthvis_probe_locked.
+ *
+ * Texel byte order: the command stream carries the client's R,G,B,A byte
+ * sequence verbatim -- every copy arm of the vendor's __TCDrawPixelsTiles is a
+ * plain memcpy with no swizzle or swap.  We therefore memcpy the staging bytes
+ * and do NOT byte-swap them, while command WORDS keep their single
+ * cpu_to_le32.  Identical wire bytes on both endians; same rule
+ * wc_build_image_write already follows.
+ */
+#define WC_TEX_CMD_OFFSET	0
+#define WC_TEX_READ_DATA_OFFSET	0x100
+
+/* Cougar set the texels are broadcast to.  In the bounded single-head case the
+ * per-Cougar route word and the load mask coincide: C3TexSetMasks yields
+ * loadMask 3 for numCougars 2 / DualDisplay 1 / allocMode 0, and
+ * WCDrmInit's dwSubsystemMask for head 0 with SubsystemBitsPerHead 2 is also 3
+ * (findings p3_texture_word_level_spec sections 3 and 5b).  One transfer then
+ * writes both Cougars at the same texture address -- the mirrored layout. */
+static u32 wc_tex_cougar_mask(struct wildcat_device *wc)
+{
+	return (1u << wc->num_cougars) - 1u;
+}
+
+static int wc_tex_upload_locked(struct wildcat_device *wc, u32 width,
+				u32 height, u32 address, const void *texels)
+{
+	__le32 *cmd = wc->dmabuf;
+	u32 cmd_words, close_words, texel_bytes;
+	int ret;
+
+	texel_bytes = width * height * 4;
+	ret = wc_3d_build_tex_upload(cmd,
+				     WC3D_TEX_OPEN_WORDS +
+				     WC3D_TEX_UPLOAD_HDR_WORDS,
+				     width, height, address,
+				     wc_tex_cougar_mask(wc),
+				     wc_tex_cougar_mask(wc), &cmd_words);
+	if (ret)
+		return ret;
+	/*
+	 * The payload MUST start at the word after the upload header: that
+	 * envelope word is 0x00400000 | (w*h + 17), i.e. it describes one
+	 * contiguous block of header-plus-texels.  A gap would be parsed as
+	 * commands.  The segment close then follows the last texel.
+	 */
+	memcpy((u8 *)wc->dmabuf + cmd_words * sizeof(__le32), texels,
+	       texel_bytes);
+	ret = wc_3d_build_tex_close((__le32 *)((u8 *)wc->dmabuf +
+					       cmd_words * sizeof(__le32) +
+					       texel_bytes),
+				    WC3D_TEX_CLOSE_WORDS, &close_words);
+	if (ret)
+		return ret;
+
+	wc_dma_build_cb(wc->cb, wc->dmabuf_bus,
+			(cmd_words + close_words) * sizeof(__le32) +
+			texel_bytes,
+			WC_TBUS_FIFO, WC_CB_INT_EN, 0);
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					"texture upload timeout");
+	if (ret)
+		drm_err(&wc->drm, "tex upload: DMA failed (%d)\n", ret);
+	return ret;
+}
+
+static int wc_tex_readback_locked(struct wildcat_device *wc, u32 width,
+				  u32 height, u32 address, void *out)
+{
+	__le32 *cmd = (__le32 *)((u8 *)wc->dmabuf + WC_TEX_CMD_OFFSET);
+	u8 *data = (u8 *)wc->dmabuf + WC_TEX_READ_DATA_OFFSET;
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	__le32 *cb2 = cb1 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
+	__le32 *close;
+	u32 cmd_words, close_words, texel_bytes, close_offset;
+	int ret;
+
+	BUILD_BUG_ON((WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS) *
+		     sizeof(__le32) > WC_TEX_READ_DATA_OFFSET);
+	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
+	texel_bytes = width * height * 4;
+	close_offset = ALIGN(WC_TEX_READ_DATA_OFFSET + texel_bytes, 0x100);
+	if (close_offset + WC3D_TEX_CLOSE_WORDS * sizeof(__le32) >
+	    WC_DMABUF_SIZE)
+		return -E2BIG;
+	close = (__le32 *)((u8 *)wc->dmabuf + close_offset);
+
+	/* readMask is 1 for the bounded case: Cougar 0 owns the allocation and
+	 * is the one read back (findings p3_texture_word_level_spec section 3). */
+	ret = wc_3d_build_tex_readback(cmd,
+				       WC_TEX_READ_DATA_OFFSET / sizeof(__le32),
+				       width, height, address, 0, &cmd_words);
+	if (ret)
+		return ret;
+	ret = wc_3d_build_tex_close(close, WC3D_TEX_CLOSE_WORDS, &close_words);
+	if (ret)
+		return ret;
+	memset(data, 0xa5, texel_bytes);
+
+	wc_dma_build_cb(cb0, wc->dmabuf_bus + WC_TEX_CMD_OFFSET,
+			cmd_words * sizeof(__le32), WC_TBUS_FIFO, 0, cb1_bus);
+	wc_dma_build_cb(cb1, wc->dmabuf_bus + WC_TEX_READ_DATA_OFFSET,
+			texel_bytes,
+			WC_TBUS_DB_READ, WC_CB_READ, cb2_bus);
+	wc_dma_build_cb(cb2, wc->dmabuf_bus + close_offset,
+			close_words * sizeof(__le32), WC_TBUS_FIFO,
+			WC_CB_INT_EN, 0);
+
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					"texture readback timeout");
+	if (ret) {
+		drm_err(&wc->drm, "tex readback: DMA chain failed (%d)\n", ret);
+		return ret;
+	}
+	dma_rmb();
+	memcpy(out, data, texel_bytes);
+	return 0;
+}
+
+/* Shared entry: serialize against every other engine producer, drain the
+ * asynchronous ring, reassert the known-good route, then run one block. */
+int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
+		    u32 height, u32 address, void *buffer)
+{
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked)
+		return -EOPNOTSUPP;
+	if (WC_TEX_READ_DATA_OFFSET + width * height * 4 + 0x200 >
+	    WC_DMABUF_SIZE)
+		return -E2BIG;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = upload ?
+		wc_tex_upload_locked(wc, width, height, address, buffer) :
+		wc_tex_readback_locked(wc, width, height, address, buffer);
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
@@ -1977,6 +2167,20 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	if (wc->dma_ok)
 		wc_ring_drain(wc);
 
+	/*
+	 * A wedged engine may no longer answer MMIO at all; touching it here
+	 * risks the same unrecoverable Cheetah bus-error panic documented in
+	 * wc_ring_drain().  Skip straight to the hard safety boundary --
+	 * pci_clear_master() is what actually stops the board following a stale
+	 * control block into memory devres is about to free, and it is a
+	 * host-bridge operation, not a card register write.
+	 */
+	if (wc_engine_is_wedged(wc)) {
+		drm_warn(&wc->drm,
+			 "engine wedged at shutdown; skipping register teardown\n");
+		goto clear_master;
+	}
+
 	/* Disable all interrupt enables and acknowledge every pending status bit,
 	 * then stop the DMA controller. */
 	spin_lock_irqsave(&wc->irq_lock, flags);
@@ -1995,16 +2199,19 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	if (!i)
 		drm_warn(&wc->drm,
 			 "DMA still busy during shutdown; forcing PCI master off\n");
+clear_master:
 
 	/* This is the hard safety boundary: after clearing PCI MASTER the board
 	 * cannot follow a stale CB into memory which devres is about to free. */
 	pci_clear_master(pdev);
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
-	writel(0, wc->regs + WC_DMA_NEXTCB);
-	writel(0, wc->regs + WC_DMA_CURCB);
-	writel(0, wc->regs + WC_DMA_STATUS1);
-	readl(wc->regs + WC_DMA_CTRL);
+	if (!wc_engine_is_wedged(wc)) {
+		writel(0, wc->regs + WC_DMA_NEXTCB);
+		writel(0, wc->regs + WC_DMA_CURCB);
+		writel(0, wc->regs + WC_DMA_STATUS1);
+		readl(wc->regs + WC_DMA_CTRL);
+	}
 	wc->ring_ok = false;
 	wc->dma_ok = false;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);

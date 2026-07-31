@@ -47,6 +47,7 @@
  * udev cannot autoload it.
  */
 #include "wildcat_kms.h"
+#include "wildcat_3d_bootstrap.h"
 #include <linux/math64.h>
 #include <linux/bitops.h>
 #include <linux/uaccess.h>
@@ -239,7 +240,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY) {
 		info->features |= DRM_WILDCAT_FEATURE_SUBMIT |
 				  DRM_WILDCAT_FEATURE_DEPTH |
-				  DRM_WILDCAT_FEATURE_BLEND;
+				  DRM_WILDCAT_FEATURE_BLEND |
+				  DRM_WILDCAT_FEATURE_TEXTURE;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 	}
 
@@ -792,6 +794,107 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 	return 0;
 }
 
+/*
+ * P3 texture memory, gate 1: allocate / upload / read back / free.
+ *
+ * No sampling and no draw-state change -- this validates addressing, the 0x62
+ * register map, the 0x36 upload packet and the host byte order in isolation.
+ * Texture memory is a separate address space with no base, so a bad address
+ * here cannot reach the framebuffer.
+ */
+static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
+				 struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_texture *a = data;
+	u64 expect;
+	void *buffer;
+	u32 blocks;
+	int ret;
+
+	(void)file;
+	if (a->size != sizeof(*a) || a->level ||
+	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8)
+		return -EINVAL;
+	if (!wc3d_tex_is_pot(a->width) || !wc3d_tex_is_pot(a->height) ||
+	    a->width > 2048 || a->height > 2048)
+		return -EINVAL;
+	if (wc->raw_dma_blocked)
+		return -EOPNOTSUPP;
+
+	expect = (u64)a->width * a->height * 4;
+	blocks = wc3d_tex_rgba8_blocks(a->width, a->height);
+
+	switch (a->op) {
+	case DRM_WILDCAT_TEX_ALLOC:
+		if (a->data || a->data_size || a->address)
+			return -EINVAL;
+		if ((u64)blocks * WC3D_TEX_BLOCK_BYTES > WC_TEX_POOL_BYTES_MIN)
+			return -ENOSPC;
+		mutex_lock(&wc->dma_mutex);
+		if (wc->tex.live) {
+			mutex_unlock(&wc->dma_mutex);
+			return -EBUSY;
+		}
+		wc->tex.live = true;
+		wc->tex.address = 0;	/* single-slot allocator */
+		wc->tex.blocks = blocks;
+		wc->tex.width = a->width;
+		wc->tex.height = a->height;
+		mutex_unlock(&wc->dma_mutex);
+		a->address = 0;
+		a->blocks = blocks;
+		return 0;
+
+	case DRM_WILDCAT_TEX_FREE:
+		if (a->data || a->data_size)
+			return -EINVAL;
+		mutex_lock(&wc->dma_mutex);
+		if (!wc->tex.live || wc->tex.address != a->address) {
+			mutex_unlock(&wc->dma_mutex);
+			return -EINVAL;
+		}
+		wc->tex = (struct wc_tex_state){ };
+		mutex_unlock(&wc->dma_mutex);
+		return 0;
+
+	case DRM_WILDCAT_TEX_UPLOAD:
+	case DRM_WILDCAT_TEX_READBACK:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (!a->data || a->data_size != expect)
+		return -EINVAL;
+	mutex_lock(&wc->dma_mutex);
+	if (!wc->tex.live || wc->tex.address != a->address ||
+	    wc->tex.width != a->width || wc->tex.height != a->height) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EINVAL;
+	}
+	mutex_unlock(&wc->dma_mutex);
+
+	buffer = kvmalloc(expect, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+	if (a->op == DRM_WILDCAT_TEX_UPLOAD &&
+	    copy_from_user(buffer, u64_to_user_ptr(a->data), expect)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	ret = wc_tex_transfer(wc, a->op == DRM_WILDCAT_TEX_UPLOAD,
+			      a->width, a->height, a->address, buffer);
+	if (ret)
+		goto out;
+	if (a->op == DRM_WILDCAT_TEX_READBACK &&
+	    copy_to_user(u64_to_user_ptr(a->data), buffer, expect))
+		ret = -EFAULT;
+out:
+	kvfree(buffer);
+	return ret;
+}
+
 static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file)
 {
@@ -852,6 +955,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);

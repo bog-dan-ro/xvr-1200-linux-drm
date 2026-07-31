@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	6	/* ABI 1.6: blend/alpha fragment state */
+#define DRM_WILDCAT_ABI_MINOR	7	/* ABI 1.7: texture memory gate 1 */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -21,6 +21,7 @@
 #define DRM_WILDCAT_FEATURE_ACCEL_2D	(1ULL << 3)	/* DRM_IOCTL_WILDCAT_2D */
 #define DRM_WILDCAT_FEATURE_DEPTH	(1ULL << 4)	/* depth state + CLEAR_DEPTH */
 #define DRM_WILDCAT_FEATURE_BLEND	(1ULL << 5)	/* blend/alpha state + RGBA vertices */
+#define DRM_WILDCAT_FEATURE_TEXTURE	(1ULL << 6)	/* DRM_IOCTL_WILDCAT_TEXTURE */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -250,5 +251,48 @@ struct drm_wildcat_clear {
 #define DRM_WILDCAT_CLEAR	0x04
 #define DRM_IOCTL_WILDCAT_CLEAR \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_CLEAR, struct drm_wildcat_clear)
+
+/*
+ * Texture memory, gate 1 (ABI 1.7, DRM_WILDCAT_FEATURE_TEXTURE).
+ *
+ * Deliberately minimal: allocate a level in the card's separate texture
+ * address space, push texels into it, and read them back out.  There is no
+ * sampling, no binding to a draw and no vertex-format change -- this exists
+ * to validate addressing, the 0x62 register map, the upload packet and the
+ * host byte order in isolation before any of that is attempted.
+ *
+ * Bounded case only: 2D, RGBA8, level 0, no border, power-of-two extents.
+ * `data` points at width*height*4 bytes of canonical R,G,B,A byte sequence in
+ * ascending address order, rows top-first -- the same convention the 2D path
+ * already uses, and endian-neutral by construction.
+ *
+ * ALLOC fills in `address` and `blocks`; UPLOAD, READBACK and FREE take the
+ * `address` a previous ALLOC returned.  Exactly one texture may be live at a
+ * time; ALLOC returns -EBUSY otherwise.
+ */
+#define DRM_WILDCAT_TEX_ALLOC		1
+#define DRM_WILDCAT_TEX_UPLOAD		2
+#define DRM_WILDCAT_TEX_READBACK	3
+#define DRM_WILDCAT_TEX_FREE		4
+
+#define DRM_WILDCAT_TEX_FORMAT_RGBA8	0
+
+struct drm_wildcat_texture {
+	__u32 size;		/* = sizeof(struct drm_wildcat_texture) */
+	__u32 op;		/* DRM_WILDCAT_TEX_* */
+	__u32 format;		/* DRM_WILDCAT_TEX_FORMAT_* */
+	__u32 width;		/* power of two, <= 2048 */
+	__u32 height;		/* power of two, <= 2048 */
+	__u32 level;		/* must be 0 */
+	__u32 address;		/* ALLOC: out.  UPLOAD/READBACK/FREE: in */
+	__u32 blocks;		/* ALLOC: out, 2048-byte allocator blocks */
+	__u64 data;		/* UPLOAD: in.  READBACK: out.  else 0 */
+	__u64 data_size;	/* bytes at `data`; must be width*height*4 */
+};
+
+#define DRM_WILDCAT_TEXTURE	0x05
+#define DRM_IOCTL_WILDCAT_TEXTURE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXTURE, \
+		 struct drm_wildcat_texture)
 
 #endif

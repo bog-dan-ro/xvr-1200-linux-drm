@@ -908,4 +908,206 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 	return 0;
 }
 
+/* ---- P3 texture memory, gate 1 (upload + readback, no sampling) --------- *
+ *
+ * Both blocks are transcriptions of the RHEL3 *kernel* driver's own texture
+ * DMA immediate-word images, restricted to the bounded bring-up case: 2D,
+ * RGBA8, level 0, border 0, extent 1, allocMode 0, one alloc-owning Cougar.
+ * Word-by-word evidence and the envelope arithmetic that pins every packet
+ * length are in findings/phase7_dri/p3_texture_command_oracle_2026-07-31.md
+ * section 5 (and the companion p3_texture_word_level_spec, sections 5b/6/7).
+ *
+ * Nothing here depends on the Solaris side.  The two packet lengths that are
+ * not already proved in the companion spec are pinned by the RHEL3 envelopes:
+ *   0x36|format -> header + 3 geometry words + w*h data  (C3RestoreMap, whose
+ *      0x00400000 envelope is (w*h + immWords - 1) and balances only at that);
+ *   0x42|format -> header + 3 geometry words             (C3SaveMap, whose
+ *      0x00400010 envelope balances only at 4, given 0x51000000 is one word --
+ *      itself pinned by WCDmaTransfer's cougarNop descriptor sending exactly
+ *      one such word with dwControlAndTransferCount = 0x4000004).
+ */
+#define WC3D_TEX_UPLOAD_HDR_WORDS	18u
+#define WC3D_TEX_READBACK_WORDS		17u
+#define WC3D_TEX_OPEN_WORDS		7u
+#define WC3D_TEX_CLOSE_WORDS		3u
+
+/* RGBA8: __CGTexelFormatTable[0], restore bits 0x00f08000 / save 0x00f08000. */
+#define WC3D_TEX_RGBA8_UPLOAD_CMD	0x36f08000u
+#define WC3D_TEX_RGBA8_READBACK_CMD	0x42f08000u
+/* CGSetupControl[dimension=2] | 0x1000000. */
+#define WC3D_TEX_SETUP_CONTROL_2D	0x01001000u
+/* One allocator block is 2048 bytes; the address register counts 4-byte units,
+ * so one block advances the address by 0x200.  RGBA8 tiles 16x32 texels. */
+#define WC3D_TEX_BLOCK_BYTES		2048u
+#define WC3D_TEX_ADDRESS_PER_BLOCK	0x200u
+#define WC3D_TEX_RGBA8_TILE_W		16u
+#define WC3D_TEX_RGBA8_TILE_H		32u
+
+/*
+ * PassThrough segment bracket.
+ *
+ * ATTEMPT 1 OMITTED THIS AND THE ENGINE STALLED (see the write-up, section 5b).
+ * Neither C3RestoreMap nor C3FillTextureFrame emits it, because in the vendor
+ * flow the CLIENT has already opened the segment: __C3ValidateSystem wraps
+ * __CGLoadTextureFrames in `0x400002, 0x5b000002, 0x5a000000` ...
+ * `0x400002, 0x5a000001, 0x5b000001`, and the kernel's texture DMAs are issued
+ * while that segment is still open.  A kernel-standalone submission has no
+ * such enclosing transaction and must open one itself.
+ *
+ * The open sequence is the one __TCDrawTexelsColor emits immediately before
+ * the load frame (companion spec section 5a) -- byte-identical to the prologue
+ * of wc3d_build_readback_rect_setup above, which is hardware-proven here.
+ */
+static inline int wc3d_build_tex_segment_open(struct wc3d_writer *writer)
+{
+	wc3d_u32 start = writer->count;
+
+	if (wc3d_put(writer, 0x00400006) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x53000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x61080000) ||	/* bit 19 only -> one operand */
+	    wc3d_put(writer, 0xff000000) ||
+	    writer->count - start != WC3D_TEX_OPEN_WORDS)
+		return -1;
+	return 0;
+}
+
+static inline int wc3d_build_tex_segment_close(struct wc3d_writer *writer)
+{
+	wc3d_u32 start = writer->count;
+
+	if (wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_TEX_CLOSE_WORDS)
+		return -1;
+	return 0;
+}
+
+static inline wc3d_u32 wc3d_tex_log2(wc3d_u32 v)
+{
+	wc3d_u32 n = 0;
+
+	while (v > 1u) {
+		v >>= 1;
+		n++;
+	}
+	return n;
+}
+
+static inline int wc3d_tex_is_pot(wc3d_u32 v)
+{
+	return v && !(v & (v - 1u));
+}
+
+/* RGBA8 footprint in allocator blocks: ceil(w/16) * ceil(h/32).  16*32*4 =
+ * 2048 == one block, so this is exact for the bounded case. */
+static inline wc3d_u32 wc3d_tex_rgba8_blocks(wc3d_u32 width, wc3d_u32 height)
+{
+	wc3d_u32 tiles_x = (width + WC3D_TEX_RGBA8_TILE_W - 1u) /
+			   WC3D_TEX_RGBA8_TILE_W;
+	wc3d_u32 tiles_y = (height + WC3D_TEX_RGBA8_TILE_H - 1u) /
+			   WC3D_TEX_RGBA8_TILE_H;
+
+	return tiles_x * tiles_y;
+}
+
+/*
+ * configuration register (0x62 group bit 1), load/restore form:
+ *   border<<31 | log2(depth)<<8 | log2(width) | log2(height)<<4 | texMemFormat
+ * Bounded case: border 0, depth 1, textureMemoryFormat 0 (RGBA8).
+ */
+static inline wc3d_u32
+wc3d_tex_configuration_2d(wc3d_u32 width, wc3d_u32 height)
+{
+	return wc3d_tex_log2(width) | (wc3d_tex_log2(height) << 4);
+}
+
+/*
+ * Upload command header, C3RestoreMap @0002699f restricted to n = 1.
+ * The caller appends exactly width*height texel dwords immediately after.
+ *
+ * load_mask is the Cougar set the texels are broadcast to (3 for the mirrored
+ * two-Cougar single-head case); route_mask is HScreen[head].dwSubsystemMask,
+ * which for head 0 with 2 subsystem bits per head is also 3 -- that is the
+ * mechanism by which one transfer writes both Cougars at the same address.
+ */
+static inline int
+wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 width,
+			  wc3d_u32 height, wc3d_u32 address,
+			  wc3d_u32 load_mask, wc3d_u32 route_mask)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 payload = width * height;
+
+	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
+	    width > 2048u || height > 2048u ||
+	    !load_mask || load_mask > 0xffu ||
+	    !route_mask || route_mask > 0xffu ||
+	    (address & 0x80000000u))
+		return -1;
+	if (wc3d_put(writer, 0x00400000u |
+			     (payload + WC3D_TEX_UPLOAD_HDR_WORDS - 1u)) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c000000u | load_mask) ||
+	    wc3d_put(writer, 0x61080001) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0xff000000) ||
+	    wc3d_put(writer, 0x62100003) ||
+	    wc3d_put(writer, WC3D_TEX_SETUP_CONTROL_2D) ||
+	    wc3d_put(writer, wc3d_tex_configuration_2d(width, height)) ||
+	    wc3d_put(writer, 0x00000000) ||	/* miscControl: SGIS colour mask */
+	    wc3d_put(writer, 0x5c000000u | route_mask) ||
+	    wc3d_put(writer, 0x62000008) ||
+	    wc3d_put(writer, address) ||
+	    wc3d_put(writer, 0x5c000000u | load_mask) ||
+	    wc3d_put(writer, WC3D_TEX_RGBA8_UPLOAD_CMD) ||
+	    wc3d_put(writer, width << 16) ||
+	    wc3d_put(writer, height << 16) ||
+	    wc3d_put(writer, 0x00010000) ||	/* depth 1 */
+	    writer->count - start != WC3D_TEX_UPLOAD_HDR_WORDS)
+		return -1;
+	return 0;
+}
+
+/*
+ * Readback command block, C3SaveMap @000266db restricted to extent 1.
+ * The caller follows this with a device-to-host read descriptor of
+ * width*height*4 bytes; no data words belong to this block.
+ */
+static inline int
+wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 width,
+			    wc3d_u32 height, wc3d_u32 address,
+			    wc3d_u32 cougar)
+{
+	wc3d_u32 start = writer->count;
+
+	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
+	    width > 2048u || height > 2048u || cougar > 7u ||
+	    (address & 0x80000000u))
+		return -1;
+	if (wc3d_put(writer, 0x00400000u | (WC3D_TEX_READBACK_WORDS - 1u)) ||
+	    wc3d_put(writer, 0x54ff00ffu | (0x100u << cougar)) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x61000001) ||
+	    wc3d_put(writer, 0x00000000) ||	/* GCR */
+	    wc3d_put(writer, 0x6200000b) ||
+	    wc3d_put(writer, WC3D_TEX_SETUP_CONTROL_2D) ||
+	    wc3d_put(writer, wc3d_tex_configuration_2d(width, height)) ||
+	    wc3d_put(writer, address) ||
+	    wc3d_put(writer, WC3D_TEX_RGBA8_READBACK_CMD) ||
+	    wc3d_put(writer, width << 16) ||
+	    wc3d_put(writer, height << 16) ||
+	    wc3d_put(writer, 0x00010000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, 0x51000000) ||
+	    writer->count - start != WC3D_TEX_READBACK_WORDS)
+		return -1;
+	return 0;
+}
+
 #endif /* _WILDCAT_3D_BOOTSTRAP_H_ */

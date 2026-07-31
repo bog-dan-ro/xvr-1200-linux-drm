@@ -305,6 +305,92 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 	return 0;
 }
 
+/*
+ * P3 gate 1 texture command blocks.
+ *
+ * Each emits the PassThrough segment OPEN followed by the vendor block.  The
+ * upload caller then appends width*height texel dwords (the upload envelope
+ * already accounts for them) and finally wc_3d_build_tex_close(); the readback
+ * caller puts the device-to-host descriptor between the two.  Attempt 1 left
+ * the bracket out and the engine stalled -- see wildcat_3d_bootstrap.h.
+ */
+int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 width,
+			   u32 height, u32 address, u32 load_mask,
+			   u32 route_mask, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (capacity_words < WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS)
+		return -E2BIG;
+	if (wc3d_build_tex_segment_open(&writer) ||
+	    wc3d_build_texture_upload(&writer, width, height, address,
+				      load_mask, route_mask))
+		return -EINVAL;
+	if (emit.index != writer.count ||
+	    writer.count != WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+int wc_3d_build_tex_close(__le32 *dst, u32 capacity_words, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (capacity_words < WC3D_TEX_CLOSE_WORDS)
+		return -E2BIG;
+	if (wc3d_build_tex_segment_close(&writer))
+		return -EINVAL;
+	if (emit.index != writer.count ||
+	    writer.count != WC3D_TEX_CLOSE_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 width,
+			     u32 height, u32 address, u32 cougar,
+			     u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (capacity_words < WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS)
+		return -E2BIG;
+	if (wc3d_build_tex_segment_open(&writer) ||
+	    wc3d_build_texture_readback(&writer, width, height, address,
+					cougar))
+		return -EINVAL;
+	if (emit.index != writer.count ||
+	    writer.count != WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table)
 {

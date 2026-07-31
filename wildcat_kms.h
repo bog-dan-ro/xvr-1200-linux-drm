@@ -132,6 +132,31 @@ struct wc_job {
  * proved Solaris virgin/save/restore distinction without pretending that
  * multi-context switching exists yet.
  */
+/*
+ * Texture-memory bookkeeping, gate 1.
+ *
+ * Texture memory is a SEPARATE address space with no base: the RHEL3 kernel
+ * seeds each Cougar's free list with one block {address 0, size >> 11} and
+ * never adds a VRAM or aperture offset anywhere in the path
+ * (findings p3_texture_word_level_spec section 4).  So a bad address here
+ * cannot reach the framebuffer.
+ *
+ * This is NOT a port of the vendor allocator (CGTexGetFromFreeList /
+ * CGTexReturnToFreeList).  Gate 1 needs exactly one live texture, so this is a
+ * deliberately trivial single-slot allocator that always hands out address 0.
+ * The real pool size comes from HwConfig.dwTextureMemorySize, which the DDX
+ * derives and we have not ported, so the bound below is the smallest size the
+ * DDX can report (16 MB) -- conservative for every board.
+ */
+#define WC_TEX_POOL_BYTES_MIN	0x1000000u	/* smallest DDX-reported size */
+
+struct wc_tex_state {
+	bool live;		/* one texture at a time */
+	u32 address;		/* 4-byte units, as the 0x62 bit-3 register wants */
+	u32 blocks;		/* 2048-byte allocator blocks */
+	u32 width, height;
+};
+
 struct wc_3d_context {
 	bool bootstrap_emitted;
 	bool execute_table_emitted;
@@ -242,6 +267,7 @@ struct wildcat_device {
 	u64 submit_seq_render_done;	/* last fragment-drained sequence (FINISH) */
 	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
+	struct wc_tex_state tex;	/* P3 gate 1: single texture slot */
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
@@ -313,6 +339,8 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 		u32 clear_depth, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
+int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
+		    u32 height, u32 address, void *buffer);
 int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);
 
 /* ---- wildcat_3d.c ------------------------------------------------------- */
@@ -340,6 +368,13 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				u32 *setup_words, u32 *close_words);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table);
+int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 width,
+			   u32 height, u32 address, u32 load_mask,
+			   u32 route_mask, u32 *out_words);
+int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 width,
+			     u32 height, u32 address, u32 cougar,
+			     u32 *out_words);
+int wc_3d_build_tex_close(__le32 *dst, u32 capacity_words, u32 *out_words);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */
 void wc_ucode_load(struct wildcat_device *wc);
