@@ -672,11 +672,37 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 
 	wc3c_begin(s, WC3C_CMD_STATE_TEXTURE);
 	if (enabled) {
-		wc3c_put(s, 0x00400011);
+		wc3c_put(s, 0x0040001b);
 		wc3c_put(s, 0x5b000002);
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
 		wc3c_put(s, 0x54ff00ff);
+		/*
+		 * The two five-word texture-environment records.
+		 * __C3ValidateTexturing emits BOTH unconditionally, ahead of the
+		 * frames, and this is the packet that actually applies the texture:
+		 * without the combine equation the unit contributes nothing and a
+		 * textured draw comes out as pure vertex colour.
+		 *
+		 * Unit 0, GL_MODULATE with an RGBA base format:
+		 *   (0|0xffc00008) << 9 | 0x80000000 | (0|0xff800100) << 9, whose
+		 *   two shifts truncate to 0x1000 and 0x20000 => 0x80021000, with
+		 *   RGB and alpha source/operand control 0x21 and a zero packed
+		 *   environment colour.
+		 * Unit 1 has no bound texture, so its combine equation is
+		 * explicitly zeroed and the other three words keep their zero
+		 * initialisation.
+		 */
+		wc3c_put(s, 0x6d00000f);
+		wc3c_put(s, 0x80021000);
+		wc3c_put(s, 0x00000021);
+		wc3c_put(s, 0x00000021);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x6d01000f);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x5c000003);		/* both Cougars */
 		wc3c_put(s, 0x62380007);		/* 6 sampler registers */
 		wc3c_put(s, 0x20001000);		/* target mode: 2D, NEAREST/NEAREST */

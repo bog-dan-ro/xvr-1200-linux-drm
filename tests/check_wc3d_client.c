@@ -476,8 +476,13 @@ int main(void)
 	 */
 	{
 		static const uint32_t bind[] = {
-			0x00400011, 0x5b000002, 0x5a000000, 0x53000000,
-			0x54ff00ff, 0x5c000003, 0x62380007, 0x20001000,
+			0x0040001b, 0x5b000002, 0x5a000000, 0x53000000,
+			0x54ff00ff,
+			0x6d00000f, 0x80021000, 0x00000021, 0x00000021,
+			0x00000000,
+			0x6d01000f, 0x00000000, 0x00000000, 0x00000000,
+			0x00000000,
+			0x5c000003, 0x62380007, 0x20001000,
 			0x00000000, 0x7c008400, 0x00000000, 0x00000000,
 			0x00000000, 0x62000008, 0x00000000, 0x5c0000ff,
 			0x61000001, 0x80221000, 0x00400002, 0x5a000001,
@@ -505,7 +510,7 @@ int main(void)
 		      WC3C_CMD_STATE_TEXTURE &&
 		      stream.entries[WC3C_STATE_ENTRIES].words ==
 		      sizeof(bind) / sizeof(bind[0]),
-		      "the bind block is one 21-word STATE_TEXTURE entry");
+		      "the bind block is one 31-word STATE_TEXTURE entry");
 		for (i = 0; i < sizeof(bind) / sizeof(bind[0]); i++) {
 			if (words[start + i] != bind[i]) {
 				printf("  texture bind word %u: %08x != %08x\n",
@@ -580,8 +585,8 @@ int main(void)
 		      "textured+depth base builds");
 		wc3c_emit_texture_state(&stream, &tex, &frag);
 		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
-		check(!stream.failed && words[start + 14] == 0x200 &&
-		      words[start + 17] == 0x82221000,
+		check(!stream.failed && words[start + 24] == 0x200 &&
+		      words[start + 27] == 0x82221000,
 		      "the bind block carries the allocation address and depth bit");
 		wc3c_emit_fragment_state(&stream, &frag);
 		check(!stream.failed &&

@@ -538,10 +538,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * the same explicit teardown as depth and blend because the vendor
 		 * clears bit 17 (& 0xfffdffff) when no unit is active.
 		 */
-		if (n != 21 && n != 10)
+		if (n != 31 && n != 10)
 			return -EINVAL;
-		texture = n == 21;
-		if (hdr != (texture ? 0x00400011 : 0x00400006) ||
+		texture = n == 31;
+		if (hdr != (texture ? 0x0040001b : 0x00400006) ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
@@ -553,20 +553,38 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (texture) {
 			if (!tex->live)
 				return -EINVAL;
-			if (wc_cmd_word(cmd, off + 5) != 0x5c000003 ||
-			    wc_cmd_word(cmd, off + 6) != 0x62380007 ||
-			    wc_cmd_word(cmd, off + 7) != 0x20001000 ||
-			    wc_cmd_word(cmd, off + 8) != 0x00000000 ||
-			    wc_cmd_word(cmd, off + 9) != 0x7c008400 ||
-			    wc_cmd_word(cmd, off + 10) != 0x00000000 ||
+			/*
+			 * The two five-word 0x6d texture-environment records
+			 * come first, exactly as __C3ValidateTexturing emits
+			 * them: GL_MODULATE over an RGBA base format on unit 0,
+			 * and an unbound unit 1 whose combine equation the
+			 * vendor explicitly zeroes.
+			 */
+			if (wc_cmd_word(cmd, off + 5) != 0x6d00000f ||
+			    wc_cmd_word(cmd, off + 6) != 0x80021000 ||
+			    wc_cmd_word(cmd, off + 7) != 0x00000021 ||
+			    wc_cmd_word(cmd, off + 8) != 0x00000021 ||
+			    wc_cmd_word(cmd, off + 9) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 10) != 0x6d01000f ||
 			    wc_cmd_word(cmd, off + 11) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 12) != 0x00000000 ||
-			    wc_cmd_word(cmd, off + 13) != 0x62000008 ||
-			    wc_cmd_word(cmd, off + 14) != tex->address ||
-			    wc_cmd_word(cmd, off + 15) != 0x5c0000ff ||
-			    wc_cmd_word(cmd, off + 16) != 0x61000001)
+			    wc_cmd_word(cmd, off + 13) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 14) != 0x00000000)
 				return -EINVAL;
-			geometry_mode = wc_cmd_word(cmd, off + 17);
+			if (wc_cmd_word(cmd, off + 15) != 0x5c000003 ||
+			    wc_cmd_word(cmd, off + 16) != 0x62380007 ||
+			    wc_cmd_word(cmd, off + 17) != 0x20001000 ||
+			    wc_cmd_word(cmd, off + 18) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 19) != 0x7c008400 ||
+			    wc_cmd_word(cmd, off + 20) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 21) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 22) != 0x00000000 ||
+			    wc_cmd_word(cmd, off + 23) != 0x62000008 ||
+			    wc_cmd_word(cmd, off + 24) != tex->address ||
+			    wc_cmd_word(cmd, off + 25) != 0x5c0000ff ||
+			    wc_cmd_word(cmd, off + 26) != 0x61000001)
+				return -EINVAL;
+			geometry_mode = wc_cmd_word(cmd, off + 27);
 		} else {
 			if (wc_cmd_word(cmd, off + 5) != 0x61000001)
 				return -EINVAL;

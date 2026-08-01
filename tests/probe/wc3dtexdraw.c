@@ -305,15 +305,41 @@ static int tex_ioctl(struct drm_wildcat_texture *a)
 	return ret;
 }
 
-static int wait_sequence(uint64_t sequence)
+static int wait_sequence(uint64_t sequence, uint32_t flags)
 {
 	struct drm_wildcat_wait wait = {
 		.size = sizeof(wait),
+		.flags = flags,
 		.sequence = sequence,
 		.timeout_ns = 1000000000ULL,
 	};
 
 	return drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &wait);
+}
+
+/*
+ * A DRAW's own sequence is the SOURCE-CONSUMED fence: it says the command
+ * stream was read out of the BO, NOT that fragments have landed in the image.
+ * Only SUBMIT_FINISH advances the render-finished fence.  Reading BAR0 after
+ * the draw fence alone samples a framebuffer that is still being written --
+ * which is exactly how this probe first reported "the DRAW completes but paints
+ * nothing", and it cost a day of chasing the texture emitter.  wc3ddepth, the
+ * one test that proves a triangle paints readable pixels, does this pairing.
+ */
+static int finish_render(uint64_t draw_sequence)
+{
+	struct drm_wildcat_submit submit = {
+		.size = sizeof(submit),
+		.op = DRM_WILDCAT_SUBMIT_FINISH,
+	};
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit))
+		return -1;
+	if (submit.out_sequence < draw_sequence) {
+		errno = EIO;
+		return -1;
+	}
+	return wait_sequence(submit.out_sequence, DRM_WILDCAT_WAIT_RENDER);
 }
 
 static int clear_color(uint32_t color)
@@ -326,7 +352,7 @@ static int clear_color(uint32_t color)
 
 	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_CLEAR, &clear))
 		return -1;
-	return wait_sequence(clear.out_sequence);
+	return wait_sequence(clear.out_sequence, 0);
 }
 
 struct command_bo {
@@ -401,7 +427,9 @@ static int submit_draw(void)
 		destroy_command(bo);
 		return -1;
 	}
-	ret = wait_sequence(submit.out_sequence);
+	ret = wait_sequence(submit.out_sequence, 0);
+	if (!ret)
+		ret = finish_render(submit.out_sequence);
 	destroy_command(bo);
 	return ret;
 }
@@ -422,10 +450,19 @@ static void put_st_vertex(float *v, float s, float t, float x, float y)
 	v[7] = 0.0f;
 }
 
-static void emit_textured_quad(void)
+/*
+ * When `constant_st` is set, every vertex carries the SAME texcoord instead of
+ * the 0..1 ramp.  That distinguishes the two ways a textured draw can come out
+ * as one flat texel: if the constant run samples the texel that constant names,
+ * the hardware IS reading the per-vertex texcoord and the ramp is failing to
+ * interpolate; if it still samples (0,0), the vertex texcoord is being ignored
+ * altogether and the unit is using its current/default coordinate.
+ */
+static void emit_textured_quad(int constant_st, float cs, float ct)
 {
 	float v[6 * WC3C_ST_FLOATS_PER_VERTEX];
 	float *p = v;
+	unsigned i;
 
 	put_st_vertex(p, 0.0f, 0.0f, -QUAD, -QUAD); p += 8;
 	put_st_vertex(p, 1.0f, 0.0f,  QUAD, -QUAD); p += 8;
@@ -434,6 +471,12 @@ static void emit_textured_quad(void)
 	put_st_vertex(p, 0.0f, 0.0f, -QUAD, -QUAD); p += 8;
 	put_st_vertex(p, 1.0f, 1.0f,  QUAD,  QUAD); p += 8;
 	put_st_vertex(p, 0.0f, 1.0f, -QUAD,  QUAD);
+
+	if (constant_st)
+		for (i = 0; i < 6; i++) {
+			v[i * WC3C_ST_FLOATS_PER_VERTEX + 0] = cs;
+			v[i * WC3C_ST_FLOATS_PER_VERTEX + 1] = ct;
+		}
 
 	wc3c_emit_triangles_st(&stream, v, 6);
 }
@@ -462,7 +505,9 @@ static unsigned quad_coord(unsigned span, int upper)
 	return (unsigned)(lo + (hi - lo) * (upper ? 0.75f : 0.25f));
 }
 
-static int run_sampling_gate(void)
+static uint32_t texcoord_fn_override;
+
+static int run_sampling_gate(int constant_st, float cs, float ct)
 {
 	unsigned left = quad_coord(W, 0), right = quad_coord(W, 1);
 	unsigned top = quad_coord(H, 0), bottom = quad_coord(H, 1);
@@ -486,12 +531,30 @@ static int run_sampling_gate(void)
 			return 1;
 		}
 		wc3c_emit_texture_state(&stream, &tex, NULL);
-		emit_textured_quad();
+		emit_textured_quad(constant_st, cs, ct);
 		wc3c_emit_flush_trailer(&stream);
 		if (stream.failed) {
 			check(0, "textured draw stream builds");
 			return 1;
 		}
+	}
+	/*
+	 * PROBE-ONLY override, never a driver default: retarget the texcoord
+	 * function (register 51) to test which code routes the PER-VERTEX
+	 * coordinate.  0xa0 is the vendor's no-texgen, identity-matrix value and
+	 * is what the emitter ships; if the vertex texcoord only reaches the
+	 * unit under a different code, this is how we find out without guessing
+	 * in the emitter.
+	 */
+	if (texcoord_fn_override) {
+		unsigned k;
+
+		for (k = 0; k + 1 < stream.count; k++)
+			if (command[k] == 0x1c019801) {
+				printf("  override: texcoord function %#x -> %#x\n",
+				       command[k + 1], texcoord_fn_override);
+				command[k + 1] = texcoord_fn_override;
+			}
 	}
 	printf("  stream: %u words, %u entries\n", stream.count,
 	       stream.entry_count);
@@ -523,6 +586,61 @@ static int run_sampling_gate(void)
 		printf("  vertical orientation: t %s window y\n",
 		       flipped ? "increases upward (flipped)" : "follows");
 	return left_ok && right_ok ? 0 : 1;
+}
+
+/*
+ * CONTROL.  Exactly wc3c_build_draw(): state block, plain triangle, trailer,
+ * with no texture state whatsoever.  This is the stream wc3dtest already proves
+ * on hardware, run through THIS file's modeset, CLEAR, submit and BAR0 read, so
+ * that a failure in the restore gate can be attributed to the texture emitter
+ * rather than to the scaffolding around it.  Never skip this control: the whole
+ * texture investigation hangs on the restore gate's result meaning what it says.
+ */
+static int run_plain_gate(int with_fragment_state)
+{
+	struct rgb centre;
+
+	if (clear_color(0x00000000)) {
+		fprintf(stderr, "CLEAR failed: %s\n", strerror(errno));
+		return 1;
+	}
+	if (wc3c_emit_state_block(&stream, W, H)) {
+		check(0, "plain state block builds");
+		return 1;
+	}
+	/*
+	 * wc3ddepth -- the one test that proves a triangle paints readable
+	 * pixels -- emits a fragment/depth transition before its triangle, and
+	 * the canonical state block does not.  This bisects whether that block
+	 * is what actually enables fragments.
+	 */
+	if (with_fragment_state) {
+		struct wc3c_fragment_state frag = {
+			.depth_func = 7,	/* GL_ALWAYS */
+			.alpha_func = 7,
+			.depth_test = 1,
+			.depth_write = 1,
+		};
+
+		wc3c_emit_fragment_state(&stream, &frag);
+	}
+	emit_plain_triangle();
+	wc3c_emit_flush_trailer(&stream);
+	if (stream.failed) {
+		check(0, "plain stream builds");
+		return 1;
+	}
+	if (submit_draw()) {
+		check(0, "plain DRAW completes");
+		return 1;
+	}
+	check(1, "plain DRAW completes");
+	centre = read_rgb(W / 2, H / 2);
+	printf("  centre (%4u,%4u)=%02x/%02x/%02x\n", W / 2, H / 2,
+	       centre.r, centre.g, centre.b);
+	check(rgb_equal(centre, (struct rgb){ 0xff, 0xff, 0x00 }),
+	      "the control triangle paints the plain vertex colour");
+	return rgb_equal(centre, (struct rgb){ 0xff, 0xff, 0x00 }) ? 0 : 1;
 }
 
 /*
@@ -630,9 +748,27 @@ int main(int argc, char **argv)
 	 * bring-up runs them separately before running them together.
 	 */
 	ret = 0;
+	if (!which || !strcmp(which, "plain")) {
+		printf("\n== control: plain untextured triangle ==\n");
+		ret |= run_plain_gate(0);
+	}
+	if (which && !strncmp(which, "fn", 2)) {
+		texcoord_fn_override = (uint32_t)strtoul(which + 2, NULL, 16);
+		printf("\n== probe: texcoord function override %#x ==\n",
+		       texcoord_fn_override);
+		ret |= run_sampling_gate(0, 0.0f, 0.0f);
+	}
+	if (which && !strcmp(which, "stconst")) {
+		printf("\n== probe: every vertex carries s,t = 0.99 ==\n");
+		ret |= run_sampling_gate(1, 0.99f, 0.99f);
+	}
+	if (which && !strcmp(which, "plaindepth")) {
+		printf("\n== control: plain triangle + fragment/depth block ==\n");
+		ret |= run_plain_gate(1);
+	}
 	if (!which || !strcmp(which, "sample")) {
 		printf("\n== textured quad ==\n");
-		ret |= run_sampling_gate();
+		ret |= run_sampling_gate(0, 0.0f, 0.0f);
 	}
 	if (!which || !strcmp(which, "restore")) {
 		printf("\n== texture disable and restore ==\n");
