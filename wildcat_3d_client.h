@@ -88,6 +88,7 @@
  */
 #define WC3C_STATE_ENTRIES		15u
 #define WC3C_FRAGMENT_STATE_ENTRIES	2u
+/* Maximum, reached only by an off->on transition; see wc3c_emit_texture_state. */
 #define WC3C_TEXTURE_STATE_ENTRIES	9u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES - \
@@ -156,6 +157,14 @@ struct wc3c_texture_state {
 	uint32_t height;
 	uint32_t address;
 	int enabled;
+	/*
+	 * Whether texturing was effectively enabled in the state this stream is
+	 * transitioning FROM.  It is not bookkeeping for its own sake: three of
+	 * the geometry-side packets are emitted by the vendor only on a real
+	 * transition, and sending them when nothing changed is what broke the
+	 * first hardware attempt.  See wc3c_emit_texture_state.
+	 */
+	int prev_enabled;
 };
 
 /* The configuration register carries log2 of each extent, so only powers of two
@@ -603,6 +612,20 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * must agree with `tex->enabled` so both blocks compose the same geometry and
  * vertex modes.
  *
+ * THREE OF THE PACKETS ARE TRANSITION-GATED, and getting that wrong is not
+ * cosmetic: the first hardware attempt emitted all of them unconditionally and
+ * a plain untextured triangle stopped rasterizing.  `tex->prev_enabled` says
+ * what the previous state was, and the gates below reproduce the vendor's
+ * exactly (findings/phase7_dri/avp_texture_re_audit_2026-08-01.md, the
+ * "exact live gate" table and the transition ledger):
+ *
+ *   B  0x1c453002 wrap control  only while a unit is effectively enabled
+ *   A  0x1c019801 texcoord fn   only on a real on/off transition
+ *   C  0x1c00d801 lighting ctl  only when register 27 actually changes
+ *
+ * The other five packets carry values the hardware-proven untextured path
+ * already emits every draw, so they stay unconditional.
+ *
  * Word-level evidence for every value:
  * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md sections
  * 5a-5i and 8, and the load/use frame of p3_texture_word_level_spec section 7.
@@ -681,16 +704,33 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x5b000001);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* wrap control + its constant */
-	wc3c_put(s, 0x1c453002);
-	wc3c_put(s, wrap);
-	wc3c_put(s, 0x00000008);
-	wc3c_end(s);
+	/*
+	 * B: wrap control.  The vendor gates this on "at least one unit is
+	 * effectively enabled", so it is NEVER emitted with texturing off, under
+	 * any transition -- not even to restore the zero.  Emitting it anyway is
+	 * what broke an otherwise-proven untextured triangle on the first
+	 * hardware attempt.
+	 */
+	if (enabled) {
+		wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+		wc3c_put(s, 0x1c453002);
+		wc3c_put(s, wrap);
+		wc3c_put(s, 0x00000008);
+		wc3c_end(s);
+	}
 
-	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* texcoord function */
-	wc3c_put(s, 0x1c019801);
-	wc3c_put(s, enabled ? 0x000000a0 : 0x00000000);
-	wc3c_end(s);
+	/*
+	 * A: texcoord function.  Gated on the texture-control changed mask
+	 * (& 0x9f300), which is only non-zero on a real transition -- so the
+	 * zero-restore goes out when disabling something that WAS enabled, and
+	 * nothing goes out in a context that never had texturing.
+	 */
+	if (enabled || tex->prev_enabled) {
+		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+		wc3c_put(s, 0x1c019801);
+		wc3c_put(s, enabled ? 0x000000a0 : 0x00000000);
+		wc3c_end(s);
+	}
 
 	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
 	wc3c_put(s, 0x1080b005);
@@ -717,10 +757,18 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	wc3c_put(s, enabled ? 0x0000001b : 0x0000001a);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* geometry lighting control */
-	wc3c_put(s, 0x1c00d801);
-	wc3c_put(s, wrap);
-	wc3c_end(s);
+	/*
+	 * C: geometry lighting control, whose bits [7:4] are unit 0's wrap
+	 * nibble.  The vendor emits it only when the post-validator value
+	 * differs from the pre-validation snapshot, which for this bounded case
+	 * means only when texturing actually turned on or off.
+	 */
+	if (enabled != !!tex->prev_enabled) {
+		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+		wc3c_put(s, 0x1c00d801);
+		wc3c_put(s, wrap);
+		wc3c_end(s);
+	}
 
 	/* Cull functions follow the vertex output function: 0xc5 when it is 0xbe. */
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);

@@ -600,29 +600,80 @@ int main(void)
 	}
 
 	{
-		/* The disable form restores every register the enable form moved. */
-		const struct wc3c_texture_state off = { .enabled = 0 };
+		/*
+		 * The three transition-gated packets.  Emitting them when nothing
+		 * changed broke a proven untextured triangle on hardware
+		 * (findings p3_texture_sampling_first_hardware_2026-08-01), and
+		 * the vendor's own gates are in avp_texture_re_audit_2026-08-01.
+		 */
+		const struct wc3c_texture_state virgin = { .enabled = 0 };
+		const struct wc3c_texture_state turn_off = {
+			.enabled = 0, .prev_enabled = 1,
+		};
+		const struct wc3c_texture_state turn_on = {
+			.width = 64, .height = 64, .enabled = 1,
+		};
 		const struct wc3c_texture_state bad = {
 			.width = 63, .height = 64, .enabled = 1,
 		};
-		uint32_t start;
+		uint32_t start, i;
+		int saw_wrap, saw_texcoord, saw_glc;
 
+		/* Virgin: no wrap, no texcoord function, no lighting control. */
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
-		      "texture disable base builds");
-		wc3c_emit_texture_state(&stream, &off, NULL);
-		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		      "virgin texture-off base builds");
+		wc3c_emit_texture_state(&stream, &virgin, NULL);
 		check(!stream.failed &&
-		      stream.entries[WC3C_STATE_ENTRIES].words == 10 &&
+		      stream.entry_count == WC3C_STATE_ENTRIES + 6,
+		      "a never-textured context emits six texture entries");
+		saw_wrap = saw_texcoord = saw_glc = 0;
+		for (i = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		     i < stream.count; i++) {
+			if (words[i] == 0x1c453002)
+				saw_wrap = 1;
+			if (words[i] == 0x1c019801)
+				saw_texcoord = 1;
+			if (words[i] == 0x1c00d801)
+				saw_glc = 1;
+		}
+		check(!saw_wrap && !saw_texcoord && !saw_glc,
+		      "virgin emits none of the three transition-gated packets");
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(stream.entries[WC3C_STATE_ENTRIES].words == 10 &&
 		      words[start] == 0x00400006 &&
 		      words[start + 5] == 0x61000001 &&
 		      words[start + 6] == 0x80201000,
-		      "disable restores the geometry mode with bit 17 clear");
-		start = stream.entries[WC3C_STATE_ENTRIES + 1].offset_words;
-		check(words[start + 1] == 0 && words[start + 4] == 0 &&
-		      words[start + 6] == 0x20004302 &&
-		      words[start + 12] == 0xbc && words[start + 14] == 0x8f &&
-		      words[start + 17] == 0x1a && words[start + 21] == 0xc4,
-		      "disable restores wrap, texcoord, modes and the selectors");
+		      "virgin still restores the geometry mode with bit 17 clear");
+
+		/* on -> off: texcoord zero and the lighting control, but no wrap. */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "texture turn-off base builds");
+		wc3c_emit_texture_state(&stream, &turn_off, NULL);
+		check(!stream.failed &&
+		      stream.entry_count == WC3C_STATE_ENTRIES + 8,
+		      "turning texturing off emits eight texture entries");
+		saw_wrap = saw_texcoord = saw_glc = 0;
+		for (i = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		     i < stream.count; i++) {
+			if (words[i] == 0x1c453002)
+				saw_wrap = 1;
+			if (words[i] == 0x1c019801)
+				saw_texcoord = words[i + 1] == 0 ? 1 : 2;
+			if (words[i] == 0x1c00d801)
+				saw_glc = words[i + 1] == 0 ? 1 : 2;
+		}
+		check(!saw_wrap, "turn-off never emits the wrap-control packet");
+		check(saw_texcoord == 1 && saw_glc == 1,
+		      "turn-off restores texcoord function and lighting control to 0");
+
+		/* off -> on emits all nine, including the wrap packet. */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "texture turn-on base builds");
+		wc3c_emit_texture_state(&stream, &turn_on, NULL);
+		check(!stream.failed &&
+		      stream.entry_count == WC3C_STATE_ENTRIES +
+		      WC3C_TEXTURE_STATE_ENTRIES,
+		      "turning texturing on emits all nine texture entries");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "invalid-extent base builds");
