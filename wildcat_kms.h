@@ -155,6 +155,9 @@ struct wc_tex_state {
 	u32 address;		/* 4-byte units, as the 0x62 bit-3 register wants */
 	u32 blocks;		/* 2048-byte allocator blocks */
 	u32 width, height;
+	/* File that allocated the slot: postclose frees it, or a crashed
+	 * client would leave the single slot -EBUSY until module unload. */
+	struct drm_file *owner;
 };
 
 struct wc_3d_context {

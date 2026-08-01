@@ -145,6 +145,7 @@ group_mesa() {
 		emit mesa SKIP "set WILDCAT_MESA=1 to opt in (needs the native Gallium driver)"
 		return; }
 	probe glnativetriangle 120 ./probe/glnativetriangle
+	probe glnativetexdraw  120 ./probe/glnativetexdraw
 	probe eglgbmtriangle   120 ./probe/eglgbmtriangle
 	probe eglgbmswap       120 ./probe/eglgbmswap
 }

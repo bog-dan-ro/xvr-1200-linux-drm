@@ -1029,7 +1029,6 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	u32 blocks;
 	int ret;
 
-	(void)file;
 	if (a->size != sizeof(*a) || a->level ||
 	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8)
 		return -EINVAL;
@@ -1058,6 +1057,7 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		wc->tex.blocks = blocks;
 		wc->tex.width = a->width;
 		wc->tex.height = a->height;
+		wc->tex.owner = file;
 		mutex_unlock(&wc->dma_mutex);
 		a->address = 0;
 		a->blocks = blocks;
@@ -1177,6 +1177,22 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
 
+/*
+ * The texture allocator is a single device-wide slot.  A client that exits
+ * without TEX_FREE (crash, assert, ^C mid-probe) would leave it live and
+ * every later TEX_ALLOC -EBUSY until module unload, so the slot is tied to
+ * the allocating file and released with it.
+ */
+static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+
+	mutex_lock(&wc->dma_mutex);
+	if (wc->tex.live && wc->tex.owner == file)
+		wc->tex = (struct wc_tex_state){ };
+	mutex_unlock(&wc->dma_mutex);
+}
+
 static const struct drm_driver wildcat_drm_driver = {
 	/*
 	 * DRIVER_RENDER creates the render node, which is what makes this device
@@ -1193,6 +1209,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	 */
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
 				  DRIVER_RENDER,
+	.postclose		= wildcat_postclose,
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-600/1200 (DRM/KMS)",
 	.major			= 0,
