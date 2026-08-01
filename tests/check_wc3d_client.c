@@ -696,6 +696,23 @@ int main(void)
 		      WC3C_TEXTURE_STATE_ENTRIES,
 		      "turning texturing on emits all nine texture entries");
 
+		{
+			/* Textured + vertex alpha: 9-float ST_RGBA vertices.
+			 * IVA 0x70014400 is the vendor's own V3fC4fT2f literal
+			 * (findings st_rgba_vertex_layout_2026-08-01.md). */
+			static const float st_rgba_vertices[27];
+			uint32_t tri_start = stream.count;
+
+			wc3c_emit_triangles_st_rgba(&stream, st_rgba_vertices, 3);
+			check(!stream.failed &&
+			      words[tri_start] == 0x6201433a &&
+			      words[tri_start + 1] == 0x74014403,
+			      "ST_RGBA triangle uses the 0x74014403 begin word");
+			check(stream.entries[stream.entry_count - 1].words ==
+			      3 + 3 * WC3C_ST_RGBA_FLOATS_PER_VERTEX,
+			      "ST_RGBA triangle carries nine floats per vertex");
+		}
+
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "invalid-extent base builds");
 		wc3c_emit_texture_state(&stream, &bad, NULL);

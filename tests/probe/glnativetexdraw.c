@@ -396,13 +396,13 @@ struct vertex {
 
 static const GLushort quad_indices[] = { 0, 1, 2, 0, 2, 3 };
 
-static void draw_quad(uint8_t grey)
+static void draw_quad_alpha(uint8_t grey, uint8_t alpha)
 {
 	const struct vertex v[4] = {
-		{ -0.9f,  0.9f, 0.0f, 0.0f, 0.0f, grey, grey, grey, 255 },
-		{  0.9f,  0.9f, 0.0f, 1.0f, 0.0f, grey, grey, grey, 255 },
-		{  0.9f, -0.9f, 0.0f, 1.0f, 1.0f, grey, grey, grey, 255 },
-		{ -0.9f, -0.9f, 0.0f, 0.0f, 1.0f, grey, grey, grey, 255 },
+		{ -0.9f,  0.9f, 0.0f, 0.0f, 0.0f, grey, grey, grey, alpha },
+		{  0.9f,  0.9f, 0.0f, 1.0f, 0.0f, grey, grey, grey, alpha },
+		{  0.9f, -0.9f, 0.0f, 1.0f, 1.0f, grey, grey, grey, alpha },
+		{ -0.9f, -0.9f, 0.0f, 0.0f, 1.0f, grey, grey, grey, alpha },
 	};
 
 	glEnableClientState(GL_VERTEX_ARRAY);
@@ -415,6 +415,11 @@ static void draw_quad(uint8_t grey)
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+static void draw_quad(uint8_t grey)
+{
+	draw_quad_alpha(grey, 255);
 }
 
 /* Solid yellow, clip (0,0.5) (-0.5,-0.5) (0.5,-0.5): window x 320..960,
@@ -519,7 +524,7 @@ static int check_quadrants(int scale, const char *label)
 	return ok;
 }
 
-static void frame_begin(void)
+static void frame_begin_keep_blend(void)
 {
 	glViewport(0, 0, FBO_W, FBO_H);
 	glMatrixMode(GL_PROJECTION);
@@ -528,10 +533,15 @@ static void frame_begin(void)
 	glLoadIdentity();
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_CULL_FACE);
-	glDisable(GL_BLEND);
 	glDisable(GL_ALPHA_TEST);
 	glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
+}
+
+static void frame_begin(void)
+{
+	glDisable(GL_BLEND);
+	frame_begin_keep_blend();
 }
 
 int main(int argc, char **argv)
@@ -709,6 +719,82 @@ int main(int argc, char **argv)
 	glFinish();
 	check(glGetError() == GL_NO_ERROR, "frame 5 raised no GL error");
 	check_quadrants(0xff, "frame 5");
+
+	/* == frame 6: textured + BLEND (the ST_RGBA vertex layout) ==
+	 * First hardware run of the 9-float [s,t,r,g,b,a,x,y,z] vertex under
+	 * IVA 0x70014400 (findings st_rgba_vertex_layout_2026-08-01.md -- the
+	 * words are proven vendor code evaluations, but never observed on
+	 * hardware before this gate).  White vertices with alpha 0x80 under
+	 * GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA: every quarter must be
+	 * (128*texel + 127*clear)/255, so both the texcoord AND the vertex
+	 * alpha must survive the 9-float packing to pass.  A stride slip
+	 * paints garbage geometry; a dropped alpha gives the unblended texel.
+	 */
+	printf("\n== frame 6: quadrant texture + blend, alpha 0x80 ==\n");
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	frame_begin_keep_blend();
+	draw_quad_alpha(0xff, 0x80);
+	glFinish();
+	glDisable(GL_BLEND);
+	check(glGetError() == GL_NO_ERROR, "frame 6 raised no GL error");
+	{
+		static const uint8_t texel[4][3] = {
+			{ 0xff, 0x00, 0x00 }, { 0x00, 0xff, 0x00 },
+			{ 0x00, 0x00, 0xff }, { 0xff, 0xff, 0xff },
+		};
+		struct sample s[5] = {
+			{ QX_LO, QY_LO, 0, 0, 0 }, { QX_HI, QY_LO, 0, 0, 0 },
+			{ QX_LO, QY_HI, 0, 0, 0 }, { QX_HI, QY_HI, 0, 0, 0 },
+			{ 32, H / 2, 0, 0, 0 },
+		};
+		const uint8_t clear[3] =
+			{ CLEAR8(CLEAR_R), CLEAR8(CLEAR_G), CLEAR8(CLEAR_B) };
+		unsigned i, k;
+		int blend_ok = 1, outside_ok;
+
+		if (read_samples(s, 5)) {
+			for (i = 0; i < 5; i++)
+				printf("  IMAGE0 (%4u,%4u) R=%02x G=%02x B=%02x\n",
+				       s[i].x, s[i].y, s[i].r, s[i].g, s[i].b);
+			/* Column membership as in frames 1/2: left = {red,blue},
+			 * right = {green,white}, orientation free.  Test each
+			 * point against both candidates blended. */
+			for (i = 0; i < 4; i++) {
+				const uint8_t *obs = &s[i].r;
+				int cand_ok = 0;
+
+				for (k = 0; k < 4; k++) {
+					int right = (i == 1 || i == 3);
+					int is_right_texel = (k == 1 || k == 3);
+					int match = 1;
+					unsigned c;
+
+					if (right != is_right_texel)
+						continue;
+					for (c = 0; c < 3; c++) {
+						int want = (128 * texel[k][c] +
+							    127 * clear[c]) / 255;
+
+						if (abs((int)obs[c] - want) > 4)
+							match = 0;
+					}
+					cand_ok |= match;
+				}
+				if (!cand_ok)
+					blend_ok = 0;
+			}
+			check(blend_ok, "every quarter is (128*texel + "
+			      "127*clear)/255: texcoord and vertex alpha both "
+			      "survive the 9-float ST_RGBA vertex");
+			outside_ok = s[4].r == clear[0] && s[4].g == clear[1] &&
+				     s[4].b == clear[2];
+			check(outside_ok,
+			      "outside the blended quad is the clear colour");
+		} else {
+			failures++;
+		}
+	}
 
 	printf("\n== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);

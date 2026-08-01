@@ -1047,6 +1047,42 @@ static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
 }
 
 /*
+ * Textured triangles that also carry vertex alpha: 9 floats per vertex,
+ * [s,t,r,g,b,a,x,y,z].  The IVA word is 0x70014400 -- texcoord 2f (0x10000),
+ * colour 4f (0x4000), position 3f (0x400) -- a literal in the vendor's own
+ * V3fC4fT2f array path (__TCDrawArraysV3fC4fT2f@0017fa7e) and the value both
+ * of its format encoders compose (__TCBeginTests@00218748,
+ * __TCCheckForIVAModeTransition@001b74eb).  The float order and 36-byte
+ * stride are the vendor's layout calculators' (texcoord at 0, colour at +8,
+ * position last).  Execution selector and packed-vertex selector are
+ * unchanged from the ST case: alpha enters neither the vertex-state mask nor
+ * any function selector (findings st_rgba_vertex_layout_2026-08-01.md).
+ */
+static inline void wc3c_emit_triangles_st_rgba(struct wc3c_stream *s,
+					       const float *vertices,
+					       uint32_t n_vertices)
+{
+	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
+	uint32_t iva = 0x70014400;	/* packed ST2 + RGBA4 + XYZ3 */
+	uint32_t begin;
+	uint32_t i;
+
+	if (!n_vertices || n_vertices % 3 || n_vertices > WC3C_MAX_PRIM_VERTICES) {
+		s->failed = 1;
+		return;
+	}
+	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
+
+	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
+	wc3c_put(s, 0x6201433a);
+	wc3c_put(s, begin);
+	for (i = 0; i < n_vertices * WC3C_ST_RGBA_FLOATS_PER_VERTEX; i++)
+		wc3c_put_f(s, vertices[i]);
+	wc3c_put(s, 0x61c00000);
+	wc3c_end(s);
+}
+
+/*
  * One packed RGB3+XYZ3 triangle-list primitive.  `vertices` holds
  * n_vertices * 6 floats in colour-first order (r,g,b,x,y,z) with clip-space
  * positions; n_vertices must be a positive multiple of three.
