@@ -438,13 +438,16 @@ static int submit_draw(void)
  * One quad as two triangles, s,t spanning the full texture across it, vertex
  * colour white so GL_MODULATE passes each texel through unchanged.
  */
+static float quad_cr = 1.0f, quad_cg = 1.0f, quad_cb = 1.0f;
+static float quad_st_lo = 0.0f, quad_st_hi = 1.0f;
+
 static void put_st_vertex(float *v, float s, float t, float x, float y)
 {
-	v[0] = s;
-	v[1] = t;
-	v[2] = 1.0f;
-	v[3] = 1.0f;
-	v[4] = 1.0f;
+	v[0] = quad_st_lo + s * (quad_st_hi - quad_st_lo);
+	v[1] = quad_st_lo + t * (quad_st_hi - quad_st_lo);
+	v[2] = quad_cr;
+	v[3] = quad_cg;
+	v[4] = quad_cb;
 	v[5] = x;
 	v[6] = y;
 	v[7] = 0.0f;
@@ -506,6 +509,17 @@ static unsigned quad_coord(unsigned span, int upper)
 }
 
 static uint32_t texcoord_fn_override;
+/* Reading BAR0 between the CLEAR and the DRAW perturbs the draw, so the
+ * stale-clear diagnostic is opt-in.  See the findings. */
+static int probe_clear_check;
+/*
+ * Whether a textured draw has actually been issued in this process.  The
+ * restore gate needs this to declare a HONEST prev_enabled: hardcoding 1 when
+ * nothing was ever enabled asks the emitter for a teardown of a state that was
+ * never entered, which is a different case from a real transition and behaves
+ * differently on hardware.
+ */
+static int texturing_was_enabled;
 
 static int run_sampling_gate(int constant_st, float cs, float ct)
 {
@@ -531,6 +545,7 @@ static int run_sampling_gate(int constant_st, float cs, float ct)
 			return 1;
 		}
 		wc3c_emit_texture_state(&stream, &tex, NULL);
+		texturing_was_enabled = 1;
 		emit_textured_quad(constant_st, cs, ct);
 		wc3c_emit_flush_trailer(&stream);
 		if (stream.failed) {
@@ -586,6 +601,155 @@ static int run_sampling_gate(int constant_st, float cs, float ct)
 		printf("  vertical orientation: t %s window y\n",
 		       flipped ? "increases upward (flipped)" : "follows");
 	return left_ok && right_ok ? 0 : 1;
+}
+
+/*
+ * Sampler-state gate.  Draws the quad with an explicit wc3c_texture_state and
+ * reports the four quarter samples plus the exact centre.  The centre matters
+ * for filtering: s=t=0.5 lands on the texel boundary, so NEAREST returns one
+ * saturated quadrant texel and LINEAR returns the blend of all four.
+ *
+ * Word-level evidence for each selector is in
+ * findings/phase7_dri/p3_texcoord_routing_registers_94_113_2026-08-01.md and
+ * the sampler-state section of the same directory's texture spec.
+ */
+static int run_sampler_gate(const char *title,
+			    const struct wc3c_texture_state *tex,
+			    float st_lo, float st_hi,
+			    float cr, float cg, float cb,
+			    struct rgb *out /* [5]: tl,tr,bl,br,centre */)
+{
+	unsigned left = quad_coord(W, 0), right = quad_coord(W, 1);
+	unsigned top = quad_coord(H, 0), bottom = quad_coord(H, 1);
+
+	printf("\n== %s ==\n", title);
+	if (clear_color(0x00000000)) {
+		fprintf(stderr, "CLEAR failed: %s\n", strerror(errno));
+		return 1;
+	}
+	quad_st_lo = st_lo; quad_st_hi = st_hi;
+	quad_cr = cr; quad_cg = cg; quad_cb = cb;
+
+	if (wc3c_emit_state_block(&stream, W, H)) {
+		check(0, "sampler state block builds");
+		goto reset;
+	}
+	wc3c_emit_texture_state(&stream, tex, NULL);
+	if (tex->enabled)
+		texturing_was_enabled = 1;
+	emit_textured_quad(0, 0.0f, 0.0f);
+	wc3c_emit_flush_trailer(&stream);
+	if (stream.failed) {
+		check(0, "sampler draw stream builds");
+		goto reset;
+	}
+	if (submit_draw()) {
+		check(0, "sampler DRAW completes");
+		goto reset;
+	}
+	check(1, "sampler DRAW completes");
+
+	out[0] = read_rgb(left, top);
+	out[1] = read_rgb(right, top);
+	out[2] = read_rgb(left, bottom);
+	out[3] = read_rgb(right, bottom);
+	out[4] = read_rgb(W / 2, H / 2);
+	printf("  corners %s %s %s %s   centre %02x/%02x/%02x\n",
+	       classify(out[0]), classify(out[1]), classify(out[2]),
+	       classify(out[3]), out[4].r, out[4].g, out[4].b);
+	quad_st_lo = 0.0f; quad_st_hi = 1.0f;
+	quad_cr = quad_cg = quad_cb = 1.0f;
+	return 0;
+reset:
+	quad_st_lo = 0.0f; quad_st_hi = 1.0f;
+	quad_cr = quad_cg = quad_cb = 1.0f;
+	return 1;
+}
+
+/* A channel that is neither fully off nor fully on is a filtered blend. */
+static int is_blend(struct rgb c)
+{
+	return (c.r && c.r != 0xff) || (c.g && c.g != 0xff) ||
+	       (c.b && c.b != 0xff);
+}
+
+static int run_filter_gate(void)
+{
+	struct wc3c_texture_state tex = {
+		.width = TEX_W, .height = TEX_H, .address = 0, .enabled = 1,
+	};
+	struct rgb n[5], l[5];
+
+	if (run_sampler_gate("filter: GL_NEAREST", &tex, 0.0f, 1.0f,
+			     1.0f, 1.0f, 1.0f, n))
+		return 1;
+	check(!is_blend(n[4]),
+	      "NEAREST centre is one saturated texel, not a blend");
+
+	tex.min_filter = WC3C_TEXFILTER_LINEAR;
+	tex.mag_filter = WC3C_TEXFILTER_LINEAR;
+	if (run_sampler_gate("filter: GL_LINEAR", &tex, 0.0f, 1.0f,
+			     1.0f, 1.0f, 1.0f, l))
+		return 1;
+	check(is_blend(l[4]),
+	      "LINEAR centre blends the four quadrant texels");
+	return 0;
+}
+
+static int run_wrap_gate(void)
+{
+	struct wc3c_texture_state tex = {
+		.width = TEX_W, .height = TEX_H, .address = 0, .enabled = 1,
+	};
+	struct rgb r[5], c[5];
+	int repeat_varies, clamp_uniform;
+
+	/* s,t run 1..2, i.e. entirely outside the base tile. */
+	if (run_sampler_gate("wrap: GL_REPEAT, s,t in 1..2", &tex, 1.0f, 2.0f,
+			     1.0f, 1.0f, 1.0f, r))
+		return 1;
+	repeat_varies = !(rgb_equal(r[0], r[1]) && rgb_equal(r[0], r[2]) &&
+			  rgb_equal(r[0], r[3]));
+	check(repeat_varies, "REPEAT tiles the pattern outside 0..1");
+
+	tex.wrap_s = WC3C_TEXWRAP_CLAMP_TO_EDGE;
+	tex.wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE;
+	if (run_sampler_gate("wrap: GL_CLAMP_TO_EDGE, s,t in 1..2", &tex,
+			     1.0f, 2.0f, 1.0f, 1.0f, 1.0f, c))
+		return 1;
+	clamp_uniform = rgb_equal(c[0], c[1]) && rgb_equal(c[0], c[2]) &&
+			rgb_equal(c[0], c[3]);
+	check(clamp_uniform, "CLAMP_TO_EDGE holds one edge texel everywhere");
+	return 0;
+}
+
+static int run_env_gate(void)
+{
+	struct wc3c_texture_state tex = {
+		.width = TEX_W, .height = TEX_H, .address = 0, .enabled = 1,
+	};
+	struct rgb m[5], r[5];
+	int i, mod_dim = 0, rep_full = 0;
+
+	/* Half-intensity vertex colour: MODULATE halves each texel, REPLACE
+	 * ignores the vertex colour entirely. */
+	if (run_sampler_gate("env: GL_MODULATE, vertex colour 0.5", &tex,
+			     0.0f, 1.0f, 0.5f, 0.5f, 0.5f, m))
+		return 1;
+	for (i = 0; i < 4; i++)
+		if (is_blend(m[i]))
+			mod_dim = 1;
+	check(mod_dim, "MODULATE scales the texel by the vertex colour");
+
+	tex.env_mode = WC3C_TEXENV_REPLACE;
+	if (run_sampler_gate("env: GL_REPLACE, vertex colour 0.5", &tex,
+			     0.0f, 1.0f, 0.5f, 0.5f, 0.5f, r))
+		return 1;
+	for (i = 0; i < 4; i++)
+		if (!is_blend(r[i]))
+			rep_full = 1;
+	check(rep_full, "REPLACE ignores the vertex colour");
+	return 0;
 }
 
 /*
@@ -650,18 +814,48 @@ static int run_plain_gate(int with_fragment_state)
  */
 static int run_restore_gate(void)
 {
-	const struct wc3c_texture_state off = { .enabled = 0 };
+	/*
+	 * Declare the transition honestly: 1 only if a textured draw really
+	 * happened in this process.  Run alone, nothing was ever enabled and this
+	 * is a never-textured context, not a disable.
+	 */
+	const struct wc3c_texture_state off = {
+		.enabled = 0, .prev_enabled = texturing_was_enabled,
+	};
 	struct rgb centre;
 
 	if (clear_color(0x00000000)) {
 		fprintf(stderr, "CLEAR failed: %s\n", strerror(errno));
 		return 1;
 	}
+	/*
+	 * DRM_WILDCAT_CLEAR on a single-buffer display target is the whitelisted
+	 * 2D solid fill, and the 2D engine is known to stop responding after
+	 * enough 3D work (findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md,
+	 * same root cause as the wc2dtest failures).  When that happens this gate
+	 * would read the PREVIOUS frame and blame the texture-disable path for it,
+	 * which is exactly the mistake that cost a day earlier.  So verify the
+	 * clear actually took, and if it did not, say so instead of failing.
+	 */
+	if (probe_clear_check) {
+		struct rgb after_clear = read_rgb(W / 2, H / 2);
+
+		if (after_clear.r || after_clear.g || after_clear.b) {
+			printf("  SKIP: CLEAR did not take (centre still %02x/%02x/%02x)"
+			       " -- 2D engine dead after prior 3D work, not a texture\n",
+			       after_clear.r, after_clear.g, after_clear.b);
+			printf("        run `%s restore` on a fresh module load to"
+			       " exercise this gate\n", "wc3dtexdraw <node>");
+			return 0;
+		}
+	}
 	if (wc3c_emit_state_block(&stream, W, H)) {
 		check(0, "restore state block builds");
 		return 1;
 	}
 	wc3c_emit_texture_state(&stream, &off, NULL);
+	printf("  disable block: %u words, %u entries\n",
+	       stream.count, stream.entry_count);
 	emit_plain_triangle();
 	wc3c_emit_flush_trailer(&stream);
 	if (stream.failed) {
@@ -677,6 +871,40 @@ static int run_restore_gate(void)
 	centre = read_rgb(W / 2, H / 2);
 	printf("  centre (%4u,%4u)=%02x/%02x/%02x\n", W / 2, H / 2,
 	       centre.r, centre.g, centre.b);
+	/*
+	 * Read AFTER the draw so it cannot perturb it (a PRE-draw read does --
+	 * findings section 4a).  The plain triangle spans window x 320..960,
+	 * y 256..768; the textured quad spanned 64..1216 / 51..973.  So (352,281)
+	 * is inside the old quad but OUTSIDE the triangle and must be the clear
+	 * colour, while (928,742) is inside the triangle and must be its vertex
+	 * colour.  That separates "the frame is stale" from "the triangle is
+	 * being textured when nothing bound a texcoord".
+	 */
+	{
+		struct rgb out = read_rgb(quad_coord(W, 0), quad_coord(H, 0));
+		struct rgb in = read_rgb(quad_coord(W, 1), quad_coord(H, 1));
+		const struct rgb yellow = { 0xff, 0xff, 0x00 };
+
+		printf("  outside %02x/%02x/%02x  inside %02x/%02x/%02x  => %s\n",
+		       out.r, out.g, out.b, in.r, in.g, in.b,
+		       (out.r || out.g || out.b) ? "STALE FRAME, clear did not take" :
+		       rgb_equal(in, yellow) ? "clear and triangle both correct" :
+		       "clear took; the TRIANGLE IS BEING TEXTURED");
+	}
+	/*
+	 * Re-read the centre.  The first read above is the FIRST BAR0 access
+	 * after the draw, and this host has already shown BAR0 read-coherency
+	 * problems (findings section 4a).  If the value changes on a second
+	 * read, the first one was a stale cache line, not a rendering fault.
+	 */
+	{
+		struct rgb again = read_rgb(W / 2, H / 2);
+
+		if (!rgb_equal(again, centre))
+			printf("  centre RE-READ = %02x/%02x/%02x  <-- FIRST READ "
+			       "WAS STALE\n", again.r, again.g, again.b);
+		centre = again;
+	}
 	check(rgb_equal(centre, (struct rgb){ 0xff, 0xff, 0x00 }),
 	      "the disabled path paints the plain vertex colour");
 	return rgb_equal(centre, (struct rgb){ 0xff, 0xff, 0x00 }) ? 0 : 1;
@@ -758,6 +986,8 @@ int main(int argc, char **argv)
 		       texcoord_fn_override);
 		ret |= run_sampling_gate(0, 0.0f, 0.0f);
 	}
+	if (which && !strcmp(which, "clearcheck"))
+		probe_clear_check = 1;
 	if (which && !strcmp(which, "stconst")) {
 		printf("\n== probe: every vertex carries s,t = 0.99 ==\n");
 		ret |= run_sampling_gate(1, 0.99f, 0.99f);
@@ -770,6 +1000,12 @@ int main(int argc, char **argv)
 		printf("\n== textured quad ==\n");
 		ret |= run_sampling_gate(0, 0.0f, 0.0f);
 	}
+	if (!which || !strcmp(which, "filter"))
+		ret |= run_filter_gate();
+	if (!which || !strcmp(which, "wrap"))
+		ret |= run_wrap_gate();
+	if (!which || !strcmp(which, "env"))
+		ret |= run_env_gate();
 	if (!which || !strcmp(which, "restore")) {
 		printf("\n== texture disable and restore ==\n");
 		ret |= run_restore_gate();

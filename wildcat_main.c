@@ -426,6 +426,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 {
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
+	u32 combine, operand, configuration;
 	u32 begin, count, stride, depth_func, alpha_func;
 	bool blend, depth_test, alpha_test, depth_output, alpha_output;
 	bool texture;
@@ -538,10 +539,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * the same explicit teardown as depth and blend because the vendor
 		 * clears bit 17 (& 0xfffdffff) when no unit is active.
 		 */
-		if (n != 31 && n != 10)
+		if (n != 31 && n != 20 && n != 10)
 			return -EINVAL;
 		texture = n == 31;
-		if (hdr != (texture ? 0x0040001b : 0x00400006) ||
+		/*
+		 * 20 words is the enabled->disabled teardown: both 0x6d records
+		 * re-sent zeroed, which is what actually stops the unit sampling
+		 * (findings p3_sampler_state_and_mesa section 4b).
+		 */
+		if (hdr != (n == 31 ? 0x0040001b :
+			    n == 20 ? 0x00400010 : 0x00400006) ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
@@ -550,20 +557,43 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
 			return -EINVAL;
+		if (n == 20) {
+			u32 w;
+
+			for (w = 5; w < 15; w++)
+				if (wc_cmd_word(cmd, off + w) !=
+				    (w == 5 ? 0x6d00000f :
+				     w == 10 ? 0x6d01000f : 0u))
+					return -EINVAL;
+			if (wc_cmd_word(cmd, off + 15) != 0x61000001)
+				return -EINVAL;
+		}
 		if (texture) {
 			if (!tex->live)
 				return -EINVAL;
 			/*
 			 * The two five-word 0x6d texture-environment records
 			 * come first, exactly as __C3ValidateTexturing emits
-			 * them: GL_MODULATE over an RGBA base format on unit 0,
-			 * and an unbound unit 1 whose combine equation the
-			 * vendor explicitly zeroes.
+			 * them: unit 0's combine equation over an RGBA base
+			 * format, and an unbound unit 1 whose combine equation
+			 * the vendor explicitly zeroes.
+			 *
+			 * Only the two environments AVP uses are accepted, with
+			 * their source/operand control words, straight from that
+			 * function's env-mode switch (base format GL_RGBA):
+			 *   GL_MODULATE 0x2100 -> 0x80021000, 0x21/0x21
+			 *   GL_REPLACE  0x1e01 -> 0x80000108, 0x81/0x81
 			 */
+			combine = wc_cmd_word(cmd, off + 6);
+			if (combine == 0x80021000)
+				operand = 0x00000021;
+			else if (combine == 0x80000108)
+				operand = 0x00000081;
+			else
+				return -EINVAL;
 			if (wc_cmd_word(cmd, off + 5) != 0x6d00000f ||
-			    wc_cmd_word(cmd, off + 6) != 0x80021000 ||
-			    wc_cmd_word(cmd, off + 7) != 0x00000021 ||
-			    wc_cmd_word(cmd, off + 8) != 0x00000021 ||
+			    wc_cmd_word(cmd, off + 7) != operand ||
+			    wc_cmd_word(cmd, off + 8) != operand ||
 			    wc_cmd_word(cmd, off + 9) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 10) != 0x6d01000f ||
 			    wc_cmd_word(cmd, off + 11) != 0x00000000 ||
@@ -571,10 +601,47 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, off + 13) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 14) != 0x00000000)
 				return -EINVAL;
+			/*
+			 * off+18 is the 0x62 unit's register 1, `configuration`
+			 * in ICDTextureLoad: the ONLY place the sampler learns
+			 * the texture's extents.  Zero declares a 1x1 texture,
+			 * which samples texel (0,0) for every fragment -- the
+			 * long-standing "texcoord never reaches the unit" bug.
+			 *   border<<31 | log2(d)<<8 | log2(h)<<4 | log2(w)
+			 *              | format | wrap fields at 16/19/22/25
+			 * Composed identically by C3RestoreMap@0002699f [8],
+			 * C3FillTextureFrame@00026220, and the DRI's
+			 * __TCImageCreateTextureMemory@001479f7..00147a20.
+			 * Bounded here to 2D RGBA8 with no border (depth, format
+			 * and border all contribute zero), so the extent bits
+			 * must equal the live allocation exactly -- which also
+			 * stops a client declaring a texture larger than it owns.
+			 * The wrap fields at 16 and 19 are free within the three
+			 * codes __CGTextureWrapTable can produce for the modes
+			 * this driver exposes: 0 REPEAT, 1 CLAMP, 2 CLAMP_TO_EDGE.
+			 * 3 (CLAMP_TO_BORDER) is refused because it would sample
+			 * the border-colour register, which stays zero here.
+			 *
+			 * off+17 is dwTargetModeWord; bits [10:8] are the min
+			 * filter and [11] the mag filter
+			 * (__CGValidateTexture@001007e0, __C3ValidateTexturing's
+			 * mask 0xfffff7ff).  Only NEAREST (0) and LINEAR
+			 * (0x100 / 0x800) are accepted -- the mipmap min-filter
+			 * codes 0x400..0x700 would sample levels that no upload
+			 * path in this driver has ever loaded.
+			 */
+			configuration = wc_cmd_word(cmd, off + 18);
+			/* wrap S is bits {17,16}, wrap T is bits {20,19}; every
+			 * other bit must be exactly the live extents. */
+			if ((configuration & ~0x001b0000u) !=
+			    (ilog2(tex->width) | (ilog2(tex->height) << 4)))
+				return -EINVAL;
+			if (((configuration >> 16) & 3) > 2 ||
+			    ((configuration >> 19) & 3) > 2)
+				return -EINVAL;
 			if (wc_cmd_word(cmd, off + 15) != 0x5c000003 ||
 			    wc_cmd_word(cmd, off + 16) != 0x62380007 ||
-			    wc_cmd_word(cmd, off + 17) != 0x20001000 ||
-			    wc_cmd_word(cmd, off + 18) != 0x00000000 ||
+			    (wc_cmd_word(cmd, off + 17) & ~0x900u) != 0x20001000 ||
 			    wc_cmd_word(cmd, off + 19) != 0x7c008400 ||
 			    wc_cmd_word(cmd, off + 20) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 21) != 0x00000000 ||
@@ -585,6 +652,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, off + 26) != 0x61000001)
 				return -EINVAL;
 			geometry_mode = wc_cmd_word(cmd, off + 27);
+		} else if (n == 20) {
+			geometry_mode = wc_cmd_word(cmd, off + 16);
 		} else {
 			if (wc_cmd_word(cmd, off + 5) != 0x61000001)
 				return -EINVAL;

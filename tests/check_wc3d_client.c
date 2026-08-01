@@ -483,7 +483,9 @@ int main(void)
 			0x6d01000f, 0x00000000, 0x00000000, 0x00000000,
 			0x00000000,
 			0x5c000003, 0x62380007, 0x20001000,
-			0x00000000, 0x7c008400, 0x00000000, 0x00000000,
+			/* configuration: log2(64) | log2(64)<<4 -- the only
+			 * place the sampler learns the extents. */
+			0x00000066, 0x7c008400, 0x00000000, 0x00000000,
 			0x00000000, 0x62000008, 0x00000000, 0x5c0000ff,
 			0x61000001, 0x80221000, 0x00400002, 0x5a000001,
 			0x5b000001,
@@ -588,6 +590,9 @@ int main(void)
 		check(!stream.failed && words[start + 24] == 0x200 &&
 		      words[start + 27] == 0x82221000,
 		      "the bind block carries the allocation address and depth bit");
+		/* Non-square: log2(32) | log2(128)<<4 = 5 | 7<<4 = 0x75. */
+		check(words[start + 18] == 0x75,
+		      "configuration encodes a non-square extent pair");
 		wc3c_emit_fragment_state(&stream, &frag);
 		check(!stream.failed &&
 		      words[stream.count - 10] == 0x82221000 &&
@@ -606,10 +611,12 @@ int main(void)
 
 	{
 		/*
-		 * The three transition-gated packets.  Emitting them when nothing
-		 * changed broke a proven untextured triangle on hardware
-		 * (findings p3_texture_sampling_first_hardware_2026-08-01), and
-		 * the vendor's own gates are in avp_texture_re_audit_2026-08-01.
+		 * The three transition-gated packets.  The vendor's own gates are
+		 * in avp_texture_re_audit_2026-08-01.  (The claim that emitting
+		 * them unconditionally broke a proven untextured triangle was
+		 * retracted by p3_texture_sampling_hardware_2026-08-01 section 1 --
+		 * that was a probe fence bug.  The gates stand on the RHEL3
+		 * producer evidence.)
 		 */
 		const struct wc3c_texture_state virgin = { .enabled = 0 };
 		const struct wc3c_texture_state turn_off = {
@@ -668,6 +675,15 @@ int main(void)
 				saw_glc = words[i + 1] == 0 ? 1 : 2;
 		}
 		check(!saw_wrap, "turn-off never emits the wrap-control packet");
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(stream.entries[WC3C_STATE_ENTRIES].words == 20 &&
+		      words[start] == 0x00400010 &&
+		      words[start + 5] == 0x6d00000f &&
+		      words[start + 6] == 0 && words[start + 7] == 0 &&
+		      words[start + 8] == 0 && words[start + 9] == 0 &&
+		      words[start + 10] == 0x6d01000f &&
+		      words[start + 16] == 0x80201000,
+		      "a real disable transition re-sends both 0x6d records zeroed");
 		check(saw_texcoord == 1 && saw_glc == 1,
 		      "turn-off restores texcoord function and lighting control to 0");
 
@@ -684,6 +700,62 @@ int main(void)
 		      "invalid-extent base builds");
 		wc3c_emit_texture_state(&stream, &bad, NULL);
 		check(stream.failed, "reject a non-power-of-two texture extent");
+	}
+
+	/*
+	 * Sampler selectors.  Filter codes from __CGValidateTexture@001007e0 and
+	 * __CGTextureMag/MinFilterTable; wrap codes from __CGTextureWrapTable
+	 * (GL_CLAMP->1, GL_REPEAT->0, GL_CLAMP_TO_EDGE->2) placed at shifts 16/19;
+	 * the two combine equations from __C3ValidateTexturing's env switch over an
+	 * RGBA base format.
+	 */
+	{
+		struct wc3c_texture_state tex = {
+			.width = 64, .height = 64, .address = 0, .enabled = 1,
+		};
+		uint32_t start;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "sampler-selector base builds");
+		tex.min_filter = WC3C_TEXFILTER_LINEAR;
+		tex.mag_filter = WC3C_TEXFILTER_LINEAR;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 17] == 0x20001900,
+		      "LINEAR min and mag set target-mode bits 0x100 and 0x800");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "wrap base builds");
+		tex.min_filter = tex.mag_filter = WC3C_TEXFILTER_NEAREST;
+		tex.wrap_s = WC3C_TEXWRAP_CLAMP;
+		tex.wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		/* 0x66 extents | CLAMP(1)<<16 | CLAMP_TO_EDGE(2)<<19. */
+		check(!stream.failed && words[start + 18] == 0x00110066,
+		      "wrap codes land at configuration shifts 16 and 19");
+		/* Neither axis is REPEAT, so the register-166 mask is empty and
+		 * packet C carries a zero nibble -- a different encoding from
+		 * the configuration word's. */
+		start = stream.entries[WC3C_STATE_ENTRIES + 1].offset_words;
+		check(words[start] == 0x1c453002 && words[start + 1] == 0,
+		      "non-REPEAT axes clear the register-166 repeat mask");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "REPLACE base builds");
+		tex.wrap_s = tex.wrap_t = WC3C_TEXWRAP_REPEAT;
+		tex.env_mode = WC3C_TEXENV_REPLACE;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 6] == 0x80000108 &&
+		      words[start + 7] == 0x81 && words[start + 8] == 0x81,
+		      "GL_REPLACE selects combine 0x80000108 with operand 0x81");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "out-of-range selector base builds");
+		tex.env_mode = WC3C_TEXENV_REPLACE + 1;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		check(stream.failed, "reject an unsupported texture environment");
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

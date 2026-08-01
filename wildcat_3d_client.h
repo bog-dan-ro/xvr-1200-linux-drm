@@ -165,13 +165,123 @@ struct wc3c_texture_state {
 	 * first hardware attempt.  See wc3c_emit_texture_state.
 	 */
 	int prev_enabled;
+	/* WC3C_TEXFILTER_*, WC3C_TEXWRAP_*, WC3C_TEXENV_* -- all zero means the
+	 * original hardware-proved NEAREST/NEAREST, REPEAT/REPEAT, MODULATE. */
+	uint32_t min_filter;
+	uint32_t mag_filter;
+	uint32_t wrap_s;
+	uint32_t wrap_t;
+	uint32_t env_mode;
 };
+
+/*
+ * Sampler selectors.  Like WC3C_BLEND_*, these are the HARDWARE codes, not GL
+ * enums, so a zero-initialised wc3c_texture_state is NEAREST/NEAREST, REPEAT and
+ * MODULATE -- exactly the bounded case that was hardware-proved first.
+ *
+ * Filters, from __CGValidateTexture@001007e0..0010080a: dwTargetModeWord bits
+ * [10:8] are the min-filter code and bit [11] the mag-filter code.
+ *   minFilter <  0x2700 -> __CGTextureMinFilterTable[minFilter & 1]
+ *   minFilter >= 0x2700 -> __CGTextureMinFilterTable[2 + (minFilter & 3)]
+ * with the table (read from 0x22df20) = {0, 0x100, 0x400, 0x500, 0x600, 0x700},
+ * and __CGTextureMagFilterTable (0x22df38) = {0, 0x800} applied by
+ * __C3ValidateTexturing under mask 0xfffff7ff.
+ *
+ * The four mipmap min-filters (0x400..0x700) are deliberately NOT exposed: this
+ * driver has no mipmap upload path, so selecting one would sample levels that
+ * were never loaded.
+ */
+#define WC3C_TEXFILTER_NEAREST		0u
+#define WC3C_TEXFILTER_LINEAR		1u
+
+/*
+ * Wrap codes are __CGTextureWrapTable[wrap & 0xf] verbatim (read from 0x22ca80):
+ * GL_CLAMP->1, GL_REPEAT->0, GL_CLAMP_TO_EDGE->2, GL_CLAMP_TO_BORDER->3.
+ * __C3ValidateTexturing places them in the configuration word at shifts 16 (S),
+ * 19 (T), 22 (R) and 25 (Q).  CLAMP_TO_BORDER is not exposed because it also
+ * needs the border-colour register, which this emitter leaves at zero.
+ */
+#define WC3C_TEXWRAP_REPEAT		0u
+#define WC3C_TEXWRAP_CLAMP		1u
+#define WC3C_TEXWRAP_CLAMP_TO_EDGE	2u
+
+/*
+ * Texture environment.  The combine equation and the two source/operand control
+ * words come straight from __C3ValidateTexturing's env-mode switch for a base
+ * format of GL_RGBA (0x1908):
+ *   GL_MODULATE 0x2100: (0|0xffc00008)<<9 | 0x80000000 | (0|0xff800100)<<9
+ *                       = 0x80001000 | 0x80000000 | 0x20000 = 0x80021000, 0x21/0x21
+ *   GL_REPLACE  0x1e01: 0 | 0x80000008 | 0 | 0x100      = 0x80000108, 0x81/0x81
+ * Note REPLACE's RGBA arm is a plain OR, not a shifted term like MODULATE's;
+ * that asymmetry is what the vendor code does.
+ */
+#define WC3C_TEXENV_MODULATE		0u
+#define WC3C_TEXENV_REPLACE		1u
 
 /* The configuration register carries log2 of each extent, so only powers of two
  * up to the 2048 the format table's fields can express are representable. */
 static inline int wc3c_tex_extent_valid(uint32_t v)
 {
 	return v && v <= 2048u && !(v & (v - 1u));
+}
+
+static inline uint32_t wc3c_log2(uint32_t v)
+{
+	uint32_t n = 0;
+
+	while (v > 1u) {
+		v >>= 1;
+		n++;
+	}
+	return n;
+}
+
+/*
+ * The 0x62 unit's register 1, `configuration` in ICDTextureLoad.  THE SAMPLER
+ * LEARNS THE TEXTURE'S DIMENSIONS ONLY FROM THIS WORD -- leaving it zero
+ * declares a 1x1 texture, and every fragment then samples texel (0,0) whatever
+ * coordinate it is handed.  That was the long-standing "the texcoord never
+ * reaches the unit" symptom.
+ *
+ *   border<<31 | log2(depth)<<8 | log2(height)<<4 | log2(width)
+ *              | textureMemoryFormat | wrapS<<16 | wrapT<<19 | wrapR<<22 | wrapQ<<25
+ *
+ * Three independent producers compose it identically:
+ *   KERN C3RestoreMap@0002699f          C3RestoreDmaImmWords[8]
+ *   KERN C3FillTextureFrame@00026220    pLoad->configuration, the 0x62380007 group
+ *   DRI  __TCImageCreateTextureMemory   001479f7..00147a20, three log2 calls then
+ *                                       SHL 8 / SHL 4 / OR into +0x484
+ *
+ * __C3ValidateTexturing@00104bec then read-modify-writes only the wrap fields
+ * (AND 0xf924ffff, which preserves bits [15:0] and [31:28]), so the dimensions
+ * and format survive into the bind frame.  An earlier note read that bind-frame
+ * word as "address mode, 0 for GL_REPEAT" -- 0 is only the *wrap* contribution;
+ * the dimension bits still have to be there.
+ *
+ * Bounded to what this driver produces: 2D (depth 1 -> log2 0), RGBA8
+ * (textureMemoryFormat 0, per the __CGTexelFormatTable anchor), no border, and
+ * GL_REPEAT on every axis (wrap fields 0).
+ */
+static inline uint32_t wc3c_tex_configuration(uint32_t width, uint32_t height,
+					      uint32_t wrap_s, uint32_t wrap_t)
+{
+	return wc3c_log2(width) | (wc3c_log2(height) << 4) |
+	       (wrap_s << 16) | (wrap_t << 19);
+}
+
+/*
+ * Register 166 (packet B, 0x1c453002) and the geometry-lighting-control nibble
+ * (packet C, register 27 bits [7:4]) are NOT the sampler's wrap code: they are a
+ * per-axis "this axis is GL_REPEAT" mask.  __TC3ValidateTexturing compares
+ * wrapS/wrapT against GL_REPEAT (0x2901) and sets 0x10/0x20 (0x40 is 3D's R,
+ * 0x80 is 4D), shifted by 4 per unit.  So CLAMP on an axis clears its bit here
+ * while setting a non-zero code in the configuration word -- the two encodings
+ * are independent and must not be conflated.
+ */
+static inline uint32_t wc3c_tex_repeat_mask(uint32_t wrap_s, uint32_t wrap_t)
+{
+	return (wrap_s == WC3C_TEXWRAP_REPEAT ? 0x10u : 0u) |
+	       (wrap_t == WC3C_TEXWRAP_REPEAT ? 0x20u : 0u);
 }
 
 /*
@@ -596,10 +706,11 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 }
 
 /*
- * Texture unit 0: the sampler/target bind block plus the eight geometry-side
- * registers a textured draw changes.  Emitted in the RHEL3 producer order --
- * sampler (__C3ValidateTexturing, reached through __C3ValidateSystem), then
- * __TC3ValidateTexturing's wrap/texcoord, then __TC3ValidateFunctions' vertex
+ * Texture unit 0: the sampler/target bind block, the coordinate-routing block,
+ * and the geometry-side registers a textured draw changes.  Emitted in the
+ * RHEL3 producer order -- sampler (__C3ValidateTexturing, reached through
+ * __C3ValidateSystem), then __TC3ValidateTexturing's texture matrix, texgen
+ * selectors, wrap and texcoord function, then __TC3ValidateFunctions' vertex
  * modes and output-function selectors, then __TC3ValidateSystem's own tail.
  *
  * MUST BE EMITTED BEFORE wc3c_emit_fragment_state.  The kernel arms a "next
@@ -612,18 +723,24 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * must agree with `tex->enabled` so both blocks compose the same geometry and
  * vertex modes.
  *
- * THREE OF THE PACKETS ARE TRANSITION-GATED, and getting that wrong is not
- * cosmetic: the first hardware attempt emitted all of them unconditionally and
- * a plain untextured triangle stopped rasterizing.  `tex->prev_enabled` says
- * what the previous state was, and the gates below reproduce the vendor's
- * exactly (findings/phase7_dri/avp_texture_re_audit_2026-08-01.md, the
- * "exact live gate" table and the transition ledger):
+ * THREE OF THE PACKETS ARE TRANSITION-GATED.  `tex->prev_enabled` says what the
+ * previous state was, and the gates below reproduce the vendor's exactly
+ * (findings/phase7_dri/avp_texture_re_audit_2026-08-01.md, the "exact live
+ * gate" table and the transition ledger):
  *
  *   B  0x1c453002 wrap control  only while a unit is effectively enabled
  *   A  0x1c019801 texcoord fn   only on a real on/off transition
  *   C  0x1c00d801 lighting ctl  only when register 27 actually changes
  *
- * The other five packets carry values the hardware-proven untextured path
+ * These reproduce the vendor and are correct, but note that the reason
+ * originally recorded here -- that emitting them unconditionally broke an
+ * otherwise-proven untextured triangle -- was RETRACTED by
+ * p3_texture_sampling_hardware_2026-08-01.md section 1: that symptom was a
+ * probe waiting on the DRAW's source-consumed fence instead of pairing
+ * SUBMIT_FINISH with WAIT_RENDER, so it was reading BAR0 mid-render.  The
+ * gating stands on the RHEL3 producer evidence alone.
+ *
+ * The remaining packets carry values the hardware-proven untextured path
  * already emits every draw, so they stay unconditional.
  *
  * Word-level evidence for every value:
@@ -638,6 +755,8 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	uint32_t geometry_mode;
 	uint32_t vertex_mode;
 	uint32_t wrap;
+	uint32_t target_mode;
+	uint32_t combine, operand;
 	int enabled;
 
 	if (!tex) {
@@ -646,6 +765,14 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	}
 	enabled = tex->enabled ? 1 : 0;
 	if (frag && !!frag->texture != enabled) {
+		s->failed = 1;
+		return;
+	}
+	if (tex->min_filter > WC3C_TEXFILTER_LINEAR ||
+	    tex->mag_filter > WC3C_TEXFILTER_LINEAR ||
+	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_EDGE ||
+	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_EDGE ||
+	    tex->env_mode > WC3C_TEXENV_REPLACE) {
 		s->failed = 1;
 		return;
 	}
@@ -661,14 +788,26 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 		return;
 	}
 
+	/* Filters live in dwTargetModeWord bits [11:8]; the base 0x20001000 has
+	 * them clear, which is NEAREST/NEAREST. */
+	target_mode = 0x20001000u |
+		      (tex->min_filter == WC3C_TEXFILTER_LINEAR ? 0x100u : 0u) |
+		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u);
+	if (tex->env_mode == WC3C_TEXENV_REPLACE) {
+		combine = 0x80000108u;
+		operand = 0x00000081u;
+	} else {
+		combine = 0x80021000u;
+		operand = 0x00000021u;
+	}
+
 	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,
 					  frag && frag->alpha_test &&
 					  frag->alpha_func != 7,
 					  frag && frag->blend, enabled);
 	vertex_mode = wc3c_vertex_mode(wc3c_fragment_needs_depth(frag),
 				       wc3c_fragment_needs_alpha(frag), enabled);
-	/* Unit 0 REPEAT on S and T; bit 0x40 is 3D's R and 0x80 is 4D. */
-	wrap = enabled ? 0x00000030 : 0;
+	wrap = enabled ? wc3c_tex_repeat_mask(tex->wrap_s, tex->wrap_t) : 0;
 
 	wc3c_begin(s, WC3C_CMD_STATE_TEXTURE);
 	if (enabled) {
@@ -694,9 +833,9 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 		 * initialisation.
 		 */
 		wc3c_put(s, 0x6d00000f);
-		wc3c_put(s, 0x80021000);
-		wc3c_put(s, 0x00000021);
-		wc3c_put(s, 0x00000021);
+		wc3c_put(s, combine);
+		wc3c_put(s, operand);
+		wc3c_put(s, operand);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x6d01000f);
 		wc3c_put(s, 0x00000000);
@@ -705,8 +844,11 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x5c000003);		/* both Cougars */
 		wc3c_put(s, 0x62380007);		/* 6 sampler registers */
-		wc3c_put(s, 0x20001000);		/* target mode: 2D, NEAREST/NEAREST */
-		wc3c_put(s, 0x00000000);		/* address mode: REPEAT on every axis */
+		wc3c_put(s, target_mode);		/* target mode: 2D + min/mag filter */
+		/* configuration: log2 extents + format + wrap.  See
+		 * wc3c_tex_configuration -- zero here means a 1x1 texture. */
+		wc3c_put(s, wc3c_tex_configuration(tex->width, tex->height,
+						   tex->wrap_s, tex->wrap_t));
 		wc3c_put(s, 0x7c008400);		/* LOD clamp: default [-1000,1000] saturates */
 		wc3c_put(s, 0x00000000);		/* colour key (the vendor leaves this stale) */
 		wc3c_put(s, 0x00000000);		/* misc control: SGIS colour mask */
@@ -716,7 +858,47 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 		wc3c_put(s, 0x5c0000ff);
 		wc3c_put(s, 0x61000001);
 		wc3c_put(s, geometry_mode);
+	} else if (tex->prev_enabled) {
+		/*
+		 * REAL DISABLE TRANSITION.  __C3ValidateTexturing writes its
+		 * ten-word 0x6d block unconditionally (the `pCommandCursor += 10`
+		 * at its tail is outside the enabled arm) and explicitly zeroes
+		 * dwCombineEquation for a unit with no bound texture.  Re-sending
+		 * both records zeroed is what actually tears the unit down.
+		 *
+		 * Without it the unit keeps sampling on a draw that carries no
+		 * texcoord at all: an untextured triangle came out in texture
+		 * colours, varying per pixel.  Invisible under GL_MODULATE against
+		 * a white texel, immediate under GL_REPLACE.
+		 *
+		 * This arm is reached ONLY on a genuine enabled->disabled
+		 * transition.  Emitting it in a never-textured context is a
+		 * different thing entirely -- the vendor's gate never opens there,
+		 * and doing it anyway stopped the triangle painting at all.
+		 */
+		wc3c_put(s, 0x00400010);
+		wc3c_put(s, 0x5b000002);
+		wc3c_put(s, 0x5a000000);
+		wc3c_put(s, 0x53000000);
+		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, 0x6d00000f);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x6d01000f);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x61000001);
+		wc3c_put(s, geometry_mode);
 	} else {
+		/*
+		 * Never textured: the vendor's gate never opens, so
+		 * __C3ValidateTexturing does not run and no 0x6d record is sent.
+		 * Hardware-proved untextured stream; keep it byte-identical.
+		 */
 		wc3c_put(s, 0x00400006);
 		wc3c_put(s, 0x5b000002);
 		wc3c_put(s, 0x5a000000);
@@ -725,10 +907,36 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 		wc3c_put(s, 0x61000001);
 		wc3c_put(s, geometry_mode);
 	}
+
 	wc3c_put(s, 0x00400002);
 	wc3c_put(s, 0x5a000001);
 	wc3c_put(s, 0x5b000001);
 	wc3c_end(s);
+
+	/*
+	 * DELIBERATELY NOT EMITTED: the unit-0 texture matrix (registers 94..109,
+	 * packet 0x1d02f010) and the four texgen function selectors (registers
+	 * 110..113, packet 0x10837004 with 0xa8 = "no texgen, take this
+	 * coordinate from the vertex").
+	 *
+	 * __TC3ValidateTexturing@00138dc4 does emit both for unit 0, ahead of the
+	 * wrap packet, whenever dwTextureControl0ChangedMask opens its gates
+	 * (00138e48 `& 0x80300`, 00138f84 `& 0x1f300`) -- and the no-texgen arm at
+	 * 00139325 is the arm a plain textured draw takes, so they are genuinely
+	 * on the vendor's path and this driver has never written those registers.
+	 *
+	 * They were implemented and then removed: a hardware bisect on 2026-08-01
+	 * showed the textured quad samples every texel correctly WITHOUT them once
+	 * the sampler's `configuration` word carries the real extents, so they are
+	 * not required for the bounded 2D/RGBA8/no-texgen/identity-matrix case.
+	 * dwTexCoordFunction 0xa0 means "no texgen, identity matrix", and the
+	 * hardware evidently consults neither register block under it.
+	 *
+	 * Add them (as a new command class) when glMatrixMode(GL_TEXTURE) or
+	 * texgen lands and 0xa1/0xa2..0xa5 actually select them.  Evidence and the
+	 * exact words:
+	 * findings/phase7_dri/p3_texcoord_routing_registers_94_113_2026-08-01.md.
+	 */
 
 	/*
 	 * B: wrap control.  The vendor gates this on "at least one unit is
