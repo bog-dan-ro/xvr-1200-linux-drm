@@ -242,7 +242,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_DEPTH |
 				  DRM_WILDCAT_FEATURE_BLEND |
 				  DRM_WILDCAT_FEATURE_TEXTURE |
-				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE;
+				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE |
+				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 	}
 
@@ -762,6 +763,38 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			(depth_output ? 0x00000800 : 0) |
 			(alpha_output ? 0x00008000 : 0) |
 			(validation->texture_bound ? 0x00060000 : 0));
+		break;
+	case DRM_WILDCAT_CMD_STATE_POLYOFFSET:
+		/*
+		 * ABI 1.10.  The Cougar polygon-offset registers from
+		 * __C3ValidateRasterizationRegisters (findings
+		 * p4_polygon_offset_semantics_2026-08-01.md), PassThrough-
+		 * bracketed with routing exactly like STATE_FRAGMENT --
+		 * a naked Cougar load under geometry microcode stalls the
+		 * FIFO.  Register 7's raster-mode word is restricted to the
+		 * armed bit alone (smooth and stipple are not exposed);
+		 * registers 13/14 carry pure parameters (raw float factor,
+		 * signed units).  The armed form is 13 words, the disarm
+		 * form 10.  The offset's Tomcat selector records travel as
+		 * ordinary STATE_RASTER / STATE_CLIPCULL entries.
+		 */
+		if (n != 13 && n != 10)
+			return -EINVAL;
+		if (hdr != (n == 13 ? 0x00400009 : 0x00400006) ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    wc_cmd_word(cmd, off + 5) != 0x61000080 ||
+		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+			return -EINVAL;
+		top = wc_cmd_word(cmd, off + 6);
+		if (top != 0 && top != 0x00800000)
+			return -EINVAL;
+		if (n == 13 && wc_cmd_word(cmd, off + 7) != 0x61006000)
+			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:		/* begin + verts + 0x61c00000 */
 		if (n < 3 || hdr != 0x6201433a ||

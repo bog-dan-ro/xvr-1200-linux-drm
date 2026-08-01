@@ -713,6 +713,92 @@ int main(void)
 			      "ST_RGBA triangle carries nine floats per vertex");
 		}
 
+		/*
+		 * Polygon offset: the AVP decal transition, word-exact against
+		 * the __C3ValidateRasterizationRegisters production
+		 * (avp_p4_rasterizer_re_audit / p4_polygon_offset_semantics).
+		 */
+		static const uint32_t proved_offset_avp[] = {
+			/* Cougar registers, PassThrough-bracketed with routing
+			 * like every other Cougar block -- a naked 0x61 load
+			 * under geometry ucode wedged the engine on hardware. */
+			0x00400009, 0x5b000002, 0x5a000000, 0x53000000,
+			0x54ff00ff,
+			0x61000080, 0x00800000,
+			0x61006000, 0x00000000, 0xffffffe8,
+			0x00400002, 0x5a000001, 0x5b000001,
+			/* Tomcat records. */
+			0x1c01d801, 0x00000000,
+			0x1c40e002, 0x000000b9, 0x000000b4,
+			0x1c40f002, 0x0000009b, 0x0000008f,
+		};
+		struct wc3c_polygon_offset_state po = {
+			.fill_enabled = 1,
+			.factor = 0.0f,
+			.units = -0.09375f,
+		};
+		uint32_t po_start;
+		unsigned po_i;
+		int po_ok;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "polygon-offset base builds");
+		po_start = stream.count;
+		wc3c_emit_polygon_offset_state(&stream, &po, 0);
+		po_ok = !stream.failed &&
+		     stream.count == po_start + sizeof(proved_offset_avp) /
+				     sizeof(proved_offset_avp[0]);
+		for (po_i = 0; po_ok && po_i < sizeof(proved_offset_avp) /
+					sizeof(proved_offset_avp[0]); po_i++)
+			if (words[po_start + po_i] != proved_offset_avp[po_i]) {
+				printf("    offset word %u: emitter %08x, "
+				       "vendor %08x\n", po_i, words[po_start + po_i],
+				       proved_offset_avp[po_i]);
+				po_ok = 0;
+			}
+		check(po_ok, "AVP polygon-offset enable matches the vendor "
+		      "producer word for word");
+
+		po_start = stream.count;
+		wc3c_emit_polygon_offset_state(&stream, &po, 1);
+		check(!stream.failed && words[po_start + 19] == 0x0000009b &&
+		      words[po_start + 20] == 0x00000091,
+		      "textured offset keeps 0x9b and the 0x91 clip base");
+
+		po.factor = 1.0f;
+		po_start = stream.count;
+		wc3c_emit_polygon_offset_state(&stream, &po, 0);
+		check(!stream.failed && words[po_start + 6] == 0x00800000 &&
+		      words[po_start + 16] == 0x000000b4 &&
+		      words[po_start + 19] == 0x0000008f,
+		      "factor exactly 1.0 arms the registers but keeps the "
+		      "plain output routines");
+
+		po.fill_enabled = 0;
+		po.prev_armed = 1;
+		po_start = stream.count;
+		wc3c_emit_polygon_offset_state(&stream, &po, 0);
+		check(!stream.failed && stream.count == po_start + 10 &&
+		      words[po_start] == 0x00400006 &&
+		      words[po_start + 5] == 0x61000080 &&
+		      words[po_start + 6] == 0,
+		      "disarming sends only the bracketed zeroed raster-mode "
+		      "register");
+
+		po.prev_armed = 0;
+		po_start = stream.count;
+		wc3c_emit_polygon_offset_state(&stream, &po, 0);
+		check(!stream.failed && stream.count == po_start,
+		      "never-armed offset emits nothing");
+
+		po.fill_enabled = 1;
+		po.factor = 0.0f;
+		po.units = 0.0f;
+		po_start = stream.count;
+		wc3c_emit_polygon_offset_state(&stream, &po, 0);
+		check(!stream.failed && stream.count == po_start,
+		      "enable with zero factor and units stays unarmed");
+
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "invalid-extent base builds");
 		wc3c_emit_texture_state(&stream, &bad, NULL);

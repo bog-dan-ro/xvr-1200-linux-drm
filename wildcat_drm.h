@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	9	/* ABI 1.9: sampler extents in the configuration word */
+#define DRM_WILDCAT_ABI_MINOR	10	/* ABI 1.10: polygon offset */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -23,6 +23,7 @@
 #define DRM_WILDCAT_FEATURE_BLEND	(1ULL << 5)	/* blend/alpha state + RGBA vertices */
 #define DRM_WILDCAT_FEATURE_TEXTURE	(1ULL << 6)	/* DRM_IOCTL_WILDCAT_TEXTURE */
 #define DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE	(1ULL << 7)	/* CMD_STATE_TEXTURE + ST vertices */
+#define DRM_WILDCAT_FEATURE_POLYGON_OFFSET	(1ULL << 8)	/* CMD_STATE_POLYOFFSET */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -177,6 +178,7 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_CMD_STATE_DEPTH	11	/* framed depth control + geometry-mode enable */
 #define DRM_WILDCAT_CMD_STATE_FRAGMENT	12	/* combined depth, alpha-test and blend state */
 #define DRM_WILDCAT_CMD_STATE_TEXTURE	13	/* ABI 1.8: texture unit 0 sampler bind / unbind */
+#define DRM_WILDCAT_CMD_STATE_POLYOFFSET 14	/* ABI 1.10: Cougar polygon offset registers */
 
 #define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	64
 

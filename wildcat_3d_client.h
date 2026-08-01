@@ -40,6 +40,7 @@
 #define WC3C_CMD_STATE_DEPTH		11u
 #define WC3C_CMD_STATE_FRAGMENT		12u
 #define WC3C_CMD_STATE_TEXTURE		13u
+#define WC3C_CMD_STATE_POLYOFFSET	14u
 
 #define WC3C_MAX_ENTRIES		64u
 /* The kernel's default unlit/untextured primitive function is 0x10. */
@@ -143,6 +144,31 @@ struct wc3c_fragment_state {
 	 */
 	int texture;
 };
+
+/*
+ * Polygon offset (GL_POLYGON_OFFSET_FILL + glPolygonOffset), the AVP decal
+ * bracket.  Semantics from findings/phase7_dri/p4_polygon_offset_semantics_
+ * 2026-08-01.md:
+ *  - the state is ARMED only when fill-offset is enabled AND the parameters
+ *    are not both zero (__C3ValidateRasterizationRegisters@001032c4..e5);
+ *  - the 0xb9/0x9b output routines are selected by armed AND factor != 1.0
+ *    (the vendor's derived dwEnableFlags bit 0x80);
+ *  - `prev_armed` tracks the Cougar polygon raster-mode register (7), which
+ *    persists across submissions: the zeroed form must be sent on the
+ *    armed -> disarmed transition or the hardware keeps offsetting.
+ */
+struct wc3c_polygon_offset_state {
+	int fill_enabled;
+	float factor;
+	float units;		/* GL units; hardware word is trunc(units*256) */
+	int prev_armed;
+};
+
+static inline int wc3c_polygon_offset_armed(
+	const struct wc3c_polygon_offset_state *po)
+{
+	return po->fill_enabled && (po->factor != 0.0f || po->units != 0.0f);
+}
 
 /*
  * Effective texture state for the bounded sampling case: one 2D RGBA8 level on
@@ -1009,6 +1035,100 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x1c413002);
 	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
 	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
+	wc3c_end(s);
+}
+
+/*
+ * Polygon offset, the exact __C3ValidateRasterizationRegisters /
+ * __TC3ValidateRasterization / __TC3ValidateFunctions production
+ * (findings/phase7_dri/p4_polygon_offset_semantics_2026-08-01.md):
+ *
+ *   {0x61000080, mode}          Cougar register 7, polygon raster mode; bit
+ *                               0x800000 = offset armed (smooth/stipple off,
+ *                               so the word is exactly the bit or zero)
+ *   {0x61006000, factor, units} Cougar registers 13/14: raw float factor and
+ *                               trunc(units * 256) -- the 24-bit-depth
+ *                               drawable multiplier, which is what this
+ *                               hardware's plane is (dwDepthMaxValue
+ *                               0xffffff00)
+ *   {0x1c01d801, factor}        Tomcat register 59, raw float factor
+ *   {0x1c40e002, w, 0xb4}       raster-output pair, w = 0xb9 iff armed and
+ *                               factor != 1.0 (the vendor's derived flag)
+ *   {0x1c40f002, w, B}          clip-output pair, w = 0x9b iff the same,
+ *                               B = 0x91 textured / 0x8f untextured
+ *
+ * Must be emitted AFTER the texture block: it overrides the clip-output pair
+ * the texture arm writes.  On the armed -> disarmed transition only the
+ * zeroed register-7 form is needed -- the Tomcat records are re-established
+ * by every submission's default state block, and the vendor's own disable
+ * leaves registers 13/14 stale too.
+ */
+static inline void wc3c_emit_polygon_offset_state(
+	struct wc3c_stream *s, const struct wc3c_polygon_offset_state *po,
+	int textured)
+{
+	int armed = wc3c_polygon_offset_armed(po);
+	int routines = armed && po->factor != 1.0f;
+	uint32_t base = textured ? 0x00000091u : 0x0000008fu;
+
+	/*
+	 * The Cougar records travel PassThrough-bracketed with routing, the
+	 * same envelope wc3c_emit_fragment_state uses: under geometry
+	 * microcode a naked Cougar register load is parsed by Tomcat as its
+	 * own command and stalls the FIFO -- hardware-observed as a FINISH
+	 * timeout and a wedged engine on this emitter's first (unframed)
+	 * version.  The same trap is documented for every vendor kernel
+	 * block (C3RestoreMap / C3FillTextureFrame).
+	 */
+	if (!armed) {
+		if (!po->prev_armed)
+			return;
+		wc3c_begin(s, WC3C_CMD_STATE_POLYOFFSET);
+		wc3c_put(s, 0x00400006);
+		wc3c_put(s, 0x5b000002);
+		wc3c_put(s, 0x5a000000);
+		wc3c_put(s, 0x53000000);
+		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, 0x61000080);
+		wc3c_put(s, 0x00000000);
+		wc3c_put(s, 0x00400002);
+		wc3c_put(s, 0x5a000001);
+		wc3c_put(s, 0x5b000001);
+		wc3c_end(s);
+		return;
+	}
+
+	wc3c_begin(s, WC3C_CMD_STATE_POLYOFFSET);
+	wc3c_put(s, 0x00400009);
+	wc3c_put(s, 0x5b000002);
+	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, 0x53000000);
+	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, 0x61000080);
+	wc3c_put(s, 0x00800000);
+	wc3c_put(s, 0x61006000);
+	wc3c_put_f(s, po->factor);
+	wc3c_put(s, (uint32_t)(int32_t)((double)po->units * 256.0));
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+	wc3c_put(s, 0x1c01d801);
+	wc3c_put_f(s, po->factor);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c40e002);
+	wc3c_put(s, routines ? 0x000000b9u : 0x000000b4u);
+	wc3c_put(s, 0x000000b4);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, routines ? 0x0000009bu : base);
+	wc3c_put(s, base);
 	wc3c_end(s);
 }
 
