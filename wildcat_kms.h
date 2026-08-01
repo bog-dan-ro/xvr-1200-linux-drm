@@ -161,6 +161,7 @@ struct wc_3d_context {
 	bool bootstrap_emitted;
 	bool execute_table_emitted;
 	bool saved_bdu_valid;
+	bool machine_3d;	/* fragment work selected 3D shared machine state */
 	bool double_buffered;
 	u8 display_image;
 	u8 draw_image;

@@ -72,7 +72,10 @@ static unsigned int compare_bar(const volatile uint32_t *bar, const XImage *imag
 			uint32_t want = xrgb_to_rlow(source);
 
 			checked++;
-			if (got == want)
+			/* XRGB8888's high byte is unused.  Xorg's depth-24 image
+			 * commonly leaves it zero while the Wildcat image-write path
+			 * stores it as 0xff; compare the three colour bytes only. */
+			if ((got & 0x00ffffffu) == (want & 0x00ffffffu))
 				continue;
 			if (bad < 20)
 				fprintf(stderr,

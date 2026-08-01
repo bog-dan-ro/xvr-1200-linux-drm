@@ -414,7 +414,9 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
  * truecolor modeset), 32bpp, verbatim pixels (no format conversion), ROP=copy.
  * Pixels come from src[] (already in the hw order the aperture uses,
  * R/B-swapped LE like wc_flush_rect32) or, when src==NULL, every pixel is
- * `fill` (test use). Returns the byte length built into buf. */
+ * `fill` (test use). The caller restores 2D machine state through the PIO port
+ * before submitting this byte-identical DMA payload. Returns the byte length
+ * built into buf. */
 #define WC_IMGWR_HDR_WORDS	20	/* ROP(7) + PM(7) + image framing(6) */
 #define WC_IMGWR_OVERHEAD	(WC_IMGWR_HDR_WORDS + 2)  /* + trailer */
 /* Max words in ONE image-write command. The engine STALLS (ctrl stuck 0x7,
@@ -534,6 +536,29 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
 
 void wc_ring_drain(struct wildcat_device *wc);	/* defined below */
 
+/* Caller holds dma_mutex and has drained any ring jobs.  RHEL3 emits this
+ * transition through the direct JFB FIFO, not inside an image-write DMA
+ * payload.  Repeating it on every ordinary 2D command is unnecessary and can
+ * reach the geometry-only state before microcode is resident, so gate it on a
+ * fragment operation having actually selected 3D state. */
+static int wc_restore_2d_machine_locked(struct wildcat_device *wc)
+{
+	if (!wc->context3d.machine_3d)
+		return 0;
+	if (!wc_rop_wait(wc->regs)) {
+		wc_engine_wedge(wc, "3D-to-2D pre-restore idle timeout");
+		return -ETIMEDOUT;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	wc_2d_machine_state_jfb(wc->regs);
+	if (!wc_rop_wait(wc->regs)) {
+		wc_engine_wedge(wc, "3D-to-2D machine-state timeout");
+		return -ETIMEDOUT;
+	}
+	wc->context3d.machine_3d = false;
+	return 0;
+}
+
 /* RING DMA scanout (dma_ring=1): split the damaged rect into row-strips that
  * fit one slot, R/B-swap each into a free slot's bounce, and APPEND it to the
  * hardware chain without waiting. The engine walks the chain continuously
@@ -568,6 +593,9 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 
 	mutex_lock(&wc->dma_mutex);		/* single producer for the ring */
 	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
+		goto out;
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
 		goto out;
 	for (ry = 0; ry < h; ry += rows_per) {
 		unsigned int sr = min(rows_per, h - ry), r, c, slot, i;
@@ -701,6 +729,12 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 		drm_err_ratelimited(&wc->drm, "dma flush: no shadow vaddr\n");
 		return;
 	}
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
+		goto out;
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
+		goto out;
 	if (param_dma_drain)
 		wc_rop_wait(wc->regs);		/* engine idle before we push */
 	rows_per = cap_px / w;			/* whole rows per DMA */
@@ -710,7 +744,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 		drm_err_ratelimited(&wc->drm,
 			"dma_scanout: rect width %u exceeds bounce capacity, dropping\n",
 			w);
-		return;
+		goto out;
 	}
 
 	for (ry = 0; ry < h; ry += rows_per) {
@@ -730,7 +764,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 		}
 		b[i++] = cpu_to_le32(0x5a000001);
 		b[i++] = cpu_to_le32(0x5b000001);
-		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, i * 4,
+					  WC_TBUS_FIFO, 0);
 		if (ret) {
 			drm_err_ratelimited(&wc->drm,
 				"dma flush submit %d (rect %ux%u @%d,%d strip@%u/%u)\n",
@@ -745,6 +780,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 		dev_info_ratelimited(wc->drm.dev,
 			"dma flush rect %ux%u @%d,%d (rows_per %u, drain %d)\n",
 			w, h, x1, y1, rows_per, param_dma_drain);
+out:
+	mutex_unlock(&wc->dma_mutex);
 }
 
 /* DMA scanout entry (forward-declared before wildcat_flush_rect): the chained
@@ -812,6 +849,9 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 		goto out;
 	}
 	wc_write_gsr(wc, wc->gsr_main);		/* known-good routing (no-op if set) */
+	ret = wc_restore_2d_machine_locked(wc);
+	if (ret)
+		goto out;
 	if (is_copy)
 		wc_copy_jfb(wc->regs, sx, sy, dx, dy, w, h);
 	else
@@ -900,6 +940,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 				  WC_TBUS_FIFO, 0);
 	if (ret)
 		goto out;
+	wc->context3d.machine_3d = true;
 
 	wc_3d_state_queued_locked(wc, first_use, false);
 	seq = ++wc->submit_seq_next;
@@ -1655,6 +1696,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_GEOMETRY, seq);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc->context3d.machine_3d = true;
 	wc_3d_state_queued_locked(wc, first_use, execute_table);
 	*out_seq = seq;
 	ret = 0;

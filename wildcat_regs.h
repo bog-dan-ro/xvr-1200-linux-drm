@@ -194,6 +194,13 @@
 #define WC_BLT_BACKWARDS_X	(0x04 | 0x01)
 #define WC_COORDS(x, y)	(((u32)(y) << 16) | ((x) & 0xffff))
 
+/* RHEL3 CGSetMachineState(0, 0x80000010) transition to single-head 2D.
+ * HScreen[0].dwSubsystemMask is 3 on this two-Cougar board, hence the exact
+ * vendor colour-routing word 0x54ff03ff.  With geometry ucode resident the
+ * 18-word Cougar packet must itself be bracketed by separate PassThrough
+ * open/close records: 3 + 18 + 3 words in all. */
+#define WC_2D_MACHINE_STATE_WORDS	24
+
 /* ---- JFB 2D command engine (PIO) ----------------------------------------- */
 
 /* Poll WC_STATUS.DONE. Returns the remaining loop count (nonzero) on success,
@@ -208,6 +215,42 @@ static inline int wc_rop_wait(void __iomem *regs)
 		udelay(1);
 	}
 	return i;
+}
+
+/* Restore the vendor's default 2D machine state after fragment work.  The 3D
+ * preamble changes shared geometry, fragment, colour-mode and 0x6d state; the
+ * ordinary DDX fill/copy/image-write producers inherit all of it.  RHEL3's
+ * CGSetMachineState first opens a stream-level PassThrough section, emits the
+ * raster-state packet, and leaves that section open for following raw PIO.
+ * Our ordinary producers are independently framed, so close it here instead.
+ * Sending the inner 0x00400011 packet naked under geometry ucode makes Tomcat
+ * parse Cougar register loads as native commands and stalls the next DMA.
+ * Caller drains DMA and the engine first. */
+static inline void wc_2d_machine_state_jfb(void __iomem *regs)
+{
+	void __iomem *reg = regs + WC_JFB_ENGINE;
+
+	/* CGSetMachineState bit31: enter PassThrough context. */
+	writel(0x00400002, reg);
+	writel(0x5b000002, reg);
+	writel(0x5a000000, reg);
+
+	writel(0x00400011, reg);
+	writel(0x54ff03ff, reg);		/* HScreen[0].dwColorRouting */
+	writel(0x5c0000ff, reg);		/* HScreen[0].dwClipRouting */
+	writel(0x61000001, reg); writel(0, reg);
+	writel(0x6301c280, reg);
+	writel(0, reg); writel(0, reg); writel(0x00330000, reg);
+	writel(0xffffffff, reg); writel(0, reg);
+	writel(0x64000303, reg);
+	writel(0, reg); writel(0, reg); writel(0x00030000, reg);
+	writel(0x02000104, reg);		/* normal IMAGE0 colour mode */
+	writel(0x6dff0001, reg); writel(0, reg);
+
+	/* Close before the next independently framed PIO or DMA producer. */
+	writel(0x00400002, reg);
+	writel(0x5a000001, reg);
+	writel(0x5b000001, reg);
 }
 
 /* Emit one full JFB 2D ROP packet: framing + SPR/SPLR routing + rop_common +

@@ -95,6 +95,9 @@ group_drm() {
 	reg wildcat_info 30  ./wildcat_info
 	reg wc2dtest     120 ./wc2dtest
 	reg wc3dtest     120 ./wc3dtest
+	# A fragment clear used to leave shared raster state selected for 3D,
+	# turning the otherwise-green 2D result from 33/0 into 11/22.
+	reg wc2d_after_3d 120 ./wc2dtest
 	for d in 16x16 32x128 64x64 128x32 256x256; do
 		reg "wc3dtex_$d" 90 ./wc3dtex "$NODE" "$d" full
 	done
@@ -127,23 +130,13 @@ group_xorg() {
 	probe x11typestress  120 ./probe/x11typestress
 }
 
-# wc3ddepth PASSES, but it is deliberately NOT in `regression`.
-#
-# ANY 3D operation silently kills the 2D engine until a POWER CYCLE -- one bare
-# DRM_IOCTL_WILDCAT_CLEAR is enough, no modeset and no DRAW required, and a
-# module reload does not recover it.  So every pixel-comparing test after a 3D
-# op fails (wc2dtest 33/0 -> 11/22), fbcon stops repainting, and nothing reports
-# an error.  Open driver bug, not a fault of this test:
-# findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md, reproducer
-# tests/probe/wcclear.c.
-#
-# Consequence for the suite: the gate must run BEFORE anything that touches 3D,
-# and wc3ddepth has to stay out of `make test` for it to be re-runnable.
-# Run it with `make test-depth`, then reboot.
+# wc3ddepth remains a separate, slower gate.  The former test-order restriction
+# is gone: the driver now restores the vendor 2D machine state after fragment
+# work, and the follow-up 2D validator makes that transition part of this gate.
 group_depth() {
 	have_module || { emit depth SKIP "no $NODE"; return; }
 	reg wc3ddepth 240 ./wc3ddepth
-	echo "NOTE: wc3ddepth leaves the display wrong; REBOOT before the gate."
+	reg wc2d_after_depth 120 ./wc2dtest
 }
 
 group_mesa() {

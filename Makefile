@@ -70,9 +70,7 @@ mesa-stream-check:
 #   make test-host   dev-host only: command-stream oracles, no hardware
 #   make test-drm    on the blade: kernel ABI + engine (2D, 3D submit, texture)
 #   make test-fb     on the blade: /dev/fb0 console path
-#   make test-depth  on the blade: depth-test gate.  PASSES, but kept out of
-#                    `make test` because it corrupts display state until a
-#                    reboot (open modeset bug) -- see run-suite.sh group_depth.
+#   make test-depth  on the blade: slower depth-test + post-3D 2D gate
 #   make test        test-host + test-drm + test-fb  -- the re-runnable gate
 #
 # The on-target groups SKIP cleanly when the module is not loaded.
@@ -103,7 +101,6 @@ test-deploy:
 
 test-depth: test-deploy
 	ssh $(SSH_OPTS) $(BLADE) '/root/wildcat/tests/run-suite.sh depth'
-	@echo "wc3ddepth leaves the display wrong -- REBOOT before running the gate."
 
 test-drm test-fb: test-%: test-deploy
 	ssh $(SSH_OPTS) $(BLADE) '/root/wildcat/tests/run-suite.sh $*'
@@ -118,9 +115,6 @@ deploy: all
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat'
 	scp $(SSH_OPTS) wildcat_kms.ko $(BLADE):/root/wildcat/
 
-# Convenience loader for the dev loop.  WARNING: a live rmmod+insmod can lose
-# the PCI driver-core klist reload race and oops the box (needs a power-cycle).
-# Prefer REBOOTING the blade between loads, then insmod once.
 load: deploy
 	ssh $(SSH_OPTS) $(BLADE) 'insmod /root/wildcat/wildcat_kms.ko && sleep 1 && \
 		dmesg | tail -40 && echo "--- /dev/dri ---" && ls -l /dev/dri/ 2>&1'
@@ -128,7 +122,6 @@ load: deploy
 unload:
 	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat_kms && dmesg | tail -5'
 
-# Deploy the DRM-enabled kernel image. One-time; reboot the blade after.
 image:
 	scp $(SSH_OPTS) $(KDIR)/arch/sparc/boot/image $(BLADE):/boot/vmlinux-6.12.95-blade
 

@@ -90,28 +90,17 @@ insmod /root/wildcat/wildcat_kms.ko      # defaults: truecolor, DMA ring, ucode=
 
 The console and Xorg (`modesetting` DDX) then come up on `/dev/dri/card0`.
 
-> ⚠️ **Reboot between loads — unless you use `nofbdev=1`.** With the default
-> fbdev console, a live `rmmod` + `insmod` oopses the machine in the driver-core
-> `bus_for_each_dev → driver_bound → klist_add_tail` walk (a use-after-free of a
-> recycled `device_private`). Root cause: the **fbdev/fbcon console handover** —
-> each load takes the VT console over to `wildcatdrmfb` and each unload hands it
-> back, and repeating that corrupts driver-core device state on this kernel. So
-> either reboot between loads, **or** load with `nofbdev=1` for the dev loop:
->
-> ```sh
-> insmod /root/wildcat/wildcat_kms.ko nofbdev=1   # no /dev/fb0, no monitor console
-> ```
->
-> `nofbdev=1` skips fbdev entirely (no `/dev/fb0`, no framebuffer console) and
-> makes reloads *far* more likely to succeed, but it is **not** guaranteed clean:
-> a plain `nofbdev=1` insmod/rmmod loop can still hit the driver-core
-> `klist_add_tail`/`device_private` recycle oops within a few cycles (2026-07-23
-> retest — see `findings/phase6_kernel/phase6_reload_race.md` "Correction
-> 2026-07-23"). The safe rule remains **one `insmod` per boot**; use `nofbdev=1`
-> for quicker dev iteration, but reboot if a reload misbehaves. Drop it (and
-> reboot between loads) when you need `/dev/fb0` or the monitor console.
-> The crash is a kernel-side fbcon/console-handover fragility that this driver
-> only triggers — see `findings/phase6_kernel/phase6_reload_race.md`.
+Live `rmmod wildcat_kms` followed by `insmod` is supported on the Blade's
+patched `6.12.98-blade` kernel, including the default fbdev/fbcon console. The
+reload crash was a sparc64 module-memory bug, not a wildcat fbdev teardown bug;
+the permanent kernel fix completed 107 clean validation cycles, including 17
+with this driver and default fbdev. See
+`../findings/phase6_kernel/phase6_reload_race_kernel_fix_2026-07-26.md`.
+
+Older unpatched 6.12 kernels can still corrupt module memory during repeated
+load/unload cycles and retain the historical one-load-per-boot restriction.
+`nofbdev=1` remains available when `/dev/fb0` and the monitor console are not
+wanted, but it is no longer a reload workaround on the fixed kernel.
 
 ## Firmware
 
