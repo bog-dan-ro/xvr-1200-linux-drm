@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	8	/* ABI 1.8: texture sampling */
+#define DRM_WILDCAT_ABI_MINOR	9	/* ABI 1.9: sampler extents in the configuration word */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
