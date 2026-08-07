@@ -1,7 +1,7 @@
 # Out-of-tree build for the wildcat DRM/KMS driver (wildcat_kms.ko).
 #
-# Cross-compiled on the dev host against the same kernel tree the blade runs
-# (6.12.98-blade). Deploy copies the module to /root/wildcat/ on the blade —
+# Cross-compiled on the dev host against the same kernel tree the blade runs.
+# Deploy copies the module to /root/wildcat/ on the blade —
 # NEVER into /lib/modules, so it can only be loaded manually.  See README.md
 # for the source-file layout and the on-target build.
 
@@ -14,7 +14,7 @@ wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
 		 wildcat_cursor.o wildcat_3d.o
 else
 
-KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.98
+KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101
 ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
 BLADE         ?= root@192.168.0.195
@@ -116,11 +116,11 @@ deploy: all
 	scp $(SSH_OPTS) wildcat_kms.ko $(BLADE):/root/wildcat/
 
 load: deploy
-	ssh $(SSH_OPTS) $(BLADE) 'insmod /root/wildcat/wildcat_kms.ko && sleep 1 && \
+	ssh $(SSH_OPTS) $(BLADE) 'sync && insmod /root/wildcat/wildcat_kms.ko && sync && sleep 1 && \
 		dmesg | tail -40 && echo "--- /dev/dri ---" && ls -l /dev/dri/ 2>&1'
 
 unload:
-	ssh $(SSH_OPTS) $(BLADE) 'rmmod wildcat_kms && dmesg | tail -5'
+	ssh $(SSH_OPTS) $(BLADE) 'sync && rmmod wildcat_kms && sync && dmesg | tail -5'
 
 image:
 	scp $(SSH_OPTS) $(KDIR)/arch/sparc/boot/image $(BLADE):/boot/vmlinux-6.12.95-blade

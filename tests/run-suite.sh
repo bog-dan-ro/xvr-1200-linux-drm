@@ -68,6 +68,9 @@ _run() {
 	./*) [ -x "$DIR/${1#./}" ] || { emit "$name" SKIP "not built"; return; } ;;
 	*)   command -v "$1" >/dev/null 2>&1 || { emit "$name" SKIP "no $1"; return; } ;;
 	esac
+	# A kernel fault can require a hard reset of this development target.
+	# Start every hardware test with no unrelated filesystem writes pending.
+	sync
 	out=$(cd "$DIR" && timeout "$tmo" "$@" 2>&1); rc=$?
 	summary=$(printf '%s' "$out" | grep -aiE 'summary|PASS:|fail|error' | tail -1)
 	[ $rc -eq 124 ] && summary="timed out after ${tmo}s"
@@ -168,4 +171,5 @@ echo
 echo "== $PASS passed, $FAIL failed, $XFAIL_N xfail, $PROBE_FAIL probe-fail, $SKIP skipped =="
 [ $FAIL -eq 0 ] || echo "   REGRESSIONS:$FAILED_NAMES"
 [ $PROBE_FAIL -eq 0 ] || echo "   (probe failures are expected and do not gate)"
+sync
 [ $FAIL -eq 0 ]
