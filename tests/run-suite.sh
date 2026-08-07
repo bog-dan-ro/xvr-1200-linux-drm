@@ -105,6 +105,9 @@ group_drm() {
 		reg "wc3dtex_$d" 90 ./wc3dtex "$NODE" "$d" full
 	done
 	reg wc3dtex_rb   90 ./wc3dtex "$NODE" 64x64 rb
+	# Submission must stay reachable from a non-master client (direct GL
+	# under X) and stay refused on a render node.
+	reg wcauth       60 ./wcauth
 }
 
 # P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the

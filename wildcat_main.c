@@ -1198,14 +1198,33 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 	}
 }
 
+/*
+ * Submission is DRM_AUTH, the classic DRI2 permission: an authenticated
+ * primary client may submit, a render-node client may not (drm_ioctl_permit()
+ * refuses any ioctl without DRM_RENDER_ALLOW to a render client, and render
+ * nodes cannot do the KMS/dumb-buffer calls this path needs anyway).  That is
+ * what lets a direct-rendering GL client under X submit at all: the X server
+ * holds master, so DRM_MASTER would reject every draw with -EACCES.
+ *
+ * The X server authenticates such a client with drmAuthMagic; note also that
+ * DRM core marks any CAP_SYS_ADMIN opener authenticated "for compatibility"
+ * (drm_file.c), so a root client is authenticated without that handshake.
+ *
+ * This does NOT open a raw DMA path: every submitted word still goes through
+ * the entry-by-entry validator, and the command BO is looked up in the
+ * caller's own GEM handle table.  What it does open is concurrency the driver
+ * cannot yet arbitrate -- the 3D context and the texture slot are device
+ * global -- so exactly one GL client at a time is safe.  WILDCAT_2D stays
+ * DRM_MASTER because only the display owner has any business issuing it.
+ */
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_AUTH),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
@@ -1232,13 +1251,12 @@ static const struct drm_driver wildcat_drm_driver = {
 	 * usable by a real GL client at all: Mesa's EGL device model assumes that
 	 * a device without one cannot render, and refuses to initialize (both
 	 * loader_is_device_render_capable() and EGL's own device enumeration skip
-	 * such a device).  It does NOT relax anything: WILDCAT_2D, WILDCAT_SUBMIT
-	 * and WILDCAT_WAIT stay DRM_MASTER, so command submission is still only
-	 * reachable from the master primary fd, and a GL client renders on the
-	 * same master fd it did its modeset on.  Only WILDCAT_GET_INFO, which is
-	 * a read-only device description, is DRM_RENDER_ALLOW, and the dumb-buffer
-	 * ioctls are not render-allowed by DRM core, so an unprivileged render-node
-	 * client cannot allocate, submit or touch the engine.
+	 * such a device).  It relaxes nothing by itself: only WILDCAT_GET_INFO, a
+	 * read-only device description, is DRM_RENDER_ALLOW, and DRM core does not
+	 * render-allow the dumb-buffer ioctls, so a render-node client can neither
+	 * allocate nor submit.  Submission is DRM_AUTH -- an authenticated primary
+	 * client, which is how a direct GL client under X reaches the engine; see
+	 * the wildcat_ioctls comment above.
 	 */
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
 				  DRIVER_RENDER,

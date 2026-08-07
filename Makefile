@@ -82,7 +82,7 @@ mesa-stream-check:
 # fails and XPASS -- which fails the gate -- if it starts passing again.  The
 # list is empty today.
 
-ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth
+ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth
 TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h
 
