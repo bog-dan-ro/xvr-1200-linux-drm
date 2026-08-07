@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	14	/* ABI 1.14: per-client double buffering */
+#define DRM_WILDCAT_ABI_MINOR	15	/* ABI 1.15: multi-slot texture residency */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -59,6 +59,21 @@ struct drm_wildcat_get_info {
 	__u32 max_texture_bytes;
 	__u64 features;
 	__u64 vram_bytes;
+	/*
+	 * ABI 1.15: bytes of the card's separate texture address space this
+	 * driver will hand out through DRM_WILDCAT_TEX_ALLOC.
+	 *
+	 * NOT the size of texture memory.  The board strap says how much is
+	 * fitted (16/32/64/128/256 MB, decoded exactly as the vendor DDX does),
+	 * and the allocator uses only the LOWER HALF of it, because the vendor
+	 * sets bit 31 of the emitted address for an allocation in the upper half
+	 * and what that bit means to the hardware is not proved.  See
+	 * findings/phase7_dri/texture_residency_call_chain_2026-08-07.md.
+	 *
+	 * Zero when texturing is unavailable, or from a pre-1.15 kernel, where
+	 * exactly one texture could be live at address 0.
+	 */
+	__u64 tex_pool_bytes;
 };
 
 #define DRM_WILDCAT_GET_INFO	0x00
@@ -297,8 +312,17 @@ struct drm_wildcat_clear {
  * already uses, and endian-neutral by construction.
  *
  * ALLOC fills in `address` and `blocks`; UPLOAD, READBACK and FREE take the
- * `address` a previous ALLOC returned.  Exactly one texture may be live at a
- * time; ALLOC returns -EBUSY otherwise.
+ * `address` a previous ALLOC returned.
+ *
+ * ABI 1.15: SEVERAL textures may be live at once.  ALLOC is a real block
+ * allocator over `drm_wildcat_get_info.tex_pool_bytes` -- best fit, split from
+ * the low end, coalescing on free -- so a client can keep its working set
+ * resident and stop re-uploading the same image for every draw.  It returns
+ * -ENOSPC when the pool is full; freeing something is the caller's move, since
+ * only the caller knows which texture it will need next.  (Pre-1.15 there was
+ * one slot at address 0 and a second ALLOC returned -EBUSY.)
+ *
+ * Allocations are owned by the file that made them and released on close.
  */
 #define DRM_WILDCAT_TEX_ALLOC		1
 #define DRM_WILDCAT_TEX_UPLOAD		2

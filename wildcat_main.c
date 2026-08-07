@@ -268,6 +268,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features |= DRM_WILDCAT_FEATURE_READBACK;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
+		info->tex_pool_bytes = (u64)wc->tex.total_blocks <<
+				       WC_TEX_BLOCK_BYTES_LOG2;
 	}
 
 	return 0;
@@ -437,6 +439,11 @@ static bool wc_blend_control_valid(u32 control)
 	return true;
 }
 
+/* Texture-memory allocator, defined with the TEXTURE ioctl below; the
+ * CMD_STATE_TEXTURE validator resolves a bind address through it. */
+static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
+					struct drm_file *file, u32 address);
+
 /* Validate one typed command-entry against the little-endian command stream.
  * Entries must tile the whole stream contiguously (cursor tracks coverage) so
  * no undescribed word can smuggle an opcode. Each range's leading word must
@@ -445,13 +452,14 @@ static bool wc_blend_control_valid(u32 control)
 static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			      const u32 *cmd, u32 words,
 			      const struct wc3d_target *target,
-			      const struct wc_tex_state *tex,
+			      struct wildcat_device *wc, struct drm_file *file,
 			      struct wc_cmd_validation *validation)
 {
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
 	u32 combine, operand, configuration;
 	u32 begin, count, stride, depth_func, alpha_func;
+	u32 tex_width = 0, tex_height = 0;
 	bool blend, scissor, depth_test, alpha_test, depth_output, alpha_output;
 	bool texture;
 
@@ -593,7 +601,37 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 		}
 		if (texture) {
-			if (!tex->live)
+			/*
+			 * ABI 1.15: the address must name a live allocation THIS
+			 * FILE owns, and the extents checked below are that
+			 * allocation's -- not "the one live texture's".  The
+			 * owner requirement is what keeps the widened allocator
+			 * safe: a client can only ever pass validation for an
+			 * address it holds itself, so no stream can be pointed
+			 * at another client's texels.
+			 *
+			 * Looked up under dma_mutex, the lock the allocator and
+			 * the upload path use.  A client that races its own
+			 * TEX_FREE against its own DRAW can still have the
+			 * address freed between here and wc_3d_submit(); the
+			 * consequence is that it samples texels it just threw
+			 * away, in its own image.  Closing that would mean
+			 * holding dma_mutex across validation and submission,
+			 * which wc_3d_submit() takes itself.
+			 */
+			mutex_lock(&wc->dma_mutex);
+			{
+				const struct wc_tex_alloc *al =
+					wc_tex_find(wc, file,
+						    wc_cmd_word(cmd, off + 24));
+
+				if (al) {
+					tex_width = al->width;
+					tex_height = al->height;
+				}
+			}
+			mutex_unlock(&wc->dma_mutex);
+			if (!tex_width)
 				return -EINVAL;
 			/*
 			 * The two five-word 0x6d texture-environment records
@@ -658,7 +696,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			/* wrap S is bits {17,16}, wrap T is bits {20,19}; every
 			 * other bit must be exactly the live extents. */
 			if ((configuration & ~0x001b0000u) !=
-			    (ilog2(tex->width) | (ilog2(tex->height) << 4)))
+			    (ilog2(tex_width) | (ilog2(tex_height) << 4)))
 				return -EINVAL;
 			if (((configuration >> 16) & 3) > 2 ||
 			    ((configuration >> 19) & 3) > 2)
@@ -671,7 +709,6 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, off + 21) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 22) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 23) != 0x62000008 ||
-			    wc_cmd_word(cmd, off + 24) != tex->address ||
 			    wc_cmd_word(cmd, off + 25) != 0x5c0000ff ||
 			    wc_cmd_word(cmd, off + 26) != 0x61000001)
 				return -EINVAL;
@@ -958,7 +995,7 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 
 	for (i = 0; i < a->num_entries; i++) {
 		ret = wc_check_cmd_entry(&entries[i], cmd, words,
-					 &wc->context3d.target, &wc->tex,
+					 &wc->context3d.target, wc, file,
 					 &validation);
 		if (ret)
 			goto free_cmd;
@@ -1143,22 +1180,239 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 	return 0;
 }
 
+/* ---- texture memory: the block allocator (ABI 1.15) ---------------------- */
 /*
- * P3 texture memory, gate 1: allocate / upload / read back / free.
+ * The vendor allocator's degenerate, level-0-only case.  Every rule here has a
+ * citation in findings/phase7_dri/texture_residency_call_chain_2026-08-07.md:
  *
- * No sampling and no draw-state change -- this validates addressing, the 0x62
- * register map, the 0x36 upload packet and the host byte order in isolation.
- * Texture memory is a separate address space with no base, so a bad address
- * here cannot reach the framebuffer.
+ *  - one block is 2048 bytes and `address` counts 4-byte units, so a block is
+ *    WC_TEX_BLOCK_ADDRS address units (section 1);
+ *  - the pool starts as one extent {address 0, size >> 11}, exactly what
+ *    C3InitTextureMachine@00025aa8 seeds each Cougar's free list with;
+ *  - splitting is at plain block granularity from either end, so best fit needs
+ *    no alignment beyond the block;
+ *  - freeing coalesces against both neighbours (CGTexReturnToFreeList@000258ac).
+ *
+ * Best fit rather than first fit for the same reason the vendor scans for the
+ * smallest sufficient block: a texture working set is a mix of sizes, and first
+ * fit chops the large extents that the large textures need.
+ *
+ * Caller holds dma_mutex throughout -- the same lock the upload path takes, so
+ * an allocation cannot be freed underneath a transfer.
+ */
+static bool wc_tex_pool_ready(const struct wildcat_device *wc)
+{
+	return wc->tex.total_blocks != 0;
+}
+
+/*
+ * How much texture memory is fitted, from the board strap.
+ *
+ * Transcribed from WCDetermineWildcat4Configuration@00010d59, which reads the
+ * config header at BAR1+0x32a0 and switches on `(byte[0x40] >> 2) & 0xf`.  The
+ * gaps and the two-codes-one-size pairs are the vendor's, verbatim; an
+ * unrecognised nibble makes the DDX fail its probe outright, and we treat it as
+ * "no pool" for the same reason -- guessing here would hand out addresses past
+ * the end of real memory.  See texture_residency_call_chain_2026-08-07 §5.
+ */
+static u32 wc_texmem_from_strap(u8 strap)
+{
+	switch ((strap >> 2) & 0xf) {
+	case 0x4:		return 0x1000000u;	/*  16 MB */
+	case 0x8:		return 0x2000000u;	/*  32 MB */
+	case 0x9: case 0xc:	return 0x4000000u;	/*  64 MB */
+	case 0xa: case 0xd:	return 0x8000000u;	/* 128 MB */
+	case 0xe:		return 0x10000000u;	/* 256 MB */
+	default:		return 0;
+	}
+}
+
+/*
+ * How much of it the allocator will use.
+ *
+ * HALF, and that is not caution for its own sake: C3TexAllocateBlock@00027094
+ * ORs 0x80000000 into the stored address when the allocation is at or above
+ * `totalBlocks << 8` -- half the address span -- and what that bit means to the
+ * hardware is not proved by any of the three binaries.  Our command builders
+ * refuse an address with bit 31 set, so keeping every allocation in the lower
+ * half makes the flag definitionally zero and nothing unproved is emitted.
+ * Lifting this needs bit 31 proved first.
+ *
+ * A strap this driver does not recognise falls back to half of the smallest
+ * size the vendor DDX can report, which is what the single-slot allocator
+ * assumed for every board.
+ */
+static u32 wc_texmem_usable(const struct wildcat_device *wc)
+{
+	u32 fitted = wc->tex_mem_bytes ? wc->tex_mem_bytes :
+					 WC_TEX_POOL_BYTES_MIN;
+
+	return fitted / 2;
+}
+
+static void wc_tex_pool_init(struct wildcat_device *wc, u32 usable_bytes)
+{
+	struct wc_tex_extent *e;
+
+	INIT_LIST_HEAD(&wc->tex.allocs);
+	INIT_LIST_HEAD(&wc->tex.free);
+	wc->tex.total_blocks = 0;
+	wc->tex.free_blocks = 0;
+	wc->tex.num_allocs = 0;
+	wc->tex.peak_used_blocks = 0;
+	if (usable_bytes < (1u << WC_TEX_BLOCK_BYTES_LOG2))
+		return;
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e)
+		return;
+	e->address = 0;
+	e->blocks = usable_bytes >> WC_TEX_BLOCK_BYTES_LOG2;
+	list_add(&e->link, &wc->tex.free);
+	wc->tex.total_blocks = e->blocks;
+	wc->tex.free_blocks = e->blocks;
+}
+
+static void wc_tex_pool_fini(struct wildcat_device *wc)
+{
+	struct wc_tex_extent *e, *et;
+	struct wc_tex_alloc *al, *alt;
+
+	list_for_each_entry_safe(al, alt, &wc->tex.allocs, link) {
+		list_del(&al->link);
+		kfree(al);
+	}
+	list_for_each_entry_safe(e, et, &wc->tex.free, link) {
+		list_del(&e->link);
+		kfree(e);
+	}
+	wc->tex.total_blocks = 0;
+	wc->tex.free_blocks = 0;
+	wc->tex.num_allocs = 0;
+}
+
+/* Best fit; on a tie the lowest address, so the pool stays packed low. */
+static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks, u32 *out_addr)
+{
+	struct wc_tex_extent *e, *best = NULL;
+
+	if (!blocks || blocks > wc->tex.free_blocks)
+		return -ENOSPC;
+	list_for_each_entry(e, &wc->tex.free, link)
+		if (e->blocks >= blocks && (!best || e->blocks < best->blocks))
+			best = e;
+	if (!best)
+		return -ENOSPC;
+
+	*out_addr = best->address;
+	if (best->blocks == blocks) {
+		list_del(&best->link);
+		kfree(best);
+	} else {
+		best->address += blocks * WC_TEX_BLOCK_ADDRS;
+		best->blocks -= blocks;
+	}
+	wc->tex.free_blocks -= blocks;
+	if (wc->tex.total_blocks - wc->tex.free_blocks > wc->tex.peak_used_blocks)
+		wc->tex.peak_used_blocks =
+			wc->tex.total_blocks - wc->tex.free_blocks;
+	return 0;
+}
+
+/* Return an extent, merging with the neighbour below and/or above.  The list is
+ * kept in address order, which is what makes both merges a single compare. */
+static void wc_tex_pool_give(struct wildcat_device *wc, u32 address, u32 blocks)
+{
+	struct wc_tex_extent *e, *prev = NULL, *next = NULL, *fresh;
+
+	list_for_each_entry(e, &wc->tex.free, link) {
+		if (e->address < address)
+			prev = e;
+		else {
+			next = e;
+			break;
+		}
+	}
+	wc->tex.free_blocks += blocks;
+
+	if (prev && prev->address + prev->blocks * WC_TEX_BLOCK_ADDRS == address) {
+		prev->blocks += blocks;
+		if (next &&
+		    prev->address + prev->blocks * WC_TEX_BLOCK_ADDRS ==
+		    next->address) {
+			prev->blocks += next->blocks;
+			list_del(&next->link);
+			kfree(next);
+		}
+		return;
+	}
+	if (next && address + blocks * WC_TEX_BLOCK_ADDRS == next->address) {
+		next->address = address;
+		next->blocks += blocks;
+		return;
+	}
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh) {
+		/* Leaking the extent loses pool space but keeps every invariant:
+		 * free_blocks is corrected back so it never overstates what the
+		 * list can actually satisfy. */
+		wc->tex.free_blocks -= blocks;
+		drm_warn(&wc->drm,
+			 "texture pool: dropping %u freed blocks (no memory)\n",
+			 blocks);
+		return;
+	}
+	fresh->address = address;
+	fresh->blocks = blocks;
+	if (next)
+		list_add_tail(&fresh->link, &next->link);
+	else
+		list_add_tail(&fresh->link, &wc->tex.free);
+}
+
+static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
+					struct drm_file *file, u32 address)
+{
+	struct wc_tex_alloc *al;
+
+	list_for_each_entry(al, &wc->tex.allocs, link)
+		if (al->address == address && (!file || al->owner == file))
+			return al;
+	return NULL;
+}
+
+/* Release every allocation a closing file still owns. */
+static void wc_tex_release_file(struct wildcat_device *wc, struct drm_file *file)
+{
+	struct wc_tex_alloc *al, *tmp;
+
+	list_for_each_entry_safe(al, tmp, &wc->tex.allocs, link) {
+		if (al->owner != file)
+			continue;
+		list_del(&al->link);
+		wc->tex.num_allocs--;
+		wc_tex_pool_give(wc, al->address, al->blocks);
+		kfree(al);
+	}
+}
+
+/*
+ * P3 texture memory: allocate / upload / read back / free.
+ *
+ * No sampling and no draw-state change here -- this owns addressing, the 0x62
+ * register map, the 0x36 upload packet and the host byte order.  Texture memory
+ * is a separate address space with no base, so a bad address cannot reach the
+ * framebuffer; the extents recorded per allocation are what the CMD_STATE_TEXTURE
+ * validator checks the sampler's configuration word against.
  */
 static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 				 struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_texture *a = data;
+	struct wc_tex_alloc *al;
 	u64 expect;
 	void *buffer;
-	u32 blocks;
+	u32 blocks, address;
 	int ret;
 
 	if (a->size != sizeof(*a) || a->level ||
@@ -1177,21 +1431,35 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	case DRM_WILDCAT_TEX_ALLOC:
 		if (a->data || a->data_size || a->address)
 			return -EINVAL;
-		if ((u64)blocks * WC3D_TEX_BLOCK_BYTES > WC_TEX_POOL_BYTES_MIN)
-			return -ENOSPC;
+		al = kzalloc(sizeof(*al), GFP_KERNEL);
+		if (!al)
+			return -ENOMEM;
 		mutex_lock(&wc->dma_mutex);
-		if (wc->tex.live) {
+		if (!wc_tex_pool_ready(wc)) {
 			mutex_unlock(&wc->dma_mutex);
-			return -EBUSY;
+			kfree(al);
+			return -EOPNOTSUPP;
 		}
-		wc->tex.live = true;
-		wc->tex.address = 0;	/* single-slot allocator */
-		wc->tex.blocks = blocks;
-		wc->tex.width = a->width;
-		wc->tex.height = a->height;
-		wc->tex.owner = file;
+		if (wc->tex.num_allocs >= WC_TEX_MAX_ALLOCS) {
+			mutex_unlock(&wc->dma_mutex);
+			kfree(al);
+			return -ENOSPC;
+		}
+		ret = wc_tex_pool_take(wc, blocks, &address);
+		if (ret) {
+			mutex_unlock(&wc->dma_mutex);
+			kfree(al);
+			return ret;
+		}
+		al->address = address;
+		al->blocks = blocks;
+		al->width = a->width;
+		al->height = a->height;
+		al->owner = file;
+		list_add(&al->link, &wc->tex.allocs);
+		wc->tex.num_allocs++;
 		mutex_unlock(&wc->dma_mutex);
-		a->address = 0;
+		a->address = address;
 		a->blocks = blocks;
 		return 0;
 
@@ -1199,12 +1467,20 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		if (a->data || a->data_size)
 			return -EINVAL;
 		mutex_lock(&wc->dma_mutex);
-		if (!wc->tex.live || wc->tex.address != a->address) {
+		al = wc_tex_find(wc, file, a->address);
+		/* The extents must echo the live allocation: FREE returning the
+		 * wrong block count would corrupt the pool, and a caller that
+		 * cannot name its own texture is confused about which one it
+		 * holds. */
+		if (!al || al->width != a->width || al->height != a->height) {
 			mutex_unlock(&wc->dma_mutex);
 			return -EINVAL;
 		}
-		wc->tex = (struct wc_tex_state){ };
+		list_del(&al->link);
+		wc->tex.num_allocs--;
+		wc_tex_pool_give(wc, al->address, al->blocks);
 		mutex_unlock(&wc->dma_mutex);
+		kfree(al);
 		return 0;
 
 	case DRM_WILDCAT_TEX_UPLOAD:
@@ -1217,8 +1493,8 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	if (!a->data || a->data_size != expect)
 		return -EINVAL;
 	mutex_lock(&wc->dma_mutex);
-	if (!wc->tex.live || wc->tex.address != a->address ||
-	    wc->tex.width != a->width || wc->tex.height != a->height) {
+	al = wc_tex_find(wc, file, a->address);
+	if (!al || al->width != a->width || al->height != a->height) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EINVAL;
 	}
@@ -1429,8 +1705,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	bool release_double_buffer;
 
 	mutex_lock(&wc->dma_mutex);
-	if (wc->tex.live && wc->tex.owner == file)
-		wc->tex = (struct wc_tex_state){ };
+	wc_tex_release_file(wc, file);
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
 	if (release_double_buffer)
 		wc->context3d.double_buffer_owner = NULL;
@@ -1566,6 +1841,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 			wc->num_cougars, wc->clkgen_c2);
 		return -ENODEV;
 	}
+	wc->tex_mem_bytes = wc_texmem_from_strap(readb(wc->regs +
+						       WC_STRAP_TEXMEM));
 	/* pipe-0 routing words (DetermineConfiguration3; slave != 0 means the
 	 * SECOND COUGAR of this head, not a second display head) */
 	mask = (1u << wc->num_cougars) - 1;
@@ -1628,6 +1905,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	/* M10: IRQ + DMA engine (soft-fails into PIO-only mode) */
 	wc_dma_init(wc, pdev);
 	wc_3d_context_init(wc);
+	wc_tex_pool_init(wc, wc_texmem_usable(wc));
+	dev_info(&pdev->dev,
+		 "texture memory: %u MB fitted, %u MB usable in %u blocks\n",
+		 wc->tex_mem_bytes >> 20,
+		 (u32)(((u64)wc->tex.total_blocks << WC_TEX_BLOCK_BYTES_LOG2) >>
+		       20),
+		 wc->tex.total_blocks);
 
 	ret = drmm_mode_config_init(dev);
 	if (ret)
@@ -1724,6 +2008,7 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
 	wc_dma_shutdown(wc, pdev);
+	wc_tex_pool_fini(wc);
 }
 
 static void wildcat_pci_shutdown(struct pci_dev *pdev)

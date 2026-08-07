@@ -106,6 +106,18 @@
 #define WC_STRAP_CLKGENC0	0x32b2	/* clkgen C0 MHz; SelectedClkGenCFreqTimes2 = *2 */
 #define WC_STRAP_FLAGS		0x32b9	/* bit2: VTG bit18; bit4: shared PLL bank; bit7: suppress 1-cougar VCC bit1 */
 #define WC_STRAP_VRAM		0x32d0	/* VRAM size in 16MB units */
+/*
+ * Texture-memory size strap.  WCDetermineWildcat4Configuration@00010d59 copies
+ * 0x54 bytes from `hwConfig.pRegisters + 0xca8` (dword-indexed, so byte 0x32a0)
+ * and switches on `(byte[0x40] >> 2) & 0xf` for dwTextureMemorySize.  Byte 0x40
+ * of that block is 0x32a0 + 0x40; the base is pinned four independent ways by
+ * the straps above (NCOUGARS 0x04, CLKGENC0 0x12, FLAGS 0x19, VRAM 0x30 all
+ * land on their known addresses).  The same four bytes also compose
+ * dwTextureMemoryControl = reg[0x2026] = CG_TEXTURE_MEMORY_CONTROL, whose bits
+ * [31:28] are this very nibble.
+ * findings/phase7_dri/texture_residency_call_chain_2026-08-07.md section 5.
+ */
+#define WC_STRAP_TEXMEM		0x32e0	/* (v >> 2) & 0xf -> texture memory size */
 
 /* Bit-banged I2C buses (RE: /solaris9/jfb — jfb_lm75_* @0x1258d8.. and
  * ddc2_bit-bang + read_edid @0x11cce8..0x11d2a0). jfb addresses these via

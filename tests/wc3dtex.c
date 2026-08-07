@@ -25,6 +25,13 @@
  *                  address binding, the 0x42 packet and the read transport.
  *                  Contents are undefined; the point is that it COMPLETES.
  *   mode "full" -- ALLOC + UPLOAD + READBACK + compare (default).
+ *   mode "multi" -- the ABI 1.15 multi-slot allocator.  Ignores WxH.  Holds
+ *                  several textures of mixed sizes at once, proves their
+ *                  address ranges do not overlap, and proves each one's texels
+ *                  survive the others' uploads -- which is what an allocator
+ *                  bug would break.  Then it exhausts the pool exactly, checks
+ *                  the overflow is refused, frees everything and allocates
+ *                  again, which is what a broken coalesce would break.
  * Requires DRM master, so run it from the process that owns the card (i.e.
  * with no X server or other master holding the device).
  */
@@ -53,7 +60,7 @@ static int tex_ioctl(int fd, struct drm_wildcat_texture *a)
 	return ret;
 }
 
-static void fill_pattern(uint8_t *p, unsigned w, unsigned h)
+static void fill_pattern_tagged(uint8_t *p, unsigned w, unsigned h, uint8_t tag)
 {
 	unsigned x, y;
 
@@ -64,9 +71,262 @@ static void fill_pattern(uint8_t *p, unsigned w, unsigned h)
 			t[0] = (uint8_t)x;		/* R */
 			t[1] = (uint8_t)y;		/* G */
 			t[2] = (uint8_t)(x ^ y);	/* B */
-			t[3] = 0xc3;			/* A */
+			t[3] = tag;			/* A: which texture wrote this */
 		}
 	}
+}
+
+static void fill_pattern(uint8_t *p, unsigned w, unsigned h)
+{
+	fill_pattern_tagged(p, w, h, 0xc3);
+}
+
+/* ---- ABI 1.15: several textures resident at once ------------------------- */
+
+struct slot {
+	unsigned w, h;
+	uint32_t address;
+	uint32_t blocks;
+	uint8_t *texels;
+};
+
+static int slot_alloc(int fd, struct slot *s)
+{
+	struct drm_wildcat_texture tex = { 0 };
+
+	tex.size = sizeof(tex);
+	tex.op = DRM_WILDCAT_TEX_ALLOC;
+	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+	tex.width = s->w;
+	tex.height = s->h;
+	if (tex_ioctl(fd, &tex))
+		return -1;
+	s->address = tex.address;
+	s->blocks = tex.blocks;
+	return 0;
+}
+
+static int slot_free(int fd, const struct slot *s)
+{
+	struct drm_wildcat_texture tex = { 0 };
+
+	tex.size = sizeof(tex);
+	tex.op = DRM_WILDCAT_TEX_FREE;
+	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+	tex.width = s->w;
+	tex.height = s->h;
+	tex.address = s->address;
+	return tex_ioctl(fd, &tex);
+}
+
+static int slot_xfer(int fd, const struct slot *s, uint32_t op, void *data)
+{
+	struct drm_wildcat_texture tex = { 0 };
+
+	tex.size = sizeof(tex);
+	tex.op = op;
+	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+	tex.width = s->w;
+	tex.height = s->h;
+	tex.address = s->address;
+	tex.data = (uintptr_t)data;
+	tex.data_size = (uint64_t)s->w * s->h * 4;
+	return tex_ioctl(fd, &tex);
+}
+
+/* One block is 2048 bytes and `address` counts 4-byte units, so a slot occupies
+ * [address, address + blocks * 0x200) in the address space the sampler sees. */
+static int slots_overlap(const struct slot *a, const struct slot *b)
+{
+	uint32_t a0 = a->address, a1 = a0 + a->blocks * 0x200u;
+	uint32_t b0 = b->address, b1 = b0 + b->blocks * 0x200u;
+
+	return a0 < b1 && b0 < a1;
+}
+
+#define MULTI_SLOTS 8
+
+static int run_multi(int fd, const struct drm_wildcat_get_info *info)
+{
+	/* Mixed footprints: 1, 8, 8, 8, 128, 2, 32 and 4 blocks, so the
+	 * allocator has to split and best-fit rather than hand out one stride. */
+	static const struct { unsigned w, h; } shapes[MULTI_SLOTS] = {
+		{ 16, 16 }, { 32, 128 }, { 64, 64 }, { 128, 32 },
+		{ 256, 256 }, { 32, 32 }, { 128, 128 }, { 64, 32 },
+	};
+	struct slot s[MULTI_SLOTS] = { 0 };
+	uint8_t *back = NULL;
+	unsigned i, j, live = 0, fails = 0;
+	uint64_t pool = info->tex_pool_bytes;
+	unsigned big_slots;
+	struct slot *big = NULL;
+	int rc = 1;
+
+	printf("pool %llu bytes (%llu blocks)\n", (unsigned long long)pool,
+	       (unsigned long long)(pool >> 11));
+	if (!pool) {
+		fprintf(stderr,
+			"FAIL: tex_pool_bytes is 0 -- pre-1.15 kernel or no pool\n");
+		return 1;
+	}
+
+	/* --- several resident at once, each one's texels intact --- */
+	for (i = 0; i < MULTI_SLOTS; i++) {
+		s[i].w = shapes[i].w;
+		s[i].h = shapes[i].h;
+		if (slot_alloc(fd, &s[i])) {
+			fprintf(stderr, "FAIL: ALLOC %u (%ux%u): %s\n", i,
+				s[i].w, s[i].h, strerror(errno));
+			goto out;
+		}
+		live++;
+		printf("  slot %u %4ux%-4u -> address %#010x, %3u blocks\n", i,
+		       s[i].w, s[i].h, s[i].address, s[i].blocks);
+	}
+	for (i = 0; i < live; i++)
+		for (j = i + 1; j < live; j++)
+			if (slots_overlap(&s[i], &s[j])) {
+				fprintf(stderr,
+					"FAIL: slots %u and %u overlap\n", i, j);
+				fails++;
+			}
+
+	for (i = 0; i < live; i++) {
+		size_t bytes = (size_t)s[i].w * s[i].h * 4;
+
+		s[i].texels = malloc(bytes);
+		if (!s[i].texels) {
+			fprintf(stderr, "out of memory\n");
+			goto out;
+		}
+		/* A distinct alpha tag per slot: if slot i's upload lands in
+		 * slot j's blocks, j reads back i's tag. */
+		fill_pattern_tagged(s[i].texels, s[i].w, s[i].h,
+				    (uint8_t)(0xc0 + i));
+		if (slot_xfer(fd, &s[i], DRM_WILDCAT_TEX_UPLOAD, s[i].texels)) {
+			fprintf(stderr, "FAIL: UPLOAD %u: %s\n", i,
+				strerror(errno));
+			goto out;
+		}
+	}
+	/* Read back only AFTER every upload: that is what makes this a test of
+	 * residency rather than of one round trip. */
+	for (i = 0; i < live; i++) {
+		size_t bytes = (size_t)s[i].w * s[i].h * 4;
+
+		back = malloc(bytes);
+		if (!back) {
+			fprintf(stderr, "out of memory\n");
+			goto out;
+		}
+		memset(back, 0x5a, bytes);
+		if (slot_xfer(fd, &s[i], DRM_WILDCAT_TEX_READBACK, back)) {
+			fprintf(stderr, "FAIL: READBACK %u: %s\n", i,
+				strerror(errno));
+			free(back);
+			back = NULL;
+			goto out;
+		}
+		if (memcmp(back, s[i].texels, bytes)) {
+			size_t k;
+
+			for (k = 0; k < bytes && back[k] == s[i].texels[k]; k++)
+				;
+			fprintf(stderr,
+				"FAIL: slot %u (%ux%u @ %#x) differs at byte %zu: "
+				"want %02x got %02x\n", i, s[i].w, s[i].h,
+				s[i].address, k, s[i].texels[k], back[k]);
+			fails++;
+		}
+		free(back);
+		back = NULL;
+	}
+	if (!fails)
+		printf("PASS: %u textures resident at once, none overwrote another\n",
+		       live);
+
+	for (i = 0; i < live; i++)
+		if (slot_free(fd, &s[i])) {
+			fprintf(stderr, "FAIL: FREE %u: %s\n", i,
+				strerror(errno));
+			fails++;
+		}
+	live = 0;
+
+	/* --- exhaust the pool exactly, then recover it ---
+	 * 256x256 is 128 blocks, so this fills the pool in whole units and the
+	 * refusal below is a real "pool full", not a rounding artefact. */
+	big_slots = (unsigned)(pool / (256u * 256u * 4u));
+	if (big_slots > 1024)
+		big_slots = 1024;		/* WC_TEX_MAX_ALLOCS */
+	big = calloc(big_slots, sizeof(*big));
+	if (!big) {
+		fprintf(stderr, "out of memory\n");
+		goto out;
+	}
+	for (i = 0; i < big_slots; i++) {
+		big[i].w = big[i].h = 256;
+		if (slot_alloc(fd, &big[i])) {
+			fprintf(stderr,
+				"FAIL: ALLOC %u of %u 256x256 textures: %s\n",
+				i, big_slots, strerror(errno));
+			big_slots = i;
+			fails++;
+			break;
+		}
+	}
+	if (i == big_slots) {
+		struct slot over = { .w = 256, .h = 256 };
+
+		if (!slot_alloc(fd, &over)) {
+			fprintf(stderr,
+				"FAIL: allocation %u succeeded with the pool full\n",
+				big_slots + 1);
+			slot_free(fd, &over);
+			fails++;
+		} else if (errno != ENOSPC) {
+			fprintf(stderr,
+				"FAIL: pool-full ALLOC gave %s, wanted ENOSPC\n",
+				strerror(errno));
+			fails++;
+		} else {
+			printf("PASS: %u x 256x256 fills the pool; the next is ENOSPC\n",
+			       big_slots);
+		}
+	}
+	for (i = 0; i < big_slots; i++)
+		if (slot_free(fd, &big[i])) {
+			fprintf(stderr, "FAIL: FREE big %u: %s\n", i,
+				strerror(errno));
+			fails++;
+		}
+	/* If freeing did not coalesce the pool back into one extent, this
+	 * second full round cannot fit. */
+	for (i = 0; i < big_slots; i++)
+		if (slot_alloc(fd, &big[i])) {
+			fprintf(stderr,
+				"FAIL: after freeing, ALLOC %u of %u failed: %s "
+				"(the free list did not coalesce)\n",
+				i, big_slots, strerror(errno));
+			big_slots = i;
+			fails++;
+			break;
+		}
+	if (i == big_slots && big_slots)
+		printf("PASS: the pool refilled after being freed (coalesce works)\n");
+	for (i = 0; i < big_slots; i++)
+		slot_free(fd, &big[i]);
+
+	rc = fails ? 1 : 0;
+	if (!rc)
+		printf("PASS: multi-slot texture residency\n");
+out:
+	free(big);
+	for (i = 0; i < live; i++)
+		slot_free(fd, &s[i]);
+	for (i = 0; i < MULTI_SLOTS; i++)
+		free(s[i].texels);
+	return rc;
 }
 
 int main(int argc, char **argv)
@@ -92,8 +352,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "extents must be powers of two <= 2048\n");
 		return 2;
 	}
-	if (strcmp(mode, "rb") && strcmp(mode, "full")) {
-		fprintf(stderr, "mode must be \"rb\" or \"full\"\n");
+	if (strcmp(mode, "rb") && strcmp(mode, "full") &&
+	    strcmp(mode, "multi")) {
+		fprintf(stderr, "mode must be \"rb\", \"full\" or \"multi\"\n");
 		return 2;
 	}
 	bytes = (size_t)width * height * 4;
@@ -114,6 +375,11 @@ int main(int argc, char **argv)
 	if (!(info.features & DRM_WILDCAT_FEATURE_TEXTURE)) {
 		fprintf(stderr,
 			"FAIL: FEATURE_TEXTURE absent (needs ucode=2, two cougars, valid target)\n");
+		goto out_fd;
+	}
+
+	if (!strcmp(mode, "multi")) {
+		rc = run_multi(fd, &info);
 		goto out_fd;
 	}
 

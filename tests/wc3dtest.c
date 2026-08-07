@@ -31,13 +31,16 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-/* --- UAPI (mirror of drm-wildcat/wildcat_drm.h, ABI 1.2) --- */
+/* --- UAPI (mirror of drm-wildcat/wildcat_drm.h) ---
+ * GET_INFO requires size == sizeof(*info) exactly, so this mirror has to track
+ * the header: max_texture_bytes replaced pad0 at ABI 1.13 (same size) and
+ * tex_pool_bytes was appended at 1.15 (72 -> 80 bytes). */
 struct drm_wildcat_get_info {
 	uint32_t size, flags, abi_major, abi_minor;
 	uint32_t pci_device_id, pci_subsystem_vendor, pci_subsystem_device, num_cougars;
 	uint32_t firmware_mode, firmware_version, resident_group_a, resident_group_b;
-	uint32_t max_command_bytes, pad0;
-	uint64_t features, vram_bytes;
+	uint32_t max_command_bytes, max_texture_bytes;
+	uint64_t features, vram_bytes, tex_pool_bytes;
 };
 #define DRM_WILDCAT_FEATURE_SUBMIT (1ULL << 2)
 #define DRM_WILDCAT_GET_INFO 0x00

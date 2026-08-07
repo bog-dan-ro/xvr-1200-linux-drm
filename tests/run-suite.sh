@@ -105,6 +105,9 @@ group_drm() {
 		reg "wc3dtex_$d" 90 ./wc3dtex "$NODE" "$d" full
 	done
 	reg wc3dtex_rb   90 ./wc3dtex "$NODE" 64x64 rb
+	# ABI 1.15: several textures resident at once must not overwrite each
+	# other, the pool must refuse an overflow, and freeing must coalesce.
+	reg wc3dtex_multi 120 ./wc3dtex "$NODE" 32x32 multi
 	# Submission must stay reachable from a non-master client (direct GL
 	# under X) and stay refused on a render node.
 	reg wcauth       60 ./wcauth

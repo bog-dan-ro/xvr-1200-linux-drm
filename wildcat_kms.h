@@ -147,31 +147,70 @@ struct wc_job {
  * multi-context switching exists yet.
  */
 /*
- * Texture-memory bookkeeping, gate 1.
+ * Texture memory: the block allocator (ABI 1.15).
  *
  * Texture memory is a SEPARATE address space with no base: the RHEL3 kernel
  * seeds each Cougar's free list with one block {address 0, size >> 11} and
  * never adds a VRAM or aperture offset anywhere in the path
- * (findings p3_texture_word_level_spec section 4).  So a bad address here
+ * (findings p3_texture_word_level_spec section 4, re-verified in
+ * texture_residency_call_chain_2026-08-07 section 1).  So a bad address here
  * cannot reach the framebuffer.
  *
- * This is NOT a port of the vendor allocator (CGTexGetFromFreeList /
- * CGTexReturnToFreeList).  Gate 1 needs exactly one live texture, so this is a
- * deliberately trivial single-slot allocator that always hands out address 0.
- * The real pool size comes from HwConfig.dwTextureMemorySize, which the DDX
- * derives and we have not ported, so the bound below is the smallest size the
- * DDX can report (16 MB) -- conservative for every board.
+ * One allocator block is 2048 bytes and the `address` field counts 4-byte
+ * units, so one block is WC_TEX_BLOCK_ADDRS address units.  Both facts are
+ * pinned by CGTexGetFromFreeListCommon@0002570d and CGTexReturnToFreeList@
+ * 000258ac, which compute `blocks * 0x200 + address` throughout.
+ *
+ * This IS the vendor allocator's degenerate case, deliberately: best fit over a
+ * free-extent list, split at plain block granularity, coalescing both ways on
+ * free.  What is NOT ported is the mipmap `addrMatch` locality preference (it
+ * exists to keep a texture's LODs in one quarter of the pool, and a
+ * level-0-only driver always hits its "no previous LOD" arm) and the 64-region
+ * kernel-side LRU eviction search -- eviction lives in Mesa, which knows the
+ * GL-level access order, and ALLOC simply returns -ENOSPC here.  Section 6 of
+ * the findings file states both differences.
  */
+#define WC_TEX_BLOCK_BYTES_LOG2	11
+#define WC_TEX_BLOCK_ADDRS	0x200u	/* 2048 bytes / 4-byte address unit */
 #define WC_TEX_POOL_BYTES_MIN	0x1000000u	/* smallest DDX-reported size */
 
-struct wc_tex_state {
-	bool live;		/* one texture at a time */
+/* Sanity bound on the allocation count, so a buggy or hostile client cannot
+ * make the kernel hold an unbounded list.  Not a policy limit: it exists only so
+ * the list cannot grow without end, and it is set past the largest working set
+ * measured (an OpenArena map needs more than 256 distinct textures).  The pool
+ * itself is what should refuse an allocation, since that is the resource the
+ * client can reason about. */
+#define WC_TEX_MAX_ALLOCS	1024u
+
+/* One live texture allocation.  `blocks` is what was taken from the free list,
+ * so FREE returns exactly that; width/height are what the sampler's
+ * configuration word is validated against, which is what stops a client
+ * declaring a texture larger than it owns. */
+struct wc_tex_alloc {
+	struct list_head link;
 	u32 address;		/* 4-byte units, as the 0x62 bit-3 register wants */
 	u32 blocks;		/* 2048-byte allocator blocks */
 	u32 width, height;
-	/* File that allocated the slot: postclose frees it, or a crashed
-	 * client would leave the single slot -EBUSY until module unload. */
+	/* File that allocated it: postclose frees every one it owns, or a
+	 * crashed client would leak texture memory until module unload. */
 	struct drm_file *owner;
+};
+
+/* A free extent of the pool.  Sorted by address so coalescing is O(1) against
+ * both neighbours, exactly as CGTexReturnToFreeList walks its list. */
+struct wc_tex_extent {
+	struct list_head link;
+	u32 address;
+	u32 blocks;
+};
+
+struct wc_tex_pool {
+	u32 total_blocks;	/* usable pool, in blocks (lower half; see below) */
+	u32 free_blocks;
+	u32 num_allocs;
+	u32 peak_used_blocks;	/* high-water, for the residency report */
+	struct list_head allocs;	/* struct wc_tex_alloc */
+	struct list_head free;		/* struct wc_tex_extent, address order */
 };
 
 struct wc_3d_context {
@@ -289,7 +328,8 @@ struct wildcat_device {
 	u64 submit_seq_render_done;	/* last fragment-drained sequence (FINISH) */
 	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
-	struct wc_tex_state tex;	/* P3 gate 1: single texture slot */
+	struct wc_tex_pool tex;		/* texture memory, multi-slot (ABI 1.15) */
+	u32 tex_mem_bytes;		/* strap-reported texture memory, 0 = unknown */
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
