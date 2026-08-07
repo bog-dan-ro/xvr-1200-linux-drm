@@ -1027,6 +1027,10 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_submit *a = data;
+	/* The whole handler, from its first line: the client measured 100 ms in
+	 * this ioctl for a SWAP whose body times at 41 us, so the question is
+	 * whether the gap is inside the handler at all. */
+	ktime_t entry = ktime_get();
 	u64 seq = 0;
 	int ret;
 
@@ -1129,6 +1133,10 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		break;
 	default:
 		return -EINVAL;
+	}
+	if (a->op == DRM_WILDCAT_SUBMIT_SWAP) {
+		wc->swap_handler_count++;
+		wc->swap_handler_ns += ktime_to_ns(ktime_sub(ktime_get(), entry));
 	}
 	if (ret)
 		return ret;
@@ -1527,6 +1535,7 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 	struct drm_wildcat_wait *a = data;
 	unsigned long deadline;
 	const u64 *fence;
+	ktime_t enter;
 	long jt;
 
 	(void)file;
@@ -1549,13 +1558,17 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 	 * DRM_WILDCAT_WAIT_RENDER watches the separate render-finished point,
 	 * which only DRM_WILDCAT_SUBMIT_FINISH ever advances.
 	 */
+	wc->wait_count++;
+	enter = ktime_get();
 	for (;;) {
 		unsigned long now;
 		long slice;
 
 		wc_ring_poll(wc);
-		if (READ_ONCE(*fence) >= a->sequence)
+		if (READ_ONCE(*fence) >= a->sequence) {
+			wc->wait_ns += ktime_to_ns(ktime_sub(ktime_get(), enter));
 			return 0;
+		}
 		if (atomic_read(&wc->engine_wedged))
 			return -EIO;
 		if (READ_ONCE(wc->dma_stopping))
@@ -1566,6 +1579,10 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 
 		slice = min_t(unsigned long, deadline - now,
 			      max_t(unsigned long, 1, msecs_to_jiffies(10)));
+		/* Counted: at CONFIG_HZ=100 a 10 ms slice is 10 ms of wall time
+		 * whether or not the fence was about to advance, so the sleep
+		 * count is what distinguishes a slow engine from a slow wait. */
+		wc->wait_sleeps++;
 		wait_event_timeout(wc->submit_wq,
 				READ_ONCE(*fence) >= a->sequence ||
 				READ_ONCE(wc->dma_stopping) ||

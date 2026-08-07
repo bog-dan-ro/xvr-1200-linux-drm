@@ -677,6 +677,7 @@ void wc_ring_drain(struct wildcat_device *wc)
 	 */
 	if (wc_engine_is_wedged(wc))
 		return;
+	wc->drain_calls++;
 	for (spin = 500; spin; spin--) {		/* up to ~500 ms */
 		bool idle;
 		u32 ctrl, nextcb;
@@ -690,6 +691,13 @@ void wc_ring_drain(struct wildcat_device *wc)
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		if (idle)
 			break;
+		/*
+		 * At CONFIG_HZ=100 this is 10 ms minimum whatever the engine is
+		 * doing, so one unlucky iteration costs more than the whole
+		 * operation being waited for.  Counted, because that is the
+		 * difference between "the hardware is slow" and "we slept".
+		 */
+		wc->drain_sleeps++;
 		msleep(1);
 	}
 	if (!spin) {
@@ -950,12 +958,16 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	*out_seq = seq;
 	wake_up_all(&wc->submit_wq);
-	drm_info(&wc->drm,
-		 "CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x depth %08x%s\n",
-		 (unsigned long long)seq, buffers, wc->context3d.draw_image,
-		 0xff000000 | (clear_color & 0x00ffffff),
-		 clear_depth,
-		 first_use ? " (context bootstrap)" : "");
+	/* drm_dbg, NOT drm_info: this runs once per frame, and this board's
+	 * console is ttyS0 at 9600 baud with ignore_loglevel, where a line this
+	 * long is ~140 ms of synchronous output INSIDE the ioctl.  See the SWAP
+	 * line in wc_3d_swap() for the measurement. */
+	drm_dbg(&wc->drm,
+		"CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x depth %08x%s\n",
+		(unsigned long long)seq, buffers, wc->context3d.draw_image,
+		0xff000000 | (clear_color & 0x00ffffff),
+		clear_depth,
+		first_use ? " (context bootstrap)" : "");
 	ret = 0;
 out:
 	mutex_unlock(&wc->dma_mutex);
@@ -1345,6 +1357,7 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 {
 	unsigned long flags;
 	u32 completed_image, next_image, swap_words;
+	ktime_t tenter, tlock, t0, t1, t2;
 	u64 seq;
 	int ret;
 
@@ -1357,7 +1370,9 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
 		return -EOPNOTSUPP;
 
+	tenter = ktime_get();
 	mutex_lock(&wc->dma_mutex);
+	tlock = ktime_get();
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
@@ -1382,7 +1397,11 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	next_image = completed_image ^ 1;
 	seq = wc->submit_seq_next;
 
+	/* Three phases, timed apart: whether 122 ms per swap is the fragment
+	 * pipeline draining or this driver sleeping was never checked. */
+	t0 = ktime_get();
 	wc_ring_drain(wc);
+	t1 = ktime_get();
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
 		goto out;
@@ -1393,6 +1412,7 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 		if (ret)
 			goto out;
 	}
+	t2 = ktime_get();
 
 	ret = wc_3d_build_swap(wc->dmabuf,
 			       WC_DMABUF_SIZE / sizeof(__le32),
@@ -1405,6 +1425,12 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 				  WC_TBUS_FIFO, 0);
 	if (ret)
 		goto out;
+	wc->swap_count++;
+	wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
+	wc->swap_finish_ns += ktime_to_ns(ktime_sub(t2, t1));
+	wc->swap_packet_ns += ktime_to_ns(ktime_sub(ktime_get(), t2));
+	wc->swap_lock_ns += ktime_to_ns(ktime_sub(tlock, tenter));
+	wc->swap_ioctl_ns += ktime_to_ns(ktime_sub(ktime_get(), tenter));
 
 	wc->context3d.display_image = completed_image;
 	wc->context3d.draw_image = next_image;
@@ -1423,10 +1449,23 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	*out_seq = seq;
 	wake_up_all(&wc->submit_wq);
-	drm_info(&wc->drm,
-		 "SWAP seq %llu: display IMAGE%u, next DRAW IMAGE%u (%08x)\n",
-		 (unsigned long long)seq, completed_image, next_image,
-		 wc->context3d.target.color_mode);
+	/*
+	 * drm_dbg, NOT drm_info.  This was the whole of the "29% of frame time in
+	 * SWAP, 122 ms per swap" figure, and it was not the hardware draining
+	 * fragments: the work inside this function times at 42 us, while the
+	 * SUBMIT_SWAP handler around it timed at 119 ms.  The difference was this
+	 * one printk, because the board's console is `console=ttyS0,9600` with
+	 * `ignore_loglevel`, so ~140 characters is ~146 ms of synchronous serial
+	 * output -- emitted while holding dma_mutex.
+	 *
+	 * The lesson generalises: at 9600 baud, ANY per-frame printk costs more
+	 * than the frame.  Per-operation logging in this driver must be drm_dbg
+	 * (gated on drm.debug, so free unless asked for), never drm_info.
+	 */
+	drm_dbg(&wc->drm,
+		"SWAP seq %llu: display IMAGE%u, next DRAW IMAGE%u (%08x)\n",
+		(unsigned long long)seq, completed_image, next_image,
+		wc->context3d.target.color_mode);
 	ret = 0;
 out:
 	mutex_unlock(&wc->dma_mutex);
@@ -2297,6 +2336,35 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	int i;
 
 	WRITE_ONCE(wc->dma_stopping, true);
+
+	/* Where SUBMIT_SWAP's time actually went, reported once per module life
+	 * because there is nowhere else to put it: a per-swap print would bury
+	 * the log at 3 swaps a second.  drain_sleeps * 10 ms is the floor those
+	 * msleep(1) calls cost at CONFIG_HZ=100, which is what makes it possible
+	 * to say whether the fragment pipeline or this driver owned the time. */
+	if (wc->swap_count)
+		drm_info(&wc->drm,
+			 "3D swap: %u swaps, ioctl avg %llu us = lock %llu + drain %llu + finish %llu + packet %llu; ring drains %u with %u sleeps (>= %u ms slept)\n",
+			 wc->swap_count,
+			 div_u64(wc->swap_ioctl_ns, wc->swap_count * 1000ull),
+			 div_u64(wc->swap_lock_ns, wc->swap_count * 1000ull),
+			 div_u64(wc->swap_drain_ns, wc->swap_count * 1000ull),
+			 div_u64(wc->swap_finish_ns, wc->swap_count * 1000ull),
+			 div_u64(wc->swap_packet_ns, wc->swap_count * 1000ull),
+			 wc->drain_calls, wc->drain_sleeps,
+			 wc->drain_sleeps * (1000u / HZ));
+	if (wc->swap_handler_count)
+		drm_info(&wc->drm,
+			 "3D swap: SUBMIT_SWAP handler %u calls, avg %llu us (client-side was 100 ms/swap)\n",
+			 wc->swap_handler_count,
+			 div_u64(wc->swap_handler_ns,
+				 wc->swap_handler_count * 1000ull));
+	if (wc->wait_count)
+		drm_info(&wc->drm,
+			 "3D wait: %u waits, avg %llu us, %u slept (>= %u ms slept)\n",
+			 wc->wait_count,
+			 div_u64(wc->wait_ns, wc->wait_count * 1000ull),
+			 wc->wait_sleeps, wc->wait_sleeps * (1000u / HZ));
 
 	/* Wait out any submitter which entered before dma_stopping, then keep the
 	 * producer mutex until bus mastering is gone. */

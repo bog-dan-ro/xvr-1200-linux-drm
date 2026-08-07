@@ -289,6 +289,25 @@ struct wildcat_device {
 	dma_addr_t dmabuf_bus;
 	u32 intrs, dma_intrs;		/* debug counters */
 	u32 poll_fallbacks;		/* submits where the IRQ did not complete in time */
+	/*
+	 * Where SUBMIT_SWAP's time goes.  It was 29% of ioquake3's frame time at
+	 * 122 ms per swap and nobody had checked which of the three phases that
+	 * was, so the phases are timed separately and the ring-drain sleeps are
+	 * counted: msleep(1) at CONFIG_HZ=100 costs at least 10 ms whatever the
+	 * hardware is doing, so a sleep count times 10 ms is directly comparable
+	 * to the measured total.  Reported by wc_dma_shutdown().
+	 */
+	u32 swap_count;
+	u64 swap_drain_ns, swap_finish_ns, swap_packet_ns;
+	u32 drain_calls, drain_sleeps;	/* every wc_ring_drain caller */
+	/* The ioctls as the client sees them, so the difference from the phase
+	 * totals above is the dma_mutex wait -- which is the only other thing in
+	 * SUBMIT_SWAP, and the DDX holds that lock too. */
+	u64 swap_ioctl_ns, swap_lock_ns;
+	u32 swap_handler_count;		/* the whole SUBMIT_SWAP handler */
+	u64 swap_handler_ns;
+	u32 wait_count, wait_sleeps;
+	u64 wait_ns;
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
 	atomic_t engine_wedged;		/* terminal runtime fault; reject new work */
 
