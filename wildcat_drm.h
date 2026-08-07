@@ -63,11 +63,14 @@ struct drm_wildcat_get_info {
 	 * ABI 1.15: bytes of the card's separate texture address space this
 	 * driver will hand out through DRM_WILDCAT_TEX_ALLOC.
 	 *
-	 * NOT the size of texture memory.  The board strap says how much is
-	 * fitted (16/32/64/128/256 MB, decoded exactly as the vendor DDX does),
-	 * and the allocator uses only the LOWER HALF of it, because the vendor
-	 * sets bit 31 of the emitted address for an allocation in the upper half
-	 * and what that bit means to the hardware is not proved.  See
+	 * NOT the size of texture memory.  The board strap says how much each
+	 * Cougar has (16/32/64/128/256 MB, decoded exactly as the vendor DDX
+	 * does), and in the mirrored allocation mode this driver uses, the two
+	 * Cougars hold the SAME texels at the SAME address -- so an XVR-1200's
+	 * specified 256 MB is 2 x 128 MB and the addressable space is 128 MB.
+	 * Of that, the allocator hands out only the LOWER HALF, because the
+	 * vendor sets bit 31 of the emitted address for an allocation in the
+	 * upper half and what that bit means to the hardware is not proved.  See
 	 * findings/phase7_dri/texture_residency_call_chain_2026-08-07.md.
 	 *
 	 * Zero when texturing is unavailable, or from a pre-1.15 kernel, where

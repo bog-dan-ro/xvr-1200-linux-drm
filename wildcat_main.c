@@ -1214,7 +1214,25 @@ static bool wc_tex_pool_ready(const struct wildcat_device *wc)
 }
 
 /*
- * How much texture memory is fitted, from the board strap.
+ * How much texture memory each Cougar has, from the board strap.
+ *
+ * PER COUGAR, not per board.  C3InitTextureMachine@00025aa8 seeds EVERY Cougar's
+ * free list with the whole `dwTextureMemorySize >> 11` and nothing anywhere
+ * divides by numCougars, so the value the DDX derives is one Cougar's private
+ * texture memory.  On this two-Cougar board that reads 128 MB, and the XVR-1200
+ * is specified with 256 MB of texture memory
+ * (docs.oracle.com/cd/E19125-01/xvr1200.acc/816-7386-12 chapter 1) -- 2 x 128 MB,
+ * which is what confirms the reading.  The same document's 128 MB frame buffer
+ * matches the VRAM strap at 0x32d0 independently.
+ *
+ * The extra 128 MB is NOT reachable as extra capacity here, and that is a
+ * property of the allocation mode rather than a limitation we chose: in
+ * allocMode 0 the layout is MIRRORED -- one allocation is tracked on Cougar 0
+ * and the texels are broadcast to both Cougars at the SAME address
+ * (allocMask 1 / loadMask 3, findings p3_texture_word_level_spec section 3), and
+ * both Cougars rasterise. Using the two halves as one 256 MB space is the
+ * vendor's local/split mode, which C3SwitchTextureAllocMode@00026424 reaches and
+ * this driver deliberately does not (section 6 of the gate document).
  *
  * Transcribed from WCDetermineWildcat4Configuration@00010d59, which reads the
  * config header at BAR1+0x32a0 and switches on `(byte[0x40] >> 2) & 0xf`.  The
@@ -1937,8 +1955,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wc_3d_context_init(wc);
 	wc_tex_pool_init(wc, wc_texmem_usable(wc));
 	dev_info(&pdev->dev,
-		 "texture memory: %u MB fitted, %u MB usable in %u blocks\n",
-		 wc->tex_mem_bytes >> 20,
+		 "texture memory: %u MB per cougar x %u = %u MB fitted (mirrored), %u MB usable in %u blocks\n",
+		 wc->tex_mem_bytes >> 20, wc->num_cougars,
+		 (wc->tex_mem_bytes >> 20) * wc->num_cougars,
 		 (u32)(((u64)wc->tex.total_blocks << WC_TEX_BLOCK_BYTES_LOG2) >>
 		       20),
 		 wc->tex.total_blocks);
