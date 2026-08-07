@@ -108,6 +108,8 @@ group_drm() {
 	# Submission must stay reachable from a non-master client (direct GL
 	# under X) and stay refused on a render node.
 	reg wcauth       60 ./wcauth
+	# glReadPixels needs the rendered pixels moved back out of the target.
+	reg wcreadback   60 ./wcreadback
 }
 
 # P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the

@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	10	/* ABI 1.10: polygon offset */
+#define DRM_WILDCAT_ABI_MINOR	11	/* ABI 1.11: render-target readback */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -24,6 +24,7 @@
 #define DRM_WILDCAT_FEATURE_TEXTURE	(1ULL << 6)	/* DRM_IOCTL_WILDCAT_TEXTURE */
 #define DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE	(1ULL << 7)	/* CMD_STATE_TEXTURE + ST vertices */
 #define DRM_WILDCAT_FEATURE_POLYGON_OFFSET	(1ULL << 8)	/* CMD_STATE_POLYOFFSET */
+#define DRM_WILDCAT_FEATURE_READBACK	(1ULL << 9)	/* DRM_IOCTL_WILDCAT_READBACK */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -298,5 +299,44 @@ struct drm_wildcat_texture {
 #define DRM_IOCTL_WILDCAT_TEXTURE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXTURE, \
 		 struct drm_wildcat_texture)
+
+/*
+ * Read a rectangle of the 3D render target back to host memory
+ * (ABI 1.11, DRM_WILDCAT_FEATURE_READBACK).  This is what makes
+ * glReadPixels return rendered pixels rather than whatever the software
+ * rasterizer last put in its own copy of the buffer.
+ *
+ * Bounded deliberately: it serves only the display-buffer target, the one
+ * `display_target=1` selects, which is the live scanout and is plain linear
+ * XRGB8888 in the CPU aperture at the hardware stride.  Reading it is then a
+ * bounds-checked copy with no engine involvement at all -- no command stream,
+ * no DMA, and so no way to wedge.  A private pbuffer target (display_target=0)
+ * is refused with -EOPNOTSUPP: it can sit outside the CPU-decodable window,
+ * and reading it needs the vendor's ordered engine readback instead.
+ *
+ * The caller is responsible for having drained its own rendering first
+ * (SUBMIT_FINISH + WAIT_RENDER); this drains the ring and waits for the
+ * engine to go idle, but it cannot know which draws the caller cared about.
+ *
+ * `data` receives height rows of width pixels in canonical XRGB8888, packed
+ * at `stride` bytes per row (0 = width*4).  Rows are top-first.
+ */
+struct drm_wildcat_readback {
+	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */
+	__u32 flags;		/* must be 0 */
+	__u32 x;		/* source rectangle, in pixels */
+	__u32 y;
+	__u32 width;
+	__u32 height;
+	__u32 stride;		/* destination bytes per row; 0 = width*4 */
+	__u32 pad0;		/* must be 0 */
+	__u64 data;		/* out: height*stride bytes */
+	__u64 data_size;	/* bytes available at `data` */
+};
+
+#define DRM_WILDCAT_READBACK	0x06
+#define DRM_IOCTL_WILDCAT_READBACK \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_READBACK, \
+		 struct drm_wildcat_readback)
 
 #endif

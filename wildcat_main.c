@@ -244,6 +244,9 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXTURE |
 				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE |
 				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
+		if (wc->truecolor && wc->fb &&
+		    !wc->context3d.target.explicit_base)
+			info->features |= DRM_WILDCAT_FEATURE_READBACK;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 	}
 
@@ -1217,6 +1220,94 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
  * global -- so exactly one GL client at a time is safe.  WILDCAT_2D stays
  * DRM_MASTER because only the display owner has any business issuing it.
  */
+/*
+ * ABI 1.11.  Copy a rectangle of the render target to host memory.
+ *
+ * Only the display-buffer target is served, and then it is genuinely just a
+ * copy: that target IS the live scanout, which the scanout path already
+ * writes and reads as linear XRGB8888 in the CPU aperture at wc->img0 with a
+ * stride of wc->stride_px pixels.  No command stream and no DMA are involved,
+ * so this cannot wedge the engine.  A private pbuffer (display_target=0) may
+ * lie outside the CPU-decodable window and needs the vendor's ordered engine
+ * readback (wc_3d_build_readback_locked) instead; refuse it rather than
+ * return whatever the aperture happens to decode there.
+ */
+static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
+				  struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_readback *a = data;
+	u32 stride, row_bytes, y;
+	u32 *row;
+	int ret = 0;
+
+	(void)file;
+	if (a->size != sizeof(*a) || a->flags || a->pad0)
+		return -EINVAL;
+	if (!a->width || !a->height)
+		return -EINVAL;
+	if (!wc->truecolor || !wc->fb)
+		return -EOPNOTSUPP;
+
+	stride = a->stride ? a->stride : a->width * 4;
+	row_bytes = a->width * 4;
+	if (stride < row_bytes)
+		return -EINVAL;
+	if (a->data_size < (u64)stride * a->height || !a->data)
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (!wc->context3d.target.valid ||
+	    wc->context3d.target.explicit_base) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EOPNOTSUPP;
+	}
+	if (a->x >= wc->width || a->y >= wc->height ||
+	    a->width > wc->width - a->x || a->height > wc->height - a->y) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EINVAL;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EIO;
+	}
+
+	row = kvmalloc(row_bytes, GFP_KERNEL);
+	if (!row) {
+		mutex_unlock(&wc->dma_mutex);
+		return -ENOMEM;
+	}
+	for (y = 0; y < a->height; y++) {
+		size_t off = wc->img0 +
+			     (size_t)(a->y + y) * wc->stride_px * 4 +
+			     (size_t)a->x * 4;
+		__le32 *stored = (__le32 *)row;
+		u32 x;
+
+		memcpy_fromio(row, wc->fb + off, row_bytes);
+		/*
+		 * The aperture holds what the scanout path wrote there:
+		 * little-endian words of the red-low permutation, i.e. bytes
+		 * R,G,B,X ascending.  Undo both to hand back the canonical
+		 * XRGB8888 the rest of this ABI speaks (wc_xrgb_to_rlow is its
+		 * own inverse).  The unused byte is cleared rather than passed
+		 * on, since the hardware leaves it 0xff.
+		 */
+		for (x = 0; x < a->width; x++)
+			row[x] = wc_xrgb_to_rlow(le32_to_cpu(stored[x])) &
+				 0x00ffffffu;
+		if (copy_to_user(u64_to_user_ptr(a->data + (u64)y * stride),
+				 row, row_bytes)) {
+			ret = -EFAULT;
+			break;
+		}
+	}
+	kvfree(row);
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
@@ -1225,6 +1316,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
