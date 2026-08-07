@@ -72,7 +72,7 @@ static void wc_flush_rect32(struct wildcat_device *wc,
 			     (size_t)rect->x1 * 4;
 
 		for (x = 0; x < w; x++)
-			wc->linebuf[x] = cpu_to_le32(wc_xrgb_to_rlow(s[x]));
+			wc->linebuf[x] = wc_xrgb_to_dma(s[x]);
 		memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
 	}
 }

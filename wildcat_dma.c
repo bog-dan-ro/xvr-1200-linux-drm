@@ -617,7 +617,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 				(size_t)(y1 + ry + r) * fb->pitches[0] +
 				(size_t)x1 * 4);
 			for (c = 0; c < w; c++)
-				b[i++] = cpu_to_le32(wc_xrgb_to_rlow(s[c]));
+				b[i++] = wc_xrgb_to_dma(s[c]);
 		}
 		b[i++] = cpu_to_le32(0x5a000001);
 		b[i++] = cpu_to_le32(0x5b000001);
@@ -760,7 +760,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 				(size_t)(y1 + ry + r) * fb->pitches[0] +
 				(size_t)x1 * 4);
 			for (c = 0; c < w; c++)
-				b[i++] = cpu_to_le32(wc_xrgb_to_rlow(s[c]));
+				b[i++] = wc_xrgb_to_dma(s[c]);
 		}
 		b[i++] = cpu_to_le32(0x5a000001);
 		b[i++] = cpu_to_le32(0x5b000001);
@@ -1822,7 +1822,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 			size_t off = wc->img0 + (size_t)y * dst_pitch;
 
 			for (x = 0; x < w; x++)
-				wc->linebuf[x] = cpu_to_le32(wc_xrgb_to_rlow(s[x]));
+				wc->linebuf[x] = wc_xrgb_to_dma(s[x]);
 			memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
 		}
 	cpu_us = ktime_us_delta(ktime_get(), t0) / iter;
@@ -1841,7 +1841,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 				const u32 *s = src + (size_t)(ry + r) * w;
 
 				for (c = 0; c < w; c++)
-					b[i++] = cpu_to_le32(wc_xrgb_to_rlow(s[c]));
+					b[i++] = wc_xrgb_to_dma(s[c]);
 			}
 			b[i++] = cpu_to_le32(0x5a000001);
 			b[i++] = cpu_to_le32(0x5b000001);

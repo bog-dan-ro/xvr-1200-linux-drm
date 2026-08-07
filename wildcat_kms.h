@@ -24,6 +24,7 @@
 #define _WILDCAT_KMS_H_
 
 #include <linux/atomic.h>
+#include <linux/bitops.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/completion.h>
@@ -284,6 +285,22 @@ static inline bool wc_engine_is_wedged(struct wildcat_device *wc)
 static inline u32 wc_xrgb_to_rlow(u32 v)
 {
 	return (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
+}
+
+/*
+ * Return the in-memory little-endian image-write/aperture representation.
+ * On a big-endian CPU, cpu_to_le32(wc_xrgb_to_rlow(v)) is exactly an
+ * eight-bit rotate: XXRRGGBB -> RRGGBBXX.  Spelling that identity directly
+ * avoids the compiler expanding the two byte permutations into a long scalar
+ * sequence in the scanout loop.  Keep the generic expression on LE targets.
+ */
+static inline u32 wc_xrgb_to_dma(u32 v)
+{
+#ifdef __BIG_ENDIAN
+	return rol32(v, 8);
+#else
+	return cpu_to_le32(wc_xrgb_to_rlow(v));
+#endif
 }
 
 /* ---- module parameters (defined in wildcat_main.c) ---------------------- */
