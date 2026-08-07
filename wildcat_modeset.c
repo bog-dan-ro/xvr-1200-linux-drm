@@ -436,6 +436,7 @@ int wc_modeset(struct wildcat_device *wc,
 	wc->height = h;
 	wc->stride_px = stride;
 	wc->img0 = img0 - wc->fb_base32;	/* == 0: IMAGE0 sits at BAR0+0 */
+	wc->img1 = img1 - wc->fb_base32;	/* 8 MiB at 1280x1024 */
 	wc->buf0 = ovl0 - img0;
 	wc->buf1 = ovl1 - img0;
 	wc_3d_target_update(wc);

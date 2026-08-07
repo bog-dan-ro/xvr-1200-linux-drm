@@ -1626,7 +1626,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_readback *a = data;
-	u32 stride, row_bytes, y;
+	u32 stride, row_bytes, y, base;
 	u32 *row;
 	int ret = 0;
 
@@ -1667,8 +1667,21 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		mutex_unlock(&wc->dma_mutex);
 		return -ENOMEM;
 	}
+	/*
+	 * Read the DRAW image, not IMAGE0.
+	 *
+	 * glReadPixels on a double-buffered context means GL_BACK, and the back
+	 * buffer is whichever physical IMAGE the 3D target is currently drawing
+	 * into -- which alternates on every SWAP.  Reading IMAGE0 unconditionally
+	 * returned the frame from two swaps ago (or a never-written buffer), which
+	 * is what made ioquake3's own `screenshot` come back solid black even for
+	 * a frame that was on the glass.  Single-buffered, draw_image is 0 and this
+	 * is exactly the old behaviour.
+	 */
+	base = (wc->context3d.double_buffered && wc->context3d.draw_image) ?
+		wc->img1 : wc->img0;
 	for (y = 0; y < a->height; y++) {
-		size_t off = wc->img0 +
+		size_t off = base +
 			     (size_t)(a->y + y) * wc->stride_px * 4 +
 			     (size_t)a->x * 4;
 		__le32 *stored = (__le32 *)row;

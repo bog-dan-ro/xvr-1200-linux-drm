@@ -239,6 +239,13 @@ struct wildcat_device {
 	void __iomem *regs;		/* BAR1 register block */
 	void __iomem *fb;		/* BAR0 aperture */
 	u32 img0;			/* byte offset of the 32bpp IMAGE0 buffer */
+	/*
+	 * ...and of IMAGE1, the second physical 32bpp buffer, which is where a
+	 * double-buffered client's back buffer lives half the time.  Needed
+	 * because a readback of "the colour buffer" has to follow the DRAW image,
+	 * not IMAGE0: glReadPixels on a double-buffered context means GL_BACK.
+	 */
+	u32 img1;
 	u32 buf0, buf1;			/* byte offsets of the 8bpp overlay pair */
 	u32 width, height;
 	u32 stride_px;			/* hw scanout stride (== bytes/line at 8bpp) */
