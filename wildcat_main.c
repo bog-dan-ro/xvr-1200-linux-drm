@@ -141,9 +141,18 @@ MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy fu
  * a display target; observe the scanout itself instead.  Read only at target
  * planning time (modeset), so it is 0444.
  */
-int param_display_target;
+/*
+ * Defaults to rendering straight into the live display buffer.  That is the
+ * render-target model this driver settled on ("option A", findings
+ * phase7_dri/glx_render_target_ab_decision_2026-08-07.md): copying a finished
+ * frame out of a private pbuffer costs 3343 ms through the ioctl and 675 ms as
+ * a raw userspace copy, because the uncached aperture gives 11.7 MB/s.  The
+ * private pbuffer is therefore correct and unusable, and 0 is kept only for
+ * the readback/present probes that explicitly want an offscreen target.
+ */
+int param_display_target = 1;
 module_param_named(display_target, param_display_target, int, 0444);
-MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target (default), 1=render straight into the live display buffer");
+MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target, 1=render straight into the live display buffer (default)");
 
 /*
  * double_buffer=1 starts with IMAGE0 displayed and routes 3D into hidden
@@ -189,9 +198,16 @@ int param_dmabench;
 module_param_named(dmabench, param_dmabench, int, 0444);
 MODULE_PARM_DESC(dmabench, "N>0: probe-time A/B benchmark of N full-frame CPU vs DMA flushes (truecolor)");
 
-int param_ucode = 1;
+/*
+ * Defaults to the full geometry microcode.  Mode 1 cannot run GL at all, and
+ * every 2D path keeps working under mode 2 because raw 2D still passes when it
+ * is PassThrough-framed -- so mode 2 is a superset, and making it the default
+ * is what lets a plain `insmod wildcat_kms.ko` be a working configuration for
+ * both 2D and 3D.  Soft-fails to no microcode if the firmware is absent.
+ */
+int param_ucode = 2;
 module_param_named(ucode, param_ucode, int, 0444);
-MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildcat/jfb_pt.ucode (default; enables 2D-over-DMA), 2=full geometry wildcat/jfb.ucode (GL segment streams; PassThrough-framed raw 2D still passes). Soft-fails if firmware absent");
+MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildcat/jfb_pt.ucode (enables 2D-over-DMA), 2=full geometry wildcat/jfb.ucode (default; GL segment streams; PassThrough-framed raw 2D still passes). Soft-fails if firmware absent");
 
 /* ---- driver / fops ------------------------------------------------------- */
 

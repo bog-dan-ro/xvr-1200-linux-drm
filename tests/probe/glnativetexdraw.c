@@ -151,10 +151,17 @@ static int require_configuration(void)
 	for (i = 0; i < sizeof(params) / sizeof(params[0]); i++) {
 		if (param_is(params[i].name, params[i].want))
 			continue;
+		/*
+		 * All four are driver defaults, so the usual remedy is simply
+		 * to reload with no parameters at all.  double_buffer is the
+		 * one that cannot be relaxed: this probe samples IMAGE0
+		 * directly, and under double buffering the 3D target is the
+		 * hidden IMAGE1, so every verdict would read the wrong buffer.
+		 */
 		fprintf(stderr,
-			"module parameter %s != %s; reload wildcat_kms with "
-			"ucode=2 display_target=1 double_buffer=0 "
-			"pbuffer_clear=0\n",
+			"module parameter %s != %s; these are the defaults, so "
+			"\"rmmod wildcat_kms; insmod wildcat_kms.ko\" should "
+			"be enough\n",
 			params[i].name, params[i].want);
 		ok = 0;
 	}

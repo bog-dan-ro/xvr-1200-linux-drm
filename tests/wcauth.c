@@ -114,8 +114,9 @@ int main(int argc, char **argv)
 	printf("abi=%u.%u features=0x%llx\n", info.abi_major, info.abi_minor,
 	       (unsigned long long)info.features);
 	if (!(info.features & DRM_WILDCAT_FEATURE_SUBMIT)) {
-		fprintf(stderr, "SUBMIT is not advertised; load with "
-			"ucode=2 display_target=1 and a valid mode\n");
+		fprintf(stderr, "SUBMIT is not advertised; ucode=2 and "
+			"display_target=1 are the defaults, so this usually "
+			"means no valid mode is set\n");
 		return 1;
 	}
 
