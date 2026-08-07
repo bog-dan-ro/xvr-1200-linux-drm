@@ -153,6 +153,7 @@ group_mesa() {
 	probe glnativetriangle 120 ./probe/glnativetriangle
 	probe glnativetexdraw  120 ./probe/glnativetexdraw
 	probe glnativepolyoffset 120 ./probe/glnativepolyoffset
+	probe glnativedrawpixels 120 ./probe/glnativedrawpixels
 	probe eglgbmtriangle   120 ./probe/eglgbmtriangle
 	probe eglgbmswap       120 ./probe/eglgbmswap
 }
