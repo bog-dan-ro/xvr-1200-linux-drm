@@ -9,6 +9,7 @@
  * than on the Blade.
  */
 #include <stdio.h>
+#include <string.h>
 
 #include "../wildcat_3d_client.h"
 
@@ -859,6 +860,73 @@ int main(void)
 		tex.env_mode = WC3C_TEXENV_REPLACE + 1;
 		wc3c_emit_texture_state(&stream, &tex, NULL);
 		check(stream.failed, "reject an unsupported texture environment");
+	}
+
+	/*
+	 * Scissor: the ABI 1.12 triple inside CMD_STATE_FRAGMENT.  The vendor
+	 * emits 0x63000018 then bank-0x63 registers 3 and 4, after the blend
+	 * pair and before the 0x61000001 geometry mode
+	 * (__CGValidateFragmentRegisters@00100fb3).
+	 */
+	{
+		struct wc3c_fragment_state frag;
+		uint32_t start;
+
+		memset(&frag, 0, sizeof(frag));
+		frag.depth_func = 7;
+		frag.alpha_func = 7;
+		frag.scissor = 1;
+		frag.scissor_min = (300u << 16) | 375u;
+		frag.scissor_max = (599u << 16) | 874u;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "scissor base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed &&
+		      words[start] == 0x0040000b &&
+		      words[start + 7] == 0x63000018 &&
+		      words[start + 8] == ((300u << 16) | 375u) &&
+		      words[start + 9] == ((599u << 16) | 874u) &&
+		      words[start + 10] == 0x61000001 &&
+		      words[start + 11] == (0x80201000u | 0x00100000u),
+		      "scissor triple sits before the geometry mode and sets "
+		      "bit 0x00100000");
+
+		/* With blend the triple moves two words later and the payload
+		 * count becomes 8 + 2 + 3. */
+		frag.blend = 1;
+		frag.blend_func = WC3C_BLEND_ADD;
+		frag.src_rgb = WC3C_BLEND_ONE;
+		frag.dst_rgb = WC3C_BLEND_ZERO;
+		frag.src_alpha = WC3C_BLEND_ONE;
+		frag.dst_alpha = WC3C_BLEND_ZERO;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "scissor+blend base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed &&
+		      words[start] == 0x0040000d &&
+		      words[start + 7] == 0x63000400 &&
+		      words[start + 9] == 0x63000018 &&
+		      words[start + 12] == 0x61000001 &&
+		      (words[start + 13] & 0x00100000u) == 0x00100000u,
+		      "blend and scissor compose in the vendor's order");
+
+		/* Scissor off must clear the bit again: it persists in the
+		 * shared state block otherwise. */
+		frag.scissor = 0;
+		frag.blend = 0;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "scissor-off base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed &&
+		      words[start] == 0x00400008 &&
+		      words[start + 7] == 0x61000001 &&
+		      (words[start + 8] & 0x00100000u) == 0,
+		      "disabling the scissor drops the triple and clears the "
+		      "geometry-mode bit");
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

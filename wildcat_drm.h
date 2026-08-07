@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	11	/* ABI 1.11: render-target readback */
+#define DRM_WILDCAT_ABI_MINOR	12	/* ABI 1.12: scissor rectangle */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -25,6 +25,7 @@
 #define DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE	(1ULL << 7)	/* CMD_STATE_TEXTURE + ST vertices */
 #define DRM_WILDCAT_FEATURE_POLYGON_OFFSET	(1ULL << 8)	/* CMD_STATE_POLYOFFSET */
 #define DRM_WILDCAT_FEATURE_READBACK	(1ULL << 9)	/* DRM_IOCTL_WILDCAT_READBACK */
+#define DRM_WILDCAT_FEATURE_SCISSOR	(1ULL << 10)	/* CMD_STATE_FRAGMENT scissor triple */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.

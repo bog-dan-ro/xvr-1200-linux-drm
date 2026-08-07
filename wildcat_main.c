@@ -243,7 +243,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_BLEND |
 				  DRM_WILDCAT_FEATURE_TEXTURE |
 				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE |
-				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
+				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET |
+				  DRM_WILDCAT_FEATURE_SCISSOR;
 		if (wc->truecolor && wc->fb &&
 		    !wc->context3d.target.explicit_base)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK;
@@ -432,7 +433,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
 	u32 combine, operand, configuration;
 	u32 begin, count, stride, depth_func, alpha_func;
-	bool blend, depth_test, alpha_test, depth_output, alpha_output;
+	bool blend, scissor, depth_test, alpha_test, depth_output, alpha_output;
 	bool texture;
 
 	if (e->flags || off != validation->cursor ||
@@ -715,11 +716,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * It extends the proved depth frame with alpha bits[10:0] and,
 		 * when enabled, one 0x63000400 blend-control pair.  No blend
 		 * colour, logic operation or other fragment register is exposed.
+		 *
+		 * ABI 1.12 adds the optional scissor triple -- 0x63000018 plus
+		 * bank-0x63 registers 3 and 4 -- in the vendor's own position,
+		 * after the blend pair and before the geometry mode
+		 * (__CGValidateFragmentRegisters@00100fb3; findings
+		 * phase7_dri/scissor_call_chain_2026-08-07.md).  The payload
+		 * count is 8 + 2*blend + 3*scissor, so the four legal frame
+		 * sizes are distinguishable by n alone.
 		 */
-		if (n != 12 && n != 14)
+		if (n != 12 && n != 14 && n != 15 && n != 17)
 			return -EINVAL;
-		blend = n == 14;
-		if (hdr != (blend ? 0x0040000a : 0x00400008) ||
+		blend = n == 14 || n == 17;
+		scissor = n == 15 || n == 17;
+		if (hdr != 0x00400008u + (blend ? 2u : 0u) +
+			   (scissor ? 3u : 0u) ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
@@ -729,12 +740,33 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		alpha_depth = wc_cmd_word(cmd, off + 6);
 		if (alpha_depth & ~0x800707ff)
 			return -EINVAL;
-		i = blend ? 9 : 7;
+		i = 7 + (blend ? 2 : 0) + (scissor ? 3 : 0);
 		if (blend) {
 			if (wc_cmd_word(cmd, off + 7) != 0x63000400)
 				return -EINVAL;
 			blend_control = wc_cmd_word(cmd, off + 8);
 			if (!wc_blend_control_valid(blend_control))
+				return -EINVAL;
+		}
+		if (scissor) {
+			unsigned int s = off + (blend ? 9 : 7);
+			u32 lo, hi;
+
+			if (!target->valid ||
+			    wc_cmd_word(cmd, s) != 0x63000018)
+				return -EINVAL;
+			lo = wc_cmd_word(cmd, s + 1);
+			hi = wc_cmd_word(cmd, s + 2);
+			/*
+			 * Both words are INCLUSIVE device-space corners with y
+			 * in the high half.  An inverted rectangle, or one
+			 * reaching past the bound target, would arm the
+			 * hardware with a region the target does not cover.
+			 */
+			if ((lo & 0xffff) > (hi & 0xffff) ||
+			    (lo >> 16) > (hi >> 16) ||
+			    (hi & 0xffff) >= target->width ||
+			    (hi >> 16) >= target->height)
 				return -EINVAL;
 		}
 		if (wc_cmd_word(cmd, off + i) != 0x61000001 ||
@@ -743,10 +775,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
 			return -EINVAL;
 		geometry_mode = wc_cmd_word(cmd, off + i + 1);
-		if ((geometry_mode & ~0x0e800000) !=
+		if ((geometry_mode & ~0x0e900000) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    (geometry_mode & 0x0c000000) !=
-		    (blend ? 0x0c000000 : 0))
+		    (blend ? 0x0c000000 : 0) ||
+		    (geometry_mode & 0x00100000) !=
+		    (scissor ? 0x00100000u : 0))
 			return -EINVAL;
 
 		depth_test = geometry_mode & 0x02000000;

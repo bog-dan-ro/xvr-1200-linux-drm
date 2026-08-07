@@ -143,6 +143,24 @@ struct wc3c_fragment_state {
 	 * order-independent and idempotent, exactly as the vendor's are.
 	 */
 	int texture;
+	/*
+	 * GL_SCISSOR_TEST.  `scissor_min`/`scissor_max` are the two packed
+	 * hardware words for bank-0x63 registers 3 and 4, already in TARGET
+	 * device coordinates with INCLUSIVE bounds:
+	 *
+	 *	min = (y0 << 16) | (x0 & 0xffff)
+	 *	max = (y1 << 16) | (x1 & 0xffff)
+	 *
+	 * Device y is bottom-origin, the same space the hardware viewport maps
+	 * NDC into; the caller owns the framebuffer->target transform because
+	 * only it knows the client's y orientation.  Producer for the encoding
+	 * and for geometry-mode bit 0x00100000 is the vendor's
+	 * __CGValidateFragmentRegisters@00100fb3; see
+	 * findings/phase7_dri/scissor_call_chain_2026-08-07.md.
+	 */
+	int scissor;
+	uint32_t scissor_min;
+	uint32_t scissor_max;
 };
 
 /*
@@ -340,7 +358,7 @@ static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
 }
 
 static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
-					  int blend, int texture)
+					  int blend, int texture, int scissor)
 {
 	uint32_t mode = 0x80201000;
 
@@ -352,6 +370,8 @@ static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
 		mode |= 0x0c000000;
 	if (texture)
 		mode |= 0x00020000;
+	if (scissor)
+		mode |= 0x00100000;
 	return mode;
 }
 
@@ -698,12 +718,18 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		alpha_depth |= state->alpha_ref | state->alpha_func << 8;
 
 	geometry_mode = wc3c_geometry_mode(state->depth_test, alpha_effective,
-					  state->blend, state->texture);
+					  state->blend, state->texture,
+					  state->scissor);
 	vertex_mode = wc3c_vertex_mode(depth_output, alpha_output,
 				       state->texture);
 
+	/*
+	 * The frame's low header bits are the payload word count: 8 for the
+	 * base form, +2 for the blend-control pair, +3 for the scissor triple.
+	 */
 	wc3c_begin(s, WC3C_CMD_STATE_FRAGMENT);
-	wc3c_put(s, state->blend ? 0x0040000a : 0x00400008);
+	wc3c_put(s, 0x00400008u + (state->blend ? 2u : 0u) +
+		    (state->scissor ? 3u : 0u));
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
@@ -713,6 +739,15 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (state->blend) {
 		wc3c_put(s, 0x63000400);
 		wc3c_put(s, blend_control);
+	}
+	/*
+	 * Bank 0x63 registers 3 and 4, in ascending register order, exactly as
+	 * __CGValidateFragmentRegisters emits them.
+	 */
+	if (state->scissor) {
+		wc3c_put(s, 0x63000018);
+		wc3c_put(s, state->scissor_min);
+		wc3c_put(s, state->scissor_max);
 	}
 	wc3c_put(s, 0x61000001);
 	wc3c_put(s, geometry_mode);
@@ -830,7 +865,8 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,
 					  frag && frag->alpha_test &&
 					  frag->alpha_func != 7,
-					  frag && frag->blend, enabled);
+					  frag && frag->blend, enabled,
+					  frag && frag->scissor);
 	vertex_mode = wc3c_vertex_mode(wc3c_fragment_needs_depth(frag),
 				       wc3c_fragment_needs_alpha(frag), enabled);
 	wrap = enabled ? wc3c_tex_repeat_mask(tex->wrap_s, tex->wrap_t) : 0;
