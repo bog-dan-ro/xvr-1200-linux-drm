@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	12	/* ABI 1.12: scissor rectangle */
+#define DRM_WILDCAT_ABI_MINOR	13	/* ABI 1.13: max_texture_bytes */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -50,7 +50,13 @@ struct drm_wildcat_get_info {
 	__u32 resident_group_b;
 
 	__u32 max_command_bytes;
-	__u32 pad0;
+	/*
+	 * Largest DRM_WILDCAT_TEX_UPLOAD/READBACK texel payload, in bytes.
+	 * Bounded by the kernel's DMA bounce buffer, so userspace must not
+	 * hardcode it -- it changed once already.  Zero from a pre-1.13
+	 * kernel, where the effective limit was 1 MiB minus 0x300.
+	 */
+	__u32 max_texture_bytes;
 	__u64 features;
 	__u64 vram_bytes;
 };

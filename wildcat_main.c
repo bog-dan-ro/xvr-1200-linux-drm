@@ -222,10 +222,12 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	struct pci_dev *pdev = to_pci_dev(dev->dev);
 	u32 size = info->size;
 	u32 flags = info->flags;
-	u32 pad0 = info->pad0;
+	/* Output-only, but still required zero on entry: it was pad0 before
+	 * ABI 1.13 and the strictness is what makes adding fields there safe. */
+	u32 max_texture_bytes_in = info->max_texture_bytes;
 
 	(void)file;
-	if (size != sizeof(*info) || flags || pad0)
+	if (size != sizeof(*info) || flags || max_texture_bytes_in)
 		return -EINVAL;
 
 	memset(info, 0, sizeof(*info));
@@ -265,6 +267,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		    !wc->context3d.target.explicit_base)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
+		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
 	}
 
 	return 0;

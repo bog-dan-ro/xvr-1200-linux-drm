@@ -83,7 +83,20 @@
 #define WC_UCODE_TYPE_COUNT	3
 
 /* Cross-file sizing constants. */
-#define WC_DMABUF_SIZE	SZ_1M	/* CB payload / command / scanout-strip bounce */
+/*
+ * CB payload / command / scanout-strip / texture-upload bounce.
+ *
+ * SZ_2M rather than SZ_1M because a 512x512 RGBA8 texture is exactly 1 MiB of
+ * texels and so did not fit alongside the 0x100 header -- and 512x512 is one
+ * of the commonest texture sizes there is (all of Quake 3's are), which meant
+ * the driver silently drew them untextured.  The same buffer bounds the
+ * scanout strip, so the larger size also means fewer strip flushes per frame.
+ */
+#define WC_DMABUF_SIZE	SZ_2M
+
+/* Largest texel payload a TEX_UPLOAD/READBACK can carry: the bounce minus
+ * its 0x100 command header and the 0x200 close-block tail. */
+#define WC_TEX_MAX_TEXEL_BYTES	(WC_DMABUF_SIZE - 0x100 - 0x200)
 #define WC_VRAM_CPU	0x01e00000u	/* proven CPU-decodable span (30MB) */
 #define WC_SCRATCH_SIZE	(2048u * 1200u)	/* 8bpp shadow: max stride * height */
 

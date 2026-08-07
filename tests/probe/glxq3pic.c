@@ -15,7 +15,7 @@
  *   1  64x64      opaque          small POT, the widget case that works
  *   2  256x256    opaque
  *   3  512x512    opaque          exactly the 1 MiB texel limit
- *   4  1024x1024  opaque          over the limit; must fall back, not vanish
+ *   4  1024x1024  opaque          over the bounce; must fall back to white
  *   5  256x256    SRC_ALPHA blend the alpha-blended UI case
  *   6  256x512    opaque          just under the 1 MiB limit
  *
@@ -82,7 +82,13 @@ static struct quad quads[] = {
 	{ "64x64 opaque (the widget case)",      64,   64, 0,  40,  40, 300, 300, 0xff, 0x00, 0x00 },
 	{ "256x256 opaque",                     256,  256, 0, 400,  40, 300, 300, 0x00, 0xff, 0x00 },
 	{ "512x512 opaque (at the 1 MiB limit)",512,  512, 0, 760,  40, 300, 300, 0x00, 0x00, 0xff },
-	{ "1024x1024 opaque (over the limit)", 1024, 1024, 0,  40, 400, 300, 300, 0xff, 0xff, 0x00 },
+	/* KNOWN LIMITATION, asserted so a change is noticed: 1024x1024 RGBA8
+	 * is 4 MiB and the kernel bounce is 2 MiB, so it cannot be uploaded
+	 * in one transfer.  The driver falls back to drawing untextured,
+	 * which under MODULATE with white vertices is WHITE.  Lifting this
+	 * needs a chunked upload, not a bigger bounce. */
+	{ "1024x1024 exceeds the bounce: untextured white (known)",
+	                                       1024, 1024, 0,  40, 400, 300, 300, 0xff, 0xff, 0xff },
 	{ "256x256 SRC_ALPHA blended",          256,  256, 1, 400, 400, 300, 300, 0xff, 0x00, 0xff },
 	{ "256x512 opaque (just under the limit)",256, 512, 0, 760, 400, 300, 300, 0x00, 0xff, 0xff },
 };

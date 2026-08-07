@@ -1177,6 +1177,10 @@ out:
  */
 #define WC_TEX_CMD_OFFSET	0
 #define WC_TEX_READ_DATA_OFFSET	0x100
+/* Kept in step with the -E2BIG gate in wc_tex_transfer(); reported to
+ * userspace as drm_wildcat_get_info.max_texture_bytes. */
+static_assert(WC_TEX_MAX_TEXEL_BYTES ==
+	      WC_DMABUF_SIZE - WC_TEX_READ_DATA_OFFSET - 0x200);
 
 /* Cougar set the texels are broadcast to.  In the bounded single-head case the
  * per-Cougar route word and the load mask coincide: C3TexSetMasks yields
