@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	13	/* ABI 1.13: max_texture_bytes */
+#define DRM_WILDCAT_ABI_MINOR	14	/* ABI 1.14: per-client double buffering */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -168,6 +168,24 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_SUBMIT_CLEAR	2
 #define DRM_WILDCAT_SUBMIT_SWAP		3
 #define DRM_WILDCAT_SUBMIT_FINISH	4	/* ABI 1.3: fragment-pipeline drain */
+/*
+ * ABI 1.14: ask for double buffering, per client, at runtime.
+ *
+ * It used to be the double_buffer module parameter, read once at modeset, so
+ * the choice was global -- and the two users want opposite things.  A
+ * fullscreen GL client needs it (single-buffered, you watch each frame being
+ * drawn into the live scanout), while the 2D/EXA path and the FBO probes need
+ * it off, because they address IMAGE0 directly and double buffering makes the
+ * live image alternate.
+ *
+ * `flags` carries DRM_WILDCAT_DOUBLE_BUFFER_ENABLE.  The request is owned by
+ * the calling file: a second client asking gets -EBUSY, and the mode reverts
+ * to the module-parameter default when the owner closes the device, so a
+ * crashed game cannot leave the display double-buffered under the 2D path.
+ * Meaningful only for a display target under the geometry microcode.
+ */
+#define DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER 5
+#define DRM_WILDCAT_DOUBLE_BUFFER_ENABLE (1u << 0)
 
 /* Typed command-entry classes: the validation descriptor for each contiguous
  * word range of a DRAW command stream. The kernel checks the range's leading
@@ -199,8 +217,8 @@ struct drm_wildcat_cmd_entry {
 
 struct drm_wildcat_submit {
 	__u32 size;		/* = sizeof(struct drm_wildcat_submit) */
-	__u32 flags;		/* must be 0 */
-	__u32 op;		/* DRM_WILDCAT_SUBMIT_{DRAW,CLEAR,SWAP} */
+	__u32 flags;		/* DOUBLE_BUFFER: DRM_WILDCAT_DOUBLE_BUFFER_*; else 0 */
+	__u32 op;		/* DRM_WILDCAT_SUBMIT_{DRAW,CLEAR,SWAP,FINISH,DOUBLE_BUFFER} */
 	__u32 command_handle;	/* DRAW: file-owned GEM BO with the LE command stream; else 0 */
 	__u32 command_offset;	/* DRAW: byte offset into the BO, 4-aligned; else 0 */
 	__u32 command_words;	/* DRAW: 32-bit word count, <= max_command_bytes/4; else 0 */

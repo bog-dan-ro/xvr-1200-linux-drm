@@ -993,7 +993,9 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	u64 seq = 0;
 	int ret;
 
-	if (a->size != sizeof(*a) || a->flags)
+	if (a->size != sizeof(*a))
+		return -EINVAL;
+	if (a->flags && a->op != DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER)
 		return -EINVAL;
 	if (!wc->truecolor || !wc->width || !wc->height)
 		return -EOPNOTSUPP;	/* no established IMAGE0 surface */
@@ -1015,6 +1017,34 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 				       wc->width, wc->height, 0, 0,
 				       wc_xrgb_to_rlow(a->clear_color), &seq);
 		break;
+	case DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER: {
+		bool enable = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_ENABLE;
+
+		if (a->flags & ~DRM_WILDCAT_DOUBLE_BUFFER_ENABLE)
+			return -EINVAL;
+		if (a->command_handle || a->command_offset || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
+			return -EINVAL;
+		/*
+		 * One owner at a time, exactly like the texture slot: two
+		 * clients disagreeing about buffering would each see the
+		 * other's frames.
+		 */
+		mutex_lock(&wc->dma_mutex);
+		if (wc->context3d.double_buffer_owner &&
+		    wc->context3d.double_buffer_owner != file) {
+			mutex_unlock(&wc->dma_mutex);
+			return -EBUSY;
+		}
+		mutex_unlock(&wc->dma_mutex);
+		ret = wc_3d_set_double_buffer(wc, enable);
+		if (!ret) {
+			mutex_lock(&wc->dma_mutex);
+			wc->context3d.double_buffer_owner = file;
+			mutex_unlock(&wc->dma_mutex);
+		}
+		break;
+	}
 	case DRM_WILDCAT_SUBMIT_SWAP:
 		if (a->command_handle || a->command_offset || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
@@ -1396,11 +1426,25 @@ DEFINE_DRM_GEM_FOPS(wildcat_fops);
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
+	bool release_double_buffer;
 
 	mutex_lock(&wc->dma_mutex);
 	if (wc->tex.live && wc->tex.owner == file)
 		wc->tex = (struct wc_tex_state){ };
+	release_double_buffer = wc->context3d.double_buffer_owner == file;
+	if (release_double_buffer)
+		wc->context3d.double_buffer_owner = NULL;
 	mutex_unlock(&wc->dma_mutex);
+
+	/*
+	 * Put buffering back to the module-parameter default.  Without this a
+	 * client that crashed while double-buffered would leave the 2D path
+	 * drawing into whichever IMAGE happens to be hidden.  Takes dma_mutex
+	 * itself, hence outside the section above.
+	 */
+	if (release_double_buffer)
+		wc_3d_set_double_buffer(wc, READ_ONCE(param_double_buffer) &&
+					    READ_ONCE(param_display_target));
 }
 
 static const struct drm_driver wildcat_drm_driver = {

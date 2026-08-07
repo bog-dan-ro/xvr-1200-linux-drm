@@ -180,6 +180,10 @@ struct wc_3d_context {
 	bool saved_bdu_valid;
 	bool machine_3d;	/* fragment work selected 3D shared machine state */
 	bool double_buffered;
+	/* Client that asked for the current buffering mode via
+	 * DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER; NULL means the module-parameter
+	 * default is in force.  Reverted in wildcat_postclose(). */
+	struct drm_file *double_buffer_owner;
 	u8 display_image;
 	u8 draw_image;
 	u64 target_generation;
@@ -373,6 +377,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 		u32 clear_depth, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
+int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
 		    u32 height, u32 address, void *buffer);
 int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);

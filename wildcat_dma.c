@@ -1433,6 +1433,97 @@ out:
 	return ret;
 }
 
+/*
+ * Switch the display target between single and double buffering at runtime.
+ *
+ * Same ordering discipline as wc_3d_swap(): drain the asynchronous geometry
+ * ring, establish the render-finished boundary, and only then queue the
+ * control-plane packet.  The colour-mode bits are re-emitted with every DRAW,
+ * so no bootstrap invalidation is needed -- swap does not do one either.
+ *
+ * Turning it OFF has one extra obligation: if IMAGE1 is the buffer currently
+ * being displayed, we would otherwise start drawing into IMAGE0 while the
+ * screen still shows the other one.  So select IMAGE0 for display first, with
+ * the same packet swap uses.
+ */
+int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
+{
+	u32 swap_words;
+	u64 seq;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	/* A private pbuffer has no second physical image to alternate with. */
+	if (wc->context3d.target.explicit_base || !wc->context3d.target.valid) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (wc->context3d.double_buffered == enable) {
+		ret = 0;			/* idempotent */
+		goto out;
+	}
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+
+	if (!enable && wc->context3d.display_image != 0) {
+		seq = wc->submit_seq_next;
+		if (seq) {
+			ret = wc_3d_render_finish_locked(wc);
+			if (ret)
+				goto out;
+		}
+		ret = wc_3d_build_swap(wc->dmabuf,
+				       WC_DMABUF_SIZE / sizeof(__le32),
+				       0, wc->width, wc->height, &swap_words);
+		if (ret)
+			goto out;
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					  swap_words * sizeof(__le32),
+					  WC_TBUS_FIFO, 0);
+		if (ret)
+			goto out;
+	}
+
+	wc->context3d.double_buffered = enable;
+	wc->context3d.display_image = 0;
+	wc->context3d.draw_image = enable ? 1 : 0;
+	wc->context3d.target.color_mode &= ~WC3D_COLOR_MODE_IMAGE1;
+	wc->context3d.target.clear_mode &= ~WC3D_COLOR_MODE_IMAGE1;
+	if (enable) {
+		wc->context3d.target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
+		wc->context3d.target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
+	}
+	drm_info(&wc->drm,
+		 "3D buffering: %s (display IMAGE%u, draw IMAGE%u, colour mode %08x)\n",
+		 enable ? "double" : "single", wc->context3d.display_image,
+		 wc->context3d.draw_image, wc->context3d.target.color_mode);
+	ret = 0;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 #define WC_READBACK_MAX_WIDTH	2048u
 #define WC_READBACK_MAX_HEIGHT	32u
 
