@@ -664,7 +664,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			geometry_mode = wc_cmd_word(cmd, off + 6);
 		}
-		if ((geometry_mode & ~0x0e800000u) !=
+		/*
+		 * Scissor (bit 0x00100000) is variable here as well: the
+		 * geometry mode is ONE hardware register and both this block
+		 * and STATE_FRAGMENT write it, so the emitter has to compose
+		 * the same value in both or the second write would undo the
+		 * first.  The rectangle itself is validated where it is
+		 * carried, in the STATE_FRAGMENT triple; a submission that
+		 * reached this block always ends up sending that frame too
+		 * (wildcat_cs_begin emits the fragment block unconditionally
+		 * after the texture one).  The bit on its own cannot escape
+		 * the target anyway -- a scissor only ever restricts
+		 * rasterisation.
+		 */
+		if ((geometry_mode & ~0x0e900000u) !=
 		    (texture ? 0x80221000 : 0x80201000))
 			return -EINVAL;
 		validation->texture_bound = texture;

@@ -27,6 +27,13 @@
  *   frame 3  scissor off again: frame 1 must come back.  Geometry-mode bit
  *            0x00100000 persists in the shared state block, so a missed
  *            disable would keep clipping forever.
+ *   frame 4  scissor on, TEXTURED.  The geometry mode is one register that
+ *            both CMD_STATE_TEXTURE and CMD_STATE_FRAGMENT write, so a
+ *            textured scissored draw carries bit 0x00100000 in *both* blocks
+ *            and the kernel has to accept it in both.  The first version of
+ *            this driver widened only the fragment validator's mask, and
+ *            every textured draw was rejected with EINVAL -- invisible to
+ *            frames 1-3, which draw no texture.
  *
  * Scaffolding (modeset, surfaceless EGL + FBO, double-read BAR0 verdict) is
  * glnativepolyoffset's.
@@ -407,6 +414,87 @@ static void scissor_frame(int scissor_on)
 	glFinish();
 }
 
+/*
+ * A flat green 2x2 texture, sampled with GL_MODULATE against white vertices,
+ * so a textured draw lands the same colour the untextured frames do and the
+ * verdict table can be reused unchanged.  The point of the frame is not the
+ * texel path -- glnativetexdraw owns that -- it is that a submission carrying
+ * BOTH the texture block and the scissor triple is accepted at all.
+ */
+#define TEX_W 2
+#define TEX_H 2
+
+static GLuint make_green_texture(void)
+{
+	static const uint8_t texels[TEX_W * TEX_H * 4] = {
+		0, 255, 0, 255,   0, 255, 0, 255,
+		0, 255, 0, 255,   0, 255, 0, 255,
+	};
+	GLuint tex = 0;
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0, GL_RGBA,
+		     GL_UNSIGNED_BYTE, texels);
+	/* The GL default min filter needs mipmaps; with only level 0 the
+	 * texture would be INCOMPLETE and the draw silently untextured. */
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	return tex;
+}
+
+struct tex_vertex {
+	float x, y, z;
+	float s, t;
+	uint8_t r, g, b, a;
+};
+
+static void textured_scissor_frame(GLuint tex)
+{
+	static const struct tex_vertex v[4] = {
+		{ -0.5f,  0.5f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 },
+		{  0.5f,  0.5f, 0.0f, 1.0f, 1.0f, 255, 255, 255, 255 },
+		{  0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 255, 255, 255, 255 },
+		{ -0.5f, -0.5f, 0.0f, 0.0f, 0.0f, 255, 255, 255, 255 },
+	};
+
+	glViewport(0, 0, FBO_W, FBO_H);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_BLEND);
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_DEPTH_TEST);
+
+	glDisable(GL_SCISSOR_TEST);
+	glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+
+	glScissor(SC_X, SC_Y, SC_W, SC_H);
+	glEnable(GL_SCISSOR_TEST);
+
+	glEnable(GL_TEXTURE_2D);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glVertexPointer(3, GL_FLOAT, sizeof(*v), &v[0].x);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(*v), &v[0].s);
+	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(*v), &v[0].r);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, quad_indices);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glDisable(GL_TEXTURE_2D);
+
+	glDisable(GL_SCISSOR_TEST);
+	glFinish();
+}
+
 /* device (x,y) -> BAR0 memory (x,row) */
 #define DEV_ROW(dy) (H - 1 - (dy))
 
@@ -544,6 +632,11 @@ int main(int argc, char **argv)
 	scissor_frame(0);
 	check(glGetError() == GL_NO_ERROR, "frame 3 raised no GL error");
 	verdict("disabled again", 0);
+
+	printf("\n== frame 4: scissor on, textured ==\n");
+	textured_scissor_frame(make_green_texture());
+	check(glGetError() == GL_NO_ERROR, "frame 4 raised no GL error");
+	verdict("scissored + textured", 1);
 
 	printf("\n== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
