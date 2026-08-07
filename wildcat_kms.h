@@ -174,13 +174,21 @@ struct wc_job {
 #define WC_TEX_BLOCK_ADDRS	0x200u	/* 2048 bytes / 4-byte address unit */
 #define WC_TEX_POOL_BYTES_MIN	0x1000000u	/* smallest DDX-reported size */
 
-/* Sanity bound on the allocation count, so a buggy or hostile client cannot
- * make the kernel hold an unbounded list.  Not a policy limit: it exists only so
- * the list cannot grow without end, and it is set past the largest working set
- * measured (an OpenArena map needs more than 256 distinct textures).  The pool
- * itself is what should refuse an allocation, since that is the resource the
- * client can reason about. */
-#define WC_TEX_MAX_ALLOCS	1024u
+/*
+ * There is deliberately NO separate cap on the allocation count.
+ *
+ * There used to be one (1024), as a guard against an unbounded list.  It is
+ * unnecessary: every allocation takes at least one block, so `num_allocs` can
+ * never exceed `total_blocks` -- the pool refuses first, which is the bound the
+ * client can actually reason about.  At 64 MB that is 32768 allocations, and
+ * since `address` is block-aligned by construction, `address / WC_TEX_BLOCK_ADDRS`
+ * indexes them directly (`pby_block` below).  So the count costs an O(1) lookup
+ * rather than a list walk, however many are live.
+ *
+ * That matters because the CMD_STATE_TEXTURE validator resolves a bind address
+ * on EVERY textured draw, ~92 times a frame in ioquake3.  A linear search there
+ * would make a large resident set cost more than it saves.
+ */
 
 /* One live texture allocation.  `blocks` is what was taken from the free list,
  * so FREE returns exactly that; width/height are what the sampler's
@@ -211,6 +219,13 @@ struct wc_tex_pool {
 	u32 peak_used_blocks;	/* high-water, for the residency report */
 	struct list_head allocs;	/* struct wc_tex_alloc */
 	struct list_head free;		/* struct wc_tex_extent, address order */
+	/*
+	 * total_blocks entries, indexed by address / WC_TEX_BLOCK_ADDRS, holding
+	 * the allocation that STARTS at that block (NULL otherwise).  This is what
+	 * makes the per-draw bind-address lookup O(1); `allocs` stays for the
+	 * close-path sweep, where walking is fine.
+	 */
+	struct wc_tex_alloc **pby_block;
 };
 
 struct wc_3d_context {
@@ -356,6 +371,7 @@ struct wildcat_device {
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
 	struct wc_tex_pool tex;		/* texture memory, multi-slot (ABI 1.15) */
 	u32 tex_mem_bytes;		/* strap-reported texture memory, 0 = unknown */
+	u32 tex_wrap_bit;		/* half the address span; sets bit 31 above it */
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)

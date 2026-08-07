@@ -1045,8 +1045,7 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 width,
 	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
 	    width > 2048u || height > 2048u ||
 	    !load_mask || load_mask > 0xffu ||
-	    !route_mask || route_mask > 0xffu ||
-	    (address & 0x80000000u))
+	    !route_mask || route_mask > 0xffu)
 		return -1;
 	if (wc3d_put(writer, 0x00400000u |
 			     (payload + WC3D_TEX_UPLOAD_HDR_WORDS - 1u)) ||
@@ -1085,8 +1084,7 @@ wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 width,
 	wc3d_u32 start = writer->count;
 
 	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
-	    width > 2048u || height > 2048u || cougar > 7u ||
-	    (address & 0x80000000u))
+	    width > 2048u || height > 2048u || cougar > 7u)
 		return -1;
 	if (wc3d_put(writer, 0x00400000u | (WC3D_TEX_READBACK_WORDS - 1u)) ||
 	    wc3d_put(writer, 0x54ff00ffu | (0x100u << cougar)) ||

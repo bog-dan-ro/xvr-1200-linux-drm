@@ -108,6 +108,13 @@ group_drm() {
 	# ABI 1.15: several textures resident at once must not overwrite each
 	# other, the pool must refuse an overflow, and freeing must coalesce.
 	reg wc3dtex_multi 120 ./wc3dtex "$NODE" 32x32 multi
+	# The whole pool has to be USABLE, not just accounted for: fill it, and
+	# read every texture back high-address-first so an ignored address bit
+	# shows up as a mismatch instead of a plausible read.  256x256 fills it in
+	# 256 allocations, 32x32 in 16384 -- the second is also the proof that the
+	# allocation count is bounded by the pool and nothing else.
+	reg wc3dtex_fill_256 180 ./wc3dtex "$NODE" 256x256 fill
+	reg wc3dtex_fill_32k 180 ./wc3dtex "$NODE" 32x32 fill
 	# Submission must stay reachable from a non-master client (direct GL
 	# under X) and stay refused on a render node.
 	reg wcauth       60 ./wcauth

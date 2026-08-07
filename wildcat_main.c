@@ -1254,9 +1254,28 @@ static u32 wc_texmem_from_strap(u8 strap)
 }
 
 /*
+ * Opt in to the upper half of texture memory (default off).
+ *
+ * The only thing standing between us and the whole addressable span is bit 31 of
+ * the emitted texture address, which C3TexAllocateBlock@00027094 sets for an
+ * allocation at or above half the span and which nothing in the three binaries
+ * explains.  With this on, the allocator hands out the full span and the address
+ * carries the vendor's flag exactly as the vendor sets it -- and
+ * `wc3dtex <node> 256x256 fill` is the experiment that says whether the hardware
+ * agrees, because unique per-slot seeds read back high-address-first turn any
+ * aliasing into a mismatch instead of a plausible read.
+ *
+ * Off by default until that test has passed: emitting an unproven bit is exactly
+ * what CLAUDE.md says to keep out of the driver's default path.
+ */
+int param_tex_upper_half;
+module_param_named(tex_upper_half, param_tex_upper_half, int, 0444);
+MODULE_PARM_DESC(tex_upper_half, "Hand out the upper half of texture memory too, with the vendor's bit-31 address flag (default 0: lower half only, where the flag is definitionally zero)");
+
+/*
  * How much of it the allocator will use.
  *
- * HALF, and that is not caution for its own sake: C3TexAllocateBlock@00027094
+ * By default HALF, and that is not caution for its own sake: C3TexAllocateBlock@00027094
  * ORs 0x80000000 into the stored address when the allocation is at or above
  * `totalBlocks << 8` -- half the address span -- and what that bit means to the
  * hardware is not proved by any of the three binaries.  Our command builders
@@ -1273,7 +1292,7 @@ static u32 wc_texmem_usable(const struct wildcat_device *wc)
 	u32 fitted = wc->tex_mem_bytes ? wc->tex_mem_bytes :
 					 WC_TEX_POOL_BYTES_MIN;
 
-	return fitted / 2;
+	return READ_ONCE(param_tex_upper_half) ? fitted : fitted / 2;
 }
 
 static void wc_tex_pool_init(struct wildcat_device *wc, u32 usable_bytes)
@@ -1293,6 +1312,12 @@ static void wc_tex_pool_init(struct wildcat_device *wc, u32 usable_bytes)
 		return;
 	e->address = 0;
 	e->blocks = usable_bytes >> WC_TEX_BLOCK_BYTES_LOG2;
+	wc->tex.pby_block = kvcalloc(e->blocks, sizeof(*wc->tex.pby_block),
+				     GFP_KERNEL);
+	if (!wc->tex.pby_block) {
+		kfree(e);
+		return;			/* total_blocks stays 0: no pool */
+	}
 	list_add(&e->link, &wc->tex.free);
 	wc->tex.total_blocks = e->blocks;
 	wc->tex.free_blocks = e->blocks;
@@ -1311,6 +1336,8 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
 		list_del(&e->link);
 		kfree(e);
 	}
+	kvfree(wc->tex.pby_block);
+	wc->tex.pby_block = NULL;
 	wc->tex.total_blocks = 0;
 	wc->tex.free_blocks = 0;
 	wc->tex.num_allocs = 0;
@@ -1395,15 +1422,33 @@ static void wc_tex_pool_give(struct wildcat_device *wc, u32 address, u32 blocks)
 		list_add_tail(&fresh->link, &wc->tex.free);
 }
 
+/*
+ * Resolve an allocation by the address the client named.
+ *
+ * O(1): every address the allocator hands out is blocks * WC_TEX_BLOCK_ADDRS
+ * from the base, so the block index IS the array index.  A misaligned or
+ * out-of-range address simply finds nothing, which is the same answer an
+ * unknown address gets.  `file` is the ownership requirement the validator
+ * relies on; pass NULL to look up regardless of owner.
+ */
 static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 					struct drm_file *file, u32 address)
 {
 	struct wc_tex_alloc *al;
+	u32 block;
 
-	list_for_each_entry(al, &wc->tex.allocs, link)
-		if (al->address == address && (!file || al->owner == file))
-			return al;
-	return NULL;
+	if (!wc->tex.pby_block)
+		return NULL;
+	address &= 0x7fffffffu;		/* bit 31 is the upper-half flag, not address */
+	if (address % WC_TEX_BLOCK_ADDRS)
+		return NULL;
+	block = address / WC_TEX_BLOCK_ADDRS;
+	if (block >= wc->tex.total_blocks)
+		return NULL;
+	al = wc->tex.pby_block[block];
+	if (!al || (file && al->owner != file))
+		return NULL;
+	return al;
 }
 
 /* Release every allocation a closing file still owns. */
@@ -1415,8 +1460,10 @@ static void wc_tex_release_file(struct wildcat_device *wc, struct drm_file *file
 		if (al->owner != file)
 			continue;
 		list_del(&al->link);
+		wc->tex.pby_block[(al->address & 0x7fffffffu) /
+				  WC_TEX_BLOCK_ADDRS] = NULL;
 		wc->tex.num_allocs--;
-		wc_tex_pool_give(wc, al->address, al->blocks);
+		wc_tex_pool_give(wc, al->address & 0x7fffffffu, al->blocks);
 		kfree(al);
 	}
 }
@@ -1466,23 +1513,26 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			kfree(al);
 			return -EOPNOTSUPP;
 		}
-		if (wc->tex.num_allocs >= WC_TEX_MAX_ALLOCS) {
-			mutex_unlock(&wc->dma_mutex);
-			kfree(al);
-			return -ENOSPC;
-		}
 		ret = wc_tex_pool_take(wc, blocks, &address);
 		if (ret) {
 			mutex_unlock(&wc->dma_mutex);
 			kfree(al);
 			return ret;
 		}
+		/* The vendor stores the FLAGGED address in
+		 * map[lod].cougarMap[cougar].address and masks it off only when
+		 * returning blocks to the free list (C3FlushMap, & 0x7fffffff),
+		 * so the flag travels with the address through every later op.
+		 * Same here: the client hands this value back verbatim. */
+		if (wc->tex_wrap_bit && (address & wc->tex_wrap_bit))
+			address |= 0x80000000u;
 		al->address = address;
 		al->blocks = blocks;
 		al->width = a->width;
 		al->height = a->height;
 		al->owner = file;
 		list_add(&al->link, &wc->tex.allocs);
+		wc->tex.pby_block[(address & 0x7fffffffu) / WC_TEX_BLOCK_ADDRS] = al;
 		wc->tex.num_allocs++;
 		mutex_unlock(&wc->dma_mutex);
 		a->address = address;
@@ -1503,8 +1553,10 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			return -EINVAL;
 		}
 		list_del(&al->link);
+		wc->tex.pby_block[(al->address & 0x7fffffffu) /
+				  WC_TEX_BLOCK_ADDRS] = NULL;
 		wc->tex.num_allocs--;
-		wc_tex_pool_give(wc, al->address, al->blocks);
+		wc_tex_pool_give(wc, al->address & 0x7fffffffu, al->blocks);
 		mutex_unlock(&wc->dma_mutex);
 		kfree(al);
 		return 0;
@@ -1891,6 +1943,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	}
 	wc->tex_mem_bytes = wc_texmem_from_strap(readb(wc->regs +
 						       WC_STRAP_TEXMEM));
+	/* C3InitTextureMachine: dwTextureAddressWrapBit = totalBlocks << 8,
+	 * i.e. half the address span of the WHOLE strap-reported size. */
+	wc->tex_wrap_bit = (wc->tex_mem_bytes >> WC_TEX_BLOCK_BYTES_LOG2) << 8;
 	/* pipe-0 routing words (DetermineConfiguration3; slave != 0 means the
 	 * SECOND COUGAR of this head, not a second display head) */
 	mask = (1u << wc->num_cougars) - 1;

@@ -25,6 +25,13 @@
  *                  address binding, the 0x42 packet and the read transport.
  *                  Contents are undefined; the point is that it COMPLETES.
  *   mode "full" -- ALLOC + UPLOAD + READBACK + compare (default).
+ *   mode "fill"  -- fill the ENTIRE pool with WxW textures, upload a distinct
+ *                  seeded pattern into each, and read every one back
+ *                  high-address-first.  This is what proves the whole pool is
+ *                  really usable rather than merely accounted for: an address
+ *                  bit the hardware ignores would make two allocations alias,
+ *                  and the seeds make that a mismatch instead of a plausible
+ *                  read.
  *   mode "multi" -- the ABI 1.15 multi-slot allocator.  Ignores WxH.  Holds
  *                  several textures of mixed sizes at once, proves their
  *                  address ranges do not overlap, and proves each one's texels
@@ -72,6 +79,25 @@ static void fill_pattern_tagged(uint8_t *p, unsigned w, unsigned h, uint8_t tag)
 			t[1] = (uint8_t)y;		/* G */
 			t[2] = (uint8_t)(x ^ y);	/* B */
 			t[3] = tag;			/* A: which texture wrote this */
+		}
+	}
+}
+
+/* Every channel carries the slot index, so two allocations that ALIAS -- which is
+ * what a hardware address-bit limit would look like near the top of the pool --
+ * cannot look like a correct read of either one. */
+static void fill_pattern_seeded(uint8_t *p, unsigned w, unsigned h, unsigned seed)
+{
+	unsigned x, y;
+
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			uint8_t *t = p + (y * w + x) * 4;
+
+			t[0] = (uint8_t)(x + seed);
+			t[1] = (uint8_t)(y + seed * 3u);
+			t[2] = (uint8_t)((x ^ y) + seed * 7u);
+			t[3] = (uint8_t)(0x40u + (seed & 0x3fu));
 		}
 	}
 }
@@ -142,6 +168,125 @@ static int slots_overlap(const struct slot *a, const struct slot *b)
 	uint32_t b0 = b->address, b1 = b0 + b->blocks * 0x200u;
 
 	return a0 < b1 && b0 < a1;
+}
+
+/*
+ * Fill the WHOLE pool, then prove every byte of it came back.
+ *
+ * This is the test that answers "can we actually use all that texture memory".
+ * Filling it and getting ENOSPC only proves the allocator's bookkeeping; it says
+ * nothing about whether the hardware honours an address near the top of the
+ * span.  If it silently dropped high address bits, allocations would alias and
+ * the seeded patterns would come back as each other's.
+ *
+ * Uploads are done low-to-high and read back HIGH-TO-LOW on purpose: with
+ * aliasing, the last writer wins, so reversing the order means an alias shows up
+ * as a mismatch rather than being masked by a convenient write order.
+ */
+static int run_fill(int fd, const struct drm_wildcat_get_info *info,
+		    unsigned side)
+{
+	uint64_t pool = info->tex_pool_bytes;
+	size_t bytes = (size_t)side * side * 4;
+	unsigned want = (unsigned)(pool / bytes);
+	struct slot *s;
+	uint8_t *src = NULL, *back = NULL;
+	unsigned i, live = 0, fails = 0;
+	uint32_t lowest = 0xffffffffu, highest = 0;
+	int rc = 1;
+
+	if (!pool || !want) {
+		fprintf(stderr, "FAIL: pool %llu cannot hold a %ux%u texture\n",
+			(unsigned long long)pool, side, side);
+		return 1;
+	}
+	printf("filling %llu bytes of pool with %ux%u textures (%zu KiB each, "
+	       "expect %u)\n", (unsigned long long)pool, side, side,
+	       bytes >> 10, want);
+
+	s = calloc(want, sizeof(*s));
+	src = malloc(bytes);
+	back = malloc(bytes);
+	if (!s || !src || !back) {
+		fprintf(stderr, "out of memory\n");
+		goto out;
+	}
+
+	for (i = 0; i < want; i++) {
+		s[i].w = s[i].h = side;
+		if (slot_alloc(fd, &s[i])) {
+			fprintf(stderr,
+				"FAIL: only %u of %u allocations fit (%s)\n",
+				i, want, strerror(errno));
+			fails++;
+			break;
+		}
+		live++;
+		if (s[i].address < lowest)
+			lowest = s[i].address;
+		if (s[i].address > highest)
+			highest = s[i].address;
+		fill_pattern_seeded(src, side, side, i);
+		if (slot_xfer(fd, &s[i], DRM_WILDCAT_TEX_UPLOAD, src)) {
+			fprintf(stderr, "FAIL: UPLOAD %u @%#x: %s\n", i,
+				s[i].address, strerror(errno));
+			fails++;
+			break;
+		}
+	}
+	printf("allocated and uploaded %u textures, addresses %#x..%#x "
+	       "(%llu KiB of texels)\n", live, lowest, highest,
+	       (unsigned long long)((uint64_t)live * bytes >> 10));
+	if (live == want) {
+		struct slot over = { .w = side, .h = side };
+
+		if (!slot_alloc(fd, &over)) {
+			fprintf(stderr, "FAIL: the pool took one too many\n");
+			slot_free(fd, &over);
+			fails++;
+		} else if (errno != ENOSPC) {
+			fprintf(stderr, "FAIL: pool-full gave %s, want ENOSPC\n",
+				strerror(errno));
+			fails++;
+		}
+	}
+
+	/* High to low: see the comment above. */
+	for (i = live; i-- > 0; ) {
+		fill_pattern_seeded(src, side, side, i);
+		memset(back, 0x5a, bytes);
+		if (slot_xfer(fd, &s[i], DRM_WILDCAT_TEX_READBACK, back)) {
+			fprintf(stderr, "FAIL: READBACK %u @%#x: %s\n", i,
+				s[i].address, strerror(errno));
+			fails++;
+			break;
+		}
+		if (memcmp(back, src, bytes)) {
+			size_t k;
+
+			for (k = 0; k < bytes && back[k] == src[k]; k++)
+				;
+			fprintf(stderr,
+				"FAIL: slot %u @%#x differs at byte %zu: want "
+				"%02x got %02x\n", i, s[i].address, k, src[k],
+				back[k]);
+			fails++;
+			if (fails > 4)
+				break;
+		}
+	}
+	if (!fails)
+		printf("PASS: all %u textures across %#x..%#x read back "
+		       "byte-exact -- the whole pool is usable\n", live, lowest,
+		       highest);
+	rc = fails ? 1 : 0;
+out:
+	for (i = 0; i < live; i++)
+		slot_free(fd, &s[i]);
+	free(s);
+	free(src);
+	free(back);
+	return rc;
 }
 
 #define MULTI_SLOTS 8
@@ -353,8 +498,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	if (strcmp(mode, "rb") && strcmp(mode, "full") &&
-	    strcmp(mode, "multi")) {
-		fprintf(stderr, "mode must be \"rb\", \"full\" or \"multi\"\n");
+	    strcmp(mode, "multi") && strcmp(mode, "fill")) {
+		fprintf(stderr,
+			"mode must be \"rb\", \"full\", \"multi\" or \"fill\"\n");
 		return 2;
 	}
 	bytes = (size_t)width * height * 4;
@@ -380,6 +526,11 @@ int main(int argc, char **argv)
 
 	if (!strcmp(mode, "multi")) {
 		rc = run_multi(fd, &info);
+		goto out_fd;
+	}
+	/* "fill" uses WxH as the tile size to fill the whole pool with. */
+	if (!strcmp(mode, "fill")) {
+		rc = run_fill(fd, &info, width == height ? width : 256u);
 		goto out_fd;
 	}
 
