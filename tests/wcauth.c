@@ -8,12 +8,13 @@
  * DRM_AUTH -- the classic DRI2 permission -- which admits an authenticated
  * primary client while still excluding render nodes.
  *
- * This checks all three of those properties directly, with no X server and no
- * GL involved:
+ * This checks those properties directly, with no GL involved.  It is valid
+ * both standalone and with an X server already running (in which case X owns
+ * master, which is the arrangement a real GL client faces):
  *
- *   1. a second primary fd really is not master (the premise of the test);
- *   2. that non-master fd can WAIT and CLEAR;
- *   3. a render-node fd still cannot, and neither can it CREATE_DUMB.
+ *   1. the client fd really is not master (the premise of the test);
+ *   2. that non-master fd can WAIT, CLEAR and allocate a dumb buffer;
+ *   3. a render-node fd can do none of the three.
  *
  * Under the old DRM_MASTER flags step 2 fails with EACCES, which is exactly
  * the regression this guards.
@@ -92,13 +93,19 @@ int main(int argc, char **argv)
 	const char *render = argc > 2 ? argv[2] : "/dev/dri/renderD128";
 	struct drm_wildcat_get_info info = { .size = sizeof(info) };
 	int fd_master, fd_client, fd_render;
+	int have_master;
 	int rc;
 
 	fd_master = open(primary, O_RDWR | O_CLOEXEC);
 	if (fd_master < 0) { perror(primary); return 1; }
-	/* First opener of an unused primary node becomes master. */
-	if (drmSetMaster(fd_master) && errno != EINVAL && errno != EACCES)
-		perror("drmSetMaster");
+	/*
+	 * First opener of an unused primary node becomes master.  If an X
+	 * server is already running it owns master and this fails with EBUSY,
+	 * which is not an error here -- it is the more realistic arrangement,
+	 * since it is exactly the one a direct GL client faces.
+	 */
+	drmSetMaster(fd_master);
+	have_master = drmIsMaster(fd_master);
 
 	if (drmIoctl(fd_master, DRM_IOCTL_WILDCAT_GET_INFO, &info)) {
 		perror("GET_INFO");
@@ -115,9 +122,10 @@ int main(int argc, char **argv)
 	fd_client = open(primary, O_RDWR | O_CLOEXEC);
 	if (fd_client < 0) { perror(primary); return 1; }
 
-	printf("\n== premise: the second primary fd is not master ==\n");
-	check(drmIsMaster(fd_master), "the first fd holds master");
-	check(!drmIsMaster(fd_client), "the second fd does NOT hold master");
+	printf("\n== premise: this client is not the DRM master ==\n");
+	printf("  master is held by %s\n",
+	       have_master ? "this process" : "another process (an X server?)");
+	check(!drmIsMaster(fd_client), "the client fd does NOT hold master");
 
 	printf("\n== an authenticated non-master client reaches the engine ==\n");
 	rc = try_wait(fd_client);
@@ -129,6 +137,12 @@ int main(int argc, char **argv)
 	printf("  CLEAR on the non-master fd: %s\n",
 	       rc ? strerror(rc) : "accepted");
 	check(rc == 0, "CLEAR from a non-master client completes");
+	/* A GL client also has to allocate its own command buffer object and,
+	 * under DRI3, its colour buffers -- both dumb BOs on this fd. */
+	rc = try_create_dumb(fd_client);
+	printf("  CREATE_DUMB on the non-master fd: %s\n",
+	       rc ? strerror(rc) : "accepted");
+	check(rc == 0, "a non-master client can allocate a dumb buffer");
 
 	printf("\n== render nodes stay excluded ==\n");
 	fd_render = open(render, O_RDWR | O_CLOEXEC);
@@ -152,10 +166,13 @@ int main(int argc, char **argv)
 		close(fd_render);
 	}
 
-	printf("\n== the master fd is unaffected ==\n");
-	rc = try_clear(fd_master, 0x00204060);
-	printf("  CLEAR on the master fd: %s\n", rc ? strerror(rc) : "accepted");
-	check(rc == 0, "CLEAR from the master still completes");
+	if (have_master) {
+		printf("\n== the master fd is unaffected ==\n");
+		rc = try_clear(fd_master, 0x00204060);
+		printf("  CLEAR on the master fd: %s\n",
+		       rc ? strerror(rc) : "accepted");
+		check(rc == 0, "CLEAR from the master still completes");
+	}
 
 	printf("\n== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
