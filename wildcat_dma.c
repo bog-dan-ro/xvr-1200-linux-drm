@@ -1395,6 +1395,7 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 
 	completed_image = wc->context3d.draw_image;
 	next_image = completed_image ^ 1;
+	wc->swap_img[completed_image & 1]++;
 	seq = wc->submit_seq_next;
 
 	/* Three phases, timed apart: whether 122 ms per swap is the fragment
@@ -1799,6 +1800,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	ret = wc_ring_reserve_locked(wc, &slot);
 	if (ret)
 		goto out;
+	wc->draw_img[wc->context3d.draw_image & 1]++;
 
 	clear_probe = READ_ONCE(param_pbuffer_clear);
 	if (clear_probe < 0 || clear_probe > 2) {
@@ -2359,6 +2361,12 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 			 wc->swap_handler_count,
 			 div_u64(wc->swap_handler_ns,
 				 wc->swap_handler_count * 1000ull));
+	if (wc->draw_img[0] || wc->draw_img[1])
+		drm_info(&wc->drm,
+			 "3D images: DRAW into IMAGE0 %u / IMAGE1 %u; SWAP completed IMAGE0 %u / IMAGE1 %u; 2D scanout writes to IMAGE0 %u (%u suppressed under a double-buffered client)\n",
+			 wc->draw_img[0], wc->draw_img[1],
+			 wc->swap_img[0], wc->swap_img[1],
+			 wc->scanout_writes, wc->scanout_writes_suppressed);
 	if (wc->wait_count)
 		drm_info(&wc->drm,
 			 "3D wait: %u waits, avg %llu us, %u slept (>= %u ms slept)\n",

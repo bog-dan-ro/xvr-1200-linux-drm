@@ -54,6 +54,10 @@ static void wc_flush_rect32(struct wildcat_device *wc,
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
 	unsigned int dst_pitch = wc->stride_px * 4;
 
+	/* Counted because this writes IMAGE0 underneath a double-buffered GL
+	 * client, which is one of the two ways IMAGE0 can end up black. */
+	wc->scanout_writes++;
+
 	/* Raw 2D image-write packets need SOME Tomcat microcode resident;
 	 * both pass-through and the full geometry program forward our
 	 * PassThrough-framed packets (hw-validated byte-exact under both).
@@ -107,6 +111,31 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 		return;
 	if (wc_engine_is_wedged(wc))
 		return;		/* no further FIFO or framebuffer traffic until reboot */
+
+	/*
+	 * A double-buffered GL client owns the screen: do not repaint under it.
+	 *
+	 * This upload copies the KMS shadow -- X's root window, which is black
+	 * while a fullscreen GL client is up -- into IMAGE0.  With double
+	 * buffering the client's frames land in IMAGE0 and IMAGE1 alternately, so
+	 * an upload between two swaps wipes the frame that just went into IMAGE0
+	 * and the display alternates between a rendered frame and a black one.
+	 * That is precisely the "menu is blinking quite badly" symptom, and it was
+	 * measured rather than argued: over a 101-frame menu run the kernel counted
+	 * DRAW into IMAGE0 800 / IMAGE1 800 and SWAP completing IMAGE0 50 /
+	 * IMAGE1 50 -- perfectly alternating -- against 55 of these uploads, while
+	 * BAR0 grabs found IMAGE0 empty and IMAGE1 full on every sample.
+	 *
+	 * Ownership is what makes this safe to skip: `double_buffer_owner` is a
+	 * live GL client's DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER request, released in
+	 * wildcat_postclose(), so a crashed or exited client restores the 2D path
+	 * on the next damage.  This is the fullscreen-exclusive scope option A
+	 * already commits to; it was simply not enforced.
+	 */
+	if (READ_ONCE(wc->context3d.double_buffer_owner)) {
+		wc->scanout_writes_suppressed++;
+		return;
+	}
 
 	if (wc->truecolor) {
 		wc_flush_rect32(wc, state, rect);

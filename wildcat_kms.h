@@ -330,6 +330,16 @@ struct wildcat_device {
 	u64 swap_handler_ns;
 	u32 wait_count, wait_sleeps;
 	u64 wait_ns;
+	/*
+	 * Which physical IMAGE each DRAW went into and each SWAP completed, plus
+	 * how many times the 2D/scanout path wrote IMAGE0 underneath.  Sampling
+	 * BAR0 found IMAGE0 empty and IMAGE1 full on every sample of a
+	 * double-buffered menu, which is either "the draw image stopped
+	 * alternating" or "IMAGE0 is being repainted black by the DDX" -- and
+	 * counting is the only way to tell those apart.
+	 */
+	u32 draw_img[2], swap_img[2], scanout_writes;
+	u32 scanout_writes_suppressed;	/* skipped under a double-buffered client */
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
 	atomic_t engine_wedged;		/* terminal runtime fault; reject new work */
 
