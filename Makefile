@@ -88,7 +88,7 @@ ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth wcrea
 # tests/probe/ on 2026-08-08: it is the only gate on a real EGL window surface's
 # double buffering, and it must be run inside the Mesa devenv with
 # WILDCAT_NATIVE=1 (run-suite.sh does that).
-GL_TESTS        := eglgbmswap
+GL_TESTS        := eglgbmswap glnativeblend
 GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL
 TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h

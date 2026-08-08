@@ -172,14 +172,17 @@ group_depth() {
 MESA_DIR=${MESA_DIR:-/root/mesa}
 MESA_BUILD=${MESA_BUILD:-b-wildcat}
 
-# mesa_run <tier> <name> <timeout> <native> <relative-binary>
+# mesa_run <tier> <name> <timeout> <native> <relative-binary> [VAR=val ...]
+# Extra env assignments go through `env`, NOT as a shell prefix: a prefix
+# assignment before a FUNCTION call is not reliably exported, so the variant
+# would silently run in the default mode and pass for the wrong reason.
 mesa_run() {
-	tier=$1; name=$2; tmo=$3; native=$4; bin=$5
+	tier=$1; name=$2; tmo=$3; native=$4; bin=$5; shift 5
 	[ -x "$DIR/${bin#./}" ] || { emit "$name" SKIP "not built"; return; }
 	[ -d "$MESA_DIR/$MESA_BUILD" ] || {
 		emit "$name" SKIP "no $MESA_DIR/$MESA_BUILD"; return; }
 	"$tier" "$name" "$tmo" env -C "$MESA_DIR" meson devenv -C "$MESA_BUILD" \
-		env "WILDCAT_NATIVE=$native" "$DIR/${bin#./}"
+		env "WILDCAT_NATIVE=$native" "$@" "$DIR/${bin#./}"
 }
 mesa_probe() { mesa_run probe "$@"; }
 
@@ -199,6 +202,14 @@ group_mesa() {
 	# the native path.  It is the only test of a real EGL window surface's
 	# double buffering -- exactly one plane per frame, and alternating.
 	mesa_run reg eglgbmswap       120 1 ./eglgbmswap
+	# Untextured blending, the one blend shape nothing else covered: the AVP
+	# work proved only the TEXTURED path.  Both colour sources have to work --
+	# a colour array, and glColor4f with no array, which Mesa folds into a
+	# fragment constant.  The second rendered opaque white (Quake II's damage
+	# flash) until 2026-08-08.
+	mesa_run reg glnativeblend        120 2 ./glnativeblend
+	mesa_run reg glnativeblend_current 120 2 ./glnativeblend \
+		GLNATIVE_BLEND_CURRENT=1
 }
 
 case "${1:-regression}" in
