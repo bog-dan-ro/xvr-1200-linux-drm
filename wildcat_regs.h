@@ -44,6 +44,7 @@
 /* CSR (WC_STATUS) vblank handshake bits (M5 CMC write window) */
 #define WC_STATUS_VRT_EN	0x00010000	/* enable vblank flag */
 #define WC_STATUS_VRT_PEND	0x01000000	/* vblank pending (w1c) */
+#define WC_STATUS_PAUSE_PEND	0x10000000	/* paused-DMA pending (w1c) */
 #define WC_STATUS_KEEP		0x007f000b	/* bits preserved on write */
 
 /* ---- Mode-set registers (phase5 modeset RE) ------------------------------

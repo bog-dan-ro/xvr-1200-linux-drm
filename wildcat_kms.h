@@ -64,6 +64,7 @@
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
+#include <drm/drm_vblank.h>
 
 #include "wildcat_regs.h"
 #include "wildcat_drm.h"
@@ -304,6 +305,8 @@ struct wildcat_device {
 	bool dma_ok;
 	bool dma_stopping;		/* detach: reject new submissions */
 	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
+	bool vblank_irq_enabled;	/* DRM has demand for VRT */
+	bool vblank_polling;		/* precise poll temporarily owns bit 24 */
 	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
 	struct mutex dma_mutex;		/* single producer for both paths */
 	struct completion dma_done;
@@ -313,6 +316,7 @@ struct wildcat_device {
 	void *dmabuf;			/* payload bounce buffer (coherent) */
 	dma_addr_t dmabuf_bus;
 	u32 intrs, dma_intrs;		/* debug counters */
+	u32 vblank_intrs, pause_intrs;
 	u32 poll_fallbacks;		/* submits where the IRQ did not complete in time */
 	/*
 	 * Where SUBMIT_SWAP's time goes.  It was 29% of ioquake3's frame time at
@@ -458,6 +462,8 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 		       u32 len, u32 tbus, u32 ctrl_extra);
 void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev);
 void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev);
+int wc_enable_vblank(struct drm_simple_display_pipe *pipe);
+void wc_disable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_dma_fence_test(struct wildcat_device *wc);
 void wc_dma_warmup(struct wildcat_device *wc);
 void wc_dma_fifo_test(struct wildcat_device *wc);

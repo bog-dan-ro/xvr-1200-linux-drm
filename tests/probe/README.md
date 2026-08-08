@@ -29,6 +29,10 @@ had looked like a 6-failure driver bug; it was being run without
 `WILDCAT_NATIVE`, so it never left the softpipe bootstrap, and it also asserted
 a fixed IMAGE phase rather than the invariant.
 
+`wcvblank.c` -> `tests/wcvblank.c` (2026-08-08) after 120 consecutive 60 Hz VRT
+waits and repeated event-driven page flips passed on the XVR-1200, including
+restoration of the original framebuffer and a clean kernel log.
+
 **Promotion rule:** the day a probe passes on hardware, move its source back to
 `tests/`, add it to `ON_TARGET_TESTS` in the Makefile and to a regression group
 in `run-suite.sh`, and say so in the commit message. That is the only way in.

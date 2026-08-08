@@ -83,7 +83,7 @@ mesa-stream-check:
 # list is empty today.
 
 ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth wcreadback \
-                   wcswapmisr
+		   wcswapmisr wcvblank
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  Promoted out of
 # tests/probe/ on 2026-08-08: it is the only gate on a real EGL window surface's
 # double buffering, and it must be run inside the Mesa devenv with

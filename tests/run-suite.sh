@@ -96,6 +96,9 @@ probe() { _run probe      "$@"; }
 group_drm() {
 	have_module || { emit drm SKIP "no $NODE (module not loaded)"; return; }
 	reg wildcat_info 30  ./wildcat_info
+	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
+	# and restoration of the framebuffer that was active before the test.
+	reg wcvblank     30  ./wcvblank
 	reg wc2dtest     120 ./wc2dtest
 	reg wc3dtest     120 ./wc3dtest
 	# A fragment clear used to leave shared raster state selected for 3D,

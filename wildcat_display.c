@@ -230,11 +230,16 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 	}
 	drm_rect_init(&full, 0, 0, wc->width, wc->height);
 	wildcat_flush_rect(wc, plane_state, &full);
+	if (drm_dev_has_vblank(&wc->drm))
+		drm_crtc_vblank_on(&pipe->crtc);
 }
 
 static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+
+	if (drm_dev_has_vblank(&wc->drm))
+		drm_crtc_vblank_off(&pipe->crtc);
 
 	wc_ring_drain(wc);	/* let in-flight scanout DMAs finish before blank */
 
@@ -255,11 +260,13 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 				struct drm_plane_state *old_state)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	struct drm_crtc *crtc = &pipe->crtc;
+	struct drm_pending_vblank_event *event = crtc->state->event;
 	struct drm_plane_state *state = pipe->plane.state;
 	struct drm_rect rect;
 
-	if (!pipe->crtc.state->active)
-		return;
+	if (!crtc->state->active)
+		goto event;
 	/* A cursor-plane commit pulls the (unchanged) primary plane into the
 	 * same atomic state. With no damage clips, drm_atomic_helper_damage_merged
 	 * reports a FULL-frame update, so every mouse move would repaint the whole
@@ -269,9 +276,24 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 	 * (flip) or carry damage clips (Xorg DirtyFB / fbcon), so they still flush. */
 	if (state->fb == old_state->fb &&
 	    drm_plane_get_damage_clips_count(state) == 0)
-		return;
+		goto event;
 	if (drm_atomic_helper_damage_merged(old_state, state, &rect))
 		wildcat_flush_rect(wc, state, &rect);
+
+event:
+	/* The copy into fixed Wildcat IMAGE memory is complete before this point.
+	 * Report a flip at the following real VRT edge; modesets/disabled CRTCs
+	 * fall back to immediate delivery, matching the standard simple-pipe
+	 * driver pattern. */
+	if (event) {
+		crtc->state->event = NULL;
+		spin_lock_irq(&crtc->dev->event_lock);
+		if (crtc->state->active && drm_crtc_vblank_get(crtc) == 0)
+			drm_crtc_arm_vblank_event(crtc, event);
+		else
+			drm_crtc_send_vblank_event(crtc, event);
+		spin_unlock_irq(&crtc->dev->event_lock);
+	}
 }
 
 const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
@@ -279,6 +301,8 @@ const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
 	.enable  = wildcat_pipe_enable,
 	.disable = wildcat_pipe_disable,
 	.update  = wildcat_pipe_update,
+	.enable_vblank = wc_enable_vblank,
+	.disable_vblank = wc_disable_vblank,
 	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
 };
 

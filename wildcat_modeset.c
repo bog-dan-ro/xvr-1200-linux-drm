@@ -156,28 +156,41 @@ void wc_write_gsr(struct wildcat_device *wc, u32 val)
  * (jfb_arm_vrt combo).  Returns false on timeout, where the caller should just
  * proceed -- worst case is one visible tear frame, which is what the tool does.
  *
- * `may_sleep` picks the poll: modeset paths busy-wait with udelay, but a client
- * ioctl (SWAP) must not spin for milliseconds on every frame.  Sleeping in
- * 50-100us steps detects the edge late enough to still leave the whole window
- * usable -- at 1280x1024 the blanking interval is ~650us and the operations
- * placed inside it here take tens of us.
+ * The blanking interval is only ~650us at 1280x1024. A sleeping 50-100us poll
+ * occasionally resumed after that whole window under suite load (caught by
+ * wcswapmisr as one mixed frame in ~150 swaps), so both modeset and SWAP use
+ * the precise udelay poll. While it owns VRT, the top-level subsystem IRQ is
+ * masked; DRM enable/disable still records demand, and close restores the
+ * matching mask. This prevents the ISR from consuming bit 24 first.
  */
 bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep)
 {
 	void __iomem *regs = wc->regs;
-	u32 csr = readl(regs + WC_STATUS);
+	unsigned long flags;
+	u32 csr;
 	int i;
 
+	(void)may_sleep;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->vblank_polling = true;
+	/* Keep DMA completion live, but reserve VRT bit 24 for this poll. */
+	writel(WC_INTR_EN(WC_INTR_DMA_GROUP), wc->regs + WC_INTR_STATUS);
+	csr = readl(regs + WC_STATUS);
 	writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN | WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
 	readl(regs + WC_STATUS);
-	for (i = may_sleep ? 800 : 40000; i; i--) {  /* both ~40ms: > 2 frames */
-		if (readl(regs + WC_STATUS) & WC_STATUS_VRT_PEND)
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	for (i = 40000; i; i--) {  /* ~40ms: more than two frames */
+		if (readl(regs + WC_STATUS) & WC_STATUS_VRT_PEND) {
+			/* If DRM acquired vblank while the poll had the IRQ masked,
+			 * account this physical edge instead of losing an MSC. */
+			if (READ_ONCE(wc->vblank_irq_enabled) &&
+			    drm_dev_has_vblank(&wc->drm))
+				drm_crtc_handle_vblank(&wc->pipe.crtc);
 			return true;
-		if (may_sleep)
-			usleep_range(50, 100);
-		else
-			udelay(1);
+		}
+		udelay(1);
 	}
 	return false;
 }
@@ -186,11 +199,26 @@ bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep)
 void wc_vblank_window_close(struct wildcat_device *wc)
 {
 	void __iomem *regs = wc->regs;
-	u32 csr = readl(regs + WC_STATUS);
+	unsigned long flags;
+	u32 csr, intr, keep_armed, sources;
 
-	writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) | WC_STATUS_VRT_PEND,
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	csr = readl(regs + WC_STATUS);
+	wc->vblank_polling = false;
+	keep_armed = wc->vblank_irq_enabled ? WC_STATUS_VRT_EN : 0;
+	writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) | keep_armed |
+	       WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
+	sources = WC_INTR_DMA_GROUP;
+	if (wc->vblank_irq_enabled)
+		sources |= WC_INTR_SUBSYS;
+	/* The leaf was serviced by the poll. Ack its latched top summary before
+	 * exposing the source again, or the ISR can count the same edge twice. */
+	intr = readl(wc->regs + WC_INTR_STATUS);
+	writel((intr & WC_INTR_SUBSYS) | WC_INTR_EN(sources),
+	       wc->regs + WC_INTR_STATUS);
 	readl(regs + WC_STATUS);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 
 /* Write the four CG_COLOR_MODE_CTRL descriptors inside a vblank window. */

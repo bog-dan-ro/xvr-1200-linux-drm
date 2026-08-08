@@ -14,11 +14,21 @@
  *  - the M11 chained ring (wc_ring_*): many CBs in flight, ISR-reaped — the
  *    async scanout path plus Phase-2 kernel-owned geometry jobs.
  *
- * Interrupt policy: we arm ONLY the DMA-completion pair (status 0x60000).
- * The vendor also arms the routed-subsystem (VRT/pause, 0x80000) and
- * thermal/monitor (0x800000) sources — those come with vblank support; and
- * NOTE the vendor ISR's broadcast routing write 0x10f01ff is FATAL on
- * XVR-1200, so our future VRT service must iterate per-cougar routes. */
+ * Interrupt policy: DMA completion (status 0x60000) stays armed while the IRQ
+ * exists. DRM demand-arms the routed-subsystem source (0x80000) and the VRT
+ * bit in routed ControlStatus (0x8044). We deliberately service ControlStatus
+ * under the steady-state gsr_main route instead of copying the RHEL3 ISR's
+ * 0x10f01ff broadcast write: that routing is unsafe around FIFO access on this
+ * XVR-1200, and every path which enables VRT has already restored gsr_main. */
+
+static u32 wc_intr_enable_mask(const struct wildcat_device *wc)
+{
+	u32 sources = WC_INTR_DMA_GROUP;
+
+	if (wc->vblank_irq_enabled && !wc->vblank_polling)
+		sources |= WC_INTR_SUBSYS;
+	return WC_INTR_EN(sources);
+}
 
 static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 {
@@ -182,6 +192,7 @@ static int wc_ring_reserve_locked(struct wildcat_device *wc,
 static irqreturn_t wc_irq(int irq, void *arg)
 {
 	struct wildcat_device *wc = arg;
+	bool vblank = false;
 	u32 status;
 
 	spin_lock(&wc->irq_lock);
@@ -197,8 +208,31 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	}
 	wc->intrs++;
 
-	/* W1C-ack every status bit we saw; keep our enables armed */
-	writel((status & 0x00ffffff) | WC_INTR_EN(WC_INTR_DMA_GROUP),
+	/* The subsystem summary is level-driven by routed ControlStatus. Clear
+	 * its leaf flags before acknowledging the top-level source, as jfb does,
+	 * otherwise it can immediately reassert. Bit 24 is VRT; bit 28 is the
+	 * unrelated paused-DMA indication found in the RHEL3 ISR. */
+	if (status & WC_INTR_SUBSYS) {
+		u32 csr = readl(wc->regs + WC_STATUS);
+		u32 ack = csr & WC_STATUS_KEEP;
+
+		if (wc->vblank_irq_enabled)
+			ack |= WC_STATUS_VRT_EN;
+		if (csr & WC_STATUS_VRT_PEND) {
+			ack |= WC_STATUS_VRT_PEND;
+			wc->vblank_intrs++;
+			vblank = true;
+		}
+		if (csr & WC_STATUS_PAUSE_PEND) {
+			ack |= WC_STATUS_PAUSE_PEND;
+			wc->pause_intrs++;
+		}
+		writel(ack, wc->regs + WC_STATUS);
+		readl(wc->regs + WC_STATUS);
+	}
+
+	/* W1C-ack every top-level status bit we saw; preserve demand enables. */
+	writel((status & 0x00ffffff) | wc_intr_enable_mask(wc),
 	       wc->regs + WC_INTR_STATUS);
 	readl(wc->regs + WC_INTR_STATUS);	/* posted-write flush */
 
@@ -210,7 +244,57 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		complete(&wc->dma_done);	/* synchronous path (tests/ucode) */
 	}
 	spin_unlock(&wc->irq_lock);
+	if (vblank && drm_dev_has_vblank(&wc->drm))
+		drm_crtc_handle_vblank(&wc->pipe.crtc);
 	return IRQ_HANDLED;
+}
+
+int wc_enable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	unsigned long flags;
+	u32 csr;
+
+	if (!READ_ONCE(wc->irq_requested) || READ_ONCE(wc->dma_stopping))
+		return -EINVAL;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->vblank_irq_enabled = true;
+	/* A precise internal poll may already own the same leaf bit. In that
+	 * case record DRM's demand but do not clear the edge out from under it;
+	 * poll close will preserve bit 16 and expose the top-level source. */
+	if (!wc->vblank_polling) {
+		csr = readl(wc->regs + WC_STATUS);
+		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
+		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+	}
+	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	return 0;
+}
+
+void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	unsigned long flags;
+	u32 csr;
+
+	if (!READ_ONCE(wc->irq_requested))
+		return;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->vblank_irq_enabled = false;
+	/* Leave a precise internal poll armed until its paired close. */
+	if (!wc->vblank_polling) {
+		csr = readl(wc->regs + WC_STATUS);
+		/* Clear pending and drop bit 16, leaving the DMA IRQ armed. */
+		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
+		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+	}
+	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 
 /* CB and payload words are LITTLE-ENDIAN in host memory — PROVEN on hardware
@@ -2364,11 +2448,11 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 	}
 	wc->irq_requested = true;
 
-	/* ack anything stale, then arm exactly the DMA-completion pair */
+	/* Ack anything stale, then arm DMA. VRT is demand-armed by DRM. */
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	v = readl(wc->regs + WC_INTR_STATUS);
 	writel(v & 0x00ffffff, wc->regs + WC_INTR_STATUS);
-	writel(WC_INTR_EN(WC_INTR_DMA_GROUP), wc->regs + WC_INTR_STATUS);
+	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
 	readl(wc->regs + WC_INTR_STATUS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 
@@ -2483,6 +2567,8 @@ clear_master:
 	}
 	wc->ring_ok = false;
 	wc->dma_ok = false;
+	wc->vblank_irq_enabled = false;
+	wc->vblank_polling = false;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	mutex_unlock(&wc->dma_mutex);
 

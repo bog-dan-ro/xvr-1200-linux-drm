@@ -1924,6 +1924,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "swap_vblank       %u in-window, %u missed (param %d)\n",
 		   wc->swap_vblank_hits, wc->swap_vblank_misses,
 		   param_swap_vblank);
+	seq_printf(m, "irq_counts        %u total, %u DMA, %u VRT, %u pause\n",
+		   wc->intrs, wc->dma_intrs, wc->vblank_intrs, wc->pause_intrs);
+	seq_printf(m, "vblank_irq        %s\n",
+		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",
 		   wc->wait_count, wc->wait_sleeps);
 	seq_printf(m, "scanout_writes    %u (suppressed %u)\n",
@@ -2176,6 +2180,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 					   &wc->connector);
 	if (ret)
 		return ret;
+	if (wc->irq_requested) {
+		ret = drm_vblank_init(dev, 1);
+		if (ret)
+			return ret;
+	} else {
+		drm_warn(dev, "no IRQ: hardware vblank/page-flip events disabled\n");
+	}
 
 	/* expose FB_DAMAGE_CLIPS so fbdev/clients send fine-grained damage
 	 * (else every update reports full-frame and we repaint the whole screen) */
