@@ -1421,9 +1421,34 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 			       &swap_words);
 	if (ret)
 		goto out;
+	/*
+	 * Land the display-select FILL inside vertical blanking.
+	 *
+	 * Selection is a control-plane FILL over the screen rectangle, not a
+	 * register write, so it is NOT atomic with respect to scanout: issued
+	 * mid-frame it switches part way down, leaving the top sourcing the old
+	 * plane -- which is now the draw target and about to be overwritten.
+	 * Measured with wcswapmisr (two solid colours, 100ms/swap, so most frames
+	 * contain no switch at all): ~10% of scanned-out frames were a MIXTURE of
+	 * both planes, against exactly two signatures for an atomic switch. In
+	 * ioquake3 that split region shows the frame without whatever is drawn
+	 * last -- the menu text -- which is the reported flicker.
+	 *
+	 * The window is ~650us at 1280x1024 and this FILL is tens of us, so it
+	 * fits with room to spare. On poll timeout we fall through and swap
+	 * anyway: a tear beats a dropped frame.
+	 */
+	if (param_swap_vblank) {
+		if (wc_vblank_window_open(wc, true))
+			wc->swap_vblank_hits++;
+		else
+			wc->swap_vblank_misses++;
+	}
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
 				  swap_words * sizeof(__le32),
 				  WC_TBUS_FIFO, 0);
+	if (param_swap_vblank)
+		wc_vblank_window_close(wc);
 	if (ret)
 		goto out;
 	wc->swap_count++;

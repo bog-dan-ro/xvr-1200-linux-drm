@@ -338,6 +338,7 @@ struct wildcat_device {
 	 * alternating" or "IMAGE0 is being repainted black by the DDX" -- and
 	 * counting is the only way to tell those apart.
 	 */
+	u32 swap_vblank_hits, swap_vblank_misses;
 	u32 draw_img[2], swap_img[2], scanout_writes;
 	u32 scanout_writes_suppressed;	/* skipped under a double-buffered client */
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
@@ -417,7 +418,7 @@ extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
-extern int param_pbuffer_clear;
+extern int param_pbuffer_clear, param_swap_vblank;
 extern bool param_double_buffer;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
@@ -443,6 +444,8 @@ enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 				   const struct drm_display_mode *mode);
 void wc_write_gsr(struct wildcat_device *wc, u32 val);
 void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4]);
+bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep);
+void wc_vblank_window_close(struct wildcat_device *wc);
 int wc_modeset(struct wildcat_device *wc, const struct drm_display_mode *mode);
 
 /* ---- wildcat_dma.c ------------------------------------------------------ */

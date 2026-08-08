@@ -51,6 +51,8 @@
 #include <linux/math64.h>
 #include <linux/bitops.h>
 #include <linux/uaccess.h>
+#include <linux/seq_file.h>
+#include <drm/drm_debugfs.h>
 #include <drm/drm_gem.h>
 
 /* heal=1 (default): after writing the converted rows to physical buffer 0,
@@ -101,6 +103,15 @@ MODULE_PARM_DESC(dma_scanout, "truecolor flush: 1=DMA ring image-write (default)
 int param_dma_drain = 1;
 module_param_named(dma_drain, param_dma_drain, int, 0644);
 MODULE_PARM_DESC(dma_drain, "1=wc_rop_wait engine-drain around DMA scanout strips (default), 0=off (bisect)");
+
+/* swap_vblank=1 (default): land SWAP's display-select FILL inside vertical
+ * blanking.  The FILL is not atomic with respect to scanout, so issued
+ * mid-frame it switches part way down the screen and the top keeps sourcing the
+ * plane that is now the draw target -- measured at ~10% of frames with
+ * wcswapmisr.  Set to 0 to A/B the tear back. */
+int param_swap_vblank = 1;
+module_param_named(swap_vblank, param_swap_vblank, int, 0644);
+MODULE_PARM_DESC(swap_vblank, "1=issue the SWAP display-select inside vblank (default), 0=immediately (tears)");
 
 /* occlusion_probe=1: reset and read the geometry depth-visibility bits through
  * Solaris' ordered DMA path.  This is a debug measurement of whether any
@@ -1848,6 +1859,86 @@ static const struct drm_driver wildcat_drm_driver = {
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
 
+/*
+ * Live state, read-only: /sys/kernel/debug/dri/0/wildcat_state
+ *
+ * Which image is being displayed is not readable from any register -- display
+ * selection is a control-plane FILL, so this bookkeeping is the only account of
+ * it.  Without it, a userspace grab of "the front buffer" cannot know which
+ * plane that is, and every double-buffering measurement is guesswork: the back
+ * buffer is legitimately half-drawn at any instant, so grabbing the wrong one
+ * looks exactly like missing content.  That mistake has cost real time.
+ */
+static int wildcat_debugfs_state(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+
+	seq_printf(m, "double_buffered   %u\n", wc->context3d.double_buffered);
+	seq_printf(m, "display_image     %u\n", wc->context3d.display_image);
+	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
+	seq_printf(m, "double_buf_owner  %s\n",
+		   wc->context3d.double_buffer_owner ? "held" : "none");
+	seq_printf(m, "img0_offset       0x%x\n", wc->img0);
+	seq_printf(m, "img1_offset       0x%x\n", wc->img1);
+	seq_printf(m, "swap_count        %u\n", wc->swap_count);
+	seq_printf(m, "draw_img          %u / %u\n",
+		   wc->draw_img[0], wc->draw_img[1]);
+	seq_printf(m, "swap_img          %u / %u\n",
+		   wc->swap_img[0], wc->swap_img[1]);
+	seq_printf(m, "swap_vblank       %u in-window, %u missed (param %d)\n",
+		   wc->swap_vblank_hits, wc->swap_vblank_misses,
+		   param_swap_vblank);
+	seq_printf(m, "wait_count        %u (sleeps %u)\n",
+		   wc->wait_count, wc->wait_sleeps);
+	seq_printf(m, "scanout_writes    %u (suppressed %u)\n",
+		   wc->scanout_writes, wc->scanout_writes_suppressed);
+	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u\n",
+		   wc->tex.total_blocks, wc->tex.free_blocks,
+		   wc->tex.num_allocs, wc->tex.peak_used_blocks);
+	return 0;
+}
+
+/*
+ * Four consecutive frame signatures of what is actually being SCANNED OUT.
+ *
+ * This is the only way to see the composed output: a BAR0 grab reads an IMAGE
+ * plane's memory, which says nothing about which plane the display is currently
+ * sourcing -- and buffer selection here is a control-plane FILL, not a readable
+ * register.  With a frozen client (so `display_image` cannot change), four equal
+ * signatures mean the hardware is sourcing one plane steadily; alternating
+ * values mean it is not, which no memory grab could distinguish.
+ */
+static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	int i;
+
+	seq_printf(m, "display_image %u draw_image %u\n",
+		   wc->context3d.display_image, wc->context3d.draw_image);
+	for (i = 0; i < 4; i++) {
+		u32 v = 0;
+		int t;
+
+		writel(0, wc->regs + WC_MISR);		/* arm */
+		for (t = 0; t < 400; t++) {
+			v = readl(wc->regs + WC_MISR);
+			if (v & BIT(31))
+				break;
+			usleep_range(200, 400);
+		}
+		seq_printf(m, "misr[%d] %08x%s\n", i, v,
+			   (v & BIT(31)) ? "" : "  (never went valid)");
+	}
+	return 0;
+}
+
+static const struct drm_debugfs_info wildcat_debugfs_list[] = {
+	{ "wildcat_state", wildcat_debugfs_state, 0 },
+	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
+};
+
 /* Primary-plane scanout formats (used only here, at pipe init). */
 static const u32 wildcat_formats[] = {
 	/* The shadow is consumed as CPU-native 0x00RRGGBB words.  This is
@@ -2060,6 +2151,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wildcat_cursor_init(wc);
 
 	drm_mode_config_reset(dev);
+
+	drm_debugfs_add_files(dev, wildcat_debugfs_list,
+			      ARRAY_SIZE(wildcat_debugfs_list));
 
 	ret = drm_dev_register(dev, 0);
 	if (ret)

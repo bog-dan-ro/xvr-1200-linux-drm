@@ -120,6 +120,12 @@ group_drm() {
 	reg wcauth       60 ./wcauth
 	# glReadPixels needs the rendered pixels moved back out of the target.
 	reg wcreadback   60 ./wcreadback
+	# The double-buffer display switch must be atomic with respect to scanout.
+	# It is a control-plane FILL, so issued mid-frame it switches part way down
+	# and the top keeps sourcing the plane that is now the draw target -- which
+	# is ioquake3's flickering menu text.  Only a frame signature (MISR) can see
+	# this; no memory grab can.  Needs debugfs.
+	reg wcswapmisr   60 ./wcswapmisr 15 100
 }
 
 # P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the

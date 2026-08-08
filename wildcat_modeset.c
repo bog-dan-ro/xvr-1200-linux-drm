@@ -150,12 +150,19 @@ void wc_write_gsr(struct wildcat_device *wc, u32 val)
 			       wc->regs + WC_CG_DOG_TRACK);
 }
 
-/* Write the four CG_COLOR_MODE_CTRL descriptors inside a vblank window —
- * the proven wcreg `cmc` protocol (jfb_arm_vrt combo): arm VRT (CSR bit16)
- * + clear pending (bit24, w1c), poll pending for a bit over one frame, write
- * the four words, then ack + disarm. On poll timeout write immediately, like
- * the tool does (harmless: worst case is one visible tear frame). */
-void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4])
+/*
+ * Open a vblank window: arm VRT (CSR bit16) + clear pending (bit24, w1c), then
+ * poll pending for a bit over one frame.  The proven wcreg `cmc` protocol
+ * (jfb_arm_vrt combo).  Returns false on timeout, where the caller should just
+ * proceed -- worst case is one visible tear frame, which is what the tool does.
+ *
+ * `may_sleep` picks the poll: modeset paths busy-wait with udelay, but a client
+ * ioctl (SWAP) must not spin for milliseconds on every frame.  Sleeping in
+ * 50-100us steps detects the edge late enough to still leave the whole window
+ * usable -- at 1280x1024 the blanking interval is ~650us and the operations
+ * placed inside it here take tens of us.
+ */
+bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep)
 {
 	void __iomem *regs = wc->regs;
 	u32 csr = readl(regs + WC_STATUS);
@@ -164,17 +171,37 @@ void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4])
 	writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN | WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
 	readl(regs + WC_STATUS);
-	for (i = 40000; i; i--) {	/* ~40ms: > 2 frames at 60Hz */
+	for (i = may_sleep ? 800 : 40000; i; i--) {  /* both ~40ms: > 2 frames */
 		if (readl(regs + WC_STATUS) & WC_STATUS_VRT_PEND)
-			break;
-		udelay(1);
+			return true;
+		if (may_sleep)
+			usleep_range(50, 100);
+		else
+			udelay(1);
 	}
-	for (i = 0; i < 4; i++)
-		writel(cmc[i], regs + WC_COLOR_MODE0 + 4 * i);
-	csr = readl(regs + WC_STATUS);
+	return false;
+}
+
+/* Ack the pending flag and disarm.  Pairs with wc_vblank_window_open(). */
+void wc_vblank_window_close(struct wildcat_device *wc)
+{
+	void __iomem *regs = wc->regs;
+	u32 csr = readl(regs + WC_STATUS);
+
 	writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) | WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
 	readl(regs + WC_STATUS);
+}
+
+/* Write the four CG_COLOR_MODE_CTRL descriptors inside a vblank window. */
+void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4])
+{
+	int i;
+
+	wc_vblank_window_open(wc, false);
+	for (i = 0; i < 4; i++)
+		writel(cmc[i], wc->regs + WC_COLOR_MODE0 + 4 * i);
+	wc_vblank_window_close(wc);
 }
 
 /* Console/OBP CMC restore set (cmtable — the only four values Solaris ever
