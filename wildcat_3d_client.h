@@ -711,6 +711,30 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	alpha_output = wc3c_fragment_needs_alpha(state);
 	depth_output = wc3c_fragment_needs_depth(state);
 
+	/*
+	 * The depth-write bit comes from the write mask ALONE, independent of the
+	 * depth test -- which looks like a GL violation (GL writes no depth when
+	 * the test is disabled) but is exactly what the vendor does.
+	 * __CGValidateFragmentRegisters@00100c52, depth block:
+	 *
+	 *   if (bDepthTestEnabled == 0)
+	 *           dwTcGeometryMode &= 0xfdffffff;      // clear the depth bit
+	 *   else {
+	 *           word |= (dwDepthFunc & 7) << 0x10;
+	 *           dwTcGeometryMode |= 0x2000000;
+	 *   }
+	 *   if (bDepthWriteMask != 0)
+	 *           word |= 0x80000000;                  // <- mask alone
+	 *
+	 * so gating the depth unit is the geometry-mode bit's job, not this
+	 * word's, and that reliance is the vendor's design rather than an
+	 * assumption of ours.  Faithful transcription: do not "correct" it.
+	 *
+	 * It is unreachable from our own stack in any case -- Mesa's state tracker
+	 * only assigns depth_writemask inside the ctx->Depth.Test guard
+	 * (st_atom_depth.c:87-92), so depth_write=1 with depth_test=0 never
+	 * arrives.
+	 */
 	alpha_depth = state->depth_write ? 0x80000000 : 0;
 	if (state->depth_test)
 		alpha_depth |= state->depth_func << 16;
