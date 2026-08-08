@@ -22,8 +22,12 @@ Run them by hand on the blade:
 | `x11typestress.c` | a live X server + xterm | XTEST type/backspace storm; catches stale glyphs |
 | `glnativetriangle.c` | Mesa + native Gallium driver | real GL through the native path |
 | `eglgbmtriangle.c` | Mesa + EGL/GBM | EGL window surface (blocked: GBM is broken big-endian) |
-| `eglgbmswap.c` | Mesa + EGL/GBM | EGL double-buffer swap gate |
 | `glxtriangle.c` | Xorg + GLX | GLX path (no GLX under Xorg yet — submission is master-only) |
+
+**Promoted out of here:** `eglgbmswap.c` -> `tests/eglgbmswap.c` (2026-08-08). It
+had looked like a 6-failure driver bug; it was being run without
+`WILDCAT_NATIVE`, so it never left the softpipe bootstrap, and it also asserted
+a fixed IMAGE phase rather than the invariant.
 
 **Promotion rule:** the day a probe passes on hardware, move its source back to
 `tests/`, add it to `ON_TARGET_TESTS` in the Makefile and to a regression group

@@ -84,7 +84,13 @@ mesa-stream-check:
 
 ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth wcreadback \
                    wcswapmisr
-TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS)))
+# Needs EGL/GBM/GL, so it cannot join the plain loop below.  Promoted out of
+# tests/probe/ on 2026-08-08: it is the only gate on a real EGL window surface's
+# double buffering, and it must be run inside the Mesa devenv with
+# WILDCAT_NATIVE=1 (run-suite.sh does that).
+GL_TESTS        := eglgbmswap
+GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL
+TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h
 
 test-host: oracle
@@ -98,6 +104,10 @@ test-deploy:
 		for t in $(ON_TARGET_TESTS); do \
 			gcc -O2 -Wall -Wno-unused-const-variable \
 			    -I/usr/include/libdrm -o $$t tests/$$t.c -ldrm -lpthread || exit 1; \
+		done && \
+		for t in $(GL_TESTS); do \
+			gcc -O2 -Wall -Wextra -I/usr/include/libdrm -o $$t tests/$$t.c \
+			    $(GL_TEST_LIBS) || exit 1; \
 		done && echo "test binaries rebuilt"'
 
 test-depth: test-deploy

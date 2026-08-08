@@ -163,18 +163,42 @@ group_depth() {
 	reg wc2d_after_depth 120 ./wc2dtest
 }
 
+# A GL probe reaches the hardware only inside the Mesa build's devenv and with
+# WILDCAT_NATIVE set.  Run bare, it silently falls back to the softpipe bootstrap
+# and every "which IMAGE changed" answer is 0/8 -- which is exactly how
+# eglgbmswap looked like a 6-failure driver bug for two sessions when in fact it
+# was never on the native path.  NATIVE=2 for the glnative* probes (their FBO is
+# not scanout-sized), NATIVE=1 for the real EGL window surfaces.
+MESA_DIR=${MESA_DIR:-/root/mesa}
+MESA_BUILD=${MESA_BUILD:-b-wildcat}
+
+# mesa_run <tier> <name> <timeout> <native> <relative-binary>
+mesa_run() {
+	tier=$1; name=$2; tmo=$3; native=$4; bin=$5
+	[ -x "$DIR/${bin#./}" ] || { emit "$name" SKIP "not built"; return; }
+	[ -d "$MESA_DIR/$MESA_BUILD" ] || {
+		emit "$name" SKIP "no $MESA_DIR/$MESA_BUILD"; return; }
+	"$tier" "$name" "$tmo" env -C "$MESA_DIR" meson devenv -C "$MESA_BUILD" \
+		env "WILDCAT_NATIVE=$native" "$DIR/${bin#./}"
+}
+mesa_probe() { mesa_run probe "$@"; }
+
 group_mesa() {
 	have_module || { emit mesa SKIP "no $NODE"; return; }
 	[ -n "${WILDCAT_MESA:-}" ] || {
 		emit mesa SKIP "set WILDCAT_MESA=1 to opt in (needs the native Gallium driver)"
 		return; }
-	probe glnativetriangle 120 ./probe/glnativetriangle
-	probe glnativetexdraw  120 ./probe/glnativetexdraw
-	probe glnativepolyoffset 120 ./probe/glnativepolyoffset
-	probe glnativedrawpixels 120 ./probe/glnativedrawpixels
-	probe glnativereadpixels 120 ./probe/glnativereadpixels
-	probe eglgbmtriangle   120 ./probe/eglgbmtriangle
-	probe eglgbmswap       120 ./probe/eglgbmswap
+	mesa_probe glnativetriangle   120 2 ./probe/glnativetriangle
+	mesa_probe glnativetexdraw    120 2 ./probe/glnativetexdraw
+	mesa_probe glnativepolyoffset 120 2 ./probe/glnativepolyoffset
+	mesa_probe glnativedrawpixels 120 2 ./probe/glnativedrawpixels
+	mesa_probe glnativereadpixels 120 2 ./probe/glnativereadpixels
+	mesa_probe glnativescissor    120 2 ./probe/glnativescissor
+	mesa_probe eglgbmtriangle     120 1 ./probe/eglgbmtriangle
+	# Promoted from probe to gate 2026-08-08: passes on hardware once run on
+	# the native path.  It is the only test of a real EGL window surface's
+	# double buffering -- exactly one plane per frame, and alternating.
+	mesa_run reg eglgbmswap       120 1 ./eglgbmswap
 }
 
 case "${1:-regression}" in
