@@ -238,6 +238,9 @@ struct wc_3d_context {
 	 * DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER; NULL means the module-parameter
 	 * default is in force.  Reverted in wildcat_postclose(). */
 	struct drm_file *double_buffer_owner;
+	/* Set by DRAW and CLEAR, cleared by SWAP: a swap with this false has no
+	 * new frame to present, so it keeps showing the current one. */
+	bool drawn_since_swap;
 	u8 display_image;
 	u8 draw_image;
 	u64 target_generation;
@@ -339,6 +342,8 @@ struct wildcat_device {
 	 * counting is the only way to tell those apart.
 	 */
 	u32 swap_vblank_hits, swap_vblank_misses;
+	/* Swaps short-circuited because nothing was drawn into the back buffer. */
+	u32 swap_skipped_undrawn;
 	u32 draw_img[2], swap_img[2], scanout_writes;
 	u32 scanout_writes_suppressed;	/* skipped under a double-buffered client */
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */

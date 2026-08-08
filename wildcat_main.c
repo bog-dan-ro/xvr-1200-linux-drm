@@ -1919,6 +1919,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->draw_img[0], wc->draw_img[1]);
 	seq_printf(m, "swap_img          %u / %u\n",
 		   wc->swap_img[0], wc->swap_img[1]);
+	seq_printf(m, "swap_skipped      %u (nothing drawn -- kept the frame)\n",
+		   wc->swap_skipped_undrawn);
 	seq_printf(m, "swap_vblank       %u in-window, %u missed (param %d)\n",
 		   wc->swap_vblank_hits, wc->swap_vblank_misses,
 		   param_swap_vblank);

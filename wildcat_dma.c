@@ -957,6 +957,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 		WRITE_ONCE(wc->submit_seq_dma_done, seq);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	*out_seq = seq;
+	wc->context3d.drawn_since_swap = true;
 	wake_up_all(&wc->submit_wq);
 	/* drm_dbg, NOT drm_info: this runs once per frame, and this board's
 	 * console is ttyS0 at 9600 baud with ignore_loglevel, where a line this
@@ -1393,6 +1394,27 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 		goto out;
 	}
 
+	/*
+	 * Nothing was drawn since the last swap, so there is no new frame.
+	 *
+	 * Flipping anyway would present the OTHER image, whose contents are
+	 * whatever was drawn into it two frames ago -- or nothing at all, which
+	 * is what a client sees as a black flash.  GL leaves the back buffer
+	 * undefined after a swap, so both answers are legal, but a driver that
+	 * implements the swap as a COPY appears to preserve it and this one does
+	 * not, which is why an application that swaps without redrawing looks
+	 * fine elsewhere and blinks here.  Quake II does exactly that while a map
+	 * loads: the console and the LOADING plaque alternated with black.
+	 *
+	 * Presenting the same image again is both cheaper and closer to what the
+	 * application meant: no new frame, no change on screen.
+	 */
+	if (!wc->context3d.drawn_since_swap) {
+		wc->swap_skipped_undrawn++;
+		ret = 0;
+		goto publish;
+	}
+
 	completed_image = wc->context3d.draw_image;
 	next_image = completed_image ^ 1;
 	wc->swap_img[completed_image & 1]++;
@@ -1467,6 +1489,14 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 		wc->context3d.target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
 
+	wc->context3d.drawn_since_swap = false;
+
+publish:
+	/* Reached both by a real swap and by the undrawn short-circuit above; the
+	 * client is waiting on this sequence either way, so it must always be
+	 * published or a swap that presented nothing would hang the waiter. */
+	if (!seq)
+		seq = wc->submit_seq_next;
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	if (seq > READ_ONCE(wc->submit_seq_render_done))
 		WRITE_ONCE(wc->submit_seq_render_done, seq);
@@ -1826,6 +1856,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	if (ret)
 		goto out;
 	wc->draw_img[wc->context3d.draw_image & 1]++;
+	wc->context3d.drawn_since_swap = true;
 
 	clear_probe = READ_ONCE(param_pbuffer_clear);
 	if (clear_probe < 0 || clear_probe > 2) {
