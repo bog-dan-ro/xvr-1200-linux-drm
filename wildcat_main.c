@@ -1284,6 +1284,16 @@ module_param_named(tex_upper_half, param_tex_upper_half, int, 0444);
 MODULE_PARM_DESC(tex_upper_half, "Hand out the upper half of texture memory too, with the vendor's bit-31 address flag (default 0: lower half only, where the flag is definitionally zero)");
 
 /*
+ * Allocate from the TOP of the pool instead of the bottom.  Diagnostic: with
+ * tex_upper_half=1 it puts even the first texture above the halfway mark, so an
+ * ordinary sampled draw reads through a bit-31 address.  Nothing else needs it --
+ * packing low is the right default because it keeps large extents contiguous.
+ */
+int param_tex_alloc_high;
+module_param_named(tex_alloc_high, param_tex_alloc_high, int, 0644);
+MODULE_PARM_DESC(tex_alloc_high, "1=carve allocations from the top of texture memory (diagnostic: forces upper-half, bit-31 addresses), 0=pack low (default)");
+
+/*
  * How much of it the allocator will use.
  *
  * By default HALF, and that is not caution for its own sake: C3TexAllocateBlock@00027094
@@ -1354,7 +1364,18 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
 	wc->tex.num_allocs = 0;
 }
 
-/* Best fit; on a tie the lowest address, so the pool stays packed low. */
+/*
+ * Best fit; on a tie the lowest address, so the pool stays packed low.
+ *
+ * tex_alloc_high inverts both: the highest-address extent wins a tie and the
+ * allocation is carved off its TOP.  That exists so a sampled draw can be forced
+ * to read from the upper half of texture memory -- above the halfway mark, where
+ * C3TexAllocateBlock sets bit 31 of the address word.  The upload/readback round
+ * trip is already proven across the full span, but that only exercises the
+ * address register and the DMA engines; it does not prove the texture unit
+ * resolves the flag the same way while rasterising, and packing low means an
+ * ordinary allocation never lands there to find out.
+ */
 static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks, u32 *out_addr)
 {
 	struct wc_tex_extent *e, *best = NULL;
@@ -1362,18 +1383,30 @@ static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks, u32 *out_addr
 	if (!blocks || blocks > wc->tex.free_blocks)
 		return -ENOSPC;
 	list_for_each_entry(e, &wc->tex.free, link)
-		if (e->blocks >= blocks && (!best || e->blocks < best->blocks))
+		if (e->blocks >= blocks &&
+		    (!best || (param_tex_alloc_high ? e->blocks <= best->blocks
+						    : e->blocks < best->blocks)))
 			best = e;
 	if (!best)
 		return -ENOSPC;
 
-	*out_addr = best->address;
-	if (best->blocks == blocks) {
-		list_del(&best->link);
-		kfree(best);
-	} else {
-		best->address += blocks * WC_TEX_BLOCK_ADDRS;
+	if (param_tex_alloc_high) {
+		*out_addr = best->address +
+			    (best->blocks - blocks) * WC_TEX_BLOCK_ADDRS;
 		best->blocks -= blocks;
+		if (!best->blocks) {
+			list_del(&best->link);
+			kfree(best);
+		}
+	} else {
+		*out_addr = best->address;
+		if (best->blocks == blocks) {
+			list_del(&best->link);
+			kfree(best);
+		} else {
+			best->address += blocks * WC_TEX_BLOCK_ADDRS;
+			best->blocks -= blocks;
+		}
 	}
 	wc->tex.free_blocks -= blocks;
 	if (wc->tex.total_blocks - wc->tex.free_blocks > wc->tex.peak_used_blocks)
