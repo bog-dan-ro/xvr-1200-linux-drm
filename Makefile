@@ -8,6 +8,12 @@
 ifneq ($(KERNELRELEASE),)
 # wildcat_kms.ko = DRM/KMS driver for the Sun XVR-1200 (3DLabs Wildcat 4).
 # Needs CONFIG_DRM* in the kernel.  Composite module — one object per concern.
+#
+# The blade's kernel is built CONFIG_DEBUG_INFO_NONE=y, so nothing in it carries
+# DWARF and perf can only name module functions from kallsyms — no lines, no
+# inlines.  Build just this module with -g: it costs nothing at run time (the
+# loader does not map .debug_*) and it is what makes a profile attributable.
+ccflags-y += -g
 obj-m := wildcat_kms.o
 wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
 		 wildcat_display.o wildcat_dma.o wildcat_ucode.o \

@@ -23,6 +23,10 @@ Run them by hand on the blade:
 | `glnativetriangle.c` | Mesa + native Gallium driver | real GL through the native path |
 | `eglgbmtriangle.c` | Mesa + EGL/GBM | EGL window surface (blocked: GBM is broken big-endian) |
 | `glxtriangle.c` | Xorg + GLX | GLX path (no GLX under Xorg yet — submission is master-only) |
+| `wcvisprobe.c` | nothing (pure CPU) | establishes on hardware what the byte-permutation primitives do: BMASK/BSHUFFLE's byte numbering, ALIGNADDR/FALIGNDATA, and ASI_PRIMARY_LITTLE loads/stores. The evidence every VIS mask constant rests on. `gcc -O2 -mcpu=ultrasparc3 -mvis2` |
+| `wcasibench.c` | module loaded (for the command-BO and aperture domains) | the ASI/VIS correctness-and-performance matrix for the word-stream transforms this stack actually performs — command swap, scanout rotate, readback conversion, texture swizzle, stream copy. Validates every variant bit-exact before timing anything. See `findings/profile/asi_vis_matrix_2026-08-09.md` |
+| `wcapread.c` | module loaded | read-only aperture diagnostic: varies mapping protection, memcpy chunk size and BAR0 offset one at a time. Found that BAR0 read bandwidth depends on the *offset* (three quantised rates) while writes do not. `wcapread [reps [sec]]` or `wcapread sweep` |
+| `benchlock.sh` | — | not a probe: the mandatory wrapper for any timed run. Exclusive host-wide `flock`, refuses to start if a game/perf/test client is live, records the environment, and brackets the run with kernel-log snapshots |
 
 **Promoted out of here:** `eglgbmswap.c` -> `tests/eglgbmswap.c` (2026-08-08). It
 had looked like a 6-failure driver bug; it was being run without

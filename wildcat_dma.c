@@ -1545,10 +1545,14 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	 * anyway: a tear beats a dropped frame.
 	 */
 	if (param_swap_vblank) {
+		ktime_t tvb = ktime_get();
+
 		if (wc_vblank_window_open(wc, true))
 			wc->swap_vblank_hits++;
 		else
 			wc->swap_vblank_misses++;
+		wc->swap_vblank_wait_ns +=
+			ktime_to_ns(ktime_sub(ktime_get(), tvb));
 	}
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
 				  swap_words * sizeof(__le32),
@@ -2076,8 +2080,9 @@ void wc_dma_bench(struct wildcat_device *wc)
 	u32 dst_pitch = wc->stride_px * 4;
 	unsigned int cap_px, rows_per;
 	int iter = param_dmabench;
-	ktime_t t0;
+	ktime_t t0, t1;
 	s64 cpu_us, dma_us;
+	s64 cpu_conv_ns = 0, cpu_io_ns = 0, dma_conv_ns = 0, dma_xfer_ns = 0;
 	u32 *src;
 
 	if (!wc->truecolor || !wc->dma_ok || !wc->stride_px || iter < 1)
@@ -2090,18 +2095,34 @@ void wc_dma_bench(struct wildcat_device *wc)
 	for (i = 0; i < w * h; i++)
 		src[i] = 0x00204060 + i * 7;
 
-	/* CPU path: R/B swap -> linebuf -> memcpy_toio per row */
+	/*
+	 * CPU path: R/B swap -> linebuf -> memcpy_toio per row.
+	 *
+	 * Split the row into its two halves.  The whole point of the A/B is to
+	 * know whether the pixel conversion or the transport is the cost, and
+	 * on sparc64 memcpy_toio is a byte-at-a-time writeb loop
+	 * (asm/io_64.h), so the answer is not obvious from the totals.  One
+	 * ktime_get() per half-row is ~100 ns against a row that takes
+	 * hundreds of microseconds.
+	 */
 	t0 = ktime_get();
 	for (k = 0; k < iter; k++)
 		for (y = 0; y < h; y++) {
 			const u32 *s = src + (size_t)y * w;
 			size_t off = wc->img0 + (size_t)y * dst_pitch;
 
+			t1 = ktime_get();
 			for (x = 0; x < w; x++)
 				wc->linebuf[x] = wc_xrgb_to_dma(s[x]);
+			cpu_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
+
+			t1 = ktime_get();
 			memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
+			cpu_io_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 		}
 	cpu_us = ktime_us_delta(ktime_get(), t0) / iter;
+	cpu_conv_ns /= iter;
+	cpu_io_ns /= iter;
 
 	/* DMA path: R/B swap -> bounce image-write strips -> DMA to FIFO */
 	cap_px = (WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
@@ -2112,6 +2133,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 			unsigned int sr = min(rows_per, h - ry);
 			u32 *b = wc->dmabuf;
 
+			t1 = ktime_get();
 			i = wc_image_write_hdr(b, 0, ry, w, sr);
 			for (r = 0; r < sr; r++) {
 				const u32 *s = src + (size_t)(ry + r) * w;
@@ -2121,10 +2143,16 @@ void wc_dma_bench(struct wildcat_device *wc)
 			}
 			b[i++] = cpu_to_le32(0x5a000001);
 			b[i++] = cpu_to_le32(0x5b000001);
+			dma_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
+
+			t1 = ktime_get();
 			wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4,
 					   WC_TBUS_FIFO, 0);
+			dma_xfer_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 		}
 	dma_us = ktime_us_delta(ktime_get(), t0) / iter;
+	dma_conv_ns /= iter;
+	dma_xfer_ns /= iter;
 
 	vfree(src);
 	drm_info(&wc->drm,
@@ -2133,6 +2161,14 @@ void wc_dma_bench(struct wildcat_device *wc)
 		 dma_us < cpu_us ? "DMA faster by" : "DMA slower by",
 		 dma_us < cpu_us ? (cpu_us - dma_us) * 100 / cpu_us
 				 : (dma_us - cpu_us) * 100 / max_t(s64, cpu_us, 1));
+	drm_info(&wc->drm,
+		 "dmabench split: CPU convert %lld us (%lld%%) + memcpy_toio %lld us (%lld%%), %lld ns/px conv; DMA convert %lld us (%lld%%) + transfer %lld us (%lld%%), %lld ns/px conv\n",
+		 cpu_conv_ns / 1000, cpu_conv_ns / 10 / max_t(s64, cpu_us, 1),
+		 cpu_io_ns / 1000, cpu_io_ns / 10 / max_t(s64, cpu_us, 1),
+		 cpu_conv_ns / max_t(s64, (s64)w * h, 1),
+		 dma_conv_ns / 1000, dma_conv_ns / 10 / max_t(s64, dma_us, 1),
+		 dma_xfer_ns / 1000, dma_xfer_ns / 10 / max_t(s64, dma_us, 1),
+		 dma_conv_ns / max_t(s64, (s64)w * h, 1));
 }
 
 /* dmatest=1: the vendor's own no-op DMA — 4 bytes from a zeroed host page to

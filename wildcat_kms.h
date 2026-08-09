@@ -328,6 +328,11 @@ struct wildcat_device {
 	 */
 	u32 swap_count;
 	u64 swap_drain_ns, swap_finish_ns, swap_packet_ns;
+	/* swap_packet_ns spans both the vertical-blanking wait and the FILL's
+	 * DMA, and those are very different things: one is unavoidable display
+	 * synchronisation, the other is engine work.  Time the wait separately
+	 * so the swap cost can be attributed instead of inferred. */
+	u64 swap_vblank_wait_ns;
 	u32 drain_calls, drain_sleeps;	/* every wc_ring_drain caller */
 	/* The ioctls as the client sees them, so the difference from the phase
 	 * totals above is the dma_mutex wait -- which is the only other thing in

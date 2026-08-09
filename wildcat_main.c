@@ -1930,6 +1930,20 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",
 		   wc->wait_count, wc->wait_sleeps);
+	/*
+	 * wait_ns and the swap_*_ns counters were accumulated but never
+	 * printed, which made them useless: a per-draw blocking WAIT is the
+	 * suspected frame cost and nothing could measure it.  Snapshot these
+	 * either side of a timed interval to get the delta.  wait_ns covers
+	 * only waits that succeeded (the fence-advanced return path).
+	 */
+	seq_printf(m, "wait_ns           %llu total (%llu us avg per wait)\n",
+		   wc->wait_ns,
+		   div64_u64(wc->wait_ns / 1000, max_t(u64, wc->wait_count, 1)));
+	seq_printf(m, "swap_ns           drain %llu, finish %llu, packet %llu (of which vblank wait %llu), ioctl %llu, lock %llu\n",
+		   wc->swap_drain_ns, wc->swap_finish_ns, wc->swap_packet_ns,
+		   wc->swap_vblank_wait_ns, wc->swap_ioctl_ns,
+		   wc->swap_lock_ns);
 	seq_printf(m, "scanout_writes    %u (suppressed %u)\n",
 		   wc->scanout_writes, wc->scanout_writes_suppressed);
 	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u\n",
