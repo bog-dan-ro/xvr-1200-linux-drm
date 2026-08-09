@@ -212,6 +212,25 @@ int main(void)
 		check(ok, "each primitive packet matches the proved packet");
 	}
 
+	/* Mesa reserves the future payload in its host-order stream and packs
+	 * directly into it.  Exercise that exact source-equals-destination path. */
+	check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+	      "in-place primitive state block builds");
+	{
+		const uint32_t state_words = stream.count;
+		uint32_t *payload = &words[state_words + 2];
+
+		memcpy(payload, vertices, sizeof(vertices));
+		wc3c_emit_triangles(&stream,
+				    (const float *)(const void *)payload, 3);
+		ok = !stream.failed && stream.count == state_words + 21;
+		for (i = 0; ok && i < 21; i++) {
+			if (words[state_words + i] != proved[state_words + i])
+				ok = 0;
+		}
+		check(ok, "in-place primitive packet matches the proved packet");
+	}
+
 	/*
 	 * Depth is appended after the baseline state block.  The enabled LESS
 	 * case is a literal hardware-proved vector; the disabled/degenerate cases

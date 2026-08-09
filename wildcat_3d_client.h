@@ -1366,7 +1366,12 @@ static inline void wc3c_emit_triangles_iva(struct wc3c_stream *s,
 		s->failed = 1;
 		return;
 	}
-	memcpy(&s->words[s->count], vertices, (size_t)i * sizeof(uint32_t));
+	/* A caller may pack directly into the future payload returned by its
+	 * stream wrapper.  In that case the bytes are already at the destination;
+	 * skipping memcpy also avoids its overlapping-object precondition. */
+	if ((const void *)&s->words[s->count] != (const void *)vertices)
+		memcpy(&s->words[s->count], vertices,
+		       (size_t)i * sizeof(uint32_t));
 	s->count += i;
 	wc3c_put(s, 0x61c00000);
 	wc3c_end(s);
