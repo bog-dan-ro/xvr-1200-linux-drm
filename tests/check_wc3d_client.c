@@ -594,6 +594,10 @@ int main(void)
 			.width = 32, .height = 128, .address = 0x200,
 			.enabled = 1,
 		};
+		const struct wc3c_texture_state bank1 = {
+			.width = 32, .height = 128, .address = 0x80000200,
+			.enabled = 1,
+		};
 		struct wc3c_fragment_state frag = {
 			.depth_func = 1,	/* GL_LESS */
 			.depth_test = 1,
@@ -613,6 +617,14 @@ int main(void)
 		/* Non-square: log2(32) | log2(128)<<4 = 5 | 7<<4 = 0x75. */
 		check(words[start + 18] == 0x75,
 		      "configuration encodes a non-square extent pair");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "bank-1 texture base builds");
+		wc3c_emit_texture_state(&stream, &bank1, &frag);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 24] == 0x80000200,
+		      "the bind block preserves the bank-1 address encoding");
+
 		wc3c_emit_fragment_state(&stream, &frag);
 		check(!stream.failed &&
 		      words[stream.count - 10] == 0x82221000 &&

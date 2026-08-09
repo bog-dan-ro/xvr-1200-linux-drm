@@ -32,6 +32,12 @@
  *                  bit the hardware ignores would make two allocations alias,
  *                  and the seeds make that a mismatch instead of a plausible
  *                  read.
+ *   mode "capacity" -- the strict XVR-1200 capacity gate.  Requires the
+ *                  expected 128 MiB framebuffer BAR and 128 MiB mirrored
+ *                  texture pool, then fills the texture pool with 256x256
+ *                  images.  It additionally decodes every jfb-format address,
+ *                  proves exact non-overlapping coverage of both 64 MiB banks,
+ *                  and verifies unique upload/readback data from every slot.
  *   mode "multi" -- the ABI 1.15 multi-slot allocator.  Ignores WxH.  Holds
  *                  several textures of mixed sizes at once, proves their
  *                  address ranges do not overlap, and proves each one's texels
@@ -56,6 +62,13 @@
 #include <xf86drm.h>
 
 #include "../wildcat_drm.h"
+
+#define XVR1200_PCI_DEVICE_ID		0x07a2u
+#define XVR1200_FRAMEBUFFER_BYTES	(128ull << 20)
+#define XVR1200_TEXTURE_BYTES		(128ull << 20)
+#define XVR1200_TEXTURE_BANK_DWORDS	0x01000000u
+#define TEX_BLOCK_BYTES			2048u
+#define TEX_BLOCK_DWORDS			(TEX_BLOCK_BYTES / 4u)
 
 static int tex_ioctl(int fd, struct drm_wildcat_texture *a)
 {
@@ -170,6 +183,23 @@ static int slots_overlap(const struct slot *a, const struct slot *b)
 	return a0 < b1 && b0 < a1;
 }
 
+/* Decode the exact XVR-1200 format recovered from jfb: bit 31 is the bank and
+ * bits 30:0 are a dword offset local to that 64 MiB bank. */
+static int xvr1200_tex_logical_address(uint32_t address, uint32_t blocks,
+				      uint32_t *logical)
+{
+	uint32_t local = address & 0x7fffffffu;
+	uint64_t end = (uint64_t)local + (uint64_t)blocks * TEX_BLOCK_DWORDS;
+
+	if (local >= XVR1200_TEXTURE_BANK_DWORDS ||
+	    end > XVR1200_TEXTURE_BANK_DWORDS ||
+	    local % TEX_BLOCK_DWORDS)
+		return -1;
+	*logical = local + ((address & 0x80000000u) ?
+			   XVR1200_TEXTURE_BANK_DWORDS : 0);
+	return 0;
+}
+
 /*
  * Fill the WHOLE pool, then prove every byte of it came back.
  *
@@ -184,17 +214,36 @@ static int slots_overlap(const struct slot *a, const struct slot *b)
  * as a mismatch rather than being masked by a convenient write order.
  */
 static int run_fill(int fd, const struct drm_wildcat_get_info *info,
-		    unsigned side)
+		    unsigned side, int strict_capacity)
 {
 	uint64_t pool = info->tex_pool_bytes;
 	size_t bytes = (size_t)side * side * 4;
 	unsigned want = (unsigned)(pool / bytes);
 	struct slot *s;
 	uint8_t *src = NULL, *back = NULL;
+	uint8_t *covered = NULL;
 	unsigned i, live = 0, fails = 0;
+	unsigned covered_blocks = 0;
+	unsigned total_blocks = (unsigned)(pool / TEX_BLOCK_BYTES);
 	uint32_t lowest = 0xffffffffu, highest = 0;
+	int saw_bank0 = 0, saw_bank1 = 0;
 	int rc = 1;
 
+	if (strict_capacity &&
+	    (info->pci_device_id != XVR1200_PCI_DEVICE_ID ||
+	     info->num_cougars != 2 ||
+	     info->vram_bytes != XVR1200_FRAMEBUFFER_BYTES ||
+	     pool != XVR1200_TEXTURE_BYTES)) {
+		fprintf(stderr,
+			"FAIL: strict XVR-1200 capacity requires PCI %#x, 2 Cougars, "
+			"128 MiB framebuffer and 128 MiB mirrored texture; got PCI "
+			"%#x, %u Cougars, %llu/%llu bytes\n",
+			XVR1200_PCI_DEVICE_ID, info->pci_device_id,
+			info->num_cougars,
+			(unsigned long long)info->vram_bytes,
+			(unsigned long long)pool);
+		return 1;
+	}
 	if (!pool || !want) {
 		fprintf(stderr, "FAIL: pool %llu cannot hold a %ux%u texture\n",
 			(unsigned long long)pool, side, side);
@@ -207,7 +256,9 @@ static int run_fill(int fd, const struct drm_wildcat_get_info *info,
 	s = calloc(want, sizeof(*s));
 	src = malloc(bytes);
 	back = malloc(bytes);
-	if (!s || !src || !back) {
+	if (strict_capacity)
+		covered = calloc(total_blocks, 1);
+	if (!s || !src || !back || (strict_capacity && !covered)) {
 		fprintf(stderr, "out of memory\n");
 		goto out;
 	}
@@ -222,6 +273,51 @@ static int run_fill(int fd, const struct drm_wildcat_get_info *info,
 			break;
 		}
 		live++;
+		if (strict_capacity) {
+			uint32_t logical, first_block, j;
+
+			if ((uint64_t)s[i].blocks * TEX_BLOCK_BYTES != bytes) {
+				fprintf(stderr,
+					"FAIL: slot %u has %u blocks (%u bytes), want %zu\n",
+					i, s[i].blocks,
+					s[i].blocks * TEX_BLOCK_BYTES, bytes);
+				fails++;
+				break;
+			}
+			if (xvr1200_tex_logical_address(s[i].address,
+							   s[i].blocks,
+							   &logical)) {
+				fprintf(stderr,
+					"FAIL: slot %u has noncanonical/cross-bank address %#x\n",
+					i, s[i].address);
+				fails++;
+				break;
+			}
+			first_block = logical / TEX_BLOCK_DWORDS;
+			if (first_block + s[i].blocks > total_blocks) {
+				fprintf(stderr,
+					"FAIL: slot %u decodes past the 128 MiB pool\n", i);
+				fails++;
+				break;
+			}
+			for (j = 0; j < s[i].blocks; j++) {
+				if (covered[first_block + j]) {
+					fprintf(stderr,
+						"FAIL: slot %u repeats logical block %u\n",
+						i, first_block + j);
+					fails++;
+					break;
+				}
+				covered[first_block + j] = 1;
+				covered_blocks++;
+			}
+			if (j != s[i].blocks)
+				break;
+			if (s[i].address & 0x80000000u)
+				saw_bank1 = 1;
+			else
+				saw_bank0 = 1;
+		}
 		if (s[i].address < lowest)
 			lowest = s[i].address;
 		if (s[i].address > highest)
@@ -250,6 +346,14 @@ static int run_fill(int fd, const struct drm_wildcat_get_info *info,
 			fails++;
 		}
 	}
+	if (strict_capacity &&
+	    (covered_blocks != total_blocks || !saw_bank0 || !saw_bank1)) {
+		fprintf(stderr,
+			"FAIL: address coverage is %u/%u blocks, bank0=%s bank1=%s\n",
+			covered_blocks, total_blocks,
+			saw_bank0 ? "yes" : "no", saw_bank1 ? "yes" : "no");
+		fails++;
+	}
 
 	/* High to low: see the comment above. */
 	for (i = live; i-- > 0; ) {
@@ -275,6 +379,10 @@ static int run_fill(int fd, const struct drm_wildcat_get_info *info,
 				break;
 		}
 	}
+	if (!fails && strict_capacity)
+		printf("PASS: strict capacity: 128 MiB framebuffer BAR reported; "
+		       "all 128 MiB of mirrored texture RAM covered across both "
+		       "64 MiB banks\n");
 	if (!fails)
 		printf("PASS: all %u textures across %#x..%#x read back "
 		       "byte-exact -- the whole pool is usable\n", live, lowest,
@@ -286,6 +394,7 @@ out:
 	free(s);
 	free(src);
 	free(back);
+	free(covered);
 	return rc;
 }
 
@@ -498,9 +607,10 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	if (strcmp(mode, "rb") && strcmp(mode, "full") &&
-	    strcmp(mode, "multi") && strcmp(mode, "fill")) {
+	    strcmp(mode, "multi") && strcmp(mode, "fill") &&
+	    strcmp(mode, "capacity")) {
 		fprintf(stderr,
-			"mode must be \"rb\", \"full\", \"multi\" or \"fill\"\n");
+			"mode must be \"rb\", \"full\", \"multi\", \"fill\" or \"capacity\"\n");
 		return 2;
 	}
 	bytes = (size_t)width * height * 4;
@@ -530,7 +640,13 @@ int main(int argc, char **argv)
 	}
 	/* "fill" uses WxH as the tile size to fill the whole pool with. */
 	if (!strcmp(mode, "fill")) {
-		rc = run_fill(fd, &info, width == height ? width : 256u);
+		rc = run_fill(fd, &info, width == height ? width : 256u, 0);
+		goto out_fd;
+	}
+	/* Fixed 256x256 tiles make the strict proof 512 transfers and ensure no
+	 * allocation can straddle the jfb 64 MiB bank boundary. */
+	if (!strcmp(mode, "capacity")) {
+		rc = run_fill(fd, &info, 256u, 1);
 		goto out_fd;
 	}
 

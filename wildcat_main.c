@@ -1300,48 +1300,42 @@ static u32 wc_texmem_from_strap(u8 strap)
 }
 
 /*
- * Opt in to the upper half of texture memory (default off).
+ * Use both texture banks by default.  Keep the old knob as a recovery switch:
+ * zero restricts the pool to bank 0, while one exposes both 64 MiB banks of an
+ * XVR-1200 Cougar.
  *
- * The only thing standing between us and the whole addressable span is bit 31 of
- * the emitted texture address, which C3TexAllocateBlock@00027094 sets for an
- * allocation at or above half the span and which nothing in the three binaries
- * explains.  With this on, the allocator hands out the full span and the address
- * carries the vendor's flag exactly as the vendor sets it -- and
- * `wc3dtex <node> 256x256 fill` is the experiment that says whether the hardware
- * agrees, because unique per-slot seeds read back high-address-first turn any
- * aliasing into a mismatch instead of a plausible read.
+ * Solaris jfb's ifb_ioctl_tex_alloc@0010b390 is the authoritative XVR producer:
+ * it allocates from two independent resource maps and stores
  *
- * Off by default until that test has passed: emitting an unproven bit is exactly
- * what CLAUDE.md says to keep out of the driver's default path.
+ *     bank-local dword offset | (bank << 31)
+ *
+ * in the texture header.  ifb_ioctl_tex_free@0010bbb0 extracts bit 31, masks it
+ * off, and returns that local offset to the selected map.  The old experimental
+ * path retained the linear half-span bit in the low 31 bits; that malformed
+ * bank-1 address explains why high-address upload/readback worked while sampling
+ * failed.  See gpu_memory_capacity_and_banking_2026-08-09.md.
  */
-int param_tex_upper_half;
+int param_tex_upper_half = 1;
 module_param_named(tex_upper_half, param_tex_upper_half, int, 0444);
-MODULE_PARM_DESC(tex_upper_half, "Hand out the upper half of texture memory too, with the vendor's bit-31 address flag (default 0: lower half only, where the flag is definitionally zero)");
+MODULE_PARM_DESC(tex_upper_half, "Use both texture banks (default 1); 0 restricts allocations to bank 0");
 
 /*
  * Allocate from the TOP of the pool instead of the bottom.  Diagnostic: with
- * tex_upper_half=1 it puts even the first texture above the halfway mark, so an
- * ordinary sampled draw reads through a bit-31 address.  Nothing else needs it --
+ * tex_upper_half=1 it puts even the first texture in bank 1, so an ordinary
+ * sampled draw reads through a bit-31 address.  Nothing else needs it --
  * packing low is the right default because it keeps large extents contiguous.
  */
 int param_tex_alloc_high;
 module_param_named(tex_alloc_high, param_tex_alloc_high, int, 0644);
-MODULE_PARM_DESC(tex_alloc_high, "1=carve allocations from the top of texture memory (diagnostic: forces upper-half, bit-31 addresses), 0=pack low (default)");
+MODULE_PARM_DESC(tex_alloc_high, "1=carve allocations from the top of texture memory (diagnostic: forces bank-1 addresses), 0=pack low (default)");
 
 /*
  * How much of it the allocator will use.
  *
- * By default HALF, and that is not caution for its own sake: C3TexAllocateBlock@00027094
- * ORs 0x80000000 into the stored address when the allocation is at or above
- * `totalBlocks << 8` -- half the address span -- and what that bit means to the
- * hardware is not proved by any of the three binaries.  Our command builders
- * refuse an address with bit 31 set, so keeping every allocation in the lower
- * half makes the flag definitionally zero and nothing unproved is emitted.
- * Lifting this needs bit 31 proved first.
- *
- * A strap this driver does not recognise falls back to half of the smallest
- * size the vendor DDX can report, which is what the single-slot allocator
- * assumed for every board.
+ * Both banks are enabled by default now that Solaris jfb closes the bit-31
+ * producer/consumer chain.  tex_upper_half=0 remains an explicit recovery mode.
+ * A strap this driver does not recognise falls back to the smallest size the
+ * vendor DDX can report (or half of it in recovery mode).
  */
 static u32 wc_texmem_usable(const struct wildcat_device *wc)
 {
@@ -1349,6 +1343,32 @@ static u32 wc_texmem_usable(const struct wildcat_device *wc)
 					 WC_TEX_POOL_BYTES_MIN;
 
 	return READ_ONCE(param_tex_upper_half) ? fitted : fitted / 2;
+}
+
+/* Convert the allocator's linear dword address into jfb's hardware encoding. */
+static u32 wc_tex_encode_address(const struct wildcat_device *wc, u32 logical)
+{
+	if (wc->tex_wrap_bit && logical >= wc->tex_wrap_bit)
+		return 0x80000000u | (logical - wc->tex_wrap_bit);
+	return logical;
+}
+
+/* Recover the linear allocator address and reject non-canonical bank offsets. */
+static bool wc_tex_decode_address(const struct wildcat_device *wc, u32 address,
+				  u32 *logical)
+{
+	u32 local = address & 0x7fffffffu;
+
+	if (!wc->tex_wrap_bit) {
+		if (address & 0x80000000u)
+			return false;
+		*logical = local;
+		return true;
+	}
+	if (local >= wc->tex_wrap_bit)
+		return false;
+	*logical = local + ((address & 0x80000000u) ? wc->tex_wrap_bit : 0);
+	return true;
 }
 
 static void wc_tex_pool_init(struct wildcat_device *wc, u32 usable_bytes)
@@ -1403,13 +1423,8 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
  * Best fit; on a tie the lowest address, so the pool stays packed low.
  *
  * tex_alloc_high inverts both: the highest-address extent wins a tie and the
- * allocation is carved off its TOP.  That exists so a sampled draw can be forced
- * to read from the upper half of texture memory -- above the halfway mark, where
- * C3TexAllocateBlock sets bit 31 of the address word.  The upload/readback round
- * trip is already proven across the full span, but that only exercises the
- * address register and the DMA engines; it does not prove the texture unit
- * resolves the flag the same way while rasterising, and packing low means an
- * ordinary allocation never lands there to find out.
+ * allocation is carved off its TOP.  It remains useful for forcing bank-1 test
+ * coverage; ordinary allocation packs bank 0 before bank 1.
  */
 static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks, u32 *out_addr)
 {
@@ -1514,18 +1529,18 @@ static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 					struct drm_file *file, u32 address)
 {
 	struct wc_tex_alloc *al;
-	u32 block;
+	u32 block, logical;
 
 	if (!wc->tex.pby_block)
 		return NULL;
-	address &= 0x7fffffffu;		/* bit 31 is the upper-half flag, not address */
-	if (address % WC_TEX_BLOCK_ADDRS)
+	if (!wc_tex_decode_address(wc, address, &logical) ||
+	    logical % WC_TEX_BLOCK_ADDRS)
 		return NULL;
-	block = address / WC_TEX_BLOCK_ADDRS;
+	block = logical / WC_TEX_BLOCK_ADDRS;
 	if (block >= wc->tex.total_blocks)
 		return NULL;
 	al = wc->tex.pby_block[block];
-	if (!al || (file && al->owner != file))
+	if (!al || al->address != address || (file && al->owner != file))
 		return NULL;
 	return al;
 }
@@ -1539,10 +1554,10 @@ static void wc_tex_release_file(struct wildcat_device *wc, struct drm_file *file
 		if (al->owner != file)
 			continue;
 		list_del(&al->link);
-		wc->tex.pby_block[(al->address & 0x7fffffffu) /
+		wc->tex.pby_block[al->logical_address /
 				  WC_TEX_BLOCK_ADDRS] = NULL;
 		wc->tex.num_allocs--;
-		wc_tex_pool_give(wc, al->address & 0x7fffffffu, al->blocks);
+		wc_tex_pool_give(wc, al->logical_address, al->blocks);
 		kfree(al);
 	}
 }
@@ -1564,7 +1579,7 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	struct wc_tex_alloc *al;
 	u64 expect;
 	void *buffer;
-	u32 blocks, address;
+	u32 blocks, address, logical;
 	int ret;
 
 	if (a->size != sizeof(*a) || a->level ||
@@ -1592,26 +1607,23 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			kfree(al);
 			return -EOPNOTSUPP;
 		}
-		ret = wc_tex_pool_take(wc, blocks, &address);
+		ret = wc_tex_pool_take(wc, blocks, &logical);
 		if (ret) {
 			mutex_unlock(&wc->dma_mutex);
 			kfree(al);
 			return ret;
 		}
-		/* The vendor stores the FLAGGED address in
-		 * map[lod].cougarMap[cougar].address and masks it off only when
-		 * returning blocks to the free list (C3FlushMap, & 0x7fffffff),
-		 * so the flag travels with the address through every later op.
-		 * Same here: the client hands this value back verbatim. */
-		if (wc->tex_wrap_bit && (address & wc->tex_wrap_bit))
-			address |= 0x80000000u;
+		/* Store and return jfb's canonical bank-select/local-offset word;
+		 * keep the linear address separately for the allocator. */
+		address = wc_tex_encode_address(wc, logical);
 		al->address = address;
+		al->logical_address = logical;
 		al->blocks = blocks;
 		al->width = a->width;
 		al->height = a->height;
 		al->owner = file;
 		list_add(&al->link, &wc->tex.allocs);
-		wc->tex.pby_block[(address & 0x7fffffffu) / WC_TEX_BLOCK_ADDRS] = al;
+		wc->tex.pby_block[logical / WC_TEX_BLOCK_ADDRS] = al;
 		wc->tex.num_allocs++;
 		mutex_unlock(&wc->dma_mutex);
 		a->address = address;
@@ -1632,10 +1644,10 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			return -EINVAL;
 		}
 		list_del(&al->link);
-		wc->tex.pby_block[(al->address & 0x7fffffffu) /
+		wc->tex.pby_block[al->logical_address /
 				  WC_TEX_BLOCK_ADDRS] = NULL;
 		wc->tex.num_allocs--;
-		wc_tex_pool_give(wc, al->address & 0x7fffffffu, al->blocks);
+		wc_tex_pool_give(wc, al->logical_address, al->blocks);
 		mutex_unlock(&wc->dma_mutex);
 		kfree(al);
 		return 0;
@@ -2122,9 +2134,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	}
 	wc->tex_mem_bytes = wc_texmem_from_strap(readb(wc->regs +
 						       WC_STRAP_TEXMEM));
-	/* C3InitTextureMachine: dwTextureAddressWrapBit = totalBlocks << 8,
-	 * i.e. half the address span of the WHOLE strap-reported size. */
-	wc->tex_wrap_bit = (wc->tex_mem_bytes >> WC_TEX_BLOCK_BYTES_LOG2) << 8;
+	/* One bank's dword span. Solaris jfb selects bank 1 with address bit 31
+	 * and restarts the low 31-bit offset at zero for that bank.  Use the same
+	 * conservative fallback as wc_texmem_usable() so an unknown strap never
+	 * turns the upper fallback bank into an unflagged linear address. */
+	wc->tex_wrap_bit = ((wc->tex_mem_bytes ? wc->tex_mem_bytes :
+			     WC_TEX_POOL_BYTES_MIN) >>
+			    WC_TEX_BLOCK_BYTES_LOG2) << 8;
 	/* pipe-0 routing words (DetermineConfiguration3; slave != 0 means the
 	 * SECOND COUGAR of this head, not a second display head) */
 	mask = (1u << wc->num_cougars) - 1;

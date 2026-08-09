@@ -996,8 +996,7 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	}
 	if (enabled) {
 		if (!wc3c_tex_extent_valid(tex->width) ||
-		    !wc3c_tex_extent_valid(tex->height) ||
-		    (tex->address & 0x80000000u)) {
+		    !wc3c_tex_extent_valid(tex->height)) {
 			s->failed = 1;
 			return;
 		}

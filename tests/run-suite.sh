@@ -113,8 +113,9 @@ group_drm() {
 	reg wc3dtex_multi 120 ./wc3dtex "$NODE" 32x32 multi
 	# The whole pool has to be USABLE, not just accounted for: fill it, and
 	# read every texture back high-address-first so an ignored address bit
-	# shows up as a mismatch instead of a plausible read.  256x256 fills it in
-	# 256 allocations, 32x32 in 16384 -- the second is also the proof that the
+	# shows up as a mismatch instead of a plausible read.  On the XVR-1200's
+	# 128 MiB mirrored pool, 256x256 fills it in 512 allocations and 32x32 in
+	# 32768 -- the second is also the proof that the
 	# allocation count is bounded by the pool and nothing else.
 	reg wc3dtex_fill_256 180 ./wc3dtex "$NODE" 256x256 fill
 	reg wc3dtex_fill_32k 180 ./wc3dtex "$NODE" 32x32 fill

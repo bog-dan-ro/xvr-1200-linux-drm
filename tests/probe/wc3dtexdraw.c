@@ -78,6 +78,7 @@ static unsigned stride_px;
 static volatile const uint8_t *bar0;
 static size_t bar0_size;
 static int failures;
+static uint32_t texture_address;
 
 static uint32_t command[COMMAND_WORDS];
 static struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -536,7 +537,7 @@ static int run_sampling_gate(int constant_st, float cs, float ct)
 		const struct wc3c_texture_state tex = {
 			.width = TEX_W,
 			.height = TEX_H,
-			.address = 0,
+			.address = texture_address,
 			.enabled = 1,
 		};
 
@@ -676,7 +677,8 @@ static int is_blend(struct rgb c)
 static int run_filter_gate(void)
 {
 	struct wc3c_texture_state tex = {
-		.width = TEX_W, .height = TEX_H, .address = 0, .enabled = 1,
+		.width = TEX_W, .height = TEX_H,
+		.address = texture_address, .enabled = 1,
 	};
 	struct rgb n[5], l[5];
 
@@ -699,7 +701,8 @@ static int run_filter_gate(void)
 static int run_wrap_gate(void)
 {
 	struct wc3c_texture_state tex = {
-		.width = TEX_W, .height = TEX_H, .address = 0, .enabled = 1,
+		.width = TEX_W, .height = TEX_H,
+		.address = texture_address, .enabled = 1,
 	};
 	struct rgb r[5], c[5];
 	int repeat_varies, clamp_uniform;
@@ -726,7 +729,8 @@ static int run_wrap_gate(void)
 static int run_env_gate(void)
 {
 	struct wc3c_texture_state tex = {
-		.width = TEX_W, .height = TEX_H, .address = 0, .enabled = 1,
+		.width = TEX_W, .height = TEX_H,
+		.address = texture_address, .enabled = 1,
 	};
 	struct rgb m[5], r[5];
 	int i, mod_dim = 0, rep_full = 0;
@@ -960,6 +964,7 @@ int main(int argc, char **argv)
 	}
 	printf("TEX_ALLOC %ux%u RGBA8 -> address %u, %u blocks\n",
 	       TEX_W, TEX_H, tex.address, tex.blocks);
+	texture_address = tex.address;
 
 	tex.op = DRM_WILDCAT_TEX_UPLOAD;
 	tex.data = (uintptr_t)texels;

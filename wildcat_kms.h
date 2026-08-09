@@ -197,7 +197,8 @@ struct wc_job {
  * declaring a texture larger than it owns. */
 struct wc_tex_alloc {
 	struct list_head link;
-	u32 address;		/* 4-byte units, as the 0x62 bit-3 register wants */
+	u32 address;		/* encoded hardware address returned to userspace */
+	u32 logical_address;	/* linear allocator address, in 4-byte units */
 	u32 blocks;		/* 2048-byte allocator blocks */
 	u32 width, height;
 	/* File that allocated it: postclose frees every one it owns, or a
@@ -214,7 +215,7 @@ struct wc_tex_extent {
 };
 
 struct wc_tex_pool {
-	u32 total_blocks;	/* usable pool, in blocks (lower half; see below) */
+	u32 total_blocks;	/* usable pool across both texture banks */
 	u32 free_blocks;
 	u32 num_allocs;
 	u32 peak_used_blocks;	/* high-water, for the residency report */
@@ -396,7 +397,7 @@ struct wildcat_device {
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
 	struct wc_tex_pool tex;		/* texture memory, multi-slot (ABI 1.15) */
 	u32 tex_mem_bytes;		/* strap-reported texture memory, 0 = unknown */
-	u32 tex_wrap_bit;		/* half the address span; sets bit 31 above it */
+	u32 tex_wrap_bit;		/* bank span in dwords; bit 31 selects bank 1 */
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)

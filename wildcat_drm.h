@@ -80,10 +80,10 @@ struct drm_wildcat_get_info {
 	 * does), and in the mirrored allocation mode this driver uses, the two
 	 * Cougars hold the SAME texels at the SAME address -- so an XVR-1200's
 	 * specified 256 MB is 2 x 128 MB and the addressable space is 128 MB.
-	 * Of that, the allocator hands out only the LOWER HALF, because the
-	 * vendor sets bit 31 of the emitted address for an allocation in the
-	 * upper half and what that bit means to the hardware is not proved.  See
-	 * findings/phase7_dri/texture_residency_call_chain_2026-08-07.md.
+	 * Both 64 MB banks are usable: address bit 31 selects bank 1 and the
+	 * remaining bits are a bank-local dword offset, as proved by Solaris jfb's
+	 * texture allocation/free producer-consumer chain.  tex_upper_half=0 can
+	 * still restrict the pool to bank 0 as a recovery option.
 	 *
 	 * Zero when texturing is unavailable, or from a pre-1.15 kernel, where
 	 * exactly one texture could be live at address 0.
@@ -353,7 +353,7 @@ struct drm_wildcat_texture {
 	__u32 width;		/* power of two, <= 2048 */
 	__u32 height;		/* power of two, <= 2048 */
 	__u32 level;		/* must be 0 */
-	__u32 address;		/* ALLOC: out.  UPLOAD/READBACK/FREE: in */
+	__u32 address;		/* bank bit 31 + local dword offset */
 	__u32 blocks;		/* ALLOC: out, 2048-byte allocator blocks */
 	__u64 data;		/* UPLOAD: in.  READBACK: out.  else 0 */
 	__u64 data_size;	/* bytes at `data`; must be width*height*4 */
