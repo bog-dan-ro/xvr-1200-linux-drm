@@ -24,7 +24,8 @@
  * Needs DRM master: stop X.  Run it under benchlock.sh.
  *
  *   gcc -O2 -Wall -I/usr/include/libdrm -o wc3dscene wc3dscene.c -ldrm -lm
- *   ./wc3dscene [-t tris] [-s size] [-f frames] [-m pre|hwtl] [-d /dev/dri/card0]
+ *   ./wc3dscene [-t tris] [-s size] [-m pre|hwtl] [-a] [-A] [-R]
+ *               [-Q depth] [-d /dev/dri/card0]
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -47,10 +48,17 @@
 
 #define MAX_WORDS	(1u << 20)	/* 4 MB of command words */
 #define VERTS_PER_PRIM	510u		/* WC3C_MAX_PRIM_TRI_VERTICES */
-#define FLOATS_PER_VERT	6u		/* r,g,b,x,y,z (IVA 0x70003400) */
+#define RGB_FLOATS_PER_VERT	6u	/* r,g,b,x,y,z (IVA 0x70003400) */
+#define RGBA_FLOATS_PER_VERT	7u	/* r,g,b,a,x,y,z (IVA 0x70004400) */
 
 static int fd;
 static unsigned W, H;
+/* -a adds an alpha float to every vertex without changing the triangle count.
+ * This distinguishes a byte-rate limit from a fixed per-triangle cost. */
+static int rgba;
+/* -A uses SPARC's primary-little ASI on the destination store, fusing the
+ * required byte reversal with the write instead of calling __bswapsi2. */
+static int asi_swap;
 /* -c: GL backface culling (cull BACK, front CCW), which is what the Mesa
  * driver now emits whenever the application enables GL_CULL_FACE.  It changes
  * three state words AND the vertex execution function -- 0x1a instead of 0x10,
@@ -212,8 +220,12 @@ static void emit_state(const float mvp[16])
 	emit(0x1c421002); emit(0x3f000000); emit(0x0000000c); end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_VMODES);
 	emit(0x1080b005);
-	emit(0x20004302); emit(0x20004302); emit(0x20004302);
-	emit(0x20004302); emit(0x20004300); end_entry();
+	emit(rgba ? 0x2000c302 : 0x20004302);
+	emit(rgba ? 0x2000c302 : 0x20004302);
+	emit(rgba ? 0x2000c302 : 0x20004302);
+	emit(rgba ? 0x2000c302 : 0x20004302);
+	emit(rgba ? 0x2000c300 : 0x20004300);
+	end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
 	emit(0x1c016801); emit(0x000000bc); end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
@@ -243,7 +255,8 @@ static double emit_prim(unsigned first, unsigned count, int hwtl,
 			const float mvp[16])
 {
 	uint32_t exec_word = ((cull ? 0x1au : 0x10u) << 22) | 0x70000401;
-	uint32_t begin1 = (exec_word & 0x8ffffbfe) | 0x70003400 | (count * 3);
+	uint32_t iva = rgba ? 0x70004400u : 0x70003400u;
+	uint32_t begin1 = (exec_word & 0x8ffffbfe) | iva | (count * 3);
 	double area = 0;
 	unsigned i, v;
 	unsigned behind_local = 0;
@@ -266,6 +279,8 @@ static double emit_prim(unsigned first, unsigned count, int hwtl,
 			sy[v] = (oy / ow + 1.0f) * 0.5f * (float)H;
 
 			emit_f(p[0]); emit_f(p[1]); emit_f(p[2]);
+			if (rgba)
+				emit_f(1.0f);
 			if (hwtl) {
 				emit_f(x); emit_f(y); emit_f(z);
 			} else {
@@ -289,6 +304,7 @@ static double emit_prim(unsigned first, unsigned count, int hwtl,
 static uint32_t bo_handle;
 static uint32_t *bo_map;
 static uint64_t bo_size;
+static double swap_ns;
 
 static int make_bo(uint64_t words)
 {
@@ -307,22 +323,50 @@ static int make_bo(uint64_t words)
 	return 0;
 }
 
-static int submit_draw(void)
+static void copy_stream_to_bo(void)
+{
+	double t0 = now_s();
+	unsigned i;
+
+	/* Keep selection outside the hot loop: this probe also measures the
+	 * original scalar path, which must not pay one diagnostic branch/word. */
+#if defined(__sparc__) && defined(__arch64__)
+	if (asi_swap) {
+		for (i = 0; i < ncmd; i++)
+			__asm__ volatile("stwa %0, [%1] 0x88" : : "r"(cmd[i]),
+					 "r"(&bo_map[i]) : "memory");
+		swap_ns += (now_s() - t0) * 1e9;
+		return;
+	}
+#endif
+	for (i = 0; i < ncmd; i++)
+		bo_map[i] = htole32(cmd[i]);
+	swap_ns += (now_s() - t0) * 1e9;
+}
+
+static int wait_draw(uint64_t sequence)
+{
+	struct drm_wildcat_wait w = { .size = sizeof(w),
+		.sequence = sequence, .timeout_ns = 5000000000ULL };
+
+	return sequence ? drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &w) : 0;
+}
+
+static int submit_draw(int refresh_bo, int wait, uint64_t *sequence)
 {
 	struct drm_wildcat_submit s = { .size = sizeof(s),
 		.op = DRM_WILDCAT_SUBMIT_DRAW, .command_handle = bo_handle,
 		.command_words = ncmd, .num_entries = nent,
 		.entries = (uint64_t)(uintptr_t)ent };
-	unsigned i;
 	int r;
 
-	for (i = 0; i < ncmd; i++) bo_map[i] = htole32(cmd[i]);
+	if (refresh_bo)
+		copy_stream_to_bo();
 	r = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s);
-	if (!r && s.out_sequence) {
-		struct drm_wildcat_wait w = { .size = sizeof(w),
-			.sequence = s.out_sequence, .timeout_ns = 5000000000ULL };
-		r = drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &w);
-	}
+	if (sequence)
+		*sequence = r ? 0 : s.out_sequence;
+	if (!r && wait)
+		r = wait_draw(s.out_sequence);
 	return r;
 }
 
@@ -350,10 +394,12 @@ int main(int argc, char **argv)
 	double per_frame[16], tri_rate[16], px_rate[16];
 	float size = 0.05f;
 	int hwtl = 1;
+	int resubmit = 0;
+	unsigned queue_depth = 1;
 	struct drm_wildcat_get_info info = { .size = sizeof(info) };
 	drmModeRes *res;
 	unsigned max_words, per_prim, prims_per_sub, tris_per_sub;
-	double t0, build_ns = 0, area_total = 0;
+	double t0, build_ns = 0, area_total = 0, cached_area = 0;
 	float proj[16], rot[16], mvp[16], view[16], vr[16];
 
 
@@ -365,10 +411,20 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-d") && i + 1 < (unsigned)argc) node = argv[++i];
 		else if (!strcmp(argv[i], "-m") && i + 1 < (unsigned)argc) hwtl = !strcmp(argv[++i], "hwtl");
 		else if (!strcmp(argv[i], "-c")) cull = 1;
-		else { fprintf(stderr, "usage: %s [-t tris] [-s size] [-f frames] "
-				"[-m pre|hwtl] [-c] [-d node]\n"
+		else if (!strcmp(argv[i], "-a")) rgba = 1;
+		else if (!strcmp(argv[i], "-A")) asi_swap = 1;
+		else if (!strcmp(argv[i], "-R")) resubmit = 1;
+		else if (!strcmp(argv[i], "-Q") && i + 1 < (unsigned)argc)
+			queue_depth = atoi(argv[++i]);
+		else { fprintf(stderr, "usage: %s [-t tris] [-s size] "
+				"[-m pre|hwtl] [-c] [-a] [-A] [-R] [-Q depth] [-d node]\n"
 				"       -T min seconds per rep (default 10), "
-				"-r reps (default 3)\n", argv[0]); return 2; }
+				"-r reps (default 3)\n"
+				"       -a emits RGBA4+XYZ3 instead of RGB3+XYZ3\n"
+				"       -A uses a fused SPARC ASI little-endian store\n"
+				"       -R builds/copies once, then resubmits the unchanged BO\n"
+				"       -Q queues depth DRAWs before waiting (requires -R)\n",
+				argv[0]); return 2; }
 	}
 
 	fd = open(node, O_RDWR | O_CLOEXEC);
@@ -391,12 +447,22 @@ int main(int argc, char **argv)
 	 * kernel's command-byte limit -- never silently truncate the scene. */
 	max_words = (unsigned)(info.max_command_bytes / 4);
 	if (max_words > MAX_WORDS) max_words = MAX_WORDS;
-	per_prim = 2 + VERTS_PER_PRIM * FLOATS_PER_VERT + 1;
+	per_prim = 2 + VERTS_PER_PRIM *
+		(rgba ? RGBA_FLOATS_PER_VERT : RGB_FLOATS_PER_VERT) + 1;
 	prims_per_sub = DRM_WILDCAT_SUBMIT_MAX_ENTRIES - 16;	/* 15 state + trailer */
 	while (prims_per_sub && 200 + prims_per_sub * per_prim > max_words)
 		prims_per_sub--;
 	if (!prims_per_sub) { fprintf(stderr, "command budget too small\n"); return 1; }
 	tris_per_sub = prims_per_sub * (VERTS_PER_PRIM / 3);
+	if (!queue_depth || queue_depth > 64 || (queue_depth > 1 && !resubmit)) {
+		fprintf(stderr, "-Q depth must be 1..64 and is valid only with -R\n");
+		return 1;
+	}
+	if (resubmit && tris > tris_per_sub) {
+		fprintf(stderr, "-R needs one submission: %u triangles requested, "
+			"limit is %u\n", tris, tris_per_sub);
+		return 1;
+	}
 
 	cmd = malloc(MAX_WORDS * 4);
 	if (!cmd || make_bo(max_words)) { fprintf(stderr, "alloc failed\n"); return 1; }
@@ -405,66 +471,119 @@ int main(int argc, char **argv)
 	mat_perspective(proj, 60.0f, (float)W / (float)H, 1.0f, 20.0f);
 
 	if (reps > 16) reps = 16;
-	printf("wc3dscene: %s%s, %u triangles/frame, size %.3f, %ux%u\n",
+	printf("wc3dscene: %s%s%s%s%s, %u triangles/frame, size %.3f, %ux%u\n",
 	       hwtl ? "hwtl (object space + real MVP)" :
 		      "pre (CPU-transformed NDC + identity)",
 	       cull ? " + cull BACK (exec 0x1a)" : "",
+	       rgba ? " + RGBA4+XYZ3" : " + RGB3+XYZ3",
+	       asi_swap ? " + ASI store" : "",
+	       resubmit ? " + unchanged-BO resubmit" : "",
 	       tris, size, W, H);
 	printf("  %d reps of >=%.1f s each\n", reps, min_s);
+	if (queue_depth > 1)
+		printf("  queue depth %u (wait for the last DRAW, then one FINISH)\n",
+		       queue_depth);
 	printf("  max_command_bytes %llu -> %u prims/submit, %u tris/submit\n\n",
 	       (unsigned long long)info.max_command_bytes, prims_per_sub,
 	       tris_per_sub);
 
 	mat_translate(view, 0.0f, 0.0f, -8.0f);
+	if (resubmit) {
+		float m_hw[16];
+		unsigned k;
+
+		mat_rotate_y(rot, 0.0f);
+		mat_mul(vr, view, rot);
+		mat_mul(mvp, proj, vr);
+		if (hwtl)
+			memcpy(m_hw, mvp, sizeof(m_hw));
+		else
+			mat_identity(m_hw);
+		ncmd = nent = 0;
+		emit_state(m_hw);
+		for (k = 0; k < tris; k += VERTS_PER_PRIM / 3) {
+			unsigned count = tris - k;
+
+			if (count > VERTS_PER_PRIM / 3)
+				count = VERTS_PER_PRIM / 3;
+			cached_area += emit_prim(k, count, hwtl, mvp);
+		}
+		emit_trailer();
+		copy_stream_to_bo();
+		/* The preparation is deliberately outside every timed rep. */
+		build_ns = swap_ns = 0;
+	}
 
 	for (rep = 0; rep < reps; rep++) {
-		double dt, cpu0 = build_ns, area0 = area_total;
+		double dt, cpu0 = build_ns, swap0 = swap_ns, area0 = area_total;
 		unsigned frames = 0;
 
 		t0 = now_s();
 		do {
 			unsigned done = 0;
+			unsigned frame_batch = 1;
 			float m_hw[16];
 			double b0;
 
-			mat_rotate_y(rot, (float)frames * 0.05f);
-			mat_mul(vr, view, rot);
-			mat_mul(mvp, proj, vr);
-			/* hwtl ships the real matrix; pre ships identity
-			 * because the CPU already applied it.  Both rasterise
-			 * the same pixels. */
-			if (hwtl) memcpy(m_hw, mvp, sizeof(m_hw));
-			else mat_identity(m_hw);
+			if (resubmit) {
+				uint64_t sequence = 0;
+				unsigned q;
 
-			while (done < tris) {
-				unsigned batch = tris - done;
-				unsigned k;
-
-				if (batch > tris_per_sub) batch = tris_per_sub;
-				b0 = now_s();
-				ncmd = nent = 0;
-				emit_state(m_hw);
-				for (k = 0; k < batch; k += VERTS_PER_PRIM / 3) {
-					unsigned c = batch - k;
-
-					if (c > VERTS_PER_PRIM / 3)
-						c = VERTS_PER_PRIM / 3;
-					area_total += emit_prim(done + k, c,
-								hwtl, mvp);
+				frame_batch = queue_depth;
+				area_total += cached_area * queue_depth;
+				for (q = 0; q < queue_depth; q++) {
+					if (submit_draw(0, 0, &sequence)) {
+						fprintf(stderr, "DRAW failed: %s\n",
+							strerror(errno));
+						return 1;
+					}
 				}
-				emit_trailer();
-				build_ns += (now_s() - b0) * 1e9;
-				if (submit_draw()) {
-					fprintf(stderr, "DRAW failed: %s\n",
+				if (wait_draw(sequence)) {
+					fprintf(stderr, "DRAW wait failed: %s\n",
 						strerror(errno));
 					return 1;
 				}
-				done += batch;
+			} else {
+				mat_rotate_y(rot, (float)frames * 0.05f);
+				mat_mul(vr, view, rot);
+				mat_mul(mvp, proj, vr);
+				/* hwtl ships the real matrix; pre ships identity
+				 * because the CPU already applied it.  Both rasterise
+				 * the same pixels. */
+				if (hwtl) memcpy(m_hw, mvp, sizeof(m_hw));
+				else mat_identity(m_hw);
+				while (done < tris) {
+					unsigned batch = tris - done;
+					unsigned k;
+
+					if (batch > tris_per_sub)
+						batch = tris_per_sub;
+					b0 = now_s();
+					ncmd = nent = 0;
+					emit_state(m_hw);
+					for (k = 0; k < batch;
+					     k += VERTS_PER_PRIM / 3) {
+						unsigned c = batch - k;
+
+						if (c > VERTS_PER_PRIM / 3)
+							c = VERTS_PER_PRIM / 3;
+						area_total += emit_prim(done + k, c,
+									hwtl, mvp);
+					}
+					emit_trailer();
+					build_ns += (now_s() - b0) * 1e9;
+					if (submit_draw(1, 1, NULL)) {
+						fprintf(stderr, "DRAW failed: %s\n",
+							strerror(errno));
+						return 1;
+					}
+					done += batch;
+				}
 			}
 			if (finish_drain()) {
 				fprintf(stderr, "FINISH failed\n"); return 1;
 			}
-			frames++;
+			frames += frame_batch;
 			dt = now_s() - t0;
 		} while (dt < min_s);
 
@@ -472,9 +591,11 @@ int main(int argc, char **argv)
 		tri_rate[rep] = (double)tris * frames / dt / 1e6;
 		px_rate[rep] = (area_total - area0) / dt / 1e6;
 		printf("  rep %d: %6u frames in %6.2f s  %7.3f ms/frame  "
-		       "%7.3f Mtri/s  %9.1f MPixel/s  (CPU build %.1f%%)\n",
+		       "%7.3f Mtri/s  %9.1f MPixel/s  "
+		       "(CPU build %.1f%%, swap-copy %.1f%%)\n",
 		       rep, frames, dt, per_frame[rep], tri_rate[rep],
-		       px_rate[rep], 100.0 * (build_ns - cpu0) / 1e9 / dt);
+		       px_rate[rep], 100.0 * (build_ns - cpu0) / 1e9 / dt,
+		       100.0 * (swap_ns - swap0) / 1e9 / dt);
 	}
 	{
 		double a, b, c;
