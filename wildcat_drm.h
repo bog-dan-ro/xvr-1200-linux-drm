@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	15	/* ABI 1.15: multi-slot texture residency */
+#define DRM_WILDCAT_ABI_MINOR	16	/* ABI 1.16: hardware transform and culling */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -26,6 +26,18 @@
 #define DRM_WILDCAT_FEATURE_POLYGON_OFFSET	(1ULL << 8)	/* CMD_STATE_POLYOFFSET */
 #define DRM_WILDCAT_FEATURE_READBACK	(1ULL << 9)	/* DRM_IOCTL_WILDCAT_READBACK */
 #define DRM_WILDCAT_FEATURE_SCISSOR	(1ULL << 10)	/* CMD_STATE_FRAGMENT scissor triple */
+/*
+ * ABI 1.16.  The geometry engine's own transform and backface cull.
+ *
+ * Nothing new is transported: the combined-transform packet (CMD_STATE_TRANSFORM)
+ * and the cull packets (0x1c012801 / 0x1c811003 / 0x1c014001, ordinary CLIPCULL
+ * and RASTER entries) have always been part of the accepted stream.  What this
+ * bit says is that CMD_PRIM_TRIANGLES also accepts the two CULL-enabled vertex
+ * execution functions the vendor selects for that state -- 0x1a untextured and
+ * 0x1b textured -- so a client may hand the hardware object-space vertices plus
+ * a real matrix instead of pre-transformed ones plus identity.
+ */
+#define DRM_WILDCAT_FEATURE_HW_TNL	(1ULL << 11)
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.

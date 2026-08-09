@@ -929,6 +929,99 @@ int main(void)
 		      "geometry-mode bit");
 	}
 
+	/*
+	 * Hardware transform and culling (ABI 1.16).  Every value below is the
+	 * one __TC3ValidateGeometry@001375b6 computes, and the cull cases are the
+	 * ones tests/probe/wc3dcull.c ran on hardware: with front CCW and cull
+	 * BACK the clockwise triangle vanished, and so on for all four
+	 * combinations.
+	 */
+	{
+		static const float mvp[16] = {
+			2, 0, 0, 0.5f,
+			0, 3, 0, 0,
+			0, 0, 4, 0,
+			0, 0, 0, 1,
+		};
+		struct wc3c_cull_state cull = { 0, 0, 1 };
+		float st[3 * WC3C_ST_FLOATS_PER_VERTEX];
+		uint32_t trifn[3], start;
+
+		for (i = 0; i < 3 * WC3C_ST_FLOATS_PER_VERTEX; i++)
+			st[i] = (float)i;
+
+		check(wc3c_emit_state_block_hw(&stream, 1280, 1024, mvp,
+					       &cull) == 0,
+		      "hardware-transform state block builds");
+		check(words[0] == 0x1d000010 && words[1] == 0x40000000 &&
+		      words[4] == 0x3f000000 && words[6] == 0x40400000 &&
+		      words[11] == 0x40800000 && words[16] == 0x3f800000,
+		      "the matrix reaches the stream in row order, m[3] the "
+		      "x translation");
+
+		/* No culling: exactly the words the proved stream carries. */
+		check(wc3c_cull_control(&cull) == 0, "no cull -> control 0");
+		wc3c_cull_triangle_functions(&cull, trifn);
+		check(trifn[0] == 0xd0 && trifn[1] == 0xd1 && trifn[2] == 0xd1 &&
+		      wc3c_cull_packed_functions(trifn) == 0x48,
+		      "no cull -> d0/d1/d1 packed 0x48, the proved default");
+		check(wc3c_cull_exec_function(&cull, 0) == WC3C_EXEC_FUNCTION &&
+		      wc3c_cull_exec_function(&cull, 1) == WC3C_EXEC_FUNCTION,
+		      "no cull -> execution function 0x10 either way");
+
+		cull.enabled = 1;		/* cull BACK, front CCW */
+		check(wc3c_cull_control(&cull) == 0x408150f8,
+		      "cull BACK + front CCW -> 0x408150f8");
+		wc3c_cull_triangle_functions(&cull, trifn);
+		check(trifn[0] == 0xd0 && trifn[1] == 0xd3 && trifn[2] == 0xd3 &&
+		      wc3c_cull_packed_functions(trifn) == 0xd8,
+		      "cull BACK + front CCW -> d0/d3/d3 packed 0xd8");
+
+		cull.cull_front = 1;		/* cull FRONT, front CCW */
+		check(wc3c_cull_control(&cull) == 0x408040f8,
+		      "cull FRONT + front CCW -> 0x408040f8");
+		wc3c_cull_triangle_functions(&cull, trifn);
+		check(trifn[0] == 0xd2 && trifn[1] == 0xd1 && trifn[2] == 0xd1,
+		      "cull FRONT + front CCW -> d2/d1/d1");
+
+		cull.front_ccw = 0;		/* cull FRONT, front CW */
+		check(wc3c_cull_control(&cull) == 0xc00040f8,
+		      "cull FRONT + front CW -> 0xc00040f8");
+		wc3c_cull_triangle_functions(&cull, trifn);
+		check(trifn[0] == 0xd1 && trifn[1] == 0xd2 && trifn[2] == 0xd1,
+		      "cull FRONT + front CW -> d1/d2/d1");
+
+		cull.cull_front = 0;		/* cull BACK, front CW */
+		check(wc3c_cull_control(&cull) == 0xc00150f8,
+		      "cull BACK + front CW -> 0xc00150f8");
+		wc3c_cull_triangle_functions(&cull, trifn);
+		check(trifn[0] == 0xd3 && trifn[1] == 0xd0 && trifn[2] == 0xd3,
+		      "cull BACK + front CW -> d3/d0/d3");
+
+		check(wc3c_cull_exec_function(&cull, 0) ==
+		      WC3C_EXEC_FUNCTION_CULL &&
+		      wc3c_cull_exec_function(&cull, 1) ==
+		      WC3C_EXEC_FUNCTION_CULL_TEX,
+		      "culling -> execution function 0x1a, 0x1b when textured");
+
+		/* The begin word must carry the cull execution function where
+		 * the kernel validator looks for it, bits[27:22]. */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "cull-begin base builds");
+		start = stream.count;
+		wc3c_emit_triangles_layout(&stream, vertices, 3, 0, 0,
+					   WC3C_EXEC_FUNCTION_CULL);
+		check(!stream.failed && words[start] == 0x6201433a &&
+		      words[start + 1] == 0x76803403,
+		      "the cull begin word is 0x76803403: function 0x1a, "
+		      "RGB3+XYZ3, three vertices");
+		start = stream.count;
+		wc3c_emit_triangles_layout(&stream, st, 3, 1, 0,
+					   WC3C_EXEC_FUNCTION_CULL_TEX);
+		check(!stream.failed && words[start + 1] == 0x76c13403,
+		      "the textured cull begin word is 0x76c13403");
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

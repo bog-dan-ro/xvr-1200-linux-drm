@@ -28,6 +28,7 @@
 #define _WILDCAT_3D_CLIENT_H_
 
 #include <stdint.h>
+#include <string.h>		/* memcpy, for the vertex payload */
 
 /* Mirrors the DRM_WILDCAT_CMD_* classes without depending on the UAPI header. */
 #define WC3C_CMD_STATE_TRANSFORM	1u
@@ -43,8 +44,25 @@
 #define WC3C_CMD_STATE_POLYOFFSET	14u
 
 #define WC3C_MAX_ENTRIES		64u
-/* The kernel's default unlit/untextured primitive function is 0x10. */
+/*
+ * Vertex execution functions, i.e. the geometry-program entry point the begin
+ * word selects in bits[27:22].
+ *
+ * The vendor reads these out of __TC3VertexFunctionTable@0022fb60, indexed by
+ * the vertex state mask __TC3ValidateFunctions@00139acc builds
+ * (__TC3FillVertexExecAddressTable@001399ba stores the result in
+ * aSegmentIds[mode + 0xc], and every __TCDrawArrays* emitter ORs it into the
+ * begin word).  For the unlit, un-fogged, single-polygon-mode state this client
+ * produces, the only mask bits that can be set are 4 (texture or fog) and 8
+ * (GL_CULL_FACE), so the table yields exactly three entries:
+ *
+ *	table[0] = table[4] = 0x10	no culling, either vertex layout
+ *	table[8]             = 0x1a	culling, untextured
+ *	table[0xc]           = 0x1b	culling, textured
+ */
 #define WC3C_EXEC_FUNCTION		0x10u
+#define WC3C_EXEC_FUNCTION_CULL		0x1au
+#define WC3C_EXEC_FUNCTION_CULL_TEX	0x1bu
 /* One begin packet carries its vertex count in bits[8:0]. */
 #define WC3C_MAX_PRIM_VERTICES		511u
 /* Largest triangle-list chunk one begin packet can carry (170 triangles). */
@@ -162,6 +180,81 @@ struct wc3c_fragment_state {
 	uint32_t scissor_min;
 	uint32_t scissor_max;
 };
+
+/*
+ * Backface culling and the front-face winding (ABI 1.16).
+ *
+ * Transcribed from __TC3ValidateGeometry@001375b6, which is the only producer of
+ * the three packets involved:
+ *
+ *	0x1c012801  dwCullControl
+ *	0x1c811003  dwTriangleVertex{0,1,2}Function
+ *	0x1c014001  dwPackedTriangleFunctions
+ *
+ * `front_ccw` is the winding in the HARDWARE's device space, whose y axis is
+ * bottom-origin -- the same space glFrontFace is defined in -- NOT Gallium's
+ * y-down framebuffer space.  The caller owns that conversion because only it
+ * knows the render target's orientation.
+ *
+ * GL_FRONT_AND_BACK is deliberately not expressible: the vendor's triangle
+ * functions special-case only GL_FRONT (0x404) and GL_BACK (0x405), and what
+ * it does for GL_FRONT_AND_BACK was not traced.  A caller that means "cull
+ * everything" must drop the draw itself.
+ */
+struct wc3c_cull_state {
+	int enabled;		/* GL_CULL_FACE */
+	int cull_front;		/* glCullFace(GL_FRONT); otherwise GL_BACK */
+	int front_ccw;		/* glFrontFace(GL_CCW) in hardware device space */
+};
+
+static inline uint32_t wc3c_cull_control(const struct wc3c_cull_state *cull)
+{
+	uint32_t base;
+
+	/*
+	 * The vendor also leaves this non-zero for two-sided lighting and for
+	 * differing front/back polygon modes; this client has neither, so the
+	 * disabled case is exactly its dwCullControl = 0 branch.
+	 */
+	if (!cull || !cull->enabled)
+		return 0;
+	base = cull->front_ccw ? 0x408000f8u : 0xc00000f8u;
+	return base | (cull->cull_front ? 0x4000u : 0x15000u);
+}
+
+/* The three per-vertex triangle assembly functions, in stream order. */
+static inline void wc3c_cull_triangle_functions(
+	const struct wc3c_cull_state *cull, uint32_t fn[3])
+{
+	const int on = cull && cull->enabled;
+	const int ccw = !cull || cull->front_ccw;
+	const int cull_front = on && cull->cull_front;
+	const int cull_back = on && !cull->cull_front;
+
+	if (ccw) {
+		fn[0] = cull_front ? 0xd2u : 0xd0u;
+		fn[1] = fn[2] = cull_back ? 0xd3u : 0xd1u;
+	} else {
+		fn[0] = fn[2] = cull_back ? 0xd3u : 0xd1u;
+		fn[1] = cull_front ? 0xd2u : 0xd0u;
+	}
+}
+
+/* Vertex 0 at bit 0, vertex 2 at bit 3, vertex 1 at bit 6 -- the vendor's own
+ * packing, and the reason the no-cull CCW default reads 0x48. */
+static inline uint32_t wc3c_cull_packed_functions(const uint32_t fn[3])
+{
+	return (fn[0] & 3u) | ((fn[2] & 3u) << 3) | ((fn[1] & 3u) << 6);
+}
+
+/* The execution function this cull/texture combination selects. */
+static inline uint32_t wc3c_cull_exec_function(const struct wc3c_cull_state *c,
+					       int textured)
+{
+	if (!c || !c->enabled)
+		return WC3C_EXEC_FUNCTION;
+	return textured ? WC3C_EXEC_FUNCTION_CULL_TEX : WC3C_EXEC_FUNCTION_CULL;
+}
 
 /*
  * Polygon offset (GL_POLYGON_OFFSET_FILL + glPolygonOffset), the AVP decal
@@ -415,9 +508,38 @@ static inline void wc3c_end(struct wc3c_stream *s)
 }
 
 /*
- * Identity model/view/projection.  The client submits clip-space positions, so
- * the combined transform stays identity and the hardware viewport below does
- * the whole clip-to-device mapping.
+ * The combined model/view/projection matrix the geometry engine applies.
+ *
+ * `m` is 16 floats in stream order, which is ROW-MAJOR for a COLUMN VECTOR:
+ *
+ *	clip.x = m[0]x + m[1]y + m[2]z + m[3]w
+ *	clip.w = m[12]x + m[13]y + m[14]z + m[15]w
+ *
+ * i.e. the transpose of GL's column-major glLoadMatrixf order, which is exactly
+ * what __TC3ValidateGeometry@001375b6 writes: it copies pGC->modelViewProjection
+ * transposed into the state frame and then emits the frame in row order.  Proved
+ * on hardware by tests/probe/wc3dmvp.c -- m[3] moved the triangle in x by
+ * precisely 0.25 * 1920 px, and m[12] produced a real perspective divide.
+ *
+ * Execution function 0x10 (and the cull variants 0x1a/0x1b) applies this matrix,
+ * so a client may submit either object-space vertices with a real matrix or
+ * clip-space vertices with the identity.
+ */
+static inline void wc3c_emit_transform(struct wc3c_stream *s, const float *m)
+{
+	unsigned i;
+
+	wc3c_begin(s, WC3C_CMD_STATE_TRANSFORM);
+	wc3c_put(s, 0x1d000010);
+	for (i = 0; i < 16; i++)
+		wc3c_put_f(s, m[i]);
+	wc3c_end(s);
+}
+
+/*
+ * Identity model/view/projection, for a client that submits clip-space
+ * positions: the combined transform stays identity and the hardware viewport
+ * below does the whole clip-to-device mapping.
  */
 static inline void wc3c_emit_transform_identity(struct wc3c_stream *s)
 {
@@ -480,28 +602,33 @@ static inline void wc3c_emit_viewport(struct wc3c_stream *s,
  * front/back cull functions.  Reordering these is known to be accepted by the
  * validator but is not the producer order, so it is not done.
  */
-static inline void wc3c_emit_default_state(struct wc3c_stream *s)
+static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
+						const struct wc3c_cull_state *cull)
 {
+	uint32_t trifn[3];
+
+	wc3c_cull_triangle_functions(cull, trifn);
+
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode disabled */
 	wc3c_put(s, 0x1c010001);
 	wc3c_put(s, 0x000000da);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* cull control: none */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* cull control */
 	wc3c_put(s, 0x1c012801);
-	wc3c_put(s, 0x00000000);
+	wc3c_put(s, wc3c_cull_control(cull));
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* triangle functions (CCW) */
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* triangle functions */
 	wc3c_put(s, 0x1c811003);
-	wc3c_put(s, 0x000000d0);
-	wc3c_put(s, 0x000000d1);
-	wc3c_put(s, 0x000000d1);
+	wc3c_put(s, trifn[0]);
+	wc3c_put(s, trifn[1]);
+	wc3c_put(s, trifn[2]);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed triangle func 0x48 */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed triangle functions */
 	wc3c_put(s, 0x1c014001);
-	wc3c_put(s, 0x00000048);
+	wc3c_put(s, wc3c_cull_packed_functions(trifn));
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* polygon offset factor */
@@ -557,6 +684,12 @@ static inline void wc3c_emit_default_state(struct wc3c_stream *s)
 	wc3c_put(s, 0x000000c4);
 	wc3c_put(s, 0x000000c4);
 	wc3c_end(s);
+}
+
+/* The fresh-context, no-culling form. */
+static inline void wc3c_emit_default_state(struct wc3c_stream *s)
+{
+	wc3c_emit_default_state_cull(s, (const struct wc3c_cull_state *)0);
 }
 
 /*
@@ -1202,12 +1335,13 @@ static inline void wc3c_emit_polygon_offset_state(
  * a textured triangle's vertex state mask is 4 and
  * __TC3VertexFunctionTable[4] == __TC3VertexFunctionTable[0] == 0x10.
  */
-static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
-					  const float *vertices,
-					  uint32_t n_vertices)
+static inline void wc3c_emit_triangles_iva(struct wc3c_stream *s,
+					   const float *vertices,
+					   uint32_t n_vertices,
+					   uint32_t floats_per_vertex,
+					   uint32_t iva, uint32_t exec_function)
 {
-	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
-	uint32_t iva = 0x70013400;	/* packed ST2 + RGB3 + XYZ3 */
+	uint32_t exec_word = (exec_function << 22) | 0x70000401;
 	uint32_t begin;
 	uint32_t i;
 
@@ -1216,14 +1350,58 @@ static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
 		return;
 	}
 	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
+	i = n_vertices * floats_per_vertex;
 
 	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
 	wc3c_put(s, 0x6201433a);
 	wc3c_put(s, begin);
-	for (i = 0; i < n_vertices * WC3C_ST_FLOATS_PER_VERTEX; i++)
-		wc3c_put_f(s, vertices[i]);
+	/*
+	 * The vertex payload is the hot loop of the whole emitter -- profiling
+	 * glwcscene put this function at 17.1% of a frame, entirely in the
+	 * per-float bounds check and store.  A float and a uint32_t are the same
+	 * four bytes in the stream, so one bounds check and one memcpy say
+	 * exactly what the loop said.
+	 */
+	if (s->failed || i > s->capacity - s->count) {
+		s->failed = 1;
+		return;
+	}
+	memcpy(&s->words[s->count], vertices, (size_t)i * sizeof(uint32_t));
+	s->count += i;
 	wc3c_put(s, 0x61c00000);
 	wc3c_end(s);
+}
+
+/*
+ * One triangle-list packet in whichever of the four packed layouts the active
+ * texture and alpha state selects, with the execution function the cull state
+ * selects.  This is the general form; the four fixed-function wrappers below
+ * are the no-cull cases and emit byte-identical streams to what they always did.
+ */
+static inline void wc3c_emit_triangles_layout(struct wc3c_stream *s,
+					      const float *vertices,
+					      uint32_t n_vertices,
+					      int textured, int rgba,
+					      uint32_t exec_function)
+{
+	uint32_t iva = textured ? (rgba ? 0x70014400u : 0x70013400u)
+				: (rgba ? 0x70004400u : 0x70003400u);
+	uint32_t floats = textured ?
+		(rgba ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
+			WC3C_ST_FLOATS_PER_VERTEX) :
+		(rgba ? WC3C_RGBA_FLOATS_PER_VERTEX : WC3C_FLOATS_PER_VERTEX);
+
+	wc3c_emit_triangles_iva(s, vertices, n_vertices, floats, iva,
+				exec_function);
+}
+
+static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
+					  const float *vertices,
+					  uint32_t n_vertices)
+{
+	wc3c_emit_triangles_iva(s, vertices, n_vertices,
+				WC3C_ST_FLOATS_PER_VERTEX, 0x70013400,
+				WC3C_EXEC_FUNCTION);
 }
 
 /*
@@ -1242,24 +1420,9 @@ static inline void wc3c_emit_triangles_st_rgba(struct wc3c_stream *s,
 					       const float *vertices,
 					       uint32_t n_vertices)
 {
-	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
-	uint32_t iva = 0x70014400;	/* packed ST2 + RGBA4 + XYZ3 */
-	uint32_t begin;
-	uint32_t i;
-
-	if (!n_vertices || n_vertices % 3 || n_vertices > WC3C_MAX_PRIM_VERTICES) {
-		s->failed = 1;
-		return;
-	}
-	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
-
-	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
-	wc3c_put(s, 0x6201433a);
-	wc3c_put(s, begin);
-	for (i = 0; i < n_vertices * WC3C_ST_RGBA_FLOATS_PER_VERTEX; i++)
-		wc3c_put_f(s, vertices[i]);
-	wc3c_put(s, 0x61c00000);
-	wc3c_end(s);
+	wc3c_emit_triangles_iva(s, vertices, n_vertices,
+				WC3C_ST_RGBA_FLOATS_PER_VERTEX, 0x70014400,
+				WC3C_EXEC_FUNCTION);
 }
 
 /*
@@ -1274,24 +1437,9 @@ static inline void wc3c_emit_triangles(struct wc3c_stream *s,
 				       const float *vertices,
 				       uint32_t n_vertices)
 {
-	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
-	uint32_t iva = 0x70003400;	/* packed RGB3 + XYZ3 */
-	uint32_t begin;
-	uint32_t i;
-
-	if (!n_vertices || n_vertices % 3 || n_vertices > WC3C_MAX_PRIM_VERTICES) {
-		s->failed = 1;
-		return;
-	}
-	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
-
-	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
-	wc3c_put(s, 0x6201433a);
-	wc3c_put(s, begin);
-	for (i = 0; i < n_vertices * WC3C_FLOATS_PER_VERTEX; i++)
-		wc3c_put_f(s, vertices[i]);
-	wc3c_put(s, 0x61c00000);
-	wc3c_end(s);
+	wc3c_emit_triangles_iva(s, vertices, n_vertices,
+				WC3C_FLOATS_PER_VERTEX, 0x70003400,
+				WC3C_EXEC_FUNCTION);
 }
 
 /*
@@ -1303,24 +1451,9 @@ static inline void wc3c_emit_triangles_rgba(struct wc3c_stream *s,
 					    const float *vertices,
 					    uint32_t n_vertices)
 {
-	uint32_t exec_word = (WC3C_EXEC_FUNCTION << 22) | 0x70000401;
-	uint32_t iva = 0x70004400;	/* packed RGBA4 + XYZ3 */
-	uint32_t begin;
-	uint32_t i;
-
-	if (!n_vertices || n_vertices % 3 || n_vertices > WC3C_MAX_PRIM_VERTICES) {
-		s->failed = 1;
-		return;
-	}
-	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
-
-	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES);
-	wc3c_put(s, 0x6201433a);
-	wc3c_put(s, begin);
-	for (i = 0; i < n_vertices * WC3C_RGBA_FLOATS_PER_VERTEX; i++)
-		wc3c_put_f(s, vertices[i]);
-	wc3c_put(s, 0x61c00000);
-	wc3c_end(s);
+	wc3c_emit_triangles_iva(s, vertices, n_vertices,
+				WC3C_RGBA_FLOATS_PER_VERTEX, 0x70004400,
+				WC3C_EXEC_FUNCTION);
 }
 
 /*
@@ -1349,8 +1482,10 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
  * Split out of wc3c_build_draw so one state block can be shared by several
  * primitive packets in a single submission; the word sequence is unchanged.
  */
-static inline int wc3c_emit_state_block(struct wc3c_stream *s,
-					uint32_t width, uint32_t height)
+static inline int wc3c_emit_state_block_hw(struct wc3c_stream *s,
+					   uint32_t width, uint32_t height,
+					   const float *mvp,
+					   const struct wc3c_cull_state *cull)
 {
 	s->count = 0;
 	s->entry_count = 0;
@@ -1358,10 +1493,20 @@ static inline int wc3c_emit_state_block(struct wc3c_stream *s,
 	if (!width || !height || width > 0x10000 || height > 0x10000)
 		return -1;
 
-	wc3c_emit_transform_identity(s);
+	if (mvp)
+		wc3c_emit_transform(s, mvp);
+	else
+		wc3c_emit_transform_identity(s);
 	wc3c_emit_viewport(s, width, height);
-	wc3c_emit_default_state(s);
+	wc3c_emit_default_state_cull(s, cull);
 	return s->failed ? -1 : 0;
+}
+
+static inline int wc3c_emit_state_block(struct wc3c_stream *s,
+					uint32_t width, uint32_t height)
+{
+	return wc3c_emit_state_block_hw(s, width, height, (const float *)0,
+					(const struct wc3c_cull_state *)0);
 }
 
 /*

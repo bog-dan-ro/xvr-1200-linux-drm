@@ -273,7 +273,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXTURE |
 				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE |
 				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET |
-				  DRM_WILDCAT_FEATURE_SCISSOR;
+				  DRM_WILDCAT_FEATURE_SCISSOR |
+				  DRM_WILDCAT_FEATURE_HW_TNL;
 		if (wc->truecolor && wc->fb &&
 		    !wc->context3d.target.explicit_base)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK;
@@ -469,7 +470,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
 	u32 combine, operand, configuration;
-	u32 begin, count, stride, depth_func, alpha_func;
+	u32 begin, count, stride, exec_fn, depth_func, alpha_func;
 	u32 tex_width = 0, tex_height = 0;
 	bool blend, scissor, depth_test, alpha_test, depth_output, alpha_output;
 	bool texture;
@@ -924,19 +925,53 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * (exec & 0x8ffffbfe) | IVA, with the count in bits[8:0].  The IVA
 		 * word's texcoord field is bits[17:15] (2 components = 0x10000) and
 		 * its colour field bits[14:12] (RGB 0x3000, RGBA 0x4000), so these
-		 * four are the exposed layouts.  The execution selector 0x74000401
-		 * is common to all of them.
+		 * four are the exposed layouts.  The vertex execution function is
+		 * bits[27:22]; split it off so the IVA can be checked on its own.
 		 */
-		if (top == 0x74003400)
+		exec_fn = (begin >> 22) & 0x3f;
+		switch (top & ~0x0fc00000u) {
+		case 0x70003400:
 			stride = 6;	/* RGB3  + XYZ3 */
-		else if (top == 0x74004400)
+			break;
+		case 0x70004400:
 			stride = 7;	/* RGBA4 + XYZ3 */
-		else if (top == 0x74013400)
+			break;
+		case 0x70013400:
 			stride = 8;	/* ST2 + RGB3  + XYZ3 */
-		else if (top == 0x74014400)
+			break;
+		case 0x70014400:
 			stride = 9;	/* ST2 + RGBA4 + XYZ3 */
-		else
+			break;
+		default:
 			return -EINVAL;
+		}
+		/*
+		 * ABI 1.16.  The vendor picks the vertex execution function from
+		 * __TC3VertexFunctionTable[vertexStateMask] and puts it in this
+		 * word (__TC3FillVertexExecAddressTable@001399ba feeding
+		 * aSegmentIds[mode + 0xc], read back by every __TCDrawArrays*
+		 * emitter).  For the unlit, un-fogged state this driver produces,
+		 * the mask is only (texture ? 4 : 0) | (cull ? 8 : 0), so the
+		 * table yields exactly three functions:
+		 *
+		 *   mask 0 or 4  -> 0x10   no culling, either vertex layout
+		 *   mask 8       -> 0x1a   culling, untextured
+		 *   mask 0xc     -> 0x1b   culling, textured
+		 *
+		 * Enforcing the pairing keeps the accepted set exactly the set the
+		 * vendor can produce.  Culling itself is configured by the ordinary
+		 * 0x1c012801 / 0x1c811003 / 0x1c014001 packets, which the CLIPCULL
+		 * and RASTER classes above already carry.
+		 */
+		if (exec_fn == 0x1a) {
+			if (stride > 7)
+				return -EINVAL;
+		} else if (exec_fn == 0x1b) {
+			if (stride < 8)
+				return -EINVAL;
+		} else if (exec_fn != 0x10) {
+			return -EINVAL;
+		}
 		if (!count || count % 3 || count > 510 ||
 		    n != 3 + count * stride ||
 		    stride != validation->vertex_stride)

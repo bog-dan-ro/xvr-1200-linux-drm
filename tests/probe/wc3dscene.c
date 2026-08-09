@@ -51,6 +51,12 @@
 
 static int fd;
 static unsigned W, H;
+/* -c: GL backface culling (cull BACK, front CCW), which is what the Mesa
+ * driver now emits whenever the application enables GL_CULL_FACE.  It changes
+ * three state words AND the vertex execution function -- 0x1a instead of 0x10,
+ * __TC3VertexFunctionTable[8] -- so it is the one part of the shipped hardware
+ * T&L configuration this benchmark could not otherwise reach. */
+static int cull;
 static uint32_t *cmd;
 static uint32_t ncmd;
 static struct drm_wildcat_cmd_entry ent[DRM_WILDCAT_SUBMIT_MAX_ENTRIES];
@@ -190,12 +196,14 @@ static void emit_state(const float mvp[16])
 	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
 	emit(0x1c010001); emit(0x000000da); end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
-	emit(0x1c012801); emit(0x00000000); end_entry();
+	emit(0x1c012801); emit(cull ? 0x408150f8 : 0x00000000); end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
-	emit(0x1c811003); emit(0x000000d0); emit(0x000000d1); emit(0x000000d1);
+	emit(0x1c811003); emit(0x000000d0);
+	emit(cull ? 0x000000d3 : 0x000000d1);
+	emit(cull ? 0x000000d3 : 0x000000d1);
 	end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
-	emit(0x1c014001); emit(0x00000048); end_entry();
+	emit(0x1c014001); emit(cull ? 0x000000d8 : 0x00000048); end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_CLIPCULL);
 	emit(0x1c01d801); emit(0x00000000); end_entry();
 	begin_entry(DRM_WILDCAT_CMD_STATE_RASTER);
@@ -234,7 +242,7 @@ static void emit_trailer(void)
 static double emit_prim(unsigned first, unsigned count, int hwtl,
 			const float mvp[16])
 {
-	uint32_t exec_word = (0x10u << 22) | 0x70000401;
+	uint32_t exec_word = ((cull ? 0x1au : 0x10u) << 22) | 0x70000401;
 	uint32_t begin1 = (exec_word & 0x8ffffbfe) | 0x70003400 | (count * 3);
 	double area = 0;
 	unsigned i, v;
@@ -356,8 +364,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-s") && i + 1 < (unsigned)argc) size = atof(argv[++i]);
 		else if (!strcmp(argv[i], "-d") && i + 1 < (unsigned)argc) node = argv[++i];
 		else if (!strcmp(argv[i], "-m") && i + 1 < (unsigned)argc) hwtl = !strcmp(argv[++i], "hwtl");
+		else if (!strcmp(argv[i], "-c")) cull = 1;
 		else { fprintf(stderr, "usage: %s [-t tris] [-s size] [-f frames] "
-				"[-m pre|hwtl] [-d node]\n"
+				"[-m pre|hwtl] [-c] [-d node]\n"
 				"       -T min seconds per rep (default 10), "
 				"-r reps (default 3)\n", argv[0]); return 2; }
 	}
@@ -396,9 +405,10 @@ int main(int argc, char **argv)
 	mat_perspective(proj, 60.0f, (float)W / (float)H, 1.0f, 20.0f);
 
 	if (reps > 16) reps = 16;
-	printf("wc3dscene: %s, %u triangles/frame, size %.3f, %ux%u\n",
+	printf("wc3dscene: %s%s, %u triangles/frame, size %.3f, %ux%u\n",
 	       hwtl ? "hwtl (object space + real MVP)" :
 		      "pre (CPU-transformed NDC + identity)",
+	       cull ? " + cull BACK (exec 0x1a)" : "",
 	       tris, size, W, H);
 	printf("  %d reps of >=%.1f s each\n", reps, min_s);
 	printf("  max_command_bytes %llu -> %u prims/submit, %u tris/submit\n\n",
