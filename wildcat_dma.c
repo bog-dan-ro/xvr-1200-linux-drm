@@ -2087,6 +2087,9 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	    n_words > WC_RING_SLOT_BYTES / sizeof(u32) -
 		      WC3D_MAX_DRAW_PREFIX_WORDS)
 		return -EINVAL;
+	ret = wc_thermal_guard(wc);
+	if (ret)
+		return ret;
 
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->dma_stopping)) {

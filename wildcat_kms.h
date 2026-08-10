@@ -42,6 +42,7 @@
 #include <linux/log2.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_aperture.h>
 #include <drm/drm_atomic.h>
@@ -109,6 +110,14 @@
 #define WC_FB_ADDRESS_WINDOW_WORDS 0x00010000u
 #define WC_VRAM_CPU	0x01e00000u	/* proven CPU-decodable span (30MB) */
 #define WC_SCRATCH_SIZE	(2048u * 1200u)	/* 8bpp shadow: max stride * height */
+
+/* Solaris jfb_thermal_arm() uses these exact LM75 thresholds.  Linux keeps
+ * the sensor's firmware-programmed T_os/T_hyst registers untouched and uses
+ * the values as a software submission guard. */
+#define WC_THERMAL_TRIP_MDEG	70000
+#define WC_THERMAL_HYST_MDEG	65000
+#define WC_THERMAL_POLL_MS	1000
+#define WC_THERMAL_RECHECK_MS	20
 
 /* One bit-banged I2C bus on a Cougar GPIO register (WC_I2C_SENSOR carries
  * the board's LM75 thermal sensor, WC_I2C_DDC the monitor's DDC/EDID; see
@@ -286,6 +295,14 @@ struct wildcat_device {
 	struct wc_i2c_bus i2c_sensor;	/* LM75 thermal (WC_I2C_SENSOR) */
 	struct wc_i2c_bus i2c_ddc;	/* head-0 monitor DDC (WC_I2C_DDC) */
 	bool have_sensor, have_ddc;
+	struct delayed_work thermal_work;
+	bool thermal_monitor_active;
+	bool thermal_sensor_present;
+	bool thermal_throttled;
+	s32 thermal_mdeg;
+	u32 thermal_samples;
+	u32 thermal_read_errors;
+	u32 thermal_throttle_events;
 
 	/* mode-set state (config-header straps + pipe-0 routing words) */
 	u32 fb_base32;			/* low 32 bits of BAR0 bus address */
@@ -462,6 +479,9 @@ int wc_i2c_register(struct device *parent, struct wc_i2c_bus *bus,
 		    const char *name, void __iomem *ctl, int shift,
 		    bool scl_sense);
 int wc_lm75_read16(struct wc_i2c_bus *bus, u8 reg, s32 *mdeg);
+void wc_thermal_monitor_start(struct wildcat_device *wc);
+void wc_thermal_monitor_stop(struct wildcat_device *wc);
+int wc_thermal_guard(struct wildcat_device *wc);
 
 /* ---- wildcat_modeset.c -------------------------------------------------- */
 enum drm_mode_status wc_mode_check(struct wildcat_device *wc,

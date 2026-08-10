@@ -2047,6 +2047,14 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   param_swap_vblank);
 	seq_printf(m, "irq_counts        %u total, %u DMA, %u VRT, %u pause\n",
 		   wc->intrs, wc->dma_intrs, wc->vblank_intrs, wc->pause_intrs);
+	seq_printf(m,
+		   "thermal          %d mC, monitor %s, DRAW %s, samples %u, errors %u, throttle events %u (trip %d / hyst %d mC)\n",
+		   READ_ONCE(wc->thermal_mdeg),
+		   READ_ONCE(wc->thermal_monitor_active) ? "on" : "off",
+		   READ_ONCE(wc->thermal_throttled) ? "slow" : "normal",
+		   wc->thermal_samples, wc->thermal_read_errors,
+		   wc->thermal_throttle_events, WC_THERMAL_TRIP_MDEG,
+		   WC_THERMAL_HYST_MDEG);
 	seq_printf(m, "vblank_irq        %s\n",
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",
@@ -2260,6 +2268,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 
 		/* probe the LM75 once: no/other board variant -> no hwmon */
 		if (wc_lm75_read16(&wc->i2c_sensor, 0, &mdeg) == 0) {
+			wc->thermal_sensor_present = true;
+			wc->thermal_mdeg = mdeg;
 			hdev = devm_hwmon_device_register_with_info(&pdev->dev,
 					"wildcat", &wc->i2c_sensor,
 					&wc_hwmon_chip, NULL);
@@ -2380,6 +2390,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	    (param_dmatest >= 2 || param_dmabench > 0))
 		drm_info(dev,
 			 "raw DMA 2D tests skipped for current Tomcat firmware state\n");
+	wc_thermal_monitor_start(wc);
 	return 0;
 }
 static void wildcat_pci_remove(struct pci_dev *pdev)
@@ -2388,6 +2399,7 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 	struct wildcat_device *wc = to_wildcat(dev);
 
 	WRITE_ONCE(wc->dma_stopping, true);
+	wc_thermal_monitor_stop(wc);
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
 	wc_dma_shutdown(wc, pdev);
@@ -2400,6 +2412,7 @@ static void wildcat_pci_shutdown(struct pci_dev *pdev)
 	struct wildcat_device *wc = to_wildcat(dev);
 
 	WRITE_ONCE(wc->dma_stopping, true);
+	wc_thermal_monitor_stop(wc);
 	drm_atomic_helper_shutdown(dev);
 	wc_dma_shutdown(wc, pdev);
 }

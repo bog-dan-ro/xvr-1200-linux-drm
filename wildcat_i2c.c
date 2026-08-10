@@ -140,3 +140,91 @@ const struct hwmon_chip_info wc_hwmon_chip = {
 	.ops = &wc_hwmon_ops,
 	.info = wc_hwmon_info,
 };
+
+/*
+ * jfb_thermal_arm() programs 70 C T_os with 65 C hysteresis, and its IRQ
+ * handler only reports the transition.  Keep the firmware's LM75 registers
+ * untouched here: the monitor implements the same thresholds in software and
+ * the DRAW path inserts a bounded delay while hot.  Polling runs in process
+ * context because the bit-banged I2C adapter may sleep.
+ */
+static void wc_thermal_monitor_work(struct work_struct *work)
+{
+	struct wildcat_device *wc = container_of(to_delayed_work(work),
+						 struct wildcat_device,
+						 thermal_work);
+	s32 mdeg;
+	int ret;
+
+	if (!READ_ONCE(wc->thermal_monitor_active))
+		return;
+
+	ret = wc_lm75_read16(&wc->i2c_sensor, 0, &mdeg);
+	if (ret) {
+		wc->thermal_read_errors++;
+		dev_warn_ratelimited(wc->drm.dev,
+			"LM75 temperature read failed (%d); thermal guard retains its previous state\n",
+			ret);
+	} else {
+		WRITE_ONCE(wc->thermal_mdeg, mdeg);
+		wc->thermal_samples++;
+		if (!READ_ONCE(wc->thermal_throttled) &&
+		    mdeg >= WC_THERMAL_TRIP_MDEG) {
+			WRITE_ONCE(wc->thermal_throttled, true);
+			wc->thermal_throttle_events++;
+			drm_warn(&wc->drm,
+				 "GPU temperature %d.%03u C reached the %d C jfb limit; slowing DRAW submission\n",
+				 mdeg / 1000, (u32)(mdeg % 1000),
+				 WC_THERMAL_TRIP_MDEG / 1000);
+		} else if (READ_ONCE(wc->thermal_throttled) &&
+			   mdeg <= WC_THERMAL_HYST_MDEG) {
+			WRITE_ONCE(wc->thermal_throttled, false);
+			drm_info(&wc->drm,
+				 "GPU temperature %d.%03u C is below %d C; DRAW submission restored\n",
+				 mdeg / 1000, (u32)(mdeg % 1000),
+				 WC_THERMAL_HYST_MDEG / 1000);
+		}
+	}
+
+	if (READ_ONCE(wc->thermal_monitor_active))
+		schedule_delayed_work(&wc->thermal_work,
+				      msecs_to_jiffies(WC_THERMAL_POLL_MS));
+}
+
+void wc_thermal_monitor_start(struct wildcat_device *wc)
+{
+	if (!wc->thermal_sensor_present)
+		return;
+
+	INIT_DELAYED_WORK(&wc->thermal_work, wc_thermal_monitor_work);
+	WRITE_ONCE(wc->thermal_monitor_active, true);
+	schedule_delayed_work(&wc->thermal_work, 0);
+	drm_info(&wc->drm,
+		 "thermal guard: poll %u ms, slow DRAW at %d C, restore below %d C\n",
+		 WC_THERMAL_POLL_MS, WC_THERMAL_TRIP_MDEG / 1000,
+		 WC_THERMAL_HYST_MDEG / 1000);
+}
+
+void wc_thermal_monitor_stop(struct wildcat_device *wc)
+{
+	if (!READ_ONCE(wc->thermal_monitor_active))
+		return;
+
+	WRITE_ONCE(wc->thermal_monitor_active, false);
+	cancel_delayed_work_sync(&wc->thermal_work);
+}
+
+int wc_thermal_guard(struct wildcat_device *wc)
+{
+	if (!READ_ONCE(wc->thermal_monitor_active) ||
+	    !READ_ONCE(wc->thermal_throttled))
+		return 0;
+	if (READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+
+	/* A ring slot holds at most one DRAW, so delaying each new producer
+	 * materially reduces sustained engine load without failing the client or
+	 * disturbing scanout.  The one-second monitor clears this at 65 C. */
+	msleep(WC_THERMAL_RECHECK_MS);
+	return READ_ONCE(wc->dma_stopping) ? -ENODEV : 0;
+}
