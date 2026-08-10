@@ -1925,13 +1925,24 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		 * The aperture holds what the scanout path wrote there:
 		 * little-endian words of the red-low permutation, i.e. bytes
 		 * R,G,B,X ascending.  Undo both to hand back the canonical
-		 * XRGB8888 the rest of this ABI speaks (wc_xrgb_to_rlow is its
-		 * own inverse).  The unused byte is cleared rather than passed
-		 * on, since the hardware leaves it 0xff.
+		 * ARGB8888 the rest of this ABI speaks (wc_xrgb_to_rlow is its
+		 * own inverse, and preserves bytes 1 and 3).
+		 *
+		 * The top byte is passed through rather than cleared.  It used
+		 * to be masked off as "unused, the hardware leaves it 0xff",
+		 * which is true only while the framebuffer is configured
+		 * WITHOUT an alpha buffer -- and that is a configuration, not a
+		 * hardware limit: the vendor DDX advertised 8-bit alpha visuals
+		 * with alphaMask 0xff000000 (WCDescribeVisualConfig@00013cfb),
+		 * i.e. this very byte, and the client clears the 0x80000000
+		 * "no alpha buffer" bit for them
+		 * (WCRendInitializeContext@0004ef2e).  Masking here would throw
+		 * the destination alpha away before any caller could see it.
+		 * A caller whose GL format carries no alpha substitutes 1.0
+		 * itself.
 		 */
 		for (x = 0; x < a->width; x++)
-			row[x] = wc_xrgb_to_rlow(le32_to_cpu(stored[x])) &
-				 0x00ffffffu;
+			row[x] = wc_xrgb_to_rlow(le32_to_cpu(stored[x]));
 		if (copy_to_user(u64_to_user_ptr(a->data + (u64)y * stride),
 				 row, row_bytes)) {
 			ret = -EFAULT;

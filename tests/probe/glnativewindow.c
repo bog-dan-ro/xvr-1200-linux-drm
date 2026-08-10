@@ -145,6 +145,24 @@ int main(void)
 	glMatrixMode(GL_MODELVIEW);
 	glLoadIdentity();
 
+	/*
+	 * 0. Destination alpha, reported not asserted.
+	 *
+	 * The framebuffer's alpha byte is the top byte of the 32-bit pixel --
+	 * the same one the vendor's alphaMask 0xff000000 names.  Whether the
+	 * hardware stores anything there depends on the 0x80000000 "no alpha
+	 * buffer" bit in the framebuffer-mode state word: with it set the
+	 * hardware leaves 0xff, so a clear to alpha 0.25 still reads 255.
+	 * Printed so the two configurations can be told apart at a glance.
+	 */
+	glClearColor(0.0f, 0.0f, 0.0f, 0.25f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFinish();
+	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	printf("  destination alpha after glClearColor(a=0.25): %d "
+	       "(64 = the hardware stores alpha, 255 = no alpha buffer)\n",
+	       pixels[3]);
+
 	/* 1. A clear must reach the readback, everywhere. */
 	glClearColor(clear_rgb[0], clear_rgb[1], clear_rgb[2], 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
