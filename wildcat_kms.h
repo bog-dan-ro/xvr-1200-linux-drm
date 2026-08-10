@@ -210,7 +210,7 @@ struct wc_job {
  */
 
 /* One live texture allocation.  `blocks` is what was taken from the free list,
- * so FREE returns exactly that; width/height are what the sampler's
+ * so FREE returns exactly that; target/width/height/depth are what the sampler's
  * configuration word is validated against, which is what stops a client
  * declaring a texture larger than it owns. */
 struct wc_tex_alloc {
@@ -218,7 +218,8 @@ struct wc_tex_alloc {
 	u32 address;		/* encoded hardware address returned to userspace */
 	u32 logical_address;	/* linear allocator address, in 4-byte units */
 	u32 blocks;		/* 2048-byte allocator blocks */
-	u32 width, height;
+	u32 target;
+	u32 width, height, depth;
 	/* File that allocated it: postclose frees every one it owns, or a
 	 * crashed client would leak texture memory until module unload. */
 	struct drm_file *owner;
@@ -517,11 +518,12 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
-		u32 clear_depth, u64 *out_seq);
+			u32 clear_depth, u32 color_write_mask,
+			bool alpha_buffer, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
-int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
-		    u32 height, u32 address, void *buffer);
+int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
+		    u32 width, u32 height, u32 depth, u32 address, void *buffer);
 int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
 		      u32 region, u32 word_offset, u32 word_count,
 		      u32 *buffer);
@@ -540,6 +542,7 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 capacity_words, u32 buffers,
 			     u32 clear_color, u32 clear_depth,
+			     u32 color_write_mask, bool alpha_buffer,
 			     u32 *out_words, bool *out_first_use);
 int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
@@ -552,11 +555,11 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				u32 *setup_words, u32 *close_words);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table);
-int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 width,
-			   u32 height, u32 address, u32 load_mask,
+int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
+			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
 			   u32 route_mask, u32 *out_words);
-int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 width,
-			     u32 height, u32 address, u32 cougar,
+int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 target,
+			     u32 width, u32 height, u32 depth, u32 address, u32 cougar,
 			     u32 *out_words);
 int wc_3d_build_tex_close(__le32 *dst, u32 capacity_words, u32 *out_words);
 

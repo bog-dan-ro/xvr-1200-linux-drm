@@ -703,16 +703,18 @@ wc3d_build_preamble(struct wc3d_writer *writer,
  * Exact RHEL3 ICDClear -> CGClear/CGClearPbuffer operation.  The target must
  * already be bound.  clear_color uses the vendor's packed AABBGGRR value;
  * 0xff000000 is opaque black.  clear_depth uses the vendor's unsigned depth
- * representation; the GL 1.x maximum is 0xffffff00.
+ * representation; the GL 1.x maximum is 0xffffff00.  color_write_mask is the
+ * vendor RGBA byte mask paired with the packed clear colour.
  *
  * The clear changes routing and fragment state, so the caller must restore the
  * dynamic target preamble before ordinary geometry.
  */
 static inline int
-wc3d_build_fragment_clear(struct wc3d_writer *writer,
-			  const struct wc3d_target *target,
-			  wc3d_u32 buffers, wc3d_u32 clear_color,
-			  wc3d_u32 clear_depth)
+wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
+				 const struct wc3d_target *target,
+				 wc3d_u32 buffers, wc3d_u32 clear_color,
+				 wc3d_u32 clear_depth,
+				 wc3d_u32 color_write_mask)
 {
 	wc3d_u32 start = writer->count;
 
@@ -737,7 +739,7 @@ wc3d_build_fragment_clear(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00330000) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
-		      0xffffffff : 0x00000000) ||
+		      color_write_mask : 0x00000000) ||
 	    wc3d_put(writer, 0x64000303) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
@@ -751,6 +753,16 @@ wc3d_build_fragment_clear(struct wc3d_writer *writer,
 	    writer->count - start != WC3D_PBUFFER_CLEAR_WORDS)
 		return -1;
 	return 0;
+}
+
+static inline int
+wc3d_build_fragment_clear(struct wc3d_writer *writer,
+			  const struct wc3d_target *target,
+			  wc3d_u32 buffers, wc3d_u32 clear_color,
+			  wc3d_u32 clear_depth)
+{
+	return wc3d_build_fragment_clear_masked(writer, target, buffers,
+					   clear_color, clear_depth, 0xffffffff);
 }
 
 static inline int
@@ -954,11 +966,12 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 	return 0;
 }
 
-/* ---- P3 texture memory, gate 1 (upload + readback, no sampling) --------- *
+/* ---- Texture memory upload/readback ------------------------------------ *
  *
  * Both blocks are transcriptions of the RHEL3 *kernel* driver's own texture
- * DMA immediate-word images, restricted to the bounded bring-up case: 2D,
- * RGBA8, level 0, border 0, extent 1, allocMode 0, one alloc-owning Cougar.
+ * DMA immediate-word images.  ABI 1.21 extends the hardware-proved 2D RGBA8
+ * case with the same producer's dimension-3 setup/configuration and W/H/D
+ * transfer geometry; format, level, border and allocation mode stay bounded.
  * Word-by-word evidence and the envelope arithmetic that pins every packet
  * length are in findings/phase7_dri/p3_texture_command_oracle_2026-07-31.md
  * section 5 (and the companion p3_texture_word_level_spec, sections 5b/6/7).
@@ -980,14 +993,21 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 /* RGBA8: __CGTexelFormatTable[0], restore bits 0x00f08000 / save 0x00f08000. */
 #define WC3D_TEX_RGBA8_UPLOAD_CMD	0x36f08000u
 #define WC3D_TEX_RGBA8_READBACK_CMD	0x42f08000u
-/* CGSetupControl[dimension=2] | 0x1000000. */
+/* CGSetupControl[dimension] | 0x1000000. */
 #define WC3D_TEX_SETUP_CONTROL_2D	0x01001000u
+#define WC3D_TEX_SETUP_CONTROL_3D	0x01002000u
 /* One allocator block is 2048 bytes; the address register counts 4-byte units,
  * so one block advances the address by 0x200.  RGBA8 tiles 16x32 texels. */
 #define WC3D_TEX_BLOCK_BYTES		2048u
 #define WC3D_TEX_ADDRESS_PER_BLOCK	0x200u
 #define WC3D_TEX_RGBA8_TILE_W		16u
 #define WC3D_TEX_RGBA8_TILE_H		32u
+#define WC3D_TEX_RGBA8_VOLUME_TILE_W	8u
+#define WC3D_TEX_RGBA8_VOLUME_TILE_H	8u
+#define WC3D_TEX_RGBA8_VOLUME_TILE_D	8u
+
+#define WC3D_TEX_TARGET_2D		2u
+#define WC3D_TEX_TARGET_3D		3u
 
 /*
  * PassThrough segment bracket.
@@ -1048,8 +1068,8 @@ static inline int wc3d_tex_is_pot(wc3d_u32 v)
 	return v && !(v & (v - 1u));
 }
 
-/* RGBA8 footprint in allocator blocks: ceil(w/16) * ceil(h/32).  16*32*4 =
- * 2048 == one block, so this is exact for the bounded case. */
+/* RGBA8 footprint in allocator blocks.  The RHEL3 map producer uses 16x32 for
+ * dimension 2 and 8x8x8 for dimension 3; either tile is exactly 2048 bytes. */
 static inline wc3d_u32 wc3d_tex_rgba8_blocks(wc3d_u32 width, wc3d_u32 height)
 {
 	wc3d_u32 tiles_x = (width + WC3D_TEX_RGBA8_TILE_W - 1u) /
@@ -1060,15 +1080,52 @@ static inline wc3d_u32 wc3d_tex_rgba8_blocks(wc3d_u32 width, wc3d_u32 height)
 	return tiles_x * tiles_y;
 }
 
+static inline wc3d_u32
+wc3d_tex_rgba8_volume_blocks(wc3d_u32 width, wc3d_u32 height,
+			     wc3d_u32 depth)
+{
+	wc3d_u32 tiles_x = (width + WC3D_TEX_RGBA8_VOLUME_TILE_W - 1u) /
+			   WC3D_TEX_RGBA8_VOLUME_TILE_W;
+	wc3d_u32 tiles_y = (height + WC3D_TEX_RGBA8_VOLUME_TILE_H - 1u) /
+			   WC3D_TEX_RGBA8_VOLUME_TILE_H;
+	wc3d_u32 tiles_z = (depth + WC3D_TEX_RGBA8_VOLUME_TILE_D - 1u) /
+			   WC3D_TEX_RGBA8_VOLUME_TILE_D;
+
+	return tiles_x * tiles_y * tiles_z;
+}
+
+static inline wc3d_u32
+wc3d_tex_rgba8_target_blocks(wc3d_u32 target, wc3d_u32 width,
+			     wc3d_u32 height, wc3d_u32 depth)
+{
+	return target == WC3D_TEX_TARGET_3D ?
+		wc3d_tex_rgba8_volume_blocks(width, height, depth) :
+		wc3d_tex_rgba8_blocks(width, height);
+}
+
 /*
  * configuration register (0x62 group bit 1), load/restore form:
  *   border<<31 | log2(depth)<<8 | log2(width) | log2(height)<<4 | texMemFormat
  * Bounded case: border 0, depth 1, textureMemoryFormat 0 (RGBA8).
  */
 static inline wc3d_u32
-wc3d_tex_configuration_2d(wc3d_u32 width, wc3d_u32 height)
+wc3d_tex_configuration(wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth)
 {
-	return wc3d_tex_log2(width) | (wc3d_tex_log2(height) << 4);
+	return wc3d_tex_log2(width) | (wc3d_tex_log2(height) << 4) |
+	       (wc3d_tex_log2(depth) << 8);
+}
+
+static inline wc3d_u32 wc3d_tex_setup_control(wc3d_u32 target)
+{
+	return target == WC3D_TEX_TARGET_3D ? WC3D_TEX_SETUP_CONTROL_3D :
+						 WC3D_TEX_SETUP_CONTROL_2D;
+}
+
+static inline int wc3d_tex_target_valid(wc3d_u32 target, wc3d_u32 depth)
+{
+	return (target == WC3D_TEX_TARGET_2D && depth == 1u) ||
+	       (target == WC3D_TEX_TARGET_3D && wc3d_tex_is_pot(depth) &&
+		depth <= 2048u);
 }
 
 /*
@@ -1081,18 +1138,23 @@ wc3d_tex_configuration_2d(wc3d_u32 width, wc3d_u32 height)
  * mechanism by which one transfer writes both Cougars at the same address.
  */
 static inline int
-wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 width,
-			  wc3d_u32 height, wc3d_u32 address,
+wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
+			  wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth,
+			  wc3d_u32 address,
 			  wc3d_u32 load_mask, wc3d_u32 route_mask)
 {
 	wc3d_u32 start = writer->count;
-	wc3d_u32 payload = width * height;
+	wc3d_u64 payload64 = (wc3d_u64)width * height * depth;
+	wc3d_u32 payload;
 
 	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
 	    width > 2048u || height > 2048u ||
+	    !wc3d_tex_target_valid(target, depth) ||
+	    payload64 > 0x003fffffu - (WC3D_TEX_UPLOAD_HDR_WORDS - 1u) ||
 	    !load_mask || load_mask > 0xffu ||
 	    !route_mask || route_mask > 0xffu)
 		return -1;
+	payload = (wc3d_u32)payload64;
 	if (wc3d_put(writer, 0x00400000u |
 			     (payload + WC3D_TEX_UPLOAD_HDR_WORDS - 1u)) ||
 	    wc3d_put(writer, 0x54ff00ff) ||
@@ -1101,8 +1163,8 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 width,
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0xff000000) ||
 	    wc3d_put(writer, 0x62100003) ||
-	    wc3d_put(writer, WC3D_TEX_SETUP_CONTROL_2D) ||
-	    wc3d_put(writer, wc3d_tex_configuration_2d(width, height)) ||
+	    wc3d_put(writer, wc3d_tex_setup_control(target)) ||
+	    wc3d_put(writer, wc3d_tex_configuration(width, height, depth)) ||
 	    wc3d_put(writer, 0x00000000) ||	/* miscControl: SGIS colour mask */
 	    wc3d_put(writer, 0x5c000000u | route_mask) ||
 	    wc3d_put(writer, 0x62000008) ||
@@ -1111,7 +1173,7 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 width,
 	    wc3d_put(writer, WC3D_TEX_RGBA8_UPLOAD_CMD) ||
 	    wc3d_put(writer, width << 16) ||
 	    wc3d_put(writer, height << 16) ||
-	    wc3d_put(writer, 0x00010000) ||	/* depth 1 */
+	    wc3d_put(writer, depth << 16) ||
 	    writer->count - start != WC3D_TEX_UPLOAD_HDR_WORDS)
 		return -1;
 	return 0;
@@ -1123,14 +1185,16 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 width,
  * width*height*4 bytes; no data words belong to this block.
  */
 static inline int
-wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 width,
-			    wc3d_u32 height, wc3d_u32 address,
+wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 target,
+			    wc3d_u32 width, wc3d_u32 height,
+			    wc3d_u32 depth, wc3d_u32 address,
 			    wc3d_u32 cougar)
 {
 	wc3d_u32 start = writer->count;
 
 	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
-	    width > 2048u || height > 2048u || cougar > 7u)
+	    width > 2048u || height > 2048u ||
+	    !wc3d_tex_target_valid(target, depth) || cougar > 7u)
 		return -1;
 	if (wc3d_put(writer, 0x00400000u | (WC3D_TEX_READBACK_WORDS - 1u)) ||
 	    wc3d_put(writer, 0x54ff00ffu | (0x100u << cougar)) ||
@@ -1138,13 +1202,13 @@ wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 width,
 	    wc3d_put(writer, 0x61000001) ||
 	    wc3d_put(writer, 0x00000000) ||	/* GCR */
 	    wc3d_put(writer, 0x6200000b) ||
-	    wc3d_put(writer, WC3D_TEX_SETUP_CONTROL_2D) ||
-	    wc3d_put(writer, wc3d_tex_configuration_2d(width, height)) ||
+	    wc3d_put(writer, wc3d_tex_setup_control(target)) ||
+	    wc3d_put(writer, wc3d_tex_configuration(width, height, depth)) ||
 	    wc3d_put(writer, address) ||
 	    wc3d_put(writer, WC3D_TEX_RGBA8_READBACK_CMD) ||
 	    wc3d_put(writer, width << 16) ||
 	    wc3d_put(writer, height << 16) ||
-	    wc3d_put(writer, 0x00010000) ||
+	    wc3d_put(writer, depth << 16) ||
 	    wc3d_put(writer, 0x51000000) ||
 	    wc3d_put(writer, 0x51000000) ||
 	    wc3d_put(writer, 0x51000000) ||

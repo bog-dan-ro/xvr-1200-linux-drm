@@ -171,6 +171,7 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 capacity_words, u32 buffers,
 			     u32 clear_color, u32 clear_depth,
+			     u32 color_write_mask, bool alpha_buffer,
 			     u32 *out_words, bool *out_first_use)
 {
 	struct wc_3d_emit_state emit = {
@@ -182,7 +183,17 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 		.capacity = capacity_words,
 	};
 	bool first_use = !wc->context3d.bootstrap_emitted;
-	const struct wc3d_target *target = &wc->context3d.target;
+	struct wc3d_target target_state = wc->context3d.target;
+	const struct wc3d_target *target = &target_state;
+
+	target_state.alpha_buffer = alpha_buffer;
+	if (alpha_buffer) {
+		target_state.color_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+		target_state.clear_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	} else {
+		target_state.color_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+		target_state.clear_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	}
 
 	*out_words = 0;
 	*out_first_use = false;
@@ -192,8 +203,9 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
 	if (wc3d_build_preamble(&writer, target, first_use) ||
-	    wc3d_build_fragment_clear(&writer, target, buffers,
-				      clear_color, clear_depth) ||
+	    wc3d_build_fragment_clear_masked(&writer, target, buffers,
+					     clear_color, clear_depth,
+					     color_write_mask) ||
 	    wc3d_build_preamble(&writer, target, false))
 		return -E2BIG;
 	if (emit.index != writer.count)
@@ -316,8 +328,8 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
  * caller puts the device-to-host descriptor between the two.  Attempt 1 left
  * the bracket out and the engine stalled -- see wildcat_3d_bootstrap.h.
  */
-int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 width,
-			   u32 height, u32 address, u32 load_mask,
+int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
+			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
 			   u32 route_mask, u32 *out_words)
 {
 	struct wc_3d_emit_state emit = {
@@ -333,7 +345,7 @@ int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 width,
 	if (capacity_words < WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS)
 		return -E2BIG;
 	if (wc3d_build_tex_segment_open(&writer) ||
-	    wc3d_build_texture_upload(&writer, width, height, address,
+	    wc3d_build_texture_upload(&writer, target, width, height, depth, address,
 				      load_mask, route_mask))
 		return -EINVAL;
 	if (emit.index != writer.count ||
@@ -366,8 +378,8 @@ int wc_3d_build_tex_close(__le32 *dst, u32 capacity_words, u32 *out_words)
 	return 0;
 }
 
-int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 width,
-			     u32 height, u32 address, u32 cougar,
+int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 target,
+			     u32 width, u32 height, u32 depth, u32 address, u32 cougar,
 			     u32 *out_words)
 {
 	struct wc_3d_emit_state emit = {
@@ -383,7 +395,7 @@ int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 width,
 	if (capacity_words < WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS)
 		return -E2BIG;
 	if (wc3d_build_tex_segment_open(&writer) ||
-	    wc3d_build_texture_readback(&writer, width, height, address,
+	    wc3d_build_texture_readback(&writer, target, width, height, depth, address,
 					cougar))
 		return -EINVAL;
 	if (emit.index != writer.count ||

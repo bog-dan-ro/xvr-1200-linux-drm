@@ -958,6 +958,9 @@ int main(int argc, char **argv)
 	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
 	tex.width = TEX_W;
 	tex.height = TEX_H;
+	/* ABI 1.21 validates target/depth; zero is invalid, not "default". */
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.depth = 1;
 	if (tex_ioctl(&tex)) {
 		perror("TEX_ALLOC");
 		goto free_texels;

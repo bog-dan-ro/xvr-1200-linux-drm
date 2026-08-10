@@ -499,7 +499,7 @@ static int clear_validator_negative(void)
 		},
 		{
 			.size = sizeof(struct drm_wildcat_clear),
-			.flags = 1,
+			.flags = 4,
 			.buffers = DRM_WILDCAT_CLEAR_COLOR,
 		},
 		{
@@ -516,13 +516,32 @@ static int clear_validator_negative(void)
 			.buffers = DRM_WILDCAT_CLEAR_COLOR,
 			.depth = 1,
 		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.flags = DRM_WILDCAT_CLEAR_COLOR_MASK_VALID,
+			.buffers = DRM_WILDCAT_CLEAR_COLOR,
+			.color_mask = 0x00fe0000,
+		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.buffers = DRM_WILDCAT_CLEAR_COLOR,
+			.color_mask = 0xffffffff,
+		},
+		{
+			.size = sizeof(struct drm_wildcat_clear),
+			.flags = DRM_WILDCAT_CLEAR_ALPHA_BUFFER,
+			.buffers = DRM_WILDCAT_CLEAR_DEPTH,
+		},
 	};
 	static const char * const names[] = {
 		"short size",
-		"nonzero flags",
+		"unknown flags",
 		"unknown buffer bit",
 		"color without COLOR",
 		"depth without DEPTH",
+		"non-binary color-mask byte",
+		"color mask without valid flag",
+		"alpha-buffer flag without COLOR",
 	};
 	unsigned i;
 

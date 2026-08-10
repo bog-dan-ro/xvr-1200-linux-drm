@@ -982,7 +982,8 @@ out:
  * leaves the primitive execute table for the first DRAW.
  */
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
-		u32 clear_depth, u64 *out_seq)
+		u32 clear_depth, u32 color_write_mask, bool alpha_buffer,
+		u64 *out_seq)
 {
 	unsigned long flags;
 	u32 command_words;
@@ -1023,7 +1024,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 	wc_write_gsr(wc, wc->gsr_main);
 	ret = wc_3d_build_clear_locked(
 		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
-		buffers, 0xff000000 | (clear_color & 0x00ffffff), clear_depth,
+		buffers, clear_color, clear_depth, color_write_mask, alpha_buffer,
 		&command_words, &first_use);
 	if (ret)
 		goto out;
@@ -1048,10 +1049,9 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 	 * long is ~140 ms of synchronous output INSIDE the ioctl.  See the SWAP
 	 * line in wc_3d_swap() for the measurement. */
 	drm_dbg(&wc->drm,
-		"CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x depth %08x%s\n",
+		"CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x mask %08x depth %08x alpha %u%s\n",
 		(unsigned long long)seq, buffers, wc->context3d.draw_image,
-		0xff000000 | (clear_color & 0x00ffffff),
-		clear_depth,
+		clear_color, color_write_mask, clear_depth, alpha_buffer,
 		first_use ? " (context bootstrap)" : "");
 	ret = 0;
 out:
@@ -1290,18 +1290,19 @@ static u32 wc_tex_cougar_mask(struct wildcat_device *wc)
 	return (1u << wc->num_cougars) - 1u;
 }
 
-static int wc_tex_upload_locked(struct wildcat_device *wc, u32 width,
-				u32 height, u32 address, const void *texels)
+static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
+				u32 width, u32 height, u32 depth,
+				u32 address, const void *texels)
 {
 	__le32 *cmd = wc->dmabuf;
 	u32 cmd_words, close_words, texel_bytes;
 	int ret;
 
-	texel_bytes = width * height * 4;
+	texel_bytes = width * height * depth * 4;
 	ret = wc_3d_build_tex_upload(cmd,
 				     WC3D_TEX_OPEN_WORDS +
 				     WC3D_TEX_UPLOAD_HDR_WORDS,
-				     width, height, address,
+				     target, width, height, depth, address,
 				     wc_tex_cougar_mask(wc),
 				     wc_tex_cougar_mask(wc), &cmd_words);
 	if (ret)
@@ -1332,8 +1333,9 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 width,
 	return ret;
 }
 
-static int wc_tex_readback_locked(struct wildcat_device *wc, u32 width,
-				  u32 height, u32 address, void *out)
+static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
+				  u32 width, u32 height, u32 depth,
+				  u32 address, void *out)
 {
 	__le32 *cmd = (__le32 *)((u8 *)wc->dmabuf + WC_TEX_CMD_OFFSET);
 	u8 *data = (u8 *)wc->dmabuf + WC_TEX_READ_DATA_OFFSET;
@@ -1349,7 +1351,7 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 width,
 	BUILD_BUG_ON((WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS) *
 		     sizeof(__le32) > WC_TEX_READ_DATA_OFFSET);
 	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
-	texel_bytes = width * height * 4;
+	texel_bytes = width * height * depth * 4;
 	close_offset = ALIGN(WC_TEX_READ_DATA_OFFSET + texel_bytes, 0x100);
 	if (close_offset + WC3D_TEX_CLOSE_WORDS * sizeof(__le32) >
 	    WC_DMABUF_SIZE)
@@ -1360,7 +1362,8 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 width,
 	 * is the one read back (findings p3_texture_word_level_spec section 3). */
 	ret = wc_3d_build_tex_readback(cmd,
 				       WC_TEX_READ_DATA_OFFSET / sizeof(__le32),
-				       width, height, address, 0, &cmd_words);
+				       target, width, height, depth, address, 0,
+				       &cmd_words);
 	if (ret)
 		return ret;
 	ret = wc_3d_build_tex_close(close, WC3D_TEX_CLOSE_WORDS, &close_words);
@@ -1390,9 +1393,10 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 width,
 
 /* Shared entry: serialize against every other engine producer, drain the
  * asynchronous ring, reassert the known-good route, then run one block. */
-int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
-		    u32 height, u32 address, void *buffer)
+int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
+		    u32 width, u32 height, u32 depth, u32 address, void *buffer)
 {
+	u64 texel_bytes = (u64)width * height * depth * 4;
 	int ret;
 
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
@@ -1401,8 +1405,8 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
 		return -EIO;
 	if (wc->raw_dma_blocked)
 		return -EOPNOTSUPP;
-	if (WC_TEX_READ_DATA_OFFSET + width * height * 4 + 0x200 >
-	    WC_DMABUF_SIZE)
+	if (texel_bytes > WC_TEX_MAX_TEXEL_BYTES ||
+	    WC_TEX_READ_DATA_OFFSET + texel_bytes + 0x200 > WC_DMABUF_SIZE)
 		return -E2BIG;
 
 	mutex_lock(&wc->dma_mutex);
@@ -1421,8 +1425,10 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
 	}
 	wc_write_gsr(wc, wc->gsr_main);
 	ret = upload ?
-		wc_tex_upload_locked(wc, width, height, address, buffer) :
-		wc_tex_readback_locked(wc, width, height, address, buffer);
+		wc_tex_upload_locked(wc, target, width, height, depth, address,
+				     buffer) :
+		wc_tex_readback_locked(wc, target, width, height, depth, address,
+				       buffer);
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;

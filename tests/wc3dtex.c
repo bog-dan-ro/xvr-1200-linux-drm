@@ -14,12 +14,14 @@
  *
  * The pattern is chosen so that every plausible failure is distinguishable
  * rather than just "wrong":
- *   R = x & 0xff, G = y & 0xff, B = (x ^ y) & 0xff, A = 0xc3
+ *   R = x & 0xff, G = y & 0xff, B = (x ^ y ^ z) & 0xff,
+ *   A = (0xc3 + z) & 0xff
  * A channel swizzle shows up as R/G swapped or A landing in R; a row/column
  * transpose shows up as R and G exchanged; a stride error shows up as a
  * constant offset in x; a byte-swap shows up as A appearing first.
  *
- * Usage: wc3dtex [/dev/dri/card0] [WxH] [mode]
+ * Usage: wc3dtex [/dev/dri/card0] [WxH|WxHxD] [mode]
+ *   A three-component extent selects the native 3D target, including WxHx1.
  *   mode "rb"   -- ALLOC + READBACK only.  The safest probe: it never writes
  *                  texture memory, so it isolates the 0x62 register group, the
  *                  address binding, the 0x42 packet and the read transport.
@@ -120,6 +122,25 @@ static void fill_pattern(uint8_t *p, unsigned w, unsigned h)
 	fill_pattern_tagged(p, w, h, 0xc3);
 }
 
+static void fill_volume_pattern(uint8_t *p, unsigned w, unsigned h,
+				unsigned d)
+{
+	unsigned x, y, z;
+
+	for (z = 0; z < d; z++) {
+		for (y = 0; y < h; y++) {
+			for (x = 0; x < w; x++) {
+				uint8_t *t = p + ((z * h + y) * w + x) * 4;
+
+				t[0] = (uint8_t)x;
+				t[1] = (uint8_t)y;
+				t[2] = (uint8_t)(x ^ y ^ z);
+				t[3] = (uint8_t)(0xc3u + z);
+			}
+		}
+	}
+}
+
 /* ---- ABI 1.15: several textures resident at once ------------------------- */
 
 struct slot {
@@ -138,6 +159,9 @@ static int slot_alloc(int fd, struct slot *s)
 	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
 	tex.width = s->w;
 	tex.height = s->h;
+	/* ABI 1.21 validates target/depth; zero is invalid, not "default". */
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.depth = 1;
 	if (tex_ioctl(fd, &tex))
 		return -1;
 	s->address = tex.address;
@@ -155,6 +179,8 @@ static int slot_free(int fd, const struct slot *s)
 	tex.width = s->w;
 	tex.height = s->h;
 	tex.address = s->address;
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.depth = 1;
 	return tex_ioctl(fd, &tex);
 }
 
@@ -170,6 +196,8 @@ static int slot_xfer(int fd, const struct slot *s, uint32_t op, void *data)
 	tex.address = s->address;
 	tex.data = (uintptr_t)data;
 	tex.data_size = (uint64_t)s->w * s->h * 4;
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.depth = 1;
 	return tex_ioctl(fd, &tex);
 }
 
@@ -591,18 +619,25 @@ int main(int argc, char **argv)
 	int readback_only = !strcmp(mode, "rb");
 	struct drm_wildcat_get_info info = { .size = sizeof(info) };
 	struct drm_wildcat_texture tex;
-	unsigned width, height;
+	unsigned width, height, depth = 1;
+	int dimensions;
+	int volume;
 	uint8_t *src, *dst;
 	size_t bytes;
 	unsigned i, bad = 0, first_bad = 0;
 	int fd, ret, rc = 1;
 
-	if (sscanf(dim, "%ux%u", &width, &height) != 2) {
+	dimensions = sscanf(dim, "%ux%ux%u", &width, &height, &depth);
+	if (dimensions < 2) {
 		width = (unsigned)strtoul(dim, NULL, 0);
 		height = width;
+		depth = 1;
+		dimensions = 2;
 	}
+	volume = dimensions == 3;
 	if (!width || (width & (width - 1)) || width > 2048 ||
-	    !height || (height & (height - 1)) || height > 2048) {
+	    !height || (height & (height - 1)) || height > 2048 ||
+	    !depth || (depth & (depth - 1)) || depth > 2048) {
 		fprintf(stderr, "extents must be powers of two <= 2048\n");
 		return 2;
 	}
@@ -613,8 +648,13 @@ int main(int argc, char **argv)
 			"mode must be \"rb\", \"full\", \"multi\", \"fill\" or \"capacity\"\n");
 		return 2;
 	}
-	bytes = (size_t)width * height * 4;
-	printf("mode %s, %ux%u RGBA8, %zu bytes\n", mode, width, height, bytes);
+	if (volume && strcmp(mode, "rb") && strcmp(mode, "full")) {
+		fprintf(stderr, "native 3D extents support only rb or full mode\n");
+		return 2;
+	}
+	bytes = (size_t)width * height * depth * 4;
+	printf("mode %s, %ux%ux%u %s RGBA8, %zu bytes\n", mode, width,
+	       height, depth, volume ? "3D" : "2D", bytes);
 
 	fd = open(node, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
@@ -656,7 +696,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "out of memory\n");
 		goto out_free;
 	}
-	fill_pattern(src, width, height);
+	if (volume)
+		fill_volume_pattern(src, width, height, depth);
+	else
+		fill_pattern(src, width, height);
 	memset(dst, 0x5a, bytes);
 
 	memset(&tex, 0, sizeof(tex));
@@ -665,12 +708,16 @@ int main(int argc, char **argv)
 	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
 	tex.width = width;
 	tex.height = height;
+	tex.target = volume ? DRM_WILDCAT_TEX_TARGET_3D :
+			      DRM_WILDCAT_TEX_TARGET_2D;
+	tex.depth = depth;
 	if (tex_ioctl(fd, &tex)) {
 		perror("TEX_ALLOC");
 		goto out_free;
 	}
-	printf("alloc: %ux%u RGBA8 -> address %#x, %u blocks (%u bytes)\n",
-	       width, height, tex.address, tex.blocks, tex.blocks * 2048u);
+	printf("alloc: %ux%ux%u RGBA8 -> address %#x, %u blocks (%u bytes)\n",
+	       width, height, depth, tex.address, tex.blocks,
+	       tex.blocks * 2048u);
 	if (tex.blocks * 2048u != bytes)
 		printf("note: block footprint %u != image bytes %zu\n",
 		       tex.blocks * 2048u, bytes);
@@ -733,9 +780,10 @@ int main(int argc, char **argv)
 	if (bad) {
 		unsigned texel = first_bad / 4;
 
-		printf("  first mismatch at byte %u (texel %u = x %u y %u, channel %u): "
+		printf("  first mismatch at byte %u (texel %u = x %u y %u z %u, channel %u): "
 		       "want %02x got %02x\n",
-		       first_bad, texel, texel % width, texel / width,
+		       first_bad, texel, texel % width,
+		       (texel / width) % height, texel / (width * height),
 		       first_bad % 4, src[first_bad], dst[first_bad]);
 		printf("  last row src:");
 		for (i = 0; i < 8; i++)

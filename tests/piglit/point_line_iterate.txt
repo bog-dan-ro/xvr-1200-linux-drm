@@ -1,0 +1,12 @@
+# Focused native point/independent-line conformance subset.
+#
+# Use through piglitrun.sh under benchlock.sh.  The first two are the compact
+# smoke tests; the remainder exercise smoothing/width, stipple, draw-module
+# decomposition, and packet chunking.
+spec@!opengl 1.0@gl-1.0-ortho-pos
+spec@!opengl 1.1@point-line-no-cull
+spec@!opengl 1.1@line-aa-width
+spec@!opengl 1.1@linestipple
+spec@!opengl 1.1@lineloop
+spec@!opengl 1.1@gl-1.1-drawarrays-vertex-count 100000 varray gl_points
+spec@!opengl 1.1@gl-1.1-drawarrays-vertex-count 100000 varray gl_lines

@@ -56,6 +56,27 @@ static int failures;
 
 static unsigned char *pixels;
 
+static void check_rgba(const unsigned char got[4], int r, int g, int b, int a,
+		       const char *what)
+{
+	if (abs((int)got[0] - r) > 1 || abs((int)got[1] - g) > 1 ||
+	    abs((int)got[2] - b) > 1 || abs((int)got[3] - a) > 1) {
+		printf("  FAIL %-30s want %3d %3d %3d %3d, got %3d %3d %3d %3d\n",
+		       what, r, g, b, a, got[0], got[1], got[2], got[3]);
+		failures++;
+	} else {
+		printf("  PASS %s\n", what);
+	}
+}
+
+static void draw_full_window(void)
+{
+	glBegin(GL_TRIANGLES);
+	glVertex2f(0, 0); glVertex2f(WIN_W, 0); glVertex2f(WIN_W, WIN_H);
+	glVertex2f(0, 0); glVertex2f(WIN_W, WIN_H); glVertex2f(0, WIN_H);
+	glEnd();
+}
+
 static void note(const char *what)
 {
 	printf("  %s\n", what);
@@ -86,9 +107,12 @@ int main(void)
 	Colormap cmap;
 	XSetWindowAttributes swa;
 	Window win;
+	unsigned char sample[4];
+	GLint alpha_bits = 0;
 	int attribs[] = {
 		GLX_RGBA,
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8,
+		GLX_ALPHA_SIZE, 8,
 		GLX_DOUBLEBUFFER,
 		None
 	};
@@ -146,22 +170,56 @@ int main(void)
 	glLoadIdentity();
 
 	/*
-	 * 0. Destination alpha, reported not asserted.
+	 * 0. Destination alpha: clear, per-component mask, plain draw and
+	 * GL_DST_ALPHA consumption.
 	 *
 	 * The framebuffer's alpha byte is the top byte of the 32-bit pixel --
 	 * the same one the vendor's alphaMask 0xff000000 names.  Whether the
-	 * hardware stores anything there depends on the 0x80000000 "no alpha
-	 * buffer" bit in the framebuffer-mode state word: with it set the
-	 * hardware leaves 0xff, so a clear to alpha 0.25 still reads 255.
-	 * Printed so the two configurations can be told apart at a glance.
+	 * ABI 1.20 carries the vendor's write mask and framebuffer mode on every
+	 * draw, and its typed CLEAR carries the same RGBA mask and packed alpha.
 	 */
+	glGetIntegerv(GL_ALPHA_BITS, &alpha_bits);
+	printf("  GL_ALPHA_BITS = %d\n", alpha_bits);
+	if (alpha_bits < 8) {
+		printf("  FAIL chosen visual has no destination alpha\n");
+		failures++;
+	}
 	glClearColor(0.0f, 0.0f, 0.0f, 0.25f);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glFinish();
-	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-	printf("  destination alpha after glClearColor(a=0.25): %d "
-	       "(64 = the hardware stores alpha, 255 = no alpha buffer)\n",
-	       pixels[3]);
+	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample);
+	check_rgba(sample, 0, 0, 0, 64, "clear stores alpha 0.25");
+
+	glColorMask(GL_FALSE, GL_TRUE, GL_FALSE, GL_FALSE);
+	glClearColor(1.0f, 1.0f, 1.0f, 0.8f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glFinish();
+	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample);
+	check_rgba(sample, 0, 255, 0, 64, "clear obeys RGBA color mask");
+
+	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1.0f, 0.0f, 0.0f, 0.45f);
+	draw_full_window();
+	glFinish();
+	glReadPixels(WIN_W / 2, WIN_H / 2, 1, 1,
+		     GL_RGBA, GL_UNSIGNED_BYTE, sample);
+	check_rgba(sample, 255, 0, 0, 115,
+		   "plain draw writes source alpha");
+
+	glClearColor(0.0f, 0.0f, 0.0f, 0.25f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_DST_ALPHA, GL_ZERO);
+	glColor4f(1.0f, 1.0f, 1.0f, 0.5f);
+	draw_full_window();
+	glDisable(GL_BLEND);
+	glFinish();
+	glReadPixels(WIN_W / 2, WIN_H / 2, 1, 1,
+		     GL_RGBA, GL_UNSIGNED_BYTE, sample);
+	check_rgba(sample, 64, 64, 64, 32,
+		   "GL_DST_ALPHA consumes stored destination alpha");
 
 	/* 1. A clear must reach the readback, everywhere. */
 	glClearColor(clear_rgb[0], clear_rgb[1], clear_rgb[2], 1.0f);

@@ -1,0 +1,49 @@
+# Focused GL 1.0-1.3 texture target/format bill.
+#
+# These are the top-level tests that mentioned `texture-unsupported` in the
+# point/line-complete profile, plus three known-good 2D texture regressions.
+spec@!opengl 1.0@gl-1.0-textured-triangle
+spec@!opengl 1.1@getteximage-simple
+spec@!opengl 1.1@texsubimage
+spec@!opengl 1.0@gl-1.0-dlist-bitmap
+spec@!opengl 1.0@gl-1.0-drawpixels-depth-test
+spec@!opengl 1.0@gl-1.0-scissor-bitmap
+spec@!opengl 1.1@copypixels-draw-sync
+spec@!opengl 1.1@copyteximage 1d
+spec@!opengl 1.1@copyteximage 2d
+spec@!opengl 1.1@copyteximage-border
+spec@!opengl 1.1@copytexsubimage
+spec@!opengl 1.1@depthstencil-default_fb-copypixels
+spec@!opengl 1.1@depthstencil-default_fb-drawpixels-24_8
+spec@!opengl 1.1@depthstencil-default_fb-drawpixels-32f_24_8_rev
+spec@!opengl 1.1@depthstencil-default_fb-drawpixels-float-and-ushort
+spec@!opengl 1.1@draw-pixels
+spec@!opengl 1.1@drawpix-z
+spec@!opengl 1.1@getteximage-formats
+spec@!opengl 1.1@gl-1.1-xor-copypixels
+spec@!opengl 1.1@texsubimage-depth-formats
+spec@!opengl 1.1@texsubimage-unpack
+spec@!opengl 1.1@texture-al
+spec@!opengl 1.1@texwrap 1d
+spec@!opengl 1.1@texwrap 1d bordercolor
+spec@!opengl 1.1@texwrap 1d proj
+spec@!opengl 1.1@texwrap 1d proj bordercolor
+spec@!opengl 1.1@texwrap formats
+spec@!opengl 1.1@texwrap formats bordercolor
+spec@!opengl 1.1@texwrap formats bordercolor-swizzled
+spec@!opengl 1.2@copyteximage 3d
+spec@!opengl 1.2@tex3d
+spec@!opengl 1.2@tex3d-maxsize
+spec@!opengl 1.2@texture-packed-formats
+spec@!opengl 1.2@texwrap 3d
+spec@!opengl 1.2@texwrap 3d bordercolor
+spec@!opengl 1.2@texwrap 3d proj
+spec@!opengl 1.2@texwrap 3d proj bordercolor
+spec@!opengl 1.3@gl-1.3-texture-env
+spec@!opengl 1.3@tex3d-depth1
+spec@arb_texture_compression@fbo-generatemipmap-formats
+spec@arb_texture_compression@texwrap formats
+spec@arb_texture_compression@texwrap formats bordercolor
+spec@arb_texture_compression@texwrap formats bordercolor-swizzled
+spec@arb_texture_cube_map@copyteximage cube
+spec@arb_texture_cube_map@cubemap

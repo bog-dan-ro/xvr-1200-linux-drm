@@ -84,6 +84,7 @@ int main(int argc, char **argv)
 		DUMP_DISPLAY_FIRST_USE,
 		DUMP_DISPLAY_DYNAMIC,
 		DUMP_DISPLAY_CLEAR,
+		DUMP_DISPLAY_MASKED_CLEAR,
 		DUMP_DISPLAY_DEPTH_CLEAR,
 		DUMP_DISPLAY_DEPTH_ONLY,
 		DUMP_DISPLAY_CLEAR_IMAGE1,
@@ -156,6 +157,8 @@ int main(int argc, char **argv)
 			mode = DUMP_DISPLAY_DYNAMIC;
 		else if (!strcmp(argv[1], "display-clear"))
 			mode = DUMP_DISPLAY_CLEAR;
+		else if (!strcmp(argv[1], "display-masked-clear"))
+			mode = DUMP_DISPLAY_MASKED_CLEAR;
 		else if (!strcmp(argv[1], "display-depth-clear"))
 			mode = DUMP_DISPLAY_DEPTH_CLEAR;
 		else if (!strcmp(argv[1], "display-depth-only"))
@@ -182,6 +185,7 @@ int main(int argc, char **argv)
 			     mode == DUMP_DISPLAY_FIRST_USE ||
 			     mode == DUMP_DISPLAY_DYNAMIC ||
 			     mode == DUMP_DISPLAY_CLEAR ||
+			     mode == DUMP_DISPLAY_MASKED_CLEAR ||
 			     mode == DUMP_DISPLAY_DEPTH_CLEAR ||
 			     mode == DUMP_DISPLAY_DEPTH_ONLY ||
 			     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
@@ -218,6 +222,11 @@ int main(int argc, char **argv)
 			return 3;
 	} else if (mode == DUMP_DISPLAY_CLEAR) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_MASKED_CLEAR) {
+		if (wc3d_build_fragment_clear_masked(
+			    &writer, &target, WC3D_CLEAR_COLOR,
+			    0x44332211, 0x00000000, 0xff00ff00))
 			return 3;
 	} else if (mode == DUMP_DISPLAY_DEPTH_CLEAR) {
 		if (wc3d_build_fragment_clear(

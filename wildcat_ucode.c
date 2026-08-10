@@ -28,10 +28,14 @@
  *
  * Every non-zero segment is preceded by {0x13c00001, 0} (processor select);
  * segment 0 has no prefix. Each chunk = frame word
- * 0xa0000000|n_units|(unit_addr<<12) + n_units*32 bytes of code; after the
- * segment: the file's init commands + a fixed 9-word JFB tail. All words
- * LITTLE-ENDIAN in host memory: the LE file bytes are copied RAW (jfbdaemon's
- * readswap()+byte-swapped DMA mapping net to the same thing; CB-LE proven on hw).
+ * 0xa0000000|n_units|(unit_addr<<12) + n_units*32 bytes of code.
+ * Solaris 9 ships format 2; the later, five-instruction-longer image is format
+ * 3.  Their header and segment layouts are identical.  The format-2 segment 0
+ * is the one byte-aligned with the RHEL3 vertex-function table above 0x1d.
+ * After each segment: the file's init commands + a fixed 9-word JFB tail. All
+ * words are LITTLE-ENDIAN in host memory: the LE file bytes are copied RAW
+ * (jfbdaemon's readswap()+byte-swapped DMA mapping net to the same thing;
+ * CB-LE proven on hw).
  *
  * The blob is Sun's property (not redistributable) — loaded at runtime via
  * request_firmware from /lib/firmware/wildcat/jfb.ucode, never shipped. */
@@ -252,7 +256,8 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	counts = get_unaligned_le32(d + off + 12);
 	segment_count = counts & 0xff;
 	type_count = (counts >> 8) & 0xff;
-	if (format_version != 3 || segment_count != WC_UCODE_SEGMENT_COUNT ||
+	if ((format_version != 2 && format_version != 3) ||
+	    segment_count != WC_UCODE_SEGMENT_COUNT ||
 	    type_count != WC_UCODE_TYPE_COUNT || (counts & 0xffff0000))
 		goto bad;
 	wc->ucode_init = d + 8;

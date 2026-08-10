@@ -298,6 +298,7 @@ def first_use_words(
 def pbuffer_clear_words(
     target: dict[str, int],
     clear_color: int = 0xFF000000,
+    color_write_mask: int = 0xFFFFFFFF,
     display: bool = False,
     image1: bool = False,
     clear_depth: bool = False,
@@ -321,7 +322,7 @@ def pbuffer_clear_words(
         0x80000000 if clear_depth else 0x00000000,
         0x00000000,
         0x00330000,
-        0xFFFFFFFF if color else 0x00000000,
+        color_write_mask if color else 0x00000000,
         0x64000303,
         0x00000000,
         0x00000000,
@@ -596,6 +597,12 @@ def main() -> int:
     )
     expected_display_dynamic = dynamic_words(display_target, display=True)
     expected_display_clear = pbuffer_clear_words(display_target, display=True)
+    expected_display_masked_clear = pbuffer_clear_words(
+        display_target,
+        clear_color=0x44332211,
+        color_write_mask=0xFF00FF00,
+        display=True,
+    )
     expected_display_depth_clear = pbuffer_clear_words(
         display_target, display=True, clear_depth=True
     )
@@ -731,6 +738,10 @@ def main() -> int:
         executable, "display-clear"
     )
     (
+        actual_display_masked_clear,
+        display_masked_clear_metadata_raw,
+    ) = run_dump(executable, "display-masked-clear")
+    (
         actual_display_depth_clear,
         display_depth_clear_metadata_raw,
     ) = run_dump(executable, "display-depth-clear")
@@ -802,6 +813,11 @@ def main() -> int:
     )
     compare(
         "display-target clear", actual_display_clear, expected_display_clear
+    )
+    compare(
+        "display-target masked RGBA clear",
+        actual_display_masked_clear,
+        expected_display_masked_clear,
     )
     compare(
         "display-target colour+depth clear",
@@ -886,6 +902,11 @@ def main() -> int:
         (
             "display-target clear",
             display_clear_metadata_raw,
+            PBUFFER_CLEAR_WORDS,
+        ),
+        (
+            "display-target masked RGBA clear",
+            display_masked_clear_metadata_raw,
             PBUFFER_CLEAR_WORDS,
         ),
         (

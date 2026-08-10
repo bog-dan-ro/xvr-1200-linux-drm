@@ -489,6 +489,83 @@ int main(void)
 		check(stream.failed, "reject an out-of-range alpha reference");
 	}
 
+	/* ABI 1.20 destination-alpha extension: exact mask/mode producer order. */
+	{
+		struct wc3c_fragment_state fragment = {
+			.depth_func = 7,
+			.alpha_func = 7,
+			.blend_func = WC3C_BLEND_ADD,
+			.src_rgb = WC3C_BLEND_ONE,
+			.dst_rgb = WC3C_BLEND_ZERO,
+			.src_alpha = WC3C_BLEND_ONE,
+			.dst_alpha = WC3C_BLEND_ZERO,
+			.color_write_mask = 0xffff00ff,
+			.destination_alpha = 1,
+			.alpha_buffer = 1,
+		};
+		uint32_t start;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "destination-alpha base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(!stream.failed && stream.count == start + 22 &&
+		      words[start] == 0x0040000c &&
+		      words[start + 7] == 0x63008000 &&
+		      words[start + 8] == 0xffff00ff &&
+		      words[start + 9] == 0x64000200 &&
+		      words[start + 10] == 0 &&
+		      words[start + 11] == 0x61000001,
+		      "RGBA mask and abstract alpha mode precede geometry mode");
+		check(words[start + 21] == 0x2000c300 &&
+		      wc3c_fragment_needs_alpha(&fragment),
+		      "plain enabled alpha writes select RGBA vertex output");
+
+		fragment.alpha_buffer = 0;
+		fragment.color_write_mask = 0xff00ff00;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "destination X8 base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(!stream.failed && words[start + 10] == 0x80000000 &&
+		      words[start + 21] == 0x20004300 &&
+		      !wc3c_fragment_needs_alpha(&fragment),
+		      "X8 mode forces top mask on without requesting source alpha");
+
+		fragment.alpha_buffer = 1;
+		fragment.color_write_mask = 0xff00feff;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "invalid RGBA byte-mask base builds");
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(stream.failed, "reject a non-binary framebuffer mask byte");
+
+		fragment.alpha_buffer = 0;
+		fragment.color_write_mask = 0x00ffffff;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "invalid X8 top-mask base builds");
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(stream.failed, "reject an X8 frame whose top write byte is off");
+
+		fragment.alpha_buffer = 1;
+		fragment.color_write_mask = 0xffffffff;
+		fragment.blend = 1;
+		fragment.scissor = 1;
+		fragment.scissor_min = 0x00020001;
+		fragment.scissor_max = 0x00040003;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "destination-alpha blend/scissor base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(!stream.failed && words[start] == 0x00400011 &&
+		      words[start + 5] == 0x63000018 &&
+		      words[start + 8] == 0x63000080 &&
+		      words[start + 10] == 0x63000400 &&
+		      words[start + 12] == 0x63008000 &&
+		      words[start + 14] == 0x64000200 &&
+		      words[start + 16] == 0x61000001,
+		      "enhanced scissor, alpha/depth, blend, mask, mode and geometry order");
+	}
+
 	/*
 	 * P3 texture sampling.  Every constant below is cited word-by-word in
 	 * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md
@@ -641,6 +718,74 @@ int main(void)
 		      "reject a fragment state that disagrees about texturing");
 	}
 
+	/* ABI 1.21 target forms proved by the closed RHEL3 producer chain. */
+	{
+		const struct wc3c_texture_state volume = {
+			.width = 8, .height = 16, .depth = 32, .address = 0x100,
+			.target = WC3C_TEX_TARGET_3D, .enabled = 1,
+			.min_filter = WC3C_TEXFILTER_LINEAR,
+			.mag_filter = WC3C_TEXFILTER_LINEAR,
+			.wrap_s = WC3C_TEXWRAP_CLAMP_TO_BORDER,
+			.wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE,
+			.wrap_r = WC3C_TEXWRAP_CLAMP,
+			.border_color = 0x44332211,
+		};
+		const struct wc3c_texture_state cube = {
+			.width = 16, .height = 16, .depth = 1, .address = 0x100,
+			.cube_address = { 0x200, 0x300, 0x400, 0x500, 0x600 },
+			.target = WC3C_TEX_TARGET_CUBE, .enabled = 1,
+		};
+		float str[3 * WC3C_STR_FLOATS_PER_VERTEX] = {0};
+		uint32_t start, vmode, tri;
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "3D texture base builds");
+		wc3c_emit_texture_state(&stream, &volume, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		vmode = stream.entries[WC3C_STATE_ENTRIES + 3].offset_words;
+		check(!stream.failed &&
+		      stream.entries[WC3C_STATE_ENTRIES].words == 31 &&
+		      words[start + 17] == 0x20002900 &&
+		      words[start + 18] == 0x00530543 &&
+		      words[start + 22] == 0x44332211,
+		      "3D bind carries target, W/H/D, STR wraps and border colour");
+		check(words[vmode] == 0x1080b005 &&
+		      words[vmode + 5] == 0x20074300,
+		      "3D vertex modes carry the 0x70000 target field");
+		check(words[stream.entries[WC3C_STATE_ENTRIES + 6].offset_words + 1] ==
+		      0x21,
+		      "3D target selects packed STR vertex function 0x21");
+		tri = stream.count;
+		wc3c_emit_triangles_layout(&stream, str, 3, 3, 0,
+					   WC3C_EXEC_FUNCTION_STR);
+		check(!stream.failed && words[tri + 1] == 0x7801b403 &&
+		      stream.entries[stream.entry_count - 1].words ==
+			3 + 3 * WC3C_STR_FLOATS_PER_VERTEX,
+		      "3D triangles use STR3 RGB and execution function 0x20");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "cube texture base builds");
+		wc3c_emit_texture_state(&stream, &cube, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		vmode = stream.entries[WC3C_STATE_ENTRIES + 3].offset_words;
+		check(!stream.failed &&
+		      stream.entries[WC3C_STATE_ENTRIES].words == 36 &&
+		      words[start] == 0x00400020 &&
+		      words[start + 17] == 0x10001050 &&
+		      words[start + 18] == 0x44 &&
+		      words[start + 23] == 0x62888888 &&
+		      words[start + 24] == 0x100 && words[start + 25] == 0x200 &&
+		      words[start + 26] == 0x300 && words[start + 27] == 0x400 &&
+		      words[start + 28] == 0x500 && words[start + 29] == 0x600,
+		      "cube bind carries map range 0..5 and six faces in order");
+		check(words[vmode] == 0x1080b005 &&
+		      words[vmode + 5] == 0x20034300,
+		      "cube vertex modes carry the 0x30000 target field");
+		check(words[stream.entries[WC3C_STATE_ENTRIES + 6].offset_words + 1] ==
+		      0x21,
+		      "cube target selects packed STR vertex function 0x21");
+	}
+
 	{
 		/*
 		 * The three transition-gated packets.  The vendor's own gates are
@@ -656,6 +801,18 @@ int main(void)
 		};
 		const struct wc3c_texture_state turn_on = {
 			.width = 64, .height = 64, .enabled = 1,
+		};
+		const struct wc3c_texture_state wrap_change = {
+			.width = 64, .height = 64, .enabled = 1,
+			.prev_enabled = 1, .prev_wrap = 0x30,
+			.wrap_s = WC3C_TEXWRAP_CLAMP,
+			.wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE,
+		};
+		const struct wc3c_texture_state wrap_stable = {
+			.width = 64, .height = 64, .enabled = 1,
+			.prev_enabled = 1, .prev_wrap = 0,
+			.wrap_s = WC3C_TEXWRAP_CLAMP,
+			.wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE,
 		};
 		const struct wc3c_texture_state bad = {
 			.width = 63, .height = 64, .enabled = 1,
@@ -727,6 +884,30 @@ int main(void)
 		      stream.entry_count == WC3C_STATE_ENTRIES +
 		      WC3C_TEXTURE_STATE_ENTRIES,
 		      "turning texturing on emits all nine texture entries");
+
+		/* enabled REPEAT -> clamp changes register 27 even though the unit
+		 * stays enabled.  A stable clamp state does not resend it. */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "texture wrap-change base builds");
+		wc3c_emit_texture_state(&stream, &wrap_change, NULL);
+		saw_glc = 0;
+		for (i = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		     i < stream.count; i++)
+			if (words[i] == 0x1c00d801)
+				saw_glc = words[i + 1] == 0 ? 1 : 2;
+		check(!stream.failed && saw_glc == 1,
+		      "REPEAT-to-clamp updates the coupled lighting-control nibble");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "stable texture-wrap base builds");
+		wc3c_emit_texture_state(&stream, &wrap_stable, NULL);
+		saw_glc = 0;
+		for (i = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		     i < stream.count; i++)
+			if (words[i] == 0x1c00d801)
+				saw_glc = 1;
+		check(!stream.failed && !saw_glc,
+		      "stable clamp state does not resend lighting control");
 
 		{
 			/* Textured + vertex alpha: 9-float ST_RGBA vertices.
@@ -960,6 +1141,129 @@ int main(void)
 		      "geometry-mode bit");
 	}
 
+	/* ABI 1.19 native points and independent lines.  These literals are the
+	 * closed RHEL3 producer words, not values recomputed by the test. */
+	{
+		static const uint32_t point_cougar[] = {
+			0x00400006, 0x5b000002, 0x5a000000, 0x53000000,
+			0x54ff00ff, 0x61000008, 0x00000004, 0x00400002,
+			0x5a000001, 0x5b000001,
+		};
+		static const uint32_t line_cougar[] = {
+			0x00400009, 0x5b000002, 0x5a000000, 0x53000000,
+			0x54ff00ff, 0x61000030, 0x40006f03, 0x000000ff,
+			0x61000040, 0x00000000, 0x00400002, 0x5a000001,
+			0x5b000001,
+		};
+		struct wc3c_primitive_raster_state raster = {
+			.primitive = WC3C_PRIMITIVE_POINTS,
+			.point_size = 5.0f,
+			.line_width = 1.0f,
+			.line_stipple_factor = 1,
+			.line_stipple_pattern = 0xffff,
+		};
+		uint32_t start, point_state = 0, raster_output = 0;
+
+		check(wc3c_emit_state_block_hw_primitive(
+			&stream, 1280, 1024, NULL, NULL, &raster) == 0,
+		      "regular-point state block builds");
+		check(stream.entry_count == WC3C_MAX_STATE_ENTRIES &&
+		      entries[2].type == WC3C_CMD_STATE_PRIM_RASTER &&
+		      entries[2].words == 10 &&
+		      !memcmp(&words[entries[2].offset_words], point_cougar,
+			      sizeof(point_cougar)),
+		      "point size 5 emits the exact framed Cougar mode 4");
+		for (i = 0; i + 2 < stream.count; i++) {
+			if (words[i] == 0x1c421002)
+				point_state = i;
+			if (words[i] == 0x1c40e002)
+				raster_output = i;
+		}
+		check(point_state && words[point_state + 1] == 0x40200000 &&
+		      words[point_state + 2] == 0x0000000c,
+		      "point size 5 emits Tomcat half-diameter 2.5, mode 0xc");
+		check(raster_output && words[raster_output + 1] == 0xb4 &&
+		      words[raster_output + 2] == 0xb4,
+		      "regular point keeps raster output b4/b4");
+		start = stream.count;
+		wc3c_emit_points_layout(&stream, vertices, 2, 0, 0, &raster);
+		check(!stream.failed && words[start] == 0x62810300 &&
+		      words[start + 1] == 0x74003402 &&
+		      entries[stream.entry_count - 1].type == WC3C_CMD_PRIM_POINTS &&
+		      entries[stream.entry_count - 1].words == 15,
+		      "two regular RGB points use the proved header/function/layout");
+
+		raster.point_smooth = 1;
+		raster.point_size = 9.0f;
+		check(wc3c_emit_state_block_hw_primitive(
+			&stream, 1280, 1024, NULL, NULL, &raster) == 0,
+		      "smooth-point state block builds");
+		point_state = raster_output = 0;
+		for (i = 0; i + 2 < stream.count; i++) {
+			if (words[i] == 0x1c421002)
+				point_state = i;
+			if (words[i] == 0x1c40e002)
+				raster_output = i;
+		}
+		check(words[entries[2].offset_words + 6] == 0 && point_state &&
+		      words[point_state + 1] == 0x3fc00000,
+		      "smooth point clears Cougar size and clamps half-diameter to 1.5");
+		check(raster_output && words[raster_output + 1] == 0xb6 &&
+		      words[raster_output + 2] == 0xb6,
+		      "smooth point selects raster output b6/b6");
+		start = stream.count;
+		wc3c_emit_points_layout(&stream, vertices, 2, 0, 0, &raster);
+		check(!stream.failed && words[start + 1] == 0x76803402,
+		      "smooth points select execution function 0x1a");
+		check(wc3c_point_exec_function(&raster, 1) == 0x1b,
+		      "textured smooth points select execution function 0x1b");
+		check(wc3c_point_exec_function(&raster, 3) ==
+		      WC3C_EXEC_FUNCTION_STR_POINT,
+		      "STR smooth points select execution function 0x21");
+
+		raster.primitive = WC3C_PRIMITIVE_LINES;
+		raster.line_width = 3.7f;
+		raster.line_stipple = 1;
+		raster.line_stipple_factor = 4;
+		raster.line_stipple_pattern = 0x00ff;
+		check(wc3c_emit_state_block_hw_primitive(
+			&stream, 1280, 1024, NULL, NULL, &raster) == 0,
+		      "stippled-line state block builds");
+		check(entries[2].type == WC3C_CMD_STATE_PRIM_RASTER &&
+		      entries[2].words == 13 &&
+		      !memcmp(&words[entries[2].offset_words], line_cougar,
+			      sizeof(line_cougar)),
+		      "line state includes exact Cougar words and default Tomcat "
+		      "line mode");
+		start = stream.count;
+		wc3c_emit_lines_layout(&stream, vertices, 2, 0, 0);
+		check(!stream.failed && words[start] == 0x62811315 &&
+		      words[start + 1] == 0x74003402 &&
+		      entries[stream.entry_count - 1].type == WC3C_CMD_PRIM_LINES &&
+		      entries[stream.entry_count - 1].words == 15,
+		      "one independent RGB line uses the proved header/function/layout");
+
+		raster.line_smooth = 1;
+		raster.line_stipple = 0;
+		raster.line_stipple_pattern = 0xffff;
+		check(wc3c_emit_state_block_hw_primitive(
+			&stream, 1280, 1024, NULL, NULL, &raster) == 0,
+		      "smooth-line state block builds");
+		start = entries[2].offset_words;
+		check(entries[2].words == 13 &&
+		      words[start + 6] == 0x80000000 &&
+		      words[start + 8] == 0x61000040 &&
+		      words[start + 9] == 0x00008991,
+		      "smooth line pairs the Cougar smooth bit with proved quality "
+		      "mode 0x8991");
+
+		check(wc3c_emit_state_block_hw_primitive(
+			&stream, 1280, 1024, NULL, NULL, &raster) == 0,
+		      "odd-line rejection base builds");
+		wc3c_emit_lines_layout(&stream, vertices, 3, 0, 0);
+		check(stream.failed, "reject an odd independent-line vertex count");
+	}
+
 	/*
 	 * Hardware transform and culling (ABI 1.16).  Every value below is the
 	 * one __TC3ValidateGeometry@001375b6 computes, and the cull cases are the
@@ -999,6 +1303,13 @@ int main(void)
 		check(wc3c_cull_exec_function(&cull, 0) == WC3C_EXEC_FUNCTION &&
 		      wc3c_cull_exec_function(&cull, 1) == WC3C_EXEC_FUNCTION,
 		      "no cull -> execution function 0x10 either way");
+		check(wc3c_target_exec_function(&cull, 1,
+						WC3C_TEX_TARGET_3D) ==
+		      WC3C_EXEC_FUNCTION_STR &&
+		      wc3c_target_exec_function(&cull, 1,
+						WC3C_TEX_TARGET_CUBE) ==
+		      WC3C_EXEC_FUNCTION_STR,
+		      "no cull + 3D/cube -> STR execution function 0x20");
 
 		cull.enabled = 1;		/* cull BACK, front CCW */
 		check(wc3c_cull_control(&cull) == 0x408150f8,
@@ -1034,6 +1345,13 @@ int main(void)
 		      wc3c_cull_exec_function(&cull, 1) ==
 		      WC3C_EXEC_FUNCTION_CULL_TEX,
 		      "culling -> execution function 0x1a, 0x1b when textured");
+		check(wc3c_target_exec_function(&cull, 1,
+						WC3C_TEX_TARGET_3D) ==
+		      WC3C_EXEC_FUNCTION_CULL_STR &&
+		      wc3c_target_exec_function(&cull, 1,
+						WC3C_TEX_TARGET_CUBE) ==
+		      WC3C_EXEC_FUNCTION_CULL_STR,
+		      "culling + 3D/cube -> STR execution function 0x22");
 
 		/* The begin word must carry the cull execution function where
 		 * the kernel validator looks for it, bits[27:22]. */
