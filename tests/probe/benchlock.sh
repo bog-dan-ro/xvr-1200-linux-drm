@@ -28,7 +28,7 @@ fi
 # Nothing else may be running.  ioquake3 catches SIGTERM and hangs in GL
 # shutdown, so a stale client is a real hazard: refuse rather than measure.
 busy=""
-for p in ioquake3 quake2 yquake2 perf glxgears piglit wcasibench wcreadbench; do
+for p in ioquake3 quake2 yquake2 perf glxgears piglit wcasibench wcmembench wcreadbench; do
 	n=$(pgrep -x "$p" 2>/dev/null | wc -l)
 	[ "$n" = "0" ] || busy="$busy $p($n)"
 done

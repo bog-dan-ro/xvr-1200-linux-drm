@@ -98,6 +98,15 @@
 /* Largest texel payload a TEX_UPLOAD/READBACK can carry: the bounce minus
  * its 0x100 command header and the 0x200 close-block tail. */
 #define WC_TEX_MAX_TEXEL_BYTES	(WC_DMABUF_SIZE - 0x100 - 0x200)
+/* Solaris jfb's framebuffer PM producer never submits arbitrary state-store
+ * sizes.  The 8 KiB fbmem allocation quantum becomes 512 words after the
+ * allocation is split over its four engine regions; larger transfers are
+ * capped by g_dwPmChunkWords = 0x2000.  Keep the diagnostic ABI inside that
+ * exact producer domain. */
+#define WC_FB_MIN_TRANSFER_WORDS 0x00000200u
+#define WC_FB_MAX_TRANSFER_WORDS 0x00002000u
+#define WC_FB_WORD_ALIGNMENT     0x00000800u
+#define WC_FB_ADDRESS_WINDOW_WORDS 0x00010000u
 #define WC_VRAM_CPU	0x01e00000u	/* proven CPU-decodable span (30MB) */
 #define WC_SCRATCH_SIZE	(2048u * 1200u)	/* 8bpp shadow: max stride * height */
 
@@ -492,6 +501,9 @@ int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 width,
 		    u32 height, u32 address, void *buffer);
+int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
+		      u32 region, u32 word_offset, u32 word_count,
+		      u32 *buffer);
 int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);
 
 /* ---- wildcat_3d.c ------------------------------------------------------- */

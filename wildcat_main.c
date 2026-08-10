@@ -274,7 +274,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE |
 				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET |
 				  DRM_WILDCAT_FEATURE_SCISSOR |
-				  DRM_WILDCAT_FEATURE_HW_TNL;
+				  DRM_WILDCAT_FEATURE_HW_TNL |
+				  DRM_WILDCAT_FEATURE_FB_TRANSFER;
 		if (wc->truecolor && wc->fb &&
 		    !wc->context3d.target.explicit_base)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK;
@@ -1689,6 +1690,77 @@ out:
 	return ret;
 }
 
+/* Master-only diagnostic access to jfb's four framebuffer engine regions per
+ * Cougar.  The engine command producer lives in wildcat_dma.c and is a direct
+ * port of jfb's fully typed PM save/restore chain; no raw packet reaches
+ * userspace. */
+static int wildcat_fb_transfer_ioctl(struct drm_device *dev, void *data,
+				     struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct pci_dev *pdev = to_pci_dev(dev->dev);
+	struct drm_wildcat_fb_transfer *a = data;
+	u64 expect, vram_bytes = pci_resource_len(pdev, 0);
+	u32 first_word, region_words;
+	u32 *buffer;
+	int ret;
+
+	(void)file;
+	if (a->size != sizeof(*a) || !wc->num_cougars ||
+	    vram_bytes <= 0x2000 ||
+	    vram_bytes > U32_MAX || (vram_bytes & 0x1fff))
+		return -EINVAL;
+	/* Hardware proves a 0x400000-word (16 MiB) address period in each of the
+	 * four regions on each Cougar.  Start at jfb's first nonzero 8 KiB
+	 * allocation address and expose exactly one rotated period: the tail above
+	 * 0x400000 reaches the otherwise-skipped physical words at offset zero.
+	 * Thus every fitted framebuffer word appears exactly once. */
+	first_word = 0x2000u / sizeof(u32);
+	if (vram_bytes % (wc->num_cougars * 4u * sizeof(u32)))
+		return -EINVAL;
+	region_words = (u32)(vram_bytes /
+			     (wc->num_cougars * 4u * sizeof(u32)));
+	if (a->op == DRM_WILDCAT_FB_QUERY) {
+		if (a->cougar || a->region || a->word_offset || a->word_count ||
+		    a->data || a->data_size)
+			return -EINVAL;
+		a->word_offset = first_word;
+		a->word_count = region_words;
+		a->data_size = vram_bytes;
+		return 0;
+	}
+	if ((a->op != DRM_WILDCAT_FB_UPLOAD &&
+	     a->op != DRM_WILDCAT_FB_READBACK) ||
+	    a->cougar >= wc->num_cougars || a->region >= 4 ||
+	    a->word_offset < first_word ||
+	    a->word_offset - first_word >= region_words ||
+	    a->word_count > region_words - (a->word_offset - first_word))
+		return -EINVAL;
+	expect = (u64)a->word_count * sizeof(*buffer);
+	if (!a->data || a->data_size != expect)
+		return -EINVAL;
+	buffer = kvmalloc(expect, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+	if (a->op == DRM_WILDCAT_FB_UPLOAD &&
+	    copy_from_user(buffer, u64_to_user_ptr(a->data), expect)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	ret = wc_fbmem_transfer(wc, a->op == DRM_WILDCAT_FB_UPLOAD,
+				a->cougar,
+				a->region, a->word_offset, a->word_count,
+				buffer);
+	if (ret)
+		goto out;
+	if (a->op == DRM_WILDCAT_FB_READBACK &&
+	    copy_to_user(u64_to_user_ptr(a->data), buffer, expect))
+		ret = -EFAULT;
+out:
+	kvfree(buffer);
+	return ret;
+}
+
 static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file)
 {
@@ -1880,6 +1952,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,
+			  DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);

@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	16	/* ABI 1.16: hardware transform and culling */
+#define DRM_WILDCAT_ABI_MINOR	17	/* ABI 1.17: engine framebuffer transfer */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -38,6 +38,8 @@
  * a real matrix instead of pre-transformed ones plus identity.
  */
 #define DRM_WILDCAT_FEATURE_HW_TNL	(1ULL << 11)
+/* Master-only diagnostic transfer through jfb's framebuffer PM engine path. */
+#define DRM_WILDCAT_FEATURE_FB_TRANSFER	(1ULL << 12)
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -363,6 +365,44 @@ struct drm_wildcat_texture {
 #define DRM_IOCTL_WILDCAT_TEXTURE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXTURE, \
 		 struct drm_wildcat_texture)
+
+/*
+ * ABI 1.17: master-only framebuffer-memory PM-engine transfer.
+ *
+ * Solaris jfb suspend/resume splits each nonzero fbmem allocation over four
+ * engine regions on every Cougar.  CPU BAR0 is not a byte-stable linear view
+ * of that state, so this bounded ioctl is the capacity/benchmark path for the
+ * vendor's own engine representation.  QUERY returns one complete, rotated,
+ * alias-free physical address period in every region; `data_size` is therefore
+ * the fitted framebuffer byte count.  `data` is an array of native __u32
+ * values; the kernel performs command-stream endian handling.
+ *
+ * This is intentionally not a general VRAM allocator or rendering ABI.  The
+ * caller must be DRM master and selects one Cougar/region segment.  Transfers
+ * retain jfb's exact 8 KiB allocation-derived alignment, 512-word minimum and
+ * 8192-word maximum rather than exposing arbitrary state-store commands.  A
+ * single packet must not cross a 65536-word address window; hardware testing
+ * proved that the same transfer succeeds on both sides but not across it.
+ */
+#define DRM_WILDCAT_FB_QUERY		0
+#define DRM_WILDCAT_FB_UPLOAD		1
+#define DRM_WILDCAT_FB_READBACK		2
+
+struct drm_wildcat_fb_transfer {
+	__u32 size;		/* = sizeof(struct drm_wildcat_fb_transfer) */
+	__u32 op;		/* DRM_WILDCAT_FB_{QUERY,UPLOAD,READBACK} */
+	__u32 cougar;		/* 0..num_cougars-1 */
+	__u32 region;		/* 0..3; engine address bits 28..31 */
+	__u32 word_offset;	/* QUERY: first producer-valid low address */
+	__u32 word_count;	/* QUERY: words per Cougar/region */
+	__u64 data;		/* native __u32[word_count] */
+	__u64 data_size;	/* xfer: count*4; QUERY: complete state bytes */
+};
+
+#define DRM_WILDCAT_FB_TRANSFER	0x07
+#define DRM_IOCTL_WILDCAT_FB_TRANSFER \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_FB_TRANSFER, \
+		 struct drm_wildcat_fb_transfer)
 
 /*
  * Read a rectangle of the 3D render target back to host memory

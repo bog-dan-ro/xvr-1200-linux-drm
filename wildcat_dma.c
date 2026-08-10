@@ -1428,6 +1428,163 @@ out:
 	return ret;
 }
 
+/* ---- Solaris jfb framebuffer state-store/state-load transfer ----------- *
+ *
+ * Fully typed oracle chain:
+ *   ifb_pm_save_fb_mem@0011bbdc
+ *     -> ifb_save_graphics_state@0011aca8 (opcode 0x59000000)
+ *   ifb_pm_restore_fb_mem@0011c258
+ *     -> ifb_restore_graphics_state@0011ade0 (opcode 0x58000000)
+ *
+ * jfb passes the fbmem allocator's nonzero global byte offset divided by four,
+ * divides the allocation word count across four address-bit-selected regions,
+ * and repeats the transfer for every Cougar.  Hardware proves that these eight
+ * Cougar/region routes are independent and that each low address has a
+ * 0x400000-word period; they are an engine representation, not a linear CPU
+ * BAR0 layout.
+ *
+ * STORE is command -> device-to-host DB read.  LOAD consumes address/data
+ * pairs followed by 0xffffffff, then the ordinary two-word segment close.
+ * The first word's count is total packet words minus one, exactly as jfb's
+ * `dwWordCount + 9 | 0x00400000` once dwWordCount is 2*N+1.
+ */
+#define WC_FB_READ_DATA_OFFSET	0x100u
+
+static u32 wc_fb_engine_address(u32 region, u32 word_offset)
+{
+	return BIT(28u + region) | word_offset;
+}
+
+static void wc_fb_route_words(u32 cougar, u32 *route, u32 *mask_word)
+{
+	u32 mask = BIT(cougar);
+
+	*route = 0x54ff0000u | (mask << 8) | mask;
+	*mask_word = 0x5c000000u | mask;
+}
+
+static int wc_fbmem_upload_locked(struct wildcat_device *wc, u32 cougar,
+				  u32 region, u32 word_offset,
+				  u32 word_count, const u32 *data)
+{
+	__le32 *cmd = wc->dmabuf;
+	u32 address = wc_fb_engine_address(region, word_offset);
+	u32 route, mask_word, i, words = 2u * word_count + 11u;
+
+	wc_fb_route_words(cougar, &route, &mask_word);
+	cmd[0] = cpu_to_le32(0x00400000u | (words - 1u));
+	cmd[1] = cpu_to_le32(0x5b000002u);
+	cmd[2] = cpu_to_le32(0x5a000000u);
+	cmd[3] = cpu_to_le32(route);
+	cmd[4] = cpu_to_le32(mask_word);
+	cmd[5] = cpu_to_le32(0x58000000u);
+	cmd[6] = cpu_to_le32(address);
+	cmd[7] = cpu_to_le32(2u * word_count + 1u);
+	for (i = 0; i < word_count; i++) {
+		cmd[8 + 2 * i] = cpu_to_le32(address + i);
+		cmd[9 + 2 * i] = cpu_to_le32(data[i]);
+	}
+	cmd[8 + 2 * word_count] = cpu_to_le32(0xffffffffu);
+	cmd[9 + 2 * word_count] = cpu_to_le32(0x5a000001u);
+	cmd[10 + 2 * word_count] = cpu_to_le32(0x5b000001u);
+
+	wc_dma_build_cb(wc->cb, wc->dmabuf_bus, words * sizeof(*cmd),
+			WC_TBUS_FIFO, WC_CB_INT_EN, 0);
+	return __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					"framebuffer state-load timeout");
+}
+
+static int wc_fbmem_readback_locked(struct wildcat_device *wc, u32 cougar,
+				    u32 region, u32 word_offset,
+				    u32 word_count, u32 *out)
+{
+	__le32 *cmd = wc->dmabuf;
+	__le32 *data = (__le32 *)((u8 *)wc->dmabuf +
+					 WC_FB_READ_DATA_OFFSET);
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	u32 address = wc_fb_engine_address(region, word_offset);
+	u32 route, mask_word, i;
+	int ret;
+
+	wc_fb_route_words(cougar, &route, &mask_word);
+	cmd[0] = cpu_to_le32(0x00400009u);
+	cmd[1] = cpu_to_le32(0x5b000002u);
+	cmd[2] = cpu_to_le32(0x5a000000u);
+	cmd[3] = cpu_to_le32(route);
+	cmd[4] = cpu_to_le32(mask_word);
+	cmd[5] = cpu_to_le32(0x59000000u);
+	cmd[6] = cpu_to_le32(address);
+	cmd[7] = cpu_to_le32(word_count);
+	cmd[8] = cpu_to_le32(0x5a000001u);
+	cmd[9] = cpu_to_le32(0x5b000001u);
+	memset(data, 0xa5, word_count * sizeof(*data));
+
+	wc_dma_build_cb(cb0, wc->dmabuf_bus, 10 * sizeof(*cmd),
+			WC_TBUS_FIFO, 0, cb1_bus);
+	wc_dma_build_cb(cb1, wc->dmabuf_bus + WC_FB_READ_DATA_OFFSET,
+			word_count * sizeof(*data), WC_TBUS_DB_READ,
+			WC_CB_READ | WC_CB_INT_EN, 0);
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					"framebuffer state-store timeout");
+	if (ret)
+		return ret;
+	dma_rmb();
+	for (i = 0; i < word_count; i++)
+		out[i] = le32_to_cpu(data[i]);
+	return 0;
+}
+
+int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
+		      u32 region, u32 word_offset, u32 word_count,
+		      u32 *buffer)
+{
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+	if (cougar >= wc->num_cougars || region >= 4 ||
+	    word_count < WC_FB_MIN_TRANSFER_WORDS ||
+	    word_count > WC_FB_MAX_TRANSFER_WORDS ||
+	    (word_count & (WC_FB_MIN_TRANSFER_WORDS - 1u)) ||
+	    (word_offset & (WC_FB_WORD_ALIGNMENT - 1u)) ||
+	    word_count > WC_FB_ADDRESS_WINDOW_WORDS -
+			 (word_offset & (WC_FB_ADDRESS_WINDOW_WORDS - 1u)))
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = upload ?
+		wc_fbmem_upload_locked(wc, cougar, region, word_offset,
+					 word_count, buffer) :
+		wc_fbmem_readback_locked(wc, cougar, region, word_offset,
+					   word_count, buffer);
+	if (!ret)
+		wc->context3d.machine_3d = true;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 /*
  * Present one completed physical IMAGE buffer without copying it.
  *
