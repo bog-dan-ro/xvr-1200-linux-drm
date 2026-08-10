@@ -176,6 +176,23 @@ module_param_named(double_buffer, param_double_buffer, bool, 0444);
 MODULE_PARM_DESC(double_buffer, "use the two physical IMAGE buffers for display-target DRAW/SWAP");
 
 /*
+ * alpha_buffer=1: give the render target a real 8-bit alpha buffer, by clearing
+ * the "no alpha buffer" bit in the framebuffer-mode state word
+ * (WC3D_SYSTEM_FRAMEBUFFER_MODE_INDEX).  It costs no memory: the alpha byte is
+ * the top byte of the 32-bit pixel this driver already allocates, which is the
+ * mask the vendor's own 8-bit alpha visuals used (alphaMask 0xff000000,
+ * WCDescribeVisualConfig@00013cfb), and the display ignores it.
+ *
+ * Off by default because it changes the framebuffer configuration for every
+ * client on the device, where the vendor chose it per drawable from the
+ * config's alphaSize.  A knob first, so "does the hardware actually store
+ * alpha there" can be answered on hardware before anything depends on it.
+ */
+int param_alpha_buffer;
+module_param_named(alpha_buffer, param_alpha_buffer, int, 0444);
+MODULE_PARM_DESC(alpha_buffer, "give the 3D render target a real 8-bit alpha buffer");
+
+/*
  * pbuffer_clear=1: prepend the exact RHEL3 colour-only CGClear operation.
  * pbuffer_clear=2 adds the vendor depth clear at 0xffffff00.  Both restore the
  * dynamic target state before each diagnostic DRAW.

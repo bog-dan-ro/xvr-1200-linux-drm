@@ -51,6 +51,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
+	/* Overrides one word of the first-use system image; see the knob. */
+	target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.target = target;

@@ -459,6 +459,7 @@ extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
+extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank;
 extern bool param_double_buffer;
 
