@@ -50,6 +50,7 @@
 
 static const float clear_rgb[3] = { 0.25f, 0.50f, 0.75f };
 static const float quad_rgb[3]  = { 1.00f, 0.00f, 0.00f };
+static const float green_rgb[3] = { 0.00f, 1.00f, 0.00f };
 
 static int failures;
 
@@ -187,25 +188,39 @@ int main(void)
 	check_pixel(0, 0, clear_rgb, "corner bl after draw");
 	check_pixel(WIN_W - 1, WIN_H - 1, clear_rgb, "corner tr after draw");
 
-	/* 3. A scissored clear inside the quad, to catch the sub-rectangle
-	 * clear path.  Reported, not fatal: wildcat_clear() deliberately keeps
-	 * a scissored clear in software today. */
+	/*
+	 * 3. A scissored glClear inside the quad.
+	 *
+	 * This does NOT reach wildcat_clear().  Mesa only calls pipe->clear()
+	 * with a scissor when the screen advertises clear_scissored, softpipe
+	 * never sets it (p_defines.h:933 declares it and no shared code assigns
+	 * it), so st_manager.c:1035 leaves can_scissor_clear false and
+	 * st_cb_clear.c:431-437 routes the clear through clear_with_quad()
+	 * instead -- it arrives as an ordinary draw.
+	 *
+	 * That makes it a good test of the sub-rectangle scissor: the green must
+	 * land inside the scissor rectangle and nowhere else, so the quad's red
+	 * has to survive immediately outside it.  Verified by trace: the first
+	 * glClear logs a "CLEAR entry", this one logs none.
+	 */
 	glEnable(GL_SCISSOR_TEST);
 	glScissor(QUAD_X0 + 5, QUAD_Y0 + 5, 10, 10);
-	glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+	glClearColor(green_rgb[0], green_rgb[1], green_rgb[2], 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glDisable(GL_SCISSOR_TEST);
 	glFinish();
 	glReadPixels(0, 0, WIN_W, WIN_H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-	{
-		const unsigned char *p =
-			pixels + ((size_t)(QUAD_Y0 + 9) * WIN_W +
-				  (QUAD_X0 + 9)) * 4;
-		printf("  scissored clear inside the quad reads %3d %3d %3d "
-		       "(want %3d %3d %3d) -- reported, not counted: "
-		       "wildcat_clear keeps a scissored clear in software\n",
-		       p[0], p[1], p[2], 0, 255, 0);
-	}
+
+	note("a scissored clear lands inside the scissor and nowhere else");
+	check_pixel(QUAD_X0 + 5, QUAD_Y0 + 5, green_rgb, "scissor corner");
+	check_pixel(QUAD_X0 + 9, QUAD_Y0 + 9, green_rgb, "scissor inside");
+	check_pixel(QUAD_X0 + 14, QUAD_Y0 + 14, green_rgb, "scissor far corner");
+	check_pixel(QUAD_X0 + 4, QUAD_Y0 + 9, quad_rgb, "left of scissor");
+	check_pixel(QUAD_X0 + 15, QUAD_Y0 + 9, quad_rgb, "right of scissor");
+	check_pixel(QUAD_X0 + 9, QUAD_Y0 + 4, quad_rgb, "below scissor");
+	check_pixel(QUAD_X0 + 9, QUAD_Y0 + 15, quad_rgb, "above scissor");
+	/* And nothing outside the quad moved. */
+	check_pixel(0, 0, clear_rgb, "corner bl after scissored clear");
 
 	/* Leave something on the glass for a human, then report. */
 	glXSwapBuffers(dpy, win);
