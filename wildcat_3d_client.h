@@ -416,8 +416,9 @@ struct wc3c_texture_state {
 	 * packets, the GLC packet also changes when an enabled sampler switches
 	 * between REPEAT and a clamp mode. */
 	uint32_t prev_wrap;
-	/* WC3C_TEXFILTER_*, WC3C_TEXWRAP_*, WC3C_TEXENV_* -- all zero means the
-	 * original hardware-proved NEAREST/NEAREST, REPEAT/REPEAT, MODULATE. */
+	/* WC3C_TEXFILTER_*, WC3C_TEXWRAP_*, WC3C_TEXENV_* and
+	 * WC3C_TEX_BASE_* -- all zero means the original hardware-proved
+	 * NEAREST/NEAREST, REPEAT/REPEAT, MODULATE over RGBA. */
 	uint32_t min_filter;
 	uint32_t mag_filter;
 	uint32_t wrap_s;
@@ -425,6 +426,7 @@ struct wc3c_texture_state {
 	uint32_t wrap_r;
 	uint32_t border_color;
 	uint32_t env_mode;
+	uint32_t base_format;
 };
 
 /*
@@ -460,17 +462,78 @@ struct wc3c_texture_state {
 #define WC3C_TEXWRAP_CLAMP_TO_BORDER	3u
 
 /*
- * Texture environment.  The combine equation and the two source/operand control
- * words come straight from __C3ValidateTexturing's env-mode switch for a base
- * format of GL_RGBA (0x1908):
- *   GL_MODULATE 0x2100: (0|0xffc00008)<<9 | 0x80000000 | (0|0xff800100)<<9
- *                       = 0x80001000 | 0x80000000 | 0x20000 = 0x80021000, 0x21/0x21
- *   GL_REPLACE  0x1e01: 0 | 0x80000008 | 0 | 0x100      = 0x80000108, 0x81/0x81
- * Note REPLACE's RGBA arm is a plain OR, not a shifted term like MODULATE's;
- * that asymmetry is what the vendor code does.
+ * Texture environment.  These base-format classes and exact triples come from
+ * __C3ValidateTexturing's GL_MODULATE/GL_REPLACE switch.  The texture upload is
+ * canonical RGBA8, but GL's fixed-function equation still depends on the
+ * original A/RGB/L/LA/I base format; treating every decoded view as RGBA makes
+ * an alpha-only texture multiply incoming RGB by zero.
  */
 #define WC3C_TEXENV_MODULATE		0u
 #define WC3C_TEXENV_REPLACE		1u
+
+#define WC3C_TEX_BASE_RGBA		0u
+#define WC3C_TEX_BASE_ALPHA		1u
+#define WC3C_TEX_BASE_RGB		2u
+#define WC3C_TEX_BASE_LUMINANCE		3u
+#define WC3C_TEX_BASE_LUMINANCE_ALPHA	4u
+#define WC3C_TEX_BASE_INTENSITY		5u
+
+static inline int
+wc3c_tex_env_words(uint32_t env_mode, uint32_t base_format,
+		   uint32_t *combine, uint32_t *rgb_operand,
+		   uint32_t *alpha_operand)
+{
+	if (!combine || !rgb_operand || !alpha_operand ||
+	    env_mode > WC3C_TEXENV_REPLACE)
+		return 0;
+
+	switch (base_format) {
+	case WC3C_TEX_BASE_ALPHA:
+		*combine = 0x80020000u;
+		*rgb_operand = 0x00000081u;
+		*alpha_operand = env_mode == WC3C_TEXENV_REPLACE ?
+			0x00000082u : 0x00000021u;
+		break;
+	case WC3C_TEX_BASE_RGB:
+	case WC3C_TEX_BASE_LUMINANCE:
+		*combine = 0x80001000u;
+		*rgb_operand = env_mode == WC3C_TEXENV_REPLACE ?
+			0x00000082u : 0x00000021u;
+		*alpha_operand = 0x00000081u;
+		break;
+	case WC3C_TEX_BASE_RGBA:
+	case WC3C_TEX_BASE_LUMINANCE_ALPHA:
+	case WC3C_TEX_BASE_INTENSITY:
+		if (env_mode == WC3C_TEXENV_REPLACE) {
+			*combine = 0x80000108u;
+			*rgb_operand = 0x00000081u;
+			*alpha_operand = 0x00000081u;
+		} else {
+			*combine = 0x80021000u;
+			*rgb_operand = 0x00000021u;
+			*alpha_operand = 0x00000021u;
+		}
+		break;
+	default:
+		return 0;
+	}
+	return 1;
+}
+
+static inline int
+wc3c_tex_env_words_valid(uint32_t combine, uint32_t rgb_operand,
+			 uint32_t alpha_operand)
+{
+	return (combine == 0x80020000u && rgb_operand == 0x00000081u &&
+		(alpha_operand == 0x00000021u ||
+		 alpha_operand == 0x00000082u)) ||
+	       (combine == 0x80001000u && alpha_operand == 0x00000081u &&
+		(rgb_operand == 0x00000021u || rgb_operand == 0x00000082u)) ||
+	       (combine == 0x80021000u && rgb_operand == 0x00000021u &&
+		alpha_operand == 0x00000021u) ||
+	       (combine == 0x80000108u && rgb_operand == 0x00000081u &&
+		alpha_operand == 0x00000081u);
+}
 
 /* The configuration register carries log2 of each extent, so only powers of two
  * up to the 2048 the format table's fields can express are representable. */
@@ -1283,7 +1346,7 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	uint32_t texture_bits;
 	uint32_t wrap;
 	uint32_t target_mode;
-	uint32_t combine, operand;
+	uint32_t combine, rgb_operand, alpha_operand;
 	uint32_t depth;
 	uint32_t map_count;
 	uint32_t i;
@@ -1306,7 +1369,8 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
-	    tex->env_mode > WC3C_TEXENV_REPLACE) {
+	    tex->env_mode > WC3C_TEXENV_REPLACE ||
+	    tex->base_format > WC3C_TEX_BASE_INTENSITY) {
 		s->failed = 1;
 		return;
 	}
@@ -1342,12 +1406,10 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	target_mode = wc3c_tex_target_mode(tex->target) |
 		      (tex->min_filter == WC3C_TEXFILTER_LINEAR ? 0x100u : 0u) |
 		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u);
-	if (tex->env_mode == WC3C_TEXENV_REPLACE) {
-		combine = 0x80000108u;
-		operand = 0x00000081u;
-	} else {
-		combine = 0x80021000u;
-		operand = 0x00000021u;
+	if (!wc3c_tex_env_words(tex->env_mode, tex->base_format, &combine,
+				&rgb_operand, &alpha_operand)) {
+		s->failed = 1;
+		return;
 	}
 
 	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,
@@ -1374,19 +1436,17 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 		 * without the combine equation the unit contributes nothing and a
 		 * textured draw comes out as pure vertex colour.
 		 *
-		 * Unit 0, GL_MODULATE with an RGBA base format:
-		 *   (0|0xffc00008) << 9 | 0x80000000 | (0|0xff800100) << 9, whose
-		 *   two shifts truncate to 0x1000 and 0x20000 => 0x80021000, with
-		 *   RGB and alpha source/operand control 0x21 and a zero packed
-		 *   environment colour.
+		 * Unit 0's combine/RGB/alpha triple is selected above from the
+		 * exact vendor base-format matrix.  The packed environment colour
+		 * remains zero for the two modes exposed here.
 		 * Unit 1 has no bound texture, so its combine equation is
 		 * explicitly zeroed and the other three words keep their zero
 		 * initialisation.
 		 */
 		wc3c_put(s, 0x6d00000f);
 		wc3c_put(s, combine);
-		wc3c_put(s, operand);
-		wc3c_put(s, operand);
+		wc3c_put(s, rgb_operand);
+		wc3c_put(s, alpha_operand);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x6d01000f);
 		wc3c_put(s, 0x00000000);

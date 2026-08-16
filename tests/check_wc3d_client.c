@@ -1029,7 +1029,48 @@ int main(void)
 		struct wc3c_texture_state tex = {
 			.width = 64, .height = 64, .address = 0, .enabled = 1,
 		};
+		static const struct {
+			uint32_t env, base, combine, rgb, alpha;
+		} env_cases[] = {
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_ALPHA,
+			  0x80020000, 0x81, 0x21 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_RGB,
+			  0x80001000, 0x21, 0x81 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_LUMINANCE,
+			  0x80001000, 0x21, 0x81 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_RGBA,
+			  0x80021000, 0x21, 0x21 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_LUMINANCE_ALPHA,
+			  0x80021000, 0x21, 0x21 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_INTENSITY,
+			  0x80021000, 0x21, 0x21 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_ALPHA,
+			  0x80020000, 0x81, 0x82 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_RGB,
+			  0x80001000, 0x82, 0x81 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_LUMINANCE,
+			  0x80001000, 0x82, 0x81 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_RGBA,
+			  0x80000108, 0x81, 0x81 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_LUMINANCE_ALPHA,
+			  0x80000108, 0x81, 0x81 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_INTENSITY,
+			  0x80000108, 0x81, 0x81 },
+		};
+		uint32_t combine, rgb, alpha;
 		uint32_t start;
+		unsigned i;
+
+		for (i = 0; i < sizeof(env_cases) / sizeof(env_cases[0]); i++) {
+			check(wc3c_tex_env_words(env_cases[i].env, env_cases[i].base,
+						   &combine, &rgb, &alpha) &&
+			      combine == env_cases[i].combine &&
+			      rgb == env_cases[i].rgb && alpha == env_cases[i].alpha &&
+			      wc3c_tex_env_words_valid(combine, rgb, alpha),
+			      "base-format texture-environment triple matches RHEL3");
+		}
+		check(!wc3c_tex_env_words_valid(0x80020000, 0x21, 0x21),
+		      "reject a cross-combined texture-environment triple");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "sampler-selector base builds");
@@ -1058,8 +1099,18 @@ int main(void)
 		      "non-REPEAT axes clear the register-166 repeat mask");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
-		      "REPLACE base builds");
+		      "alpha MODULATE base builds");
 		tex.wrap_s = tex.wrap_t = WC3C_TEXWRAP_REPEAT;
+		tex.base_format = WC3C_TEX_BASE_ALPHA;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 6] == 0x80020000 &&
+		      words[start + 7] == 0x81 && words[start + 8] == 0x21,
+		      "GL_ALPHA MODULATE preserves RGB and multiplies alpha");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "REPLACE base builds");
+		tex.base_format = WC3C_TEX_BASE_RGBA;
 		tex.env_mode = WC3C_TEXENV_REPLACE;
 		wc3c_emit_texture_state(&stream, &tex, NULL);
 		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
@@ -1072,6 +1123,13 @@ int main(void)
 		tex.env_mode = WC3C_TEXENV_REPLACE + 1;
 		wc3c_emit_texture_state(&stream, &tex, NULL);
 		check(stream.failed, "reject an unsupported texture environment");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "out-of-range base-format selector builds");
+		tex.env_mode = WC3C_TEXENV_MODULATE;
+		tex.base_format = WC3C_TEX_BASE_INTENSITY + 1;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		check(stream.failed, "reject an unsupported texture base format");
 	}
 
 	/*

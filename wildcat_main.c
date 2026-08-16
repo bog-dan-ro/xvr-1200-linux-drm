@@ -509,6 +509,22 @@ static bool wc_rgba_byte_mask_valid(u32 mask)
 	return true;
 }
 
+/* Exact unit-0 triples emitted by RHEL3 __C3ValidateTexturing for the two
+ * environments this ABI exposes, across all six legacy GL base formats. */
+static bool wc_tex_env_words_valid(u32 combine, u32 rgb_operand,
+				   u32 alpha_operand)
+{
+	return (combine == 0x80020000u && rgb_operand == 0x00000081u &&
+		(alpha_operand == 0x00000021u ||
+		 alpha_operand == 0x00000082u)) ||
+	       (combine == 0x80001000u && alpha_operand == 0x00000081u &&
+		(rgb_operand == 0x00000021u || rgb_operand == 0x00000082u)) ||
+	       (combine == 0x80021000u && rgb_operand == 0x00000021u &&
+		alpha_operand == 0x00000021u) ||
+	       (combine == 0x80000108u && rgb_operand == 0x00000081u &&
+		alpha_operand == 0x00000081u);
+}
+
 static bool wc_scissor_words_valid(const struct wc3d_target *target,
 				    u32 lo, u32 hi)
 {
@@ -545,7 +561,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
 	u32 color_write_mask, framebuffer_mode;
-	u32 combine, operand, configuration;
+	u32 combine, rgb_operand, alpha_operand, configuration;
 	u32 begin, count, stride, exec_fn, depth_func, alpha_func;
 	u32 tex_width = 0, tex_height = 0, tex_depth = 0;
 	u32 texture_target = 0, texture_vertex_mode = 0;
@@ -766,26 +782,23 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			/*
 			 * The two five-word 0x6d texture-environment records
 			 * come first, exactly as __C3ValidateTexturing emits
-			 * them: unit 0's combine equation over an RGBA base
-			 * format, and an unbound unit 1 whose combine equation
-			 * the vendor explicitly zeroes.
+			 * them: unit 0's base-format-specific combine equation,
+			 * and an unbound unit 1 whose combine equation the vendor
+			 * explicitly zeroes.
 			 *
-			 * Only the two environments AVP uses are accepted, with
-			 * their source/operand control words, straight from that
-			 * function's env-mode switch (base format GL_RGBA):
-			 *   GL_MODULATE 0x2100 -> 0x80021000, 0x21/0x21
-			 *   GL_REPLACE  0x1e01 -> 0x80000108, 0x81/0x81
+			 * Accept only the six exact triples produced by the
+			 * GL_MODULATE/GL_REPLACE arms for GL_ALPHA, GL_RGB/
+			 * GL_LUMINANCE, and GL_RGBA/GL_LUMINANCE_ALPHA/
+			 * GL_INTENSITY.  The three words are not independently
+			 * interchangeable.
 			 */
 			combine = wc_cmd_word(cmd, off + 6);
-			if (combine == 0x80021000)
-				operand = 0x00000021;
-			else if (combine == 0x80000108)
-				operand = 0x00000081;
-			else
+			rgb_operand = wc_cmd_word(cmd, off + 7);
+			alpha_operand = wc_cmd_word(cmd, off + 8);
+			if (!wc_tex_env_words_valid(combine, rgb_operand,
+						      alpha_operand))
 				return -EINVAL;
 			if (wc_cmd_word(cmd, off + 5) != 0x6d00000f ||
-			    wc_cmd_word(cmd, off + 7) != operand ||
-			    wc_cmd_word(cmd, off + 8) != operand ||
 			    wc_cmd_word(cmd, off + 9) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 10) != 0x6d01000f ||
 			    wc_cmd_word(cmd, off + 11) != 0x00000000 ||
