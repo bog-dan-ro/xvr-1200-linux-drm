@@ -155,6 +155,58 @@ int main(void)
 	check(wc3c_build_draw(&stream, 0, 1024, vertices, 3) != 0,
 	      "reject a zero-width surface");
 
+	/* GL_FLAT is a Tomcat clip-output function selection.  These are the
+	 * exact __TC3ClipOutputFunctionsTable entries for the bounded untextured
+	 * and texture-unit-0 states; later emitters must preserve the selection. */
+	{
+		struct wc3c_primitive_raster_state raster = {
+			.primitive = WC3C_PRIMITIVE_TRIANGLES,
+			.flatshade = 1,
+		};
+		const struct wc3c_texture_state tex = {
+			.width = 1,
+			.height = 1,
+			.enabled = 1,
+		};
+		struct wc3c_polygon_offset_state po = {
+			.fill_enabled = 1,
+			.factor = 1.0f,
+			.units = 1.0f,
+		};
+		uint32_t start, clip = 0;
+
+		check(wc3c_emit_state_block_hw_primitive(
+			&stream, 1280, 1024, NULL, NULL, &raster) == 0,
+		      "flat-shaded state block builds");
+		for (i = 0; i + 2 < stream.count; i++)
+			if (words[i] == 0x1c40f002)
+				clip = i;
+		check(clip && words[clip + 1] == 0x92 &&
+		      words[clip + 2] == 0x92,
+		      "untextured GL_FLAT selects clip output 0x92");
+
+		start = stream.count;
+		wc3c_emit_texture_state_raster(&stream, &tex, NULL, &raster);
+		clip = 0;
+		for (i = start; i + 2 < stream.count; i++)
+			if (words[i] == 0x1c40f002)
+				clip = i;
+		check(!stream.failed && clip && words[clip + 1] == 0x93 &&
+		      words[clip + 2] == 0x93,
+		      "textured GL_FLAT selects clip output 0x93");
+
+		start = stream.count;
+		wc3c_emit_polygon_offset_state_raster(
+			&stream, &po, 1, &raster);
+		clip = 0;
+		for (i = start; i + 2 < stream.count; i++)
+			if (words[i] == 0x1c40f002)
+				clip = i;
+		check(!stream.failed && clip && words[clip + 1] == 0x93 &&
+		      words[clip + 2] == 0x93,
+		      "polygon offset preserves the textured flat selector");
+	}
+
 	/*
 	 * The state block is what a multi-primitive submission shares.  It must
 	 * be the proved stream's own prefix, and WC3C_STATE_ENTRIES must be the

@@ -292,9 +292,9 @@ static inline uint32_t wc3c_cull_exec_function(const struct wc3c_cull_state *c,
 }
 
 /*
- * Fixed-function point/line raster state recovered from the RHEL3 producer.
- * `primitive` is one WC3C_PRIMITIVE_* value.  Triangle streams ignore every
- * remaining field and stay byte-identical to the pre-1.18 stream.
+ * Fixed-function primitive raster state recovered from the RHEL3 producer.
+ * `primitive` is one WC3C_PRIMITIVE_* value and `flatshade` applies to every
+ * primitive.  Triangle streams ignore the remaining point/line fields.
  */
 struct wc3c_primitive_raster_state {
 	uint32_t primitive;
@@ -302,10 +302,20 @@ struct wc3c_primitive_raster_state {
 	float line_width;
 	uint32_t line_stipple_factor;
 	uint32_t line_stipple_pattern;
+	int flatshade;
 	int point_smooth;
 	int line_smooth;
 	int line_stipple;
 };
+
+/* __TC3ClipOutputFunctionsTable selectors for the bounded texture states. */
+static inline uint32_t wc3c_clip_output_function(
+	const struct wc3c_primitive_raster_state *raster, int textured)
+{
+	if (raster && raster->flatshade)
+		return textured ? 0x00000093u : 0x00000092u;
+	return textured ? 0x00000091u : 0x0000008fu;
+}
 
 static inline float wc3c_point_size(
 	const struct wc3c_primitive_raster_state *raster)
@@ -928,6 +938,7 @@ static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
 {
 	uint32_t trifn[3];
 	uint32_t raster_output = 0xb4u;
+	uint32_t clip_output = wc3c_clip_output_function(raster, 0);
 	float point_diameter = 0.5f;
 
 	wc3c_cull_triangle_functions(cull, trifn);
@@ -1001,10 +1012,10 @@ static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
 	wc3c_put(s, raster_output);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output fn (SMOOTH) */
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
 	wc3c_put(s, 0x1c40f002);
-	wc3c_put(s, 0x0000008f);
-	wc3c_put(s, 0x0000008f);
+	wc3c_put(s, clip_output);
+	wc3c_put(s, clip_output);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
@@ -1337,13 +1348,15 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * 5a-5i and 8, and the load/use frame of p3_texture_word_level_spec section 7.
  */
 static inline void
-wc3c_emit_texture_state(struct wc3c_stream *s,
-			const struct wc3c_texture_state *tex,
-			const struct wc3c_fragment_state *frag)
+wc3c_emit_texture_state_raster(
+	struct wc3c_stream *s, const struct wc3c_texture_state *tex,
+	const struct wc3c_fragment_state *frag,
+	const struct wc3c_primitive_raster_state *raster)
 {
 	uint32_t geometry_mode;
 	uint32_t vertex_mode;
 	uint32_t texture_bits;
+	uint32_t clip_output;
 	uint32_t wrap;
 	uint32_t target_mode;
 	uint32_t combine, rgb_operand, alpha_operand;
@@ -1419,6 +1432,7 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 					  frag && frag->scissor);
 	vertex_mode = wc3c_vertex_mode(wc3c_fragment_needs_depth(frag),
 				       wc3c_fragment_needs_alpha(frag), texture_bits);
+	clip_output = wc3c_clip_output_function(raster, enabled);
 	wrap = enabled ? wc3c_tex_repeat_mask(tex->target, tex->wrap_s,
 					     tex->wrap_t, tex->wrap_r) : 0;
 
@@ -1598,8 +1612,8 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
 	wc3c_put(s, 0x1c40f002);
-	wc3c_put(s, enabled ? 0x00000091 : 0x0000008f);
-	wc3c_put(s, enabled ? 0x00000091 : 0x0000008f);
+	wc3c_put(s, clip_output);
+	wc3c_put(s, clip_output);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
@@ -1630,6 +1644,16 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 	wc3c_end(s);
 }
 
+/* Compatibility form for callers whose draw state is known to be smooth. */
+static inline void
+wc3c_emit_texture_state(struct wc3c_stream *s,
+			const struct wc3c_texture_state *tex,
+			const struct wc3c_fragment_state *frag)
+{
+	wc3c_emit_texture_state_raster(s, tex, frag,
+		(const struct wc3c_primitive_raster_state *)0);
+}
+
 /*
  * Polygon offset, the exact __C3ValidateRasterizationRegisters /
  * __TC3ValidateRasterization / __TC3ValidateFunctions production
@@ -1646,8 +1670,9 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
  *   {0x1c01d801, factor}        Tomcat register 59, raw float factor
  *   {0x1c40e002, w, 0xb4}       raster-output pair, w = 0xb9 iff armed and
  *                               factor != 1.0 (the vendor's derived flag)
- *   {0x1c40f002, w, B}          clip-output pair, w = 0x9b iff the same,
- *                               B = 0x91 textured / 0x8f untextured
+ *   {0x1c40f002, w, B}          clip-output pair, w = 0x9b iff the same;
+ *                               B is 0x8f/0x91 for smooth or 0x92/0x93 for
+ *                               flat untextured/textured state
  *
  * Must be emitted AFTER the texture block: it overrides the clip-output pair
  * the texture arm writes.  On the armed -> disarmed transition only the
@@ -1655,13 +1680,13 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
  * by every submission's default state block, and the vendor's own disable
  * leaves registers 13/14 stale too.
  */
-static inline void wc3c_emit_polygon_offset_state(
+static inline void wc3c_emit_polygon_offset_state_raster(
 	struct wc3c_stream *s, const struct wc3c_polygon_offset_state *po,
-	int textured)
+	int textured, const struct wc3c_primitive_raster_state *raster)
 {
 	int armed = wc3c_polygon_offset_armed(po);
 	int routines = armed && po->factor != 1.0f;
-	uint32_t base = textured ? 0x00000091u : 0x0000008fu;
+	uint32_t base = wc3c_clip_output_function(raster, textured);
 
 	/*
 	 * The Cougar records travel PassThrough-bracketed with routing, the
@@ -1722,6 +1747,15 @@ static inline void wc3c_emit_polygon_offset_state(
 	wc3c_put(s, routines ? 0x0000009bu : base);
 	wc3c_put(s, base);
 	wc3c_end(s);
+}
+
+/* Compatibility form for callers whose draw state is known to be smooth. */
+static inline void wc3c_emit_polygon_offset_state(
+	struct wc3c_stream *s, const struct wc3c_polygon_offset_state *po,
+	int textured)
+{
+	wc3c_emit_polygon_offset_state_raster(s, po, textured,
+		(const struct wc3c_primitive_raster_state *)0);
 }
 
 /*
