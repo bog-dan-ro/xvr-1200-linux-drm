@@ -28,6 +28,16 @@ Run them by hand on the blade:
 | `wcapread.c` | module loaded | read-only aperture diagnostic: varies mapping protection, memcpy chunk size and BAR0 offset one at a time. Found that BAR0 read bandwidth depends on the *offset* (three quantised rates) while writes do not. `wcapread [reps [sec]]` or `wcapread sweep` |
 | `benchlock.sh` | — | not a probe: the mandatory wrapper for any timed run. Exclusive host-wide `flock`, refuses to start if a game/perf/test client is live, records the environment, and brackets the run with kernel-log snapshots |
 
+**Promoted out of here:** `wc3dscene.c` -> `tests/wc3dscene.c` (2026-08-10). It
+is still primarily a benchmark -- it is what measured the fill rate (417.4
+MPixel/s, 104% of spec) and the triangle-rate ceiling -- but `-F N -C` is a real
+pass/fail gate: draw N viewport-filling quads of distinct colours and verify
+every sampled pixel and all four corners are the last quad's colour, read
+straight out of BAR0.  Moving it to `tests/` also fixes a trap: from
+`tests/probe/` its `#include "../wildcat_drm.h"` resolved to a **stale ABI 1.7
+header**, and every probe there dies at `GET_INFO` with a bare "Invalid
+argument" until that copy is refreshed.
+
 **Promoted out of here:** `eglgbmswap.c` -> `tests/eglgbmswap.c` (2026-08-08). It
 had looked like a 6-failure driver bug; it was being run without
 `WILDCAT_NATIVE`, so it never left the softpipe bootstrap, and it also asserted

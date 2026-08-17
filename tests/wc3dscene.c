@@ -92,6 +92,138 @@ struct tri { float v[3][6]; };		/* per vertex: r,g,b,x,y,z (object space) */
 static struct tri *scene;
 static unsigned ntris;
 static unsigned long behind_total;	/* vertices not safely in front of the eye */
+/* -F N: N viewport-filling quads instead of the random scene.  See build_fill_scene. */
+static unsigned fill_quads;
+/*
+ * -X: sum the EXACT viewport-clipped area instead of raw triangle area.
+ *
+ * Off by default, and that default is not laziness.  The clip runs per triangle
+ * inside the timed build, and it is far heavier than the one cross product it
+ * replaces: turning it on at 3400 triangles took CPU build from 33% to 74.7% of
+ * the frame and the reported rate from 0.899 to 0.372 Mtri/s -- the benchmark
+ * was timing its own accounting.  So the cheap unclipped sum stays the default,
+ * which also keeps every historical number comparable, and -X is for when an
+ * honest pixel count from the random scene is what you actually want.
+ *
+ * The fill-rate figure does not need either: -F knows its area analytically.
+ */
+static int exact_area;
+/*
+ * -C: draw the -F scene once and verify the pixels, instead of timing anything.
+ *
+ * This is what makes the fill benchmark promotable to the regression suite: a
+ * rate is only meaningful if the rasteriser really covered the viewport, and
+ * "it ran without an error" does not show that.  Each quad gets a distinct
+ * colour, so after N quads every pixel must be quad N-1's colour -- which is
+ * checked straight out of the BAR0 aperture, needing no engine operation and no
+ * readback ioctl.
+ */
+static int check_only;
+/*
+ * -S: present every frame -- enable double buffering, and end each frame with
+ * SUBMIT_SWAP instead of stopping at the render-finished point.
+ *
+ * Without this the probe draws and drains but never presents, so it never
+ * executes the kernel's swap path at all.  That path is where the vertical
+ * blanking wait lives, and the 2026-08-17 Quake III profile put
+ * wc_vblank_window_open() plus the udelay() it calls at 13.6% of a frame --
+ * invisible here, because a non-presenting probe cannot reach it.
+ *
+ * Measuring it through Quake III means measuring it through Mesa, the DDX and
+ * the game.  This flag gives the same path with none of them: the swap cost,
+ * alone, straight through the DRM ABI.
+ */
+static int do_swap;
+static double swap_ioctl_ns;
+
+#define BAR0_RES "/sys/bus/pci/devices/0003:00:02.0/resource0"
+
+/* Colour of quad q, exactly as build_fill_scene() generates it. */
+static void fill_quad_rgb(unsigned q, uint8_t rgb[3])
+{
+	rgb[0] = (uint8_t)(((q * 7) % 16) / 15.0f * 255.0f + 0.5f);
+	rgb[1] = (uint8_t)(((q * 5) % 16) / 15.0f * 255.0f + 0.5f);
+	rgb[2] = (uint8_t)(((q * 3) % 16) / 15.0f * 255.0f + 0.5f);
+}
+
+static unsigned next_pow2(unsigned v)
+{
+	unsigned n = 1;
+
+	while (n < v)
+		n <<= 1;
+	return n;
+}
+
+/*
+ * Verify every sampled pixel of IMAGE0 is the last quad's colour.  Returns 0 on
+ * success.  Samples a lattice rather than the whole frame: a fill that missed
+ * an edge, a corner or a scanline stride shows up immediately, and reading
+ * 2 MB over an 11.7 MB/s aperture would otherwise dominate the test.
+ */
+static int check_fill_image(unsigned quads)
+{
+	unsigned stride_px = next_pow2(W);
+	size_t span = (size_t)stride_px * H * 4;
+	uint8_t want[3], *px;
+	unsigned x, y, bad = 0;
+	int rfd;
+
+	fill_quad_rgb(quads - 1, want);
+	rfd = open(BAR0_RES, O_RDONLY | O_CLOEXEC);
+	if (rfd < 0) { perror(BAR0_RES); return 1; }
+	px = mmap(NULL, span, PROT_READ, MAP_SHARED, rfd, 0);
+	close(rfd);
+	if (px == MAP_FAILED) { perror("mmap BAR0"); return 1; }
+
+	for (y = 0; y < H; y += 97)
+		for (x = 0; x < W; x += 89) {
+			const uint8_t *p = px + ((size_t)y * stride_px + x) * 4;
+
+			/* Bytes ascending in the aperture are R,G,B,X. */
+			if (p[0] == want[0] && p[1] == want[1] &&
+			    p[2] == want[2])
+				continue;
+			if (bad < 4)
+				printf("  FAIL at (%u,%u): got %u,%u,%u "
+				       "want %u,%u,%u\n", x, y, p[0], p[1],
+				       p[2], want[0], want[1], want[2]);
+			bad++;
+		}
+	/* The four exact corners matter most -- they are where a viewport or
+	 * scissor that is one pixel short shows up. */
+	{
+		const struct { unsigned x, y; } c[4] = {
+			{ 0, 0 }, { W - 1, 0 }, { 0, H - 1 }, { W - 1, H - 1 }
+		};
+		unsigned i;
+
+		for (i = 0; i < 4; i++) {
+			const uint8_t *p = px + ((size_t)c[i].y * stride_px +
+						 c[i].x) * 4;
+
+			if (p[0] != want[0] || p[1] != want[1] ||
+			    p[2] != want[2]) {
+				printf("  FAIL at corner (%u,%u): got "
+				       "%u,%u,%u want %u,%u,%u\n", c[i].x,
+				       c[i].y, p[0], p[1], p[2], want[0],
+				       want[1], want[2]);
+				bad++;
+			}
+		}
+	}
+	munmap(px, span);
+	if (bad) {
+		printf("FAIL: %u sampled pixels are not quad %u's colour "
+		       "(%u,%u,%u)\n", bad, quads - 1, want[0], want[1],
+		       want[2]);
+		return 1;
+	}
+	printf("PASS: %ux%u fully covered by %u viewport quads; every sample "
+	       "is quad %u's colour (%u,%u,%u)\n", W, H, quads, quads - 1,
+	       want[0], want[1], want[2]);
+	return 0;
+}
 
 static uint64_t rng_s = 0x2545f4914f6cdd1dull;
 static double rnd(void)			/* deterministic, in [0,1) */
@@ -125,6 +257,52 @@ static void build_scene(unsigned n, float size)
 			scene[i].v[v][5] = cz;
 		}
 	}
+}
+
+/*
+ * -F N: the fill-rate scene.  N quads, each two triangles, each covering the
+ * WHOLE viewport exactly, in NDC with an identity transform.
+ *
+ * The random scene above cannot measure fill rate honestly: its triangles run
+ * off the edges, so the summed screen-space area over-counts the pixels the
+ * rasteriser actually writes, and the 341.6 MPixel/s of
+ * findings/profile/gpu_rates_2026-08-09.md is explicitly only an upper bound.
+ * Here every pixel of every triangle is on-screen, so the covered area is
+ * exactly N * W * H with nothing to estimate -- the two triangles tile the
+ * viewport across the shared diagonal, and a fill rule can disagree only along
+ * that one line (about 1280 of 921600 pixels at 720p).
+ *
+ * N is the overdraw depth, and sweeping it is the point: the per-frame cost is
+ * (fixed submit/wait/finish overhead) + N * (cost of one screenful), so the
+ * SLOPE over N is the fill rate with the fixed overhead differentiated away.
+ * A single N cannot separate the two and always under-reports.
+ */
+static void build_fill_scene(unsigned quads)
+{
+	/* CCW in NDC; z = 0 puts them mid-frustum, w = 1 under identity. */
+	static const float corner[2][3][2] = {
+		{ { -1.0f, -1.0f }, {  1.0f, -1.0f }, {  1.0f,  1.0f } },
+		{ { -1.0f, -1.0f }, {  1.0f,  1.0f }, { -1.0f,  1.0f } },
+	};
+	unsigned q, t, v;
+
+	ntris = quads * 2;
+	scene = calloc(ntris, sizeof(*scene));
+	for (q = 0; q < quads; q++)
+		for (t = 0; t < 2; t++) {
+			struct tri *tr = &scene[q * 2 + t];
+
+			for (v = 0; v < 3; v++) {
+				/* A distinct colour per layer, so a frame grab
+				 * shows which quad landed on top. */
+				tr->v[v][0] = (float)((q * 7) % 16) / 15.0f;
+				tr->v[v][1] = (float)((q * 5) % 16) / 15.0f;
+				tr->v[v][2] = (float)((q * 3) % 16) / 15.0f;
+				tr->v[v][3] = corner[t][v][0];
+				tr->v[v][4] = corner[t][v][1];
+				tr->v[v][5] = 0.0f;
+			}
+		}
 }
 
 /* row-major, column-vector: v' = M * v, exactly the convention wc3dmvp proved */
@@ -247,6 +425,65 @@ static void emit_trailer(void)
 }
 
 /*
+ * The area of a screen-space triangle CLIPPED to the viewport, i.e. the pixels
+ * the rasteriser actually writes.
+ *
+ * Summing raw triangle area over-counts every triangle that leaves the screen,
+ * which is why the earlier fill-rate figure could only be quoted as an upper
+ * bound.  Sutherland-Hodgman against the four edges of [0,W]x[0,H] keeps that
+ * exact: the input is convex, so the clipped polygon is convex and at most 7
+ * vertices, and the shoelace formula then gives its area with no estimate in
+ * it.  Pixel centres versus geometric area still differ by roughly half the
+ * perimeter, which matters for tiny triangles -- so this is used for the
+ * fill-rate figure, where triangles are large, and -F removes even that.
+ */
+static double clipped_area(const float sx[3], const float sy[3])
+{
+	double px[8], py[8], qx[8], qy[8], a = 0;
+	int n = 3, m, i, e;
+
+	for (i = 0; i < 3; i++) { px[i] = sx[i]; py[i] = sy[i]; }
+
+	for (e = 0; e < 4; e++) {
+		double lim = (e == 0 || e == 2) ? 0.0 : (e == 1 ? W : H);
+		int j;
+
+		m = 0;
+		for (i = 0; i < n; i++) {
+			double cx = px[i], cy = py[i];
+			double dx, dy, in_c, in_p, t;
+
+			j = (i + n - 1) % n;
+			dx = px[j]; dy = py[j];
+			/* signed distance, positive = inside the half-plane */
+			switch (e) {
+			case 0:  in_c = cx - lim; in_p = dx - lim; break;
+			case 1:  in_c = lim - cx; in_p = lim - dx; break;
+			case 2:  in_c = cy - lim; in_p = dy - lim; break;
+			default: in_c = lim - cy; in_p = lim - dy; break;
+			}
+			if ((in_c >= 0) != (in_p >= 0)) {
+				t = in_p / (in_p - in_c);
+				qx[m] = dx + t * (cx - dx);
+				qy[m] = dy + t * (cy - dy);
+				m++;
+			}
+			if (in_c >= 0) { qx[m] = cx; qy[m] = cy; m++; }
+		}
+		n = m;
+		for (i = 0; i < n; i++) { px[i] = qx[i]; py[i] = qy[i]; }
+		if (n < 3) return 0.0;
+	}
+
+	for (i = 0; i < n; i++) {
+		int j = (i + 1) % n;
+
+		a += px[i] * py[j] - px[j] * py[i];
+	}
+	return fabs(a) * 0.5;
+}
+
+/*
  * Emit `count` triangles starting at `first`, either object-space (hwtl) or
  * CPU-transformed to NDC (pre).  Returns the summed screen-space area, which is
  * the pixel count the rasteriser has to cover (overdraw included).
@@ -290,8 +527,15 @@ static double emit_prim(unsigned first, unsigned count, int hwtl,
 				emit_f(ox / ow); emit_f(oy / ow); emit_f(oz / ow);
 			}
 		}
-		area += fabs((double)(sx[1] - sx[0]) * (sy[2] - sy[0]) -
-			     (double)(sx[2] - sx[0]) * (sy[1] - sy[0])) * 0.5;
+		/* -F knows its coverage exactly (N*W*H) and adds it once per
+		 * frame, so it must not pay any per-triangle accounting here. */
+		if (fill_quads)
+			continue;
+		if (exact_area)
+			area += clipped_area(sx, sy);
+		else
+			area += fabs((double)(sx[1] - sx[0]) * (sy[2] - sy[0]) -
+				     (double)(sx[2] - sx[0]) * (sy[1] - sy[0])) * 0.5;
 	}
 	emit(0x61c00000);
 	end_entry();
@@ -370,6 +614,44 @@ static int submit_draw(int refresh_bo, int wait, uint64_t *sequence)
 	return r;
 }
 
+/*
+ * Turn double buffering on or off.  The kernel allows one owner at a time, so
+ * this must be undone before exit or the next client gets -EBUSY.
+ */
+static int set_double_buffer(int enable)
+{
+	struct drm_wildcat_submit s = { .size = sizeof(s),
+		.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER,
+		.flags = enable ? DRM_WILDCAT_DOUBLE_BUFFER_ENABLE : 0 };
+
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s);
+}
+
+/*
+ * Present.  SWAP publishes the render-finished point, so the wait after it uses
+ * WAIT_RENDER -- the source-consumed point would not be advanced by it.  The
+ * ioctl is timed separately because the whole purpose of -S is to price it.
+ */
+static int swap_frame(void)
+{
+	struct drm_wildcat_submit s = { .size = sizeof(s),
+		.op = DRM_WILDCAT_SUBMIT_SWAP };
+	double t0 = now_s();
+	int r;
+
+	r = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s);
+	if (!r && s.out_sequence) {
+		struct drm_wildcat_wait w = { .size = sizeof(w),
+			.flags = DRM_WILDCAT_WAIT_RENDER,
+			.sequence = s.out_sequence,
+			.timeout_ns = 5000000000ULL };
+
+		r = drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &w);
+	}
+	swap_ioctl_ns += (now_s() - t0) * 1e9;
+	return r;
+}
+
 static int finish_drain(void)
 {
 	struct drm_wildcat_submit s = { .size = sizeof(s),
@@ -414,6 +696,11 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-a")) rgba = 1;
 		else if (!strcmp(argv[i], "-A")) asi_swap = 1;
 		else if (!strcmp(argv[i], "-R")) resubmit = 1;
+		else if (!strcmp(argv[i], "-F") && i + 1 < (unsigned)argc)
+			fill_quads = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-X")) exact_area = 1;
+		else if (!strcmp(argv[i], "-C")) check_only = 1;
+		else if (!strcmp(argv[i], "-S")) do_swap = 1;
 		else if (!strcmp(argv[i], "-Q") && i + 1 < (unsigned)argc)
 			queue_depth = atoi(argv[++i]);
 		else { fprintf(stderr, "usage: %s [-t tris] [-s size] "
@@ -423,7 +710,15 @@ int main(int argc, char **argv)
 				"       -a emits RGBA4+XYZ3 instead of RGB3+XYZ3\n"
 				"       -A uses a fused SPARC ASI little-endian store\n"
 				"       -R builds/copies once, then resubmits the unchanged BO\n"
-				"       -Q queues depth DRAWs before waiting (requires -R)\n",
+				"       -Q queues depth DRAWs before waiting (requires -R)\n"
+				"       -F N fill-rate mode: N viewport-filling quads,\n"
+				"            exactly N*W*H pixels; sweep N for the slope\n"
+				"       -X exact viewport-clipped area (costs CPU in the\n"
+				"          timed build -- never use it for a triangle rate)\n"
+				"       -C with -F: draw one frame and CHECK the pixels\n"
+				"          instead of timing (regression gate; exit 1 on fail)\n"
+				"       -S present every frame (double buffer + SUBMIT_SWAP),\n"
+				"          which is the only way to reach the kernel swap path\n",
 				argv[0]); return 2; }
 	}
 
@@ -466,11 +761,30 @@ int main(int argc, char **argv)
 
 	cmd = malloc(MAX_WORDS * 4);
 	if (!cmd || make_bo(max_words)) { fprintf(stderr, "alloc failed\n"); return 1; }
-	build_scene(tris, size);
+	if (fill_quads) {
+		/* The quads are already in NDC, so the CPU applies nothing and
+		 * the hardware is shipped identity -- that is the "pre" arm by
+		 * construction, and it keeps the covered area exactly N*W*H. */
+		build_fill_scene(fill_quads);
+		tris = ntris;
+		hwtl = 0;
+	} else {
+		build_scene(tris, size);
+	}
 
-	mat_perspective(proj, 60.0f, (float)W / (float)H, 1.0f, 20.0f);
+	if (fill_quads)
+		mat_identity(proj);		/* NDC in, NDC out */
+	else
+		mat_perspective(proj, 60.0f, (float)W / (float)H, 1.0f, 20.0f);
 
 	if (reps > 16) reps = 16;
+	if (fill_quads)
+		printf("wc3dscene: FILL %u viewport quads (%u triangles)%s%s, "
+		       "%ux%u = %.2f MPixel/frame\n", fill_quads, tris,
+		       asi_swap ? " + ASI store" : "",
+		       resubmit ? " + unchanged-BO resubmit" : "", W, H,
+		       (double)fill_quads * W * H / 1e6);
+	else
 	printf("wc3dscene: %s%s%s%s%s, %u triangles/frame, size %.3f, %ux%u\n",
 	       hwtl ? "hwtl (object space + real MVP)" :
 		      "pre (CPU-transformed NDC + identity)",
@@ -479,7 +793,10 @@ int main(int argc, char **argv)
 	       asi_swap ? " + ASI store" : "",
 	       resubmit ? " + unchanged-BO resubmit" : "",
 	       tris, size, W, H);
-	printf("  %d reps of >=%.1f s each\n", reps, min_s);
+	if (check_only)
+		printf("  pixel check only, one frame (no timing)\n");
+	else
+		printf("  %d reps of >=%.1f s each\n", reps, min_s);
 	if (queue_depth > 1)
 		printf("  queue depth %u (wait for the last DRAW, then one FINISH)\n",
 		       queue_depth);
@@ -487,7 +804,21 @@ int main(int argc, char **argv)
 	       (unsigned long long)info.max_command_bytes, prims_per_sub,
 	       tris_per_sub);
 
-	mat_translate(view, 0.0f, 0.0f, -8.0f);
+	/*
+	 * Double buffering must be on before the first SWAP, and it must be
+	 * turned back off before exit: the kernel tracks a single owner, so
+	 * leaving it enabled makes the next client's enable fail with -EBUSY.
+	 */
+	if (do_swap && set_double_buffer(1)) {
+		fprintf(stderr, "DOUBLE_BUFFER enable failed: %s\n",
+			strerror(errno));
+		return 1;
+	}
+
+	if (fill_quads)
+		mat_identity(view);
+	else
+		mat_translate(view, 0.0f, 0.0f, -8.0f);
 	if (resubmit) {
 		float m_hw[16];
 		unsigned k;
@@ -510,12 +841,50 @@ int main(int argc, char **argv)
 		}
 		emit_trailer();
 		copy_stream_to_bo();
+		if (fill_quads)
+			cached_area = (double)fill_quads * W * H;
 		/* The preparation is deliberately outside every timed rep. */
 		build_ns = swap_ns = 0;
 	}
 
+	/*
+	 * -C: one frame, then verify the glass.  No timing, no reps -- this is
+	 * the regression gate, and its answer is an exit code.
+	 */
+	if (check_only) {
+		float m_hw[16];
+		unsigned k;
+
+		if (!fill_quads) {
+			fprintf(stderr, "-C requires -F (it checks the fill "
+				"scene's known colours)\n");
+			return 2;
+		}
+		mat_identity(m_hw);
+		ncmd = nent = 0;
+		emit_state(m_hw);
+		for (k = 0; k < tris; k += VERTS_PER_PRIM / 3) {
+			unsigned c = tris - k;
+
+			if (c > VERTS_PER_PRIM / 3)
+				c = VERTS_PER_PRIM / 3;
+			emit_prim(k, c, 0, m_hw);
+		}
+		emit_trailer();
+		if (submit_draw(1, 1, NULL)) {
+			fprintf(stderr, "DRAW failed: %s\n", strerror(errno));
+			return 1;
+		}
+		if (finish_drain()) {
+			fprintf(stderr, "FINISH failed\n");
+			return 1;
+		}
+		return check_fill_image(fill_quads);
+	}
+
 	for (rep = 0; rep < reps; rep++) {
 		double dt, cpu0 = build_ns, swap0 = swap_ns, area0 = area_total;
+		double sw0 = swap_ioctl_ns;
 		unsigned frames = 0;
 
 		t0 = now_s();
@@ -544,7 +913,8 @@ int main(int argc, char **argv)
 					return 1;
 				}
 			} else {
-				mat_rotate_y(rot, (float)frames * 0.05f);
+				mat_rotate_y(rot, fill_quads ? 0.0f :
+					     (float)frames * 0.05f);
 				mat_mul(vr, view, rot);
 				mat_mul(mvp, proj, vr);
 				/* hwtl ships the real matrix; pre ships identity
@@ -579,8 +949,18 @@ int main(int argc, char **argv)
 					}
 					done += batch;
 				}
+				if (fill_quads)
+					area_total += (double)fill_quads * W * H;
 			}
-			if (finish_drain()) {
+			if (do_swap) {
+				/* SWAP publishes the render-finished point, so
+				 * it replaces FINISH rather than following it. */
+				if (swap_frame()) {
+					fprintf(stderr, "SWAP failed: %s\n",
+						strerror(errno));
+					return 1;
+				}
+			} else if (finish_drain()) {
 				fprintf(stderr, "FINISH failed\n"); return 1;
 			}
 			frames += frame_batch;
@@ -592,10 +972,15 @@ int main(int argc, char **argv)
 		px_rate[rep] = (area_total - area0) / dt / 1e6;
 		printf("  rep %d: %6u frames in %6.2f s  %7.3f ms/frame  "
 		       "%7.3f Mtri/s  %9.1f MPixel/s  "
-		       "(CPU build %.1f%%, swap-copy %.1f%%)\n",
+		       "(CPU build %.1f%%, swap-copy %.1f%%",
 		       rep, frames, dt, per_frame[rep], tri_rate[rep],
 		       px_rate[rep], 100.0 * (build_ns - cpu0) / 1e9 / dt,
 		       100.0 * (swap_ns - swap0) / 1e9 / dt);
+		if (do_swap)
+			printf(", SWAP %.1f%% = %.3f ms/frame",
+			       100.0 * (swap_ioctl_ns - sw0) / 1e9 / dt,
+			       (swap_ioctl_ns - sw0) / 1e6 / frames);
+		printf(")\n");
 	}
 	{
 		double a, b, c;
@@ -617,6 +1002,9 @@ int main(int argc, char **argv)
 			printf("  WARNING: %lu vertices at w<1e-3 -- area figure "
 			       "is not trustworthy\n", behind_total);
 	}
+	if (do_swap && set_double_buffer(0))
+		fprintf(stderr, "warning: DOUBLE_BUFFER disable failed: %s\n",
+			strerror(errno));
 	free(cmd);
 	free(scene);
 	close(fd);

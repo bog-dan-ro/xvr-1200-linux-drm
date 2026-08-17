@@ -42,7 +42,8 @@ echo "### warming the page cache"
 cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
 
 rm -f "$LOG"
-Q3DIR="$Q3DIR" Q3W="$W" Q3H="$H" Q3GAME="+set timedemo 1 +demo four" \
+Q3DIR="$Q3DIR" Q3W="$W" Q3H="$H" \
+	Q3GAME="+set timedemo 1 ${Q3CVARS:-} +demo ${Q3DEMO:-four}" \
 	setsid /root/q3run1.sh >"$LOG" 2>&1 </dev/null &
 
 # Wait for STEADY rendering: swap_count has to advance by a real frame's worth

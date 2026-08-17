@@ -947,6 +947,11 @@ static int tex_alloc(int fd, struct tex_slot *s)
 		.format = DRM_WILDCAT_TEX_FORMAT_RGBA8,
 		.width = TEX_W,
 		.height = TEX_H,
+		/* ABI 1.21 added target/depth and validates both.  A zeroed
+		 * target is not "unspecified", it is invalid, so every caller
+		 * must say 2D/depth 1 explicitly or ALLOC returns -EINVAL. */
+		.target = DRM_WILDCAT_TEX_TARGET_2D,
+		.depth = 1,
 	};
 
 	if (tex_ioctl_retry(fd, &t))
@@ -965,6 +970,8 @@ static int tex_free(int fd, const struct tex_slot *s)
 		.width = TEX_W,
 		.height = TEX_H,
 		.address = s->address,
+		.target = DRM_WILDCAT_TEX_TARGET_2D,
+		.depth = 1,
 	};
 
 	return tex_ioctl_retry(fd, &t);
@@ -981,6 +988,8 @@ static int tex_xfer(int fd, const struct tex_slot *s, uint32_t op, void *data)
 		.address = s->address,
 		.data = (uintptr_t)data,
 		.data_size = TEX_BYTES,
+		.target = DRM_WILDCAT_TEX_TARGET_2D,
+		.depth = 1,
 	};
 
 	return tex_ioctl_retry(fd, &t);

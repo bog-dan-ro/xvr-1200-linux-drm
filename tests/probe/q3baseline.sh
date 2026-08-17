@@ -9,6 +9,22 @@
 #
 #   usage: q3baseline.sh <tag> [extra WCENV assignments]
 #     e.g. q3baseline.sh nosubmit WILDCAT_NO_SUBMIT=1
+#
+# To match the published vogons.org Quake III comparison chart -- demo001,
+# 1024x768, 32-bit colour and textures, lightmap lighting, full detail:
+#
+#   Q3DEMO=demo001 Q3W=1024 Q3H=768 Q3CVARS="+set r_colorbits 32 \
+#     +set r_texturebits 32 +set r_depthbits 24 +set r_picmip 0 \
+#     +set r_vertexLight 0 +set r_lodbias 0 +set r_subdivisions 4 \
+#     +set r_detailtextures 1 +set r_fastsky 0 +set com_maxfps 0" \
+#     q3baseline.sh vogons1024
+#
+# ONE deviation from that chart is forced and must be stated with any number
+# produced this way: q3run1.sh passes r_ext_multitexture 0, because native
+# texturing is still texture unit 0 only.  Quake III then draws the lightmap in
+# a SECOND pass, so we render the same image with roughly twice the draw calls
+# and twice the fill.  That makes our number pessimistic, not flattering, but it
+# is not the same workload and must never be quoted as if it were.
 
 set -e
 TAG=${1:-run}
@@ -17,11 +33,35 @@ EXTRA="$*"
 Q3DIR=${Q3DIR:-/root/games/ioqauke3/ioq3/b/RelWithDebInfo}
 W=${Q3W:-1280}
 H=${Q3H:-720}
+# Q3DEMO/Q3CVARS exist so a run can match an EXTERNAL benchmark's published
+# conditions without editing this script.  The defaults reproduce every earlier
+# result in findings/profile/ unchanged (`demo four`, no extra cvars); the
+# vogons.org Quake III comparison chart needs
+#   Q3DEMO=demo001 Q3W=1024 Q3H=768 Q3CVARS="$Q3CVARS_HQ"
+# and the X screen must be the same size or double buffering is silently
+# skipped (wildcat_vbuf_fb_is_scanout compares sizes).
+DEMO=${Q3DEMO:-four}
+CVARS=${Q3CVARS:-}
+# Q3QUIT=1 makes the client EXIT when the timedemo finishes, instead of dropping
+# back to the game and being SIGKILLed.
+#
+# That matters for more than tidiness: the Mesa driver dumps its whole counter
+# set (per-frame draw/triangle counts, the pack/DRAW/SWAP/TEX split, the
+# app-plus-state-tracker share, texture residency) from an `atexit` handler, and
+# SIGKILL means it never runs -- so the numbers that would attribute the frame
+# have never once been printed for Quake III.
+#
+# `nextdemo` is the hook: CL_DemoCompleted() calls CL_NextDemo(), which issues
+# the cvar's contents as a command (cl_main.c:927, :1181).  Default stays off so
+# every earlier result in findings/profile/ remains reproducible unchanged.
+QUIT=${Q3QUIT:-0}
+[ "$QUIT" = "1" ] && CVARS="$CVARS +set nextdemo quit"
 STATE=/sys/kernel/debug/dri/0/wildcat_state
 LOG=/tmp/q3_$TAG.log
 
-echo "### q3baseline tag=$TAG  ${W}x${H}  WCENV='$EXTRA'"
+echo "### q3baseline tag=$TAG  ${W}x${H}  demo=$DEMO  WCENV='$EXTRA'"
 echo "### Q3DIR=$Q3DIR"
+[ -n "$CVARS" ] && echo "### extra cvars: $CVARS"
 
 # 1. no client may be alive before we start (SIGTERM hangs it; q3kill SIGKILLs)
 /root/q3count.sh
@@ -44,7 +84,7 @@ cat $STATE 2>/dev/null || echo "(no debugfs state)"
 # 4. the run
 rm -f "$LOG"
 Q3DIR="$Q3DIR" Q3W="$W" Q3H="$H" \
-	Q3GAME="+set timedemo 1 +demo four" WCENV="$EXTRA" \
+	Q3GAME="+set timedemo 1 $CVARS +demo $DEMO" WCENV="$EXTRA" \
 	setsid /root/q3run1.sh >"$LOG" 2>&1 </dev/null &
 sleep 5
 # A timedemo does NOT exit when it finishes -- it prints its result and drops
@@ -78,8 +118,24 @@ grep -a "frames.*seconds" "$LOG" || echo "NO TIMEDEMO LINE -- the run did not co
 # 7. now stop it.  SIGKILL: ioquake3 catches SIGTERM and hangs in GL shutdown.
 # That also means atexit never runs, so the Mesa wildcat_drops dump is not
 # available here -- the kernel counter deltas above are the interval evidence.
+#
+# With Q3QUIT=1 the client quits by itself, so give it a bounded chance to run
+# its atexit handlers before falling back to SIGKILL.
+if [ "$QUIT" = "1" ]; then
+	w=0
+	while pgrep -x ioquake3 >/dev/null; do
+		w=$((w + 1))
+		if [ $w -gt 60 ]; then
+			echo "### client did not exit within ${w}s -- killing"
+			break
+		fi
+		sleep 1
+	done
+	[ $w -le 60 ] && echo "### client exited cleanly after ${w}s"
+fi
 /root/q3kill.sh
-echo "### wildcat_drops (only present if the client exited cleanly)"
-grep -a "wildcat_drops\|drops=\|draws=" "$LOG" | tail -20 || true
+echo "### Mesa driver counters (atexit; needs Q3QUIT=1)"
+grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|texture residency\|texture path TOTAL\|SWAP split\|wildcat_drops\|drops=\|draws=" \
+	"$LOG" | tail -20 || true
 /root/q3count.sh
 echo "### log kept at $LOG"

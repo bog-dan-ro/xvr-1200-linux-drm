@@ -130,6 +130,24 @@ group_drm() {
 	# is ioquake3's flickering menu text.  Only a frame signature (MISR) can see
 	# this; no memory grab can.  Needs debugfs.
 	reg wcswapmisr   60 ./wcswapmisr 15 100
+	# The rasteriser must actually COVER the viewport.  Three viewport-filling
+	# quads, each a different colour: afterwards every sampled pixel -- and
+	# all four exact corners -- must be the last quad's colour, checked
+	# straight out of the BAR0 aperture.  This is the correctness half of the
+	# fill-rate measurement (findings/profile/hw_ceiling_2026-08-10.md); a
+	# MPixel/s figure means nothing if the pixels were never written, and a
+	# viewport or scissor one pixel short shows up at the corners.
+	reg wc3dscene_fill 60 ./wc3dscene -F 3 -C
+	# ABI 1.23 cross-draw batching: ONE submission carrying three complete
+	# state blocks, ~75 typed entries (the pre-1.23 ceiling was 64).  Both
+	# halves matter.  The kernel's vertex-mode validator checks every
+	# STATE_VMODES packet against the texture binding the SUBMISSION has
+	# established so far, so an appended state block that re-sends the
+	# fresh-context untextured mode is -EINVAL -- and the error is reported
+	# once for the whole batch, so every draw in it disappears with no
+	# per-draw complaint.  The gate asserts the correct stream draws all
+	# three bands AND that the wrong one is still refused.
+	reg wc3dbatch    90 ./wc3dbatch
 }
 
 # P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the

@@ -22,6 +22,25 @@
  *
  * -c enables GL_CULL_FACE, matching wc3dscene -c.
  *
+ * ⚠ PRESENTATION DEFAULTS ARE OPPOSITE, because each program's normal use is
+ * different.  Get this wrong and the two numbers are not comparable:
+ *
+ *     glwcscene   swaps by default;  -n turns it OFF
+ *     wc3dscene   does NOT swap;     -S turns it ON
+ *
+ * So the matched pairs are  `glwcscene -n` == `wc3dscene` (draw+drain only)
+ * and  `glwcscene` == `wc3dscene -S` (present every frame).  Presenting locks
+ * the loop to the 60 Hz retrace, so a presented run measures the swap path and
+ * a non-presented one measures the draw path -- never compare across that line.
+ *
+ * The three rungs of the ladder, which is the point of keeping them in sync:
+ *
+ *     wc3dscene   kernel only              (no Mesa, no DDX, no game)
+ *     glwcscene   kernel + Mesa + DDX      (no game)
+ *     ioquake3    everything
+ *
+ * The difference between rungs one and two is Mesa's cost, and nothing else.
+ *
  * Needs an X server whose screen is the scanout size, and the Mesa devenv with
  * WILDCAT_NATIVE -- run bare it silently uses the softpipe bootstrap and
  * measures nothing.  GL_RENDERER is printed so a result can never be misread.
@@ -79,6 +98,41 @@ static void build_scene(unsigned n, float size)
 }
 
 /*
+ * -F N: wc3dscene's fill-rate scene, vertex-for-vertex.  N quads, each two
+ * triangles, each covering the whole viewport exactly, in NDC under an identity
+ * transform -- so the covered area is exactly N * W * H and the slope over N is
+ * the fill rate with per-frame overhead differentiated away.
+ *
+ * Keeping this in both programs is what makes the fill number comparable the
+ * way the triangle number already is: same geometry, same overdraw, one through
+ * GLX and Mesa and one straight to the DRM ABI.
+ */
+static void build_fill_scene(unsigned quads)
+{
+	static const float corner[2][3][2] = {
+		{ { -1.0f, -1.0f }, {  1.0f, -1.0f }, {  1.0f,  1.0f } },
+		{ { -1.0f, -1.0f }, {  1.0f,  1.0f }, { -1.0f,  1.0f } },
+	};
+	unsigned q, t, v;
+
+	scene = malloc((size_t)quads * 2 * sizeof(*scene));
+	if (!scene) { fprintf(stderr, "scene alloc failed\n"); exit(1); }
+	for (q = 0; q < quads; q++)
+		for (t = 0; t < 2; t++) {
+			struct tri *tr = &scene[q * 2 + t];
+
+			for (v = 0; v < 3; v++) {
+				tr->v[v][0] = (float)((q * 7) % 16) / 15.0f;
+				tr->v[v][1] = (float)((q * 5) % 16) / 15.0f;
+				tr->v[v][2] = (float)((q * 3) % 16) / 15.0f;
+				tr->v[v][3] = corner[t][v][0];
+				tr->v[v][4] = corner[t][v][1];
+				tr->v[v][5] = 0.0f;
+			}
+		}
+}
+
+/*
  * wc3dscene's matrices are row-major for a column vector; GL wants column-major
  * for the same convention, i.e. the transpose.  Building them here in GL's
  * order and letting glLoadMatrixf take them keeps the two programs' cameras
@@ -129,8 +183,10 @@ int main(int argc, char **argv)
 	unsigned tris = 4000, i, W, H;
 	double min_s = 10.0, per_frame[16], sorted[16];
 	int reps = 3, rep, cull = 0, noswap = 0, noclear = 0;
+	unsigned ndraws = 1;
 	float size = 0.05f, proj[16];
 	float *verts, *cols;
+	unsigned fill_quads = 0;
 
 	for (i = 1; i < (unsigned)argc; i++) {
 		if (!strcmp(argv[i], "-t") && i + 1 < (unsigned)argc) tris = atoi(argv[++i]);
@@ -140,11 +196,21 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-c")) cull = 1;
 		else if (!strcmp(argv[i], "-n")) noswap = 1;
 		else if (!strcmp(argv[i], "-k")) noclear = 1;
+		else if (!strcmp(argv[i], "-F") && i + 1 < (unsigned)argc)
+			fill_quads = (unsigned)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-d") && i + 1 < (unsigned)argc)
+			ndraws = (unsigned)atoi(argv[++i]);
 		else {
 			fprintf(stderr, "usage: %s [-t tris] [-s size] [-c] "
-				"[-n] [-T secs/rep] [-r reps]\n"
+				"[-n] [-T secs/rep] [-r reps] [-F quads]\n"
 				"       -n: draw and glFinish without swapping, "
-				"which is what wc3dscene does\n", argv[0]);
+				"which is what wc3dscene does\n"
+				"       -F N: fill-rate mode, N viewport-filling "
+				"quads = exactly N*W*H pixels\n"
+				"       -d N: split the frame into N "
+				"glDrawArrays calls instead of one, which is "
+				"how a real application feeds the driver\n",
+				argv[0]);
 			return 2;
 		}
 	}
@@ -175,7 +241,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	build_scene(tris, size);
+	if (fill_quads) {
+		build_fill_scene(fill_quads);
+		tris = fill_quads * 2;
+	} else {
+		build_scene(tris, size);
+	}
 	verts = malloc((size_t)tris * 9 * sizeof(float));
 	cols  = malloc((size_t)tris * 9 * sizeof(float));
 	if (!verts || !cols) { fprintf(stderr, "array alloc failed\n"); return 1; }
@@ -192,9 +263,16 @@ int main(int argc, char **argv)
 		}
 	}
 
-	printf("glwcscene: %u triangles/frame, size %.3f, %ux%u%s%s\n",
-	       tris, size, W, H, cull ? ", GL_CULL_FACE" : "",
-	       noswap ? ", no swap" : "");
+	if (fill_quads)
+		printf("glwcscene: FILL %u viewport quads (%u triangles), "
+		       "%ux%u = %.2f MPixel/frame%s\n", fill_quads, tris, W, H,
+		       (double)fill_quads * W * H / 1e6,
+		       noswap ? ", no swap" : "");
+	else
+		printf("glwcscene: %u triangles/frame in %u draw%s, size %.3f, "
+		       "%ux%u%s%s\n", tris, ndraws, ndraws == 1 ? "" : "s",
+		       size, W, H, cull ? ", GL_CULL_FACE" : "",
+		       noswap ? ", no swap" : "");
 	if (noclear)
 		printf("  no glClear\n");
 	printf("  GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
@@ -218,14 +296,19 @@ int main(int argc, char **argv)
 	glVertexPointer(3, GL_FLOAT, 0, verts);
 	glColorPointer(3, GL_FLOAT, 0, cols);
 
-	gl_perspective(proj, 60.0f, (float)W / (float)H, 1.0f, 20.0f);
 	glMatrixMode(GL_PROJECTION);
-	glLoadMatrixf(proj);
+	if (fill_quads) {
+		/* NDC passes straight through: the quads are already in it. */
+		glLoadIdentity();
+	} else {
+		gl_perspective(proj, 60.0f, (float)W / (float)H, 1.0f, 20.0f);
+		glLoadMatrixf(proj);
+	}
 	glMatrixMode(GL_MODELVIEW);
 
 	for (rep = 0; rep < reps; rep++) {
 		unsigned frames = 0;
-		double t0 = now_s(), dt;
+		double t0 = now_s(), dt, swap_ns = 0;
 
 		do {
 			/* -k drops the clear.  A fullscreen glClear costs the
@@ -237,34 +320,89 @@ int main(int argc, char **argv)
 				glClear(GL_COLOR_BUFFER_BIT);
 			}
 			glLoadIdentity();
-			glTranslatef(0.0f, 0.0f, -8.0f);
-			glRotatef((float)frames * 0.05f * 180.0f / 3.14159265f,
-				  0.0f, 1.0f, 0.0f);
-			glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(tris * 3));
+			if (!fill_quads) {
+				glTranslatef(0.0f, 0.0f, -8.0f);
+				glRotatef((float)frames * 0.05f * 180.0f /
+					  3.14159265f, 0.0f, 1.0f, 0.0f);
+			}
+			/*
+			 * -d N is the whole point of this probe for
+			 * submission work: one glDrawArrays per frame cannot
+			 * show anything about per-draw cost, and a game does
+			 * not issue one (Quake III issues ~154).  Splitting
+			 * the SAME geometry into N calls changes only how it
+			 * is fed to the driver, so any difference is
+			 * submission overhead and nothing else.
+			 */
+			if (ndraws <= 1) {
+				glDrawArrays(GL_TRIANGLES, 0,
+					     (GLsizei)(tris * 3));
+			} else {
+				unsigned d, done = 0;
+
+				for (d = 0; d < ndraws; d++) {
+					unsigned want = tris * (d + 1) / ndraws;
+					unsigned n = want - done;
+
+					if (n)
+						glDrawArrays(GL_TRIANGLES,
+							     (GLint)(done * 3),
+							     (GLsizei)(n * 3));
+					done = want;
+				}
+			}
 			/*
 			 * wc3dscene draws and drains without presenting, so
 			 * -n matches it exactly; swapping additionally pays
 			 * the vertical-blanking wait, which the baseline
 			 * measured at 9.7% of a game frame.
 			 */
-			if (!noswap)
+			if (!noswap) {
+				/* Timed to match wc3dscene -S's SWAP figure.
+				 * glFinish is inside the window because the
+				 * swap is not complete until the render point
+				 * is published, which is what the direct probe
+				 * waits for too. */
+				double s0 = now_s();
+
 				glXSwapBuffers(dpy, win);
-			glFinish();
+				glFinish();
+				swap_ns += (now_s() - s0) * 1e9;
+			} else {
+				glFinish();
+			}
 			frames++;
 			dt = now_s() - t0;
 		} while (dt < min_s);
 
 		per_frame[rep] = dt * 1000.0 / frames;
-		printf("  rep %d: %6u frames in %6.2f s   %8.3f ms/frame   "
-		       "%7.3f Mtri/s\n", rep, frames, dt, per_frame[rep],
-		       tris * frames / dt / 1e6);
+		if (fill_quads)
+			printf("  rep %d: %6u frames in %6.2f s   %8.3f ms/frame"
+			       "   %9.1f MPixel/s", rep, frames, dt,
+			       per_frame[rep],
+			       (double)fill_quads * W * H * frames / dt / 1e6);
+		else
+			printf("  rep %d: %6u frames in %6.2f s   %8.3f ms/frame"
+			       "   %7.3f Mtri/s", rep, frames, dt,
+			       per_frame[rep], tris * frames / dt / 1e6);
+		if (!noswap)
+			printf("   (SWAP %.1f%% = %.3f ms/frame)",
+			       100.0 * swap_ns / 1e9 / dt,
+			       swap_ns / 1e6 / frames);
+		printf("\n");
 	}
 
 	memcpy(sorted, per_frame, (size_t)reps * sizeof(double));
 	qsort(sorted, (size_t)reps, sizeof(double), cmp_double);
-	printf("\n  MEDIAN %8.3f ms/frame   %7.3f Mtri/s   spread %.1f%%\n",
-	       sorted[reps / 2], tris / sorted[reps / 2] / 1e3,
-	       reps > 1 ? 100.0 * (sorted[reps - 1] - sorted[0]) / sorted[0] : 0.0);
+	if (fill_quads)
+		printf("\n  MEDIAN %8.3f ms/frame   %9.1f MPixel/s   spread %.1f%%\n",
+		       sorted[reps / 2],
+		       (double)fill_quads * W * H / sorted[reps / 2] / 1e3,
+		       reps > 1 ? 100.0 * (sorted[reps - 1] - sorted[0]) / sorted[0] : 0.0);
+	else
+		printf("\n  MEDIAN %8.3f ms/frame   %7.3f Mtri/s   spread %.1f%%\n",
+		       sorted[reps / 2], tris / sorted[reps / 2] / 1e3,
+		       reps > 1 ? 100.0 * (sorted[reps - 1] - sorted[0]) / sorted[0] : 0.0);
 
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);

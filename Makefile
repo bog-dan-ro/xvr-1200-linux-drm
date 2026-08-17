@@ -89,7 +89,7 @@ mesa-stream-check:
 # list is empty today.
 
 ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth wcreadback \
-		   wcswapmisr wcvblank
+		   wcswapmisr wcvblank wc3dscene wc3dbatch
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  Promoted out of
 # tests/probe/ on 2026-08-08: it is the only gate on a real EGL window surface's
 # double buffering, and it must be run inside the Mesa devenv with
@@ -109,7 +109,7 @@ test-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'cd /root/wildcat && chmod +x tests/run-suite.sh && \
 		for t in $(ON_TARGET_TESTS); do \
 			gcc -O2 -Wall -Wno-unused-const-variable \
-			    -I/usr/include/libdrm -o $$t tests/$$t.c -ldrm -lpthread || exit 1; \
+			    -I/usr/include/libdrm -o $$t tests/$$t.c -ldrm -lpthread -lm || exit 1; \
 		done && \
 		for t in $(GL_TESTS); do \
 			gcc -O2 -Wall -Wextra -I/usr/include/libdrm -o $$t tests/$$t.c \
@@ -135,6 +135,31 @@ deploy: all
 load: deploy
 	ssh $(SSH_OPTS) $(BLADE) 'sync && insmod /root/wildcat/wildcat_kms.ko && sync && sleep 1 && \
 		dmesg | tail -40 && echo "--- /dev/dri ---" && ls -l /dev/dri/ 2>&1'
+	$(MAKE) perf-symbols
+
+# Make this module's symbols resolvable by perf.
+#
+# The module is deliberately NEVER installed into /lib/modules (see the top of
+# this file), which is also the only place perf looks for module files.  So a
+# profile shows [wildcat_kms] with raw offsets like 0x6ea8 and no function names
+# -- even though the .ko is built with -g and carries full DWARF, and even
+# though /proc/kallsyms has every symbol.  It is a file-location problem, not a
+# debug-info problem, and rebuilding does not fix it.
+#
+# Registering the .ko by build-id in perf's cache fixes it without putting
+# anything in /lib/modules.  Re-run after every deploy: the cache is keyed on
+# build-id, so a rebuilt module needs adding again.
+#
+# When reporting, ALSO pass --kallsyms=/proc/kallsyms, or the kernel proper
+# collapses into a single bogus `_start` bucket on sparc64:
+#
+#   perf report -i perf.data --kallsyms=/proc/kallsyms
+perf-symbols:
+	ssh $(SSH_OPTS) $(BLADE) 'perf buildid-cache --add /root/wildcat/wildcat_kms.ko && \
+		echo "perf: wildcat_kms registered ($$(readelf -nW /root/wildcat/wildcat_kms.ko | \
+		sed -n "s/.*Build ID: //p"))"'
+
+.PHONY: perf-symbols
 
 unload:
 	ssh $(SSH_OPTS) $(BLADE) 'sync && rmmod wildcat_kms && sync && dmesg | tail -5'

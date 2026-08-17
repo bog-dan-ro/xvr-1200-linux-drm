@@ -37,6 +37,28 @@ if [ -n "$busy" ]; then
 	exit 1
 fi
 
+#
+# Hide the text cursor on the console for the duration of the run.
+#
+# This is NOT cosmetic.  fbcon redraws the blinking cursor about twice a second;
+# each redraw is console damage, which goes through drm_fb_helper_damage_work ->
+# wildcat_fb_dirty and competes with 3D submission for the same engine and
+# dma_mutex.  Measured on 2026-08-10 with a 32-deep fullscreen-quad fill
+# (wc3dscene -F 32), cursor visible vs hidden vs visible again:
+#
+#   396.1 -> 417.2 -> 397.0 MPixel/s     i.e. the cursor costs 5.1%
+#
+# That is larger than most changes this project measures, so leaving it on
+# would silently tax every timed run.  cursor_blink alone is NOT enough: once
+# the VT has been told to hide the cursor, the blink setting is irrelevant, and
+# toggling blink back on does not bring it back.  Restore it on the way out so
+# an interactive console is not left without a cursor.
+CURSOR_TTY=/dev/tty0
+if [ -w "$CURSOR_TTY" ]; then
+	printf '\033[?25l' > "$CURSOR_TTY" 2>/dev/null || true
+	trap 'printf "\033[?25h" > "$CURSOR_TTY" 2>/dev/null || true' EXIT INT TERM
+fi
+
 exec >"$LOG" 2>&1
 echo "=== benchlock run $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "command: $*"
