@@ -1334,8 +1334,36 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		ret = wc_check_cmd_entry(&entries[i], cmd, words,
 					 &wc->context3d.target, wc, file,
 					 &validation);
-		if (ret)
+		if (ret) {
+			u32 dbg_off = entries[i].offset_words;
+
+			/*
+			 * Name the packet that was refused.  Without this the
+			 * ioctl just returns -EINVAL and the client can only
+			 * report "Invalid argument" for any of the ~90 checks
+			 * in wc_check_cmd_entry(), which is not enough to tell
+			 * a malformed stream from a client that merely
+			 * disagrees with the current target.  The target is
+			 * printed for that second case: a client holding a
+			 * stale scanout size builds a viewport whose extent
+			 * cannot match target->window_extent, and every draw
+			 * is then rejected here.  _once, so a client that
+			 * fails every draw cannot flood the log.
+			 */
+			drm_warn_once(&wc->drm,
+				      "DRAW rejected: entry %u/%u type %u flags %#x offset %u words %u hdr %#08x (%d); target valid %u %ux%u extent %#08x\n",
+				      i, a->num_entries, entries[i].type,
+				      entries[i].flags, dbg_off,
+				      entries[i].words,
+				      dbg_off < words ?
+				      le32_to_cpu(*(const __le32 *)&cmd[dbg_off]) : 0,
+				      ret,
+				      wc->context3d.target.valid,
+				      wc->context3d.target.width,
+				      wc->context3d.target.height,
+				      wc->context3d.target.window_extent);
 			goto free_cmd;
+		}
 	}
 	if (validation.cursor != words ||
 	    validation.expected_vertex_mode ||
