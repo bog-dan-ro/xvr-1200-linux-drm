@@ -172,6 +172,11 @@ bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep)
 
 	(void)may_sleep;
 
+	/* This poll masks the routed subsystem interrupt below, which is the only
+	 * thing that can release a chain held by an asynchronous swap.  Let it go
+	 * first; this caller is about to own the blanking interval anyway. */
+	wc_swap_release_hold(wc);
+
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc->vblank_polling = true;
 	/* Keep DMA completion live, but reserve VRT bit 24 for this poll. */
@@ -205,12 +210,15 @@ void wc_vblank_window_close(struct wildcat_device *wc)
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	csr = readl(regs + WC_STATUS);
 	wc->vblank_polling = false;
-	keep_armed = wc->vblank_irq_enabled ? WC_STATUS_VRT_EN : 0;
+	/* An asynchronous swap's own VRT arming outlives this poll and has to be
+	 * put back, or its edge history stops and every later edge looks late. */
+	keep_armed = (wc->vblank_irq_enabled || wc->swap_vrt_armed) ?
+		     WC_STATUS_VRT_EN : 0;
 	writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) | keep_armed |
 	       WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
 	sources = WC_INTR_DMA_GROUP;
-	if (wc->vblank_irq_enabled)
+	if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
 		sources |= WC_INTR_SUBSYS;
 	/* The leaf was serviced by the poll. Ack its latched top summary before
 	 * exposing the source again, or the ISR can count the same edge twice. */
@@ -218,6 +226,25 @@ void wc_vblank_window_close(struct wildcat_device *wc)
 	writel((intr & WC_INTR_SUBSYS) | WC_INTR_EN(sources),
 	       wc->regs + WC_INTR_STATUS);
 	readl(regs + WC_STATUS);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+/*
+ * Forget the measured refresh period.
+ *
+ * vrt_period_ns is a running MINIMUM of serviced-edge intervals, so it adapts
+ * downwards on its own but never upwards: left over from a faster mode it would
+ * make every edge of a slower one look late, and an asynchronous swap would
+ * hold until something forced it.  Any path that changes the timing calls this.
+ */
+void wc_vrt_forget_period(struct wildcat_device *wc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->vrt_last = 0;
+	wc->vrt_period_ns = 0;
+	wc->vrt_period_samples = 0;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 

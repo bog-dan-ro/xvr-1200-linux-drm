@@ -113,6 +113,18 @@ int param_swap_vblank = 1;
 module_param_named(swap_vblank, param_swap_vblank, int, 0644);
 MODULE_PARM_DESC(swap_vblank, "1=issue the SWAP display-select inside vblank (default), 0=immediately (tears)");
 
+/* swap_async=1 (default): reach that blanking interval WITHOUT blocking in the
+ * ioctl.  The FILL is queued into the DMA ring and the chain is held, unstarted,
+ * until the VRT interrupt releases it; anything the client submits meanwhile
+ * links behind the FILL and so is still ordered after the flip.  The interval is
+ * then spent by the client building its next frame -- 5.9 ms of every Quake III
+ * frame, measured -- instead of by a thread spinning on WC_STATUS.  Set to 0 for
+ * the original synchronous precise poll (wc_vblank_window_open), which is the
+ * A/B arm and the fallback whenever the ring or the IRQ is unavailable. */
+int param_swap_async = 1;
+module_param_named(swap_async, param_swap_async, int, 0644);
+MODULE_PARM_DESC(swap_async, "1=queue SWAP's display-select and let the VRT interrupt issue it (default), 0=block in the ioctl polling for vblank");
+
 /* occlusion_probe=1: reset and read the geometry depth-visibility bits through
  * Solaris' ordered DMA path.  This is a debug measurement of whether any
  * samples passed; it is not a render-completion ABI. */
@@ -2438,6 +2450,19 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_img[0], wc->swap_img[1]);
 	seq_printf(m, "swap_skipped      %u (nothing drawn -- kept the frame)\n",
 		   wc->swap_skipped_undrawn);
+	seq_printf(m,
+		   "swap_async        %u released by VRT, %u forced, %llu us avg hold (param %d)\n",
+		   wc->swap_async_vrt, wc->swap_async_forced,
+		   (wc->swap_async_vrt + wc->swap_async_forced) ?
+		   div_u64(wc->swap_async_hold_ns / 1000,
+			   wc->swap_async_vrt + wc->swap_async_forced) : 0ull,
+		   param_swap_async);
+	seq_printf(m,
+		   "swap_isr          %llu ns avg, %u ns worst (IRQ entry -> display-select GO); %u edge(s) skipped as late, period %u ns\n",
+		   wc->swap_async_vrt ?
+		   div_u64(wc->swap_isr_ns, wc->swap_async_vrt) : 0ull,
+		   wc->swap_isr_max_ns, wc->swap_async_late,
+		   wc->vrt_period_ns);
 	seq_printf(m, "swap_vblank       %u in-window, %u missed (param %d)\n",
 		   wc->swap_vblank_hits, wc->swap_vblank_misses,
 		   param_swap_vblank);

@@ -25,9 +25,69 @@ static u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 {
 	u32 sources = WC_INTR_DMA_GROUP;
 
-	if (wc->vblank_irq_enabled && !wc->vblank_polling)
+	/* swap_vrt_armed is our OWN demand for VRT: an asynchronous swap is
+	 * holding the ring until the blanking interval.  vblank_polling is the
+	 * opposite arrangement -- the precise poll deliberately masks the source
+	 * so the ISR cannot consume the edge first -- and the two never overlap. */
+	if ((wc->vblank_irq_enabled || wc->swap_vrt_armed) && !wc->vblank_polling)
 		sources |= WC_INTR_SUBSYS;
 	return WC_INTR_EN(sources);
+}
+
+/*
+ * Start a held chain.  Caller holds irq_lock.
+ *
+ * The hold exists so the display-select FILL lands in the blanking interval;
+ * everything the client queued behind it is linked already, so one GO releases
+ * the whole frame in the right order.  Returns true if a hold was released.
+ */
+/* Defined with the drain below; both are sleeping-context helpers. */
+static void wc_swap_wait_release(struct wildcat_device *wc,
+				 unsigned int budget_us);
+
+static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
+{
+	u32 cb_bus = wc->ring_held_cb;
+
+	if (!wc->ring_held)
+		return false;
+
+	wc->ring_held = false;
+	wc->ring_held_cb = 0;
+
+	/*
+	 * GO FIRST.  Everything below is bookkeeping, and every register access
+	 * between the blanking edge and this write is latency the FILL spends
+	 * outside the window it has to land in.  One mixed frame in ~2400 swaps
+	 * was observed with the disarm ahead of it; it is ahead of nothing now.
+	 *
+	 * Fresh chain: the swap is always the first CB, because wc_3d_swap
+	 * drained the ring before appending it.
+	 */
+	if (cb_bus && wc->ring_head != wc->ring_tail) {
+		writel(0, wc->regs + WC_DMA_CURCB);
+		writel(0, wc->regs + WC_DMA_STATUS1);
+		writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
+		readl(wc->regs + WC_DMA_CTRL);	/* posted-write flush */
+		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
+		readl(wc->regs + WC_DMA_CTRL);
+	}
+
+	wc->swap_async_hold_ns +=
+		ktime_to_ns(ktime_sub(ktime_get(), wc->ring_held_at));
+	if (from_vrt)
+		wc->swap_async_vrt++;
+	else
+		wc->swap_async_forced++;
+
+	/*
+	 * VRT stays armed.  It is what keeps the edge history one period apart,
+	 * which is the only way a late interrupt can be recognised (see
+	 * vrt_period_ns).  75 interrupts a second is nothing next to the ~10 M
+	 * this line already carries, and wc_dma_shutdown / the precise poll both
+	 * take it back explicitly.
+	 */
+	return true;
 }
 
 static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
@@ -37,6 +97,11 @@ static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 		u32 pos;
 
 		spin_lock_irqsave(&wc->irq_lock, flags);
+		/* Never leave a held chain parked: its waiters would sleep out
+		 * their full timeouts before seeing the wedge. */
+		wc->ring_held = false;
+		wc->ring_held_cb = 0;
+		wc->swap_vrt_armed = false;
 		for (pos = wc->ring_tail; pos != wc->ring_head; pos++) {
 			struct wc_job *job = &wc->ring_job[pos & WC_RING_MASK];
 
@@ -70,6 +135,15 @@ static void wc_ring_reap(struct wildcat_device *wc)
 {
 	bool advanced = false;
 	bool submit_advanced = false;
+
+	/*
+	 * A HELD chain has not been started, so NEXTCB does not point at any of
+	 * its control blocks and the tests below would read "the engine has
+	 * advanced past this slot" for every one of them and retire the whole
+	 * frame unexecuted.  Nothing can have completed; say so.
+	 */
+	if (wc->ring_held)
+		return;
 
 	while (wc->ring_tail != wc->ring_head) {
 		unsigned int slot = wc->ring_tail & WC_RING_MASK;
@@ -168,6 +242,16 @@ static int wc_ring_reserve_locked(struct wildcat_device *wc,
 			wc->ring_full_waits++;
 			counted = true;
 		}
+		/*
+		 * Every slot is queued behind a swap that has not been released
+		 * yet.  Waiting for the edge is right and normally short, but it
+		 * must not be able to reach the wedge below, so give it a
+		 * bounded wait of its own and then force.
+		 */
+		if (READ_ONCE(wc->ring_held)) {
+			wc_swap_wait_release(wc, 30000);
+			continue;
+		}
 		if (time_after_eq(jiffies, deadline)) {
 			wc->ring_timeouts++;
 			drm_err_ratelimited(&wc->drm,
@@ -192,7 +276,8 @@ static int wc_ring_reserve_locked(struct wildcat_device *wc,
 static irqreturn_t wc_irq(int irq, void *arg)
 {
 	struct wildcat_device *wc = arg;
-	bool vblank = false;
+	bool vblank = false, vblank_for_drm = false;
+	ktime_t entered = ktime_get();
 	u32 status;
 
 	spin_lock(&wc->irq_lock);
@@ -216,12 +301,53 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		u32 csr = readl(wc->regs + WC_STATUS);
 		u32 ack = csr & WC_STATUS_KEEP;
 
-		if (wc->vblank_irq_enabled)
+		if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
 			ack |= WC_STATUS_VRT_EN;
 		if (csr & WC_STATUS_VRT_PEND) {
+			u32 since = wc->vrt_last ? (u32)ktime_to_ns(
+				ktime_sub(entered, wc->vrt_last)) : 0u;
+
 			ack |= WC_STATUS_VRT_PEND;
 			wc->vblank_intrs++;
 			vblank = true;
+			vblank_for_drm = wc->vblank_irq_enabled;
+
+			if (since)
+				wc->vrt_period_samples++;
+			wc->vrt_last = entered;
+
+			/*
+			 * We are inside the blanking interval NOW -- unless this
+			 * edge was serviced late, which shows up as an interval
+			 * materially longer than a period.  Release before the
+			 * acknowledgements below, not after: the FILL has ~530 us
+			 * to land and every register access first is spent out of
+			 * it.
+			 */
+			if (wc->ring_held) {
+				/* No previous edge and no known period means no
+				 * way to tell; wc_3d_swap does not arm a hold in
+				 * that state, so this cannot normally be hit. */
+				bool late = !since || !wc->vrt_period_ns ||
+					since > wc->vrt_period_ns + 150000u;
+
+				if (late) {
+					/* Hold for the next edge.  A dropped
+					 * frame is invisible; a torn one is the
+					 * bug this whole mechanism exists to
+					 * prevent. */
+					wc->swap_async_late++;
+				} else {
+					u32 took;
+
+					wc_ring_release_held(wc, true);
+					took = (u32)ktime_to_ns(
+						ktime_sub(ktime_get(), entered));
+					wc->swap_isr_ns += took;
+					if (took > wc->swap_isr_max_ns)
+						wc->swap_isr_max_ns = took;
+				}
+			}
 		}
 		if (csr & WC_STATUS_PAUSE_PEND) {
 			ack |= WC_STATUS_PAUSE_PEND;
@@ -244,7 +370,10 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		complete(&wc->dma_done);	/* synchronous path (tests/ucode) */
 	}
 	spin_unlock(&wc->irq_lock);
-	if (vblank && drm_dev_has_vblank(&wc->drm))
+	/* Only DRM's own demand produces a DRM vblank event.  An asynchronous
+	 * swap arms VRT for itself, and feeding those edges to
+	 * drm_crtc_handle_vblank() would advance an MSC nobody enabled. */
+	if (vblank && vblank_for_drm && drm_dev_has_vblank(&wc->drm))
 		drm_crtc_handle_vblank(&wc->pipe.crtc);
 	return IRQ_HANDLED;
 }
@@ -285,8 +414,9 @@ void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc->vblank_irq_enabled = false;
-	/* Leave a precise internal poll armed until its paired close. */
-	if (!wc->vblank_polling) {
+	/* Leave a precise internal poll, or an asynchronous swap's own arming,
+	 * armed until its paired release. */
+	if (!wc->vblank_polling && !wc->swap_vrt_armed) {
 		csr = readl(wc->regs + WC_STATUS);
 		/* Clear pending and drop bit 16, leaving the DMA IRQ armed. */
 		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
@@ -588,7 +718,24 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
 	cb[7] = 0;					/* linkAddress: end of chain */
 	wmb();				/* CB visible before the engine fetches it */
 
-	if (wc->ring_head == wc->ring_tail) {
+	if (wc->ring_held) {
+		/*
+		 * An asynchronous swap owns the chain until the blanking
+		 * interval.  Link this CB on and leave the engine alone; the
+		 * VRT interrupt starts everything at once, in order.  The
+		 * link-race re-check below is meaningless here for the same
+		 * reason -- the engine cannot have drained a chain it was
+		 * never given.
+		 */
+		if (wc->ring_head != wc->ring_tail) {
+			unsigned int prev = (wc->ring_head - 1) & WC_RING_MASK;
+
+			wc->cbring[prev * WC_CB_WORDS + 7] = cpu_to_le32(cb_bus);
+			wmb();
+		} else {
+			wc->ring_held_cb = cb_bus;
+		}
+	} else if (wc->ring_head == wc->ring_tail) {
 		writel(0, wc->regs + WC_DMA_CURCB);
 		writel(0, wc->regs + WC_DMA_STATUS1);
 		writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
@@ -734,6 +881,128 @@ out:
  * 2D engine itself to go idle. Called before anything reprograms the scanout
  * surface or tears the device down, so no in-flight CB is still reading our
  * coherent slot memory (freed by devm at detach) or writing stale VRAM. */
+/*
+ * Wait for an asynchronous swap's hold to be released by the VRT interrupt, and
+ * force it if the edge does not arrive.
+ *
+ * Sleeping context only.  `budget_us` is generous against one refresh period --
+ * 30 ms covers 75 Hz and 60 Hz with room -- because the normal case is that the
+ * edge arrives well inside it and this returns having slept once.  Forcing is
+ * the same trade the synchronous poll already made on timeout: a tear beats a
+ * dropped frame, and here it also beats a stalled producer.
+ */
+static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_us)
+{
+	unsigned long flags;
+	unsigned int waited = 0;
+
+	if (!READ_ONCE(wc->ring_held))
+		return;
+	while (READ_ONCE(wc->ring_held) && waited < budget_us) {
+		if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
+			break;
+		usleep_range(100, 300);
+		waited += 100;
+	}
+	/*
+	 * Still held: the edge never reached us -- an interrupt-masking path owns
+	 * the source, or the CRTC is not scanning out.  Do not simply let go
+	 * mid-frame; find the interval the precise way the synchronous path
+	 * does, so a forced release is atomic too and only a poll timeout tears.
+	 */
+	if (READ_ONCE(wc->ring_held) && !wc_engine_is_wedged(wc) &&
+	    !READ_ONCE(wc->dma_stopping)) {
+		int i;
+
+		for (i = 40000; i && READ_ONCE(wc->ring_held); i--) {
+			if (readl(wc->regs + WC_STATUS) & WC_STATUS_VRT_PEND)
+				break;
+			udelay(1);
+		}
+	}
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc->ring_held)
+		wc_ring_release_held(wc, false);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+/*
+ * Release a held chain from outside this file.
+ *
+ * The precise vblank poll (wc_vblank_window_open) MASKS the routed subsystem
+ * interrupt so the ISR cannot consume the edge before it does.  A chain held by
+ * an asynchronous swap has nothing else to release it, so it must be let go
+ * before that poll starts -- and it is safe to, because the poll's caller is
+ * about to own the blanking interval itself.
+ */
+void wc_swap_release_hold(struct wildcat_device *wc)
+{
+	wc_swap_wait_release(wc, 30000);
+}
+
+/*
+ * Arm VRT for the asynchronous swap, from the moment the display comes up.
+ *
+ * Two things have to be true before a held chain can be released safely, and
+ * both are established here rather than discovered later:
+ *
+ *  - the refresh period must be KNOWN, so that an interval longer than one
+ *    period identifies an interrupt serviced too late to still be inside the
+ *    blanking window.  It is computed from the mode that was just programmed,
+ *    not measured: measuring needs edges, and the edges that matter most are the
+ *    first ones after a modeset.  That gap is exactly where the one mixed frame
+ *    per ~2000 swaps came from -- it was always the first run after a mode
+ *    change, never a later one.
+ *
+ *  - there must be a PREVIOUS serviced edge to measure against, which means VRT
+ *    stays armed while the display is up instead of only while a swap waits.
+ *    60-75 interrupts a second is nothing on a line that already carries ten
+ *    million.
+ */
+void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns)
+{
+	unsigned long flags;
+	u32 csr;
+
+	if (!READ_ONCE(wc->irq_requested))
+		return;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->vrt_period_ns = period_ns;
+	wc->vrt_last = 0;
+	wc->swap_vrt_armed = true;
+	if (!wc->vblank_polling) {
+		csr = readl(wc->regs + WC_STATUS);
+		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
+		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+		readl(wc->regs + WC_STATUS);
+		writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
+		readl(wc->regs + WC_INTR_STATUS);
+	}
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+void wc_vrt_disarm(struct wildcat_device *wc)
+{
+	unsigned long flags;
+	u32 csr;
+
+	wc_swap_release_hold(wc);
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->swap_vrt_armed = false;
+	wc->vrt_period_ns = 0;
+	wc->vrt_last = 0;
+	if (!wc->vblank_polling && !wc->vblank_irq_enabled &&
+	    READ_ONCE(wc->irq_requested)) {
+		csr = readl(wc->regs + WC_STATUS);
+		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
+		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+		readl(wc->regs + WC_STATUS);
+		writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
+		readl(wc->regs + WC_INTR_STATUS);
+	}
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
 void wc_ring_drain(struct wildcat_device *wc)
 {
 	unsigned long flags;
@@ -760,6 +1029,10 @@ void wc_ring_drain(struct wildcat_device *wc)
 	 * always times out -- and what actually protects that memory is
 	 * wc_dma_shutdown() clearing PCI bus mastering immediately afterwards.
 	 */
+	if (wc_engine_is_wedged(wc))
+		return;
+	/* A held chain never drains on its own -- it has not been started. */
+	wc_swap_wait_release(wc, 30000);
 	if (wc_engine_is_wedged(wc))
 		return;
 	wc->drain_calls++;
@@ -1708,12 +1981,6 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	}
 	t2 = ktime_get();
 
-	ret = wc_3d_build_swap(wc->dmabuf,
-			       WC_DMABUF_SIZE / sizeof(__le32),
-			       completed_image, wc->width, wc->height,
-			       &swap_words);
-	if (ret)
-		goto out;
 	/*
 	 * Land the display-select FILL inside vertical blanking.
 	 *
@@ -1728,26 +1995,83 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	 * last -- the menu text -- which is the reported flicker.
 	 *
 	 * The window is ~650us at 1280x1024 and this FILL is tens of us, so it
-	 * fits with room to spare. On poll timeout we fall through and swap
-	 * anyway: a tear beats a dropped frame.
+	 * fits with room to spare.
+	 *
+	 * ASYNCHRONOUSLY (param_swap_async, the default): build the FILL into a
+	 * ring slot, link it, and leave the chain HELD for the VRT interrupt to
+	 * start.  The interval is then spent by the CLIENT building its next
+	 * frame instead of by this thread inside the ioctl -- 5.9 ms of every
+	 * Quake III frame, measured -- and anything the client submits meanwhile
+	 * links behind the FILL, so the ordering that used to come from the
+	 * client blocking now comes from the engine's own chain.
+	 *
+	 * SYNCHRONOUSLY (param_swap_async=0): the original precise poll, kept as
+	 * the A/B arm and the fallback for anything the interrupt cannot serve.
 	 */
-	if (param_swap_vblank) {
-		ktime_t tvb = ktime_get();
+	/*
+	 * Hold only when a late edge would be RECOGNISABLE: VRT armed since the
+	 * modeset, its period known from that mode, and at least one edge already
+	 * serviced to measure the next interval against.  Anything else takes the
+	 * synchronous poll, which is proved atomic and costs only the first swap
+	 * after a mode change.
+	 */
+	if (param_swap_vblank && param_swap_async && wc->ring_ok &&
+	    READ_ONCE(wc->irq_requested) && wc->swap_vrt_armed &&
+	    wc->vrt_period_ns && wc->vrt_last) {
+		unsigned int slot;
 
-		if (wc_vblank_window_open(wc, true))
-			wc->swap_vblank_hits++;
-		else
-			wc->swap_vblank_misses++;
-		wc->swap_vblank_wait_ns +=
-			ktime_to_ns(ktime_sub(ktime_get(), tvb));
+		ret = wc_ring_reserve_locked(wc, &slot);
+		if (ret)
+			goto out;
+		ret = wc_3d_build_swap((__le32 *)wc->slot_buf[slot],
+				       WC_RING_SLOT_BYTES / sizeof(__le32),
+				       completed_image, wc->width, wc->height,
+				       &swap_words);
+		if (ret)
+			goto out;
+
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		/*
+		 * Hold the chain and queue the FILL into it.  Setting ring_held
+		 * BEFORE the append is what makes wc_ring_append_locked link the
+		 * control block without starting the engine, and what makes
+		 * every later append link behind it.  wc_ring_release_held() --
+		 * from the interrupt, or forced by a producer that cannot wait
+		 * -- is the only thing that starts it.  VRT is armed already;
+		 * it has been since the modeset.
+		 */
+		wc->ring_held = true;
+		wc->ring_held_cb = 0;
+		wc->ring_held_at = ktime_get();
+		wc_ring_append_locked(wc, swap_words * sizeof(__le32),
+				      WC_TBUS_FIFO, WC_JOB_SCANOUT, 0);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc->swap_vblank_hits++;
+	} else {
+		ret = wc_3d_build_swap(wc->dmabuf,
+				       WC_DMABUF_SIZE / sizeof(__le32),
+				       completed_image, wc->width, wc->height,
+				       &swap_words);
+		if (ret)
+			goto out;
+		if (param_swap_vblank) {
+			ktime_t tvb = ktime_get();
+
+			if (wc_vblank_window_open(wc, true))
+				wc->swap_vblank_hits++;
+			else
+				wc->swap_vblank_misses++;
+			wc->swap_vblank_wait_ns +=
+				ktime_to_ns(ktime_sub(ktime_get(), tvb));
+		}
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					  swap_words * sizeof(__le32),
+					  WC_TBUS_FIFO, 0);
+		if (param_swap_vblank)
+			wc_vblank_window_close(wc);
+		if (ret)
+			goto out;
 	}
-	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
-				  swap_words * sizeof(__le32),
-				  WC_TBUS_FIFO, 0);
-	if (param_swap_vblank)
-		wc_vblank_window_close(wc);
-	if (ret)
-		goto out;
 	wc->swap_count++;
 	wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
 	wc->swap_finish_ns += ktime_to_ns(ktime_sub(t2, t1));
@@ -2898,6 +3222,14 @@ clear_master:
 	wc->dma_ok = false;
 	wc->vblank_irq_enabled = false;
 	wc->vblank_polling = false;
+	/* Bus mastering is already off, so this cannot start anything; drop the
+	 * hold so nothing waits on an interrupt that will never be serviced. */
+	wc->ring_held = false;
+	wc->ring_held_cb = 0;
+	wc->swap_vrt_armed = false;
+	wc->vrt_last = 0;
+	wc->vrt_period_ns = 0;
+	wc->vrt_period_samples = 0;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	mutex_unlock(&wc->dma_mutex);
 

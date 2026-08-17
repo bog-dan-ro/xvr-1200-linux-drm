@@ -335,6 +335,7 @@ struct wildcat_device {
 	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
 	bool vblank_irq_enabled;	/* DRM has demand for VRT */
 	bool vblank_polling;		/* precise poll temporarily owns bit 24 */
+	bool swap_vrt_armed;		/* an async swap is waiting for VRT */
 	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
 	struct mutex dma_mutex;		/* single producer for both paths */
 	struct completion dma_done;
@@ -407,6 +408,64 @@ struct wildcat_device {
 	u32 ring_full_waits, ring_timeouts;
 
 	/*
+	 * Asynchronous swap.
+	 *
+	 * The display-select FILL is not a register write, so it is not atomic
+	 * against scanout and has to land inside the ~650 us blanking interval.
+	 * Waiting for that interval inside the ioctl costs 5.9 ms of every frame
+	 * (measured), all of it dead: the client cannot build the next frame
+	 * while it sits there.
+	 *
+	 * So the FILL is appended to the ring like any other job, but the CHAIN
+	 * IS HELD -- built and linked, never started -- and the VRT interrupt
+	 * starts it.  Anything the client submits next links behind it and
+	 * inherits the ordering for free, which is what lets SUBMIT_SWAP return
+	 * immediately instead of blocking: the draws that follow a swap must
+	 * execute after its flip, and now they do because the engine says so
+	 * rather than because the client waited.
+	 *
+	 * ring_held_cb is the swap control block's bus address while held.  The
+	 * hold is released by the VRT interrupt, or forced by any process-context
+	 * path that cannot proceed without the engine (a drain, a full ring) --
+	 * a tear beats a deadlock, exactly as the old poll's timeout said.
+	 */
+	bool ring_held;
+	u32 ring_held_cb;
+	ktime_t ring_held_at;
+	u32 swap_async_vrt;		/* holds released by the VRT interrupt */
+	u32 swap_async_forced;		/* holds released by a blocked producer */
+	u64 swap_async_hold_ns;
+	/* Interrupt-entry to GO, i.e. how much of the ~650 us blanking interval
+	 * this driver spends before the display-select FILL is even started.
+	 * What it CANNOT see is the dispatch latency before entry. */
+	u64 swap_isr_ns;
+	u32 swap_isr_max_ns;
+	/*
+	 * VRT edge history, which is how a LATE interrupt is recognised.
+	 *
+	 * The driver's own path from interrupt entry to the display-select GO is
+	 * 12 us against a blanking interval of ~530 us, so it is never the
+	 * problem.  What is, about once in two thousand swaps, is dispatch
+	 * latency before entry -- this board runs console=ttyS0,9600 with
+	 * ignore_loglevel, where a single unrelated printk holds interrupts off
+	 * for tens of milliseconds.  Servicing that edge would put the FILL
+	 * outside the interval and tear one frame.
+	 *
+	 * It cannot be measured directly (the edge time is unknown), but it can
+	 * be inferred: with VRT armed continuously, consecutive serviced edges
+	 * are one refresh period apart, so an interval materially LONGER than a
+	 * period means this one was serviced late.  Then hold for the next edge
+	 * instead: a dropped frame is invisible, a torn one is not.
+	 *
+	 * vrt_period_ns is the running minimum of observed intervals, which is
+	 * the period by construction, and is reset when the mode changes.
+	 */
+	ktime_t vrt_last;
+	u32 vrt_period_ns;
+	u32 vrt_period_samples;
+	u32 swap_async_late;		/* edges skipped as too late to be safe */
+
+	/*
 	 * Native 3D submit (ABI 1.1).  DRAW returns after its slot is queued.
 	 * The IRQ-first ring reaper (with producer/poll fallback) advances
 	 * submit_seq_dma_done only after the terminal DMA control block has been
@@ -461,7 +520,7 @@ extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
 extern int param_alpha_buffer;
-extern int param_pbuffer_clear, param_swap_vblank;
+extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
 extern bool param_double_buffer;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
@@ -508,6 +567,10 @@ void wc_dma_image_test(struct wildcat_device *wc);
 void wc_dma_wide_test(struct wildcat_device *wc);
 void wc_dma_bench(struct wildcat_device *wc);
 void wc_ring_drain(struct wildcat_device *wc);
+void wc_swap_release_hold(struct wildcat_device *wc);
+void wc_vrt_forget_period(struct wildcat_device *wc);
+void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns);
+void wc_vrt_disarm(struct wildcat_device *wc);
 void wc_ring_poll(struct wildcat_device *wc);
 void wc_flush_rect32_dma(struct wildcat_device *wc,
 			 struct drm_plane_state *state,

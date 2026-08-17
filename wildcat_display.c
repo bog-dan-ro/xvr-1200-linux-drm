@@ -188,12 +188,29 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 	}
 	wc_ring_drain(wc);	/* finish any DMA to the old surface first */
 	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
+	wc_vrt_forget_period(wc);
 	if (wc_modeset(wc, &crtc_state->adjusted_mode)) {
 		drm_err(&wc->drm, "modeset %ux%u failed\n",
 			crtc_state->adjusted_mode.hdisplay,
 			crtc_state->adjusted_mode.vdisplay);
 		return;
 	}
+	/*
+	 * Arm VRT and tell the asynchronous swap what a refresh period is on this
+	 * mode.  htotal * vtotal dot clocks per frame, and the clock is in kHz.
+	 * Doing it here rather than measuring it is what makes the FIRST swap
+	 * after a modeset as safe as the thousandth.
+	 */
+	{
+		const struct drm_display_mode *m = &crtc_state->adjusted_mode;
+		u32 period_ns = m->clock ?
+			(u32)div_u64(1000000000ull * m->htotal * m->vtotal,
+				     (u64)m->clock * 1000ull) : 0u;
+
+		if (period_ns)
+			wc_vrt_arm(wc, period_ns);
+	}
+
 	if (wc->truecolor) {
 		static const u32 cmc_image[4] = {
 			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
@@ -241,6 +258,9 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_off(&pipe->crtc);
 
+	/* Nothing may still be waiting for a blanking edge that is about to stop
+	 * happening; this releases any held chain before it disarms VRT. */
+	wc_vrt_disarm(wc);
 	wc_ring_drain(wc);	/* let in-flight scanout DMAs finish before blank */
 
 	/* DPMS off (0, per the e3d/WC_DPMS_STATE decode); re-enable runs the
