@@ -737,6 +737,7 @@ out:
 void wc_ring_drain(struct wildcat_device *wc)
 {
 	unsigned long flags;
+	ktime_t deadline;
 	int spin;
 
 	if (!wc->ring_ok)
@@ -762,7 +763,27 @@ void wc_ring_drain(struct wildcat_device *wc)
 	if (wc_engine_is_wedged(wc))
 		return;
 	wc->drain_calls++;
-	for (spin = 500; spin; spin--) {		/* up to ~500 ms */
+	/*
+	 * DO NOT put msleep(1) in this loop.
+	 *
+	 * It was here, and at CONFIG_HZ=100 msleep(1) is a TEN MILLISECOND
+	 * minimum -- longer than the entire frame this drain is waiting for.
+	 * Every SWAP and every FINISH calls this, so any frame that still had
+	 * work queued when it got here paid a full 10 ms tick.  It stayed
+	 * invisible for as long as the GL client waited for source-consumed
+	 * after every single draw, because that kept the ring empty and the
+	 * first poll below almost always found it idle; the moment the client
+	 * stopped doing that, a 4000-triangle frame went from 3.6 to 19.7 ms
+	 * and the 16 ms was one msleep.
+	 *
+	 * So: spin briefly first -- the engine is usually within a few tens of
+	 * microseconds of done by the time anything drains it -- then fall back
+	 * to usleep_range(), which is hrtimer-backed and therefore NOT rounded
+	 * up to a jiffy.  The deadline is real wall time, not an iteration
+	 * count, so the timeout means what it says.
+	 */
+	deadline = ktime_add_ms(ktime_get(), 500);
+	for (spin = 1; ; spin++) {
 		bool idle;
 		u32 ctrl, nextcb;
 
@@ -773,18 +794,21 @@ void wc_ring_drain(struct wildcat_device *wc)
 		idle = wc->ring_head == wc->ring_tail &&
 		       !(ctrl & WC_DMA_BUSY) && !nextcb;
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
-		if (idle)
+		if (idle) {
+			spin = 0;
 			break;
-		/*
-		 * At CONFIG_HZ=100 this is 10 ms minimum whatever the engine is
-		 * doing, so one unlucky iteration costs more than the whole
-		 * operation being waited for.  Counted, because that is the
-		 * difference between "the hardware is slow" and "we slept".
-		 */
+		}
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		/* Counted, because that is the difference between "the hardware
+		 * is slow" and "we slept". */
 		wc->drain_sleeps++;
-		msleep(1);
+		if (spin < 64)
+			udelay(10);		/* ~640 us of cheap polling */
+		else
+			usleep_range(50, 200);
 	}
-	if (!spin) {
+	if (spin) {
 		drm_warn(&wc->drm,
 			 "ring drain timeout: %u in-flight, ctrl %08x next %08x cur %08x\n",
 			 (u32)(wc->ring_head - wc->ring_tail),
