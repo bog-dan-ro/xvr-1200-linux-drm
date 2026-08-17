@@ -50,7 +50,15 @@
 #define WC3C_PRIMITIVE_POINTS		1u
 #define WC3C_PRIMITIVE_LINES		2u
 
-#define WC3C_MAX_ENTRIES		64u
+/*
+ * Entry-table capacity an emitter may allocate.  This is the ABI 1.23 ceiling
+ * (DRM_WILDCAT_SUBMIT_MAX_ENTRIES); a pre-1.23 kernel accepts only 64, so a
+ * client that has not checked abi_minor must clamp wc3c_stream::entry_capacity
+ * to WC3C_MAX_ENTRIES_ABI_1_22 rather than assume the whole table is usable.
+ * The capacity is a runtime field precisely so that clamp costs nothing.
+ */
+#define WC3C_MAX_ENTRIES		1024u
+#define WC3C_MAX_ENTRIES_ABI_1_22	64u
 /*
  * Vertex execution functions, i.e. the geometry-program entry point the begin
  * word selects in bits[27:22].
@@ -121,7 +129,7 @@
 
 /*
  * Entries consumed by wc3c_emit_state_block() plus the trailer; the remainder
- * of the kernel's 64-entry budget is available to primitive packets.
+ * of the kernel's entry budget is available to primitive packets.
  */
 #define WC3C_STATE_ENTRIES		15u
 #define WC3C_PRIM_RASTER_STATE_ENTRIES	1u
@@ -130,12 +138,34 @@
 #define WC3C_FRAGMENT_STATE_ENTRIES	2u
 /* Maximum, reached only by an off->on transition; see wc3c_emit_texture_state. */
 #define WC3C_TEXTURE_STATE_ENTRIES	9u
+/* Maximum, reached only by the armed form; see wc3c_emit_polygon_offset_state. */
+#define WC3C_POLYOFFSET_STATE_ENTRIES	4u
 #define WC3C_TRAILER_ENTRIES		1u
-#define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES - \
+#define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \
 					 WC3C_FRAGMENT_STATE_ENTRIES - \
 					 WC3C_TEXTURE_STATE_ENTRIES - \
 					 WC3C_TRAILER_ENTRIES)
+
+/*
+ * Upper bounds on ONE complete state block -- the state block proper, the
+ * texture bind, the polygon offset and the fragment registers -- so a caller
+ * that concatenates several draws into one submission can ask "does another
+ * one still fit?" before it starts emitting, instead of discovering an
+ * overflow half way through and having to unwind.
+ *
+ * Words, summed from the emitters below at their largest form:
+ *   transform 17, viewport 19, primitive raster 13, default state 37,
+ *   texture 59 (cube bind), polygon offset 21, fragment 27 (blend + scissor
+ *   + destination alpha, plus its vertex modes)          = 193
+ * Entries: 1 + 1 + 1 + 13 + 9 + 4 + 2                    = 31
+ */
+#define WC3C_MAX_STATE_BLOCK_WORDS	224u
+#define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
+					 WC3C_TEXTURE_STATE_ENTRIES + \
+					 WC3C_POLYOFFSET_STATE_ENTRIES + \
+					 WC3C_FRAGMENT_STATE_ENTRIES)
+#define WC3C_TRAILER_WORDS		7u
 
 struct wc3c_entry {
 	uint32_t type;
@@ -932,10 +962,12 @@ static inline void wc3c_emit_viewport(struct wc3c_stream *s,
  * front/back cull functions.  Reordering these is known to be accepted by the
  * validator but is not the producer order, so it is not done.
  */
-static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
-						const struct wc3c_cull_state *cull,
-						const struct wc3c_primitive_raster_state *raster)
+static inline void wc3c_emit_default_state_cull_live(
+	struct wc3c_stream *s, const struct wc3c_cull_state *cull,
+	const struct wc3c_primitive_raster_state *raster,
+	uint32_t live_texture_bits)
 {
+	uint32_t default_vertex_mode = 0x20004300u | live_texture_bits;
 	uint32_t trifn[3];
 	uint32_t raster_output = 0xb4u;
 	uint32_t clip_output = wc3c_clip_output_function(raster, 0);
@@ -994,11 +1026,11 @@ static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
 
 	wc3c_begin(s, WC3C_CMD_STATE_VMODES);	/* vertex modes */
 	wc3c_put(s, 0x1080b005);
-	wc3c_put(s, 0x20004302);
-	wc3c_put(s, 0x20004302);
-	wc3c_put(s, 0x20004302);
-	wc3c_put(s, 0x20004302);
-	wc3c_put(s, 0x20004300);
+	wc3c_put(s, default_vertex_mode | 2u);
+	wc3c_put(s, default_vertex_mode | 2u);
+	wc3c_put(s, default_vertex_mode | 2u);
+	wc3c_put(s, default_vertex_mode | 2u);
+	wc3c_put(s, default_vertex_mode);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output fn */
@@ -1030,7 +1062,27 @@ static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
 	wc3c_end(s);
 }
 
-/* The fresh-context, no-culling form. */
+/*
+ * The fresh-context form.  `live_texture_bits` is zero because nothing has been
+ * bound yet: this block's vertex-mode packet is the FIRST in its submission, so
+ * the texture field it declares is necessarily "no texture".
+ *
+ * That is only true at the head of a submission.  A stream that concatenates
+ * several draws re-sends this block after a texture is already bound, and the
+ * kernel checks every vertex-mode packet's texture field against the binding
+ * the stream has established so far (wc_check_cmd_entry, CMD_STATE_VMODES:
+ * `top != validation->texture_vertex_mode`).  Declaring "no texture" there is
+ * -EINVAL and the WHOLE submission is refused -- every draw in it, silently,
+ * because SUBMIT/DRAW reports one error for the batch.  Hence the _live form
+ * above, and hence wc3c_append_state_block_hw_primitive_live.
+ */
+static inline void wc3c_emit_default_state_cull(struct wc3c_stream *s,
+						const struct wc3c_cull_state *cull,
+						const struct wc3c_primitive_raster_state *raster)
+{
+	wc3c_emit_default_state_cull_live(s, cull, raster, 0u);
+}
+
 static inline void wc3c_emit_default_state(struct wc3c_stream *s)
 {
 	wc3c_emit_default_state_cull(s, (const struct wc3c_cull_state *)0,
@@ -1998,14 +2050,12 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
  * Split out of wc3c_build_draw so one state block can be shared by several
  * primitive packets in a single submission; the word sequence is unchanged.
  */
-static inline int wc3c_emit_state_block_hw_primitive(
+static inline int wc3c_append_state_block_hw_primitive_live(
 	struct wc3c_stream *s, uint32_t width, uint32_t height,
 	const float *mvp, const struct wc3c_cull_state *cull,
-	const struct wc3c_primitive_raster_state *raster)
+	const struct wc3c_primitive_raster_state *raster,
+	uint32_t live_texture_bits)
 {
-	s->count = 0;
-	s->entry_count = 0;
-	s->failed = 0;
 	if (!width || !height || width > 0x10000 || height > 0x10000)
 		return -1;
 
@@ -2015,8 +2065,37 @@ static inline int wc3c_emit_state_block_hw_primitive(
 		wc3c_emit_transform_identity(s);
 	wc3c_emit_viewport(s, width, height);
 	wc3c_emit_primitive_raster_state(s, raster);
-	wc3c_emit_default_state_cull(s, cull, raster);
+	wc3c_emit_default_state_cull_live(s, cull, raster, live_texture_bits);
 	return s->failed ? -1 : 0;
+}
+
+/* Append form for a stream with nothing bound yet. */
+static inline int wc3c_append_state_block_hw_primitive(
+	struct wc3c_stream *s, uint32_t width, uint32_t height,
+	const float *mvp, const struct wc3c_cull_state *cull,
+	const struct wc3c_primitive_raster_state *raster)
+{
+	return wc3c_append_state_block_hw_primitive_live(s, width, height, mvp,
+							 cull, raster, 0u);
+}
+
+/*
+ * The same block at the START of a stream, which is what a client that submits
+ * one draw per submission wants.  Kept as the primary entry point so every
+ * existing caller and the hardware oracle see an unchanged word sequence; the
+ * append form above is the identical body without the reset, for a client that
+ * concatenates several draws into one submission.
+ */
+static inline int wc3c_emit_state_block_hw_primitive(
+	struct wc3c_stream *s, uint32_t width, uint32_t height,
+	const float *mvp, const struct wc3c_cull_state *cull,
+	const struct wc3c_primitive_raster_state *raster)
+{
+	s->count = 0;
+	s->entry_count = 0;
+	s->failed = 0;
+	return wc3c_append_state_block_hw_primitive(s, width, height, mvp, cull,
+						   raster);
 }
 
 static inline int wc3c_emit_state_block_hw(struct wc3c_stream *s,

@@ -1301,7 +1301,20 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	    !a->num_entries || a->num_entries > DRM_WILDCAT_SUBMIT_MAX_ENTRIES)
 		return -EINVAL;
 
-	entries = kmalloc_array(a->num_entries, sizeof(*entries), GFP_KERNEL);
+	/*
+	 * kvmalloc for the entry table only.  ABI 1.23 raised the ceiling to
+	 * 1024 entries (16 KiB) and the count is client-controlled, so a
+	 * vmalloc fallback is the right robustness trade there.
+	 *
+	 * It is emphatically NOT the right trade for the command copy below.
+	 * That was briefly kvmalloc'd too, and a 4000-triangle single-draw
+	 * frame went from 3.65 to 19.7 ms -- 5.4x -- because kvmalloc asks
+	 * kmalloc with __GFP_NORETRY first and drops to vmalloc on the
+	 * slightest resistance, and a ~96 KiB vmalloc per submission costs
+	 * page-table setup and a TLB flush on sparc64 every time.  The command
+	 * copy stays kmalloc, which is what it always was.
+	 */
+	entries = kvmalloc_array(a->num_entries, sizeof(*entries), GFP_KERNEL);
 	if (!entries)
 		return -ENOMEM;
 	if (copy_from_user(entries, u64_to_user_ptr(a->entries),
@@ -1383,7 +1396,7 @@ vunmap:
 put_obj:
 	drm_gem_object_put(obj);
 free_entries:
-	kfree(entries);
+	kvfree(entries);
 	return ret;
 }
 

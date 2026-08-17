@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	22	/* ABI 1.22: raw display depth readback */
+#define DRM_WILDCAT_ABI_MINOR	23	/* ABI 1.23: 1024-entry DRAW submissions */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -247,7 +247,23 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_CMD_PRIM_POINTS	16	/* ABI 1.18: native point list */
 #define DRM_WILDCAT_CMD_PRIM_LINES	17	/* ABI 1.18: native independent line list */
 
-#define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	64
+/*
+ * Typed entries one DRAW may carry.
+ *
+ * ABI 1.23 raised this from 64.  It is a validation budget, not a hardware
+ * limit: the entries only describe how the command stream is tiled, and the
+ * handler copies them into a kmalloc_array sized by num_entries, so the cost of
+ * a larger ceiling is paid only by a client that actually uses it (1024 entries
+ * = 16 KiB).  64 allowed exactly ONE state block plus its primitives per
+ * submission, which forced a client to issue one SUBMIT plus one WAIT per GL
+ * draw -- measured at 308 ioctls per Quake III frame, ~21% of the frame.  With
+ * this ceiling the binding constraint becomes max_command_bytes, which is what
+ * it should be.
+ *
+ * A client must not assume the larger budget: check abi_minor >= 23 first.
+ * The kernel accepts, and has always accepted, any count up to this value.
+ */
+#define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	1024
 
 struct drm_wildcat_cmd_entry {
 	__u32 type;		/* DRM_WILDCAT_CMD_* */
