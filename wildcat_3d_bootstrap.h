@@ -876,40 +876,51 @@ wc3d_build_swap(struct wc3d_writer *writer, wc3d_u32 buffer,
 	return 0;
 }
 
+/* Exact render commands selected by __TCReadPixels for the bounded cases. */
+#define WC3D_READBACK_RENDER_COLOR	0x41f08002u
+#define WC3D_READBACK_RENDER_DEPTH	0x43001002u
+
 /*
- * Exact RHEL3 ICDReadPixels command side for a GL_RGBA/GL_UNSIGNED_BYTE
- * rectangle from the kernel-owned pbuffer.  The caller must place a
- * width*height*4-byte device-to-host DB-read DMA descriptor after this setup
- * and before wc3d_build_readback_close(); those three descriptors are one
- * ordered operation.
+ * Exact RHEL3 ICDReadPixels command side for a four-byte pixel rectangle.
+ * The caller must place a width*height*4-byte device-to-host DB-read DMA
+ * descriptor after this setup and before wc3d_build_readback_close(); those
+ * three descriptors are one ordered operation.
  *
  * x/y use the GL lower-left origin.  ICDReadPixels converts y to the
  * hardware's top-origin coordinate in the request packet.
  */
 static inline int
-wc3d_build_readback_rect_setup(struct wc3d_writer *writer,
-			       const struct wc3d_target *target,
-			       wc3d_u32 x, wc3d_u32 y,
-			       wc3d_u32 width, wc3d_u32 height)
+wc3d_build_readback_rect_setup_render(struct wc3d_writer *writer,
+				      const struct wc3d_target *target,
+				      wc3d_u32 x, wc3d_u32 y,
+				      wc3d_u32 width, wc3d_u32 height,
+				      wc3d_u32 render_command)
 {
 	wc3d_u32 start = writer->count;
+	wc3d_u32 pixel_base;
+	wc3d_u32 route;
 	wc3d_u32 source;
 
-	/*
-	 * This request names an explicit READ pixel-buffer base, so it is only
-	 * meaningful for a private pbuffer.  A display target is read back by
-	 * looking at the scanout itself, not through this path.
-	 */
-	if (!target->valid || target->num_cougars != 2 || !target->explicit_base ||
+	if (!target->valid || target->num_cougars != 2 ||
 	    !width || !height || width > 0xffff || height > 0xffff ||
 	    x >= target->width || y >= target->height ||
-	    width > target->width - x || height > target->height - y)
+	    width > target->width - x || height > target->height - y ||
+	    (render_command != WC3D_READBACK_RENDER_COLOR &&
+	     render_command != WC3D_READBACK_RENDER_DEPTH))
 		return -1;
+	/*
+	 * ICDReadPixels uses the ordinary display route, mode and an implicit
+	 * zero base for a window.  Only a private pbuffer enables READ base and
+	 * supplies its pitch/base word.
+	 */
+	route = target->explicit_base ? target->route | 0x0000ff00 :
+					 target->route;
+	pixel_base = target->explicit_base ? target->pixel_pitch_base : 0;
 	source = ((target->height - 1 - y) << 16) | (x & 0xffff);
 
 	/*
-	 * __TCReadPixelsRGBtoRGB default pixel-transfer state, followed by
-	 * PassThrough-open and ICDReadPixels' pbuffer packet.
+	 * Default pixel-transfer state, followed by PassThrough-open and
+	 * ICDReadPixels' display/pbuffer packet.
 	 */
 	if (wc3d_put(writer, 0x00400004) ||
 	    wc3d_put(writer, 0x5b000002) ||
@@ -925,16 +936,16 @@ wc3d_build_readback_rect_setup(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x5b000002) ||
 	    wc3d_put(writer, 0x5a000000) ||
 	    wc3d_put(writer, 0x00400010) ||
-	    wc3d_put(writer, target->route | 0x0000ff00) ||
+	    wc3d_put(writer, route) ||
 	    wc3d_put(writer, 0x5c0000ff) ||
 	    wc3d_put(writer, 0x64080200) ||
 	    wc3d_put(writer, target->color_mode) ||
-	    wc3d_put(writer, target->pixel_pitch_base) ||
+	    wc3d_put(writer, pixel_base) ||
 	    wc3d_put(writer, 0x51000000) ||
 	    wc3d_put(writer, 0x51000000) ||
 	    wc3d_put(writer, 0x51000000) ||
 	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x41f08002) ||
+	    wc3d_put(writer, render_command) ||
 	    wc3d_put(writer, source) ||
 	    wc3d_put(writer, (height << 16) | width) ||
 	    wc3d_put(writer, 0x51000000) ||
@@ -944,6 +955,28 @@ wc3d_build_readback_rect_setup(struct wc3d_writer *writer,
 	    writer->count - start != WC3D_READBACK_SETUP_WORDS)
 		return -1;
 	return 0;
+}
+
+static inline int
+wc3d_build_readback_rect_setup(struct wc3d_writer *writer,
+			       const struct wc3d_target *target,
+			       wc3d_u32 x, wc3d_u32 y,
+			       wc3d_u32 width, wc3d_u32 height)
+{
+	return wc3d_build_readback_rect_setup_render(
+		writer, target, x, y, width, height,
+		WC3D_READBACK_RENDER_COLOR);
+}
+
+static inline int
+wc3d_build_depth_readback_rect_setup(struct wc3d_writer *writer,
+				     const struct wc3d_target *target,
+				     wc3d_u32 x, wc3d_u32 y,
+				     wc3d_u32 width, wc3d_u32 height)
+{
+	return wc3d_build_readback_rect_setup_render(
+		writer, target, x, y, width, height,
+		WC3D_READBACK_RENDER_DEPTH);
 }
 
 static inline int

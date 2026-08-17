@@ -2168,32 +2168,30 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
  * DRM_MASTER because only the display owner has any business issuing it.
  */
 /*
- * ABI 1.11.  Copy a rectangle of the render target to host memory.
+ * ABI 1.11/1.22.  Copy a rectangle of the render target to host memory.
  *
- * Only the display-buffer target is served, and then it is genuinely just a
- * copy: that target IS the live scanout, which the scanout path already
- * writes and reads as linear XRGB8888 in the CPU aperture at wc->img0 with a
- * stride of wc->stride_px pixels.  No command stream and no DMA are involved,
- * so this cannot wedge the engine.  A private pbuffer (display_target=0) may
- * lie outside the CPU-decodable window and needs the vendor's ordered engine
- * readback (wc_3d_build_readback_locked) instead; refuse it rather than
- * return whatever the aperture happens to decode there.
+ * Only the display-buffer target is served.  Color is a CPU-aperture copy of
+ * its linear XRGB8888 image.  ABI 1.22 raw depth uses the separately bounded
+ * vendor setup -> DB-read -> close chain.  A private pbuffer
+ * (display_target=0) is still refused.
  */
 static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_readback *a = data;
+	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
 	u32 stride, row_bytes, y, base;
 	u32 *row;
 	int ret = 0;
 
 	(void)file;
-	if (a->size != sizeof(*a) || a->flags || a->pad0)
+	if (a->size != sizeof(*a) ||
+	    (a->flags & ~DRM_WILDCAT_READBACK_DEPTH) || a->pad0)
 		return -EINVAL;
 	if (!a->width || !a->height)
 		return -EINVAL;
-	if (!wc->truecolor || !wc->fb)
+	if (!depth && (!wc->truecolor || !wc->fb))
 		return -EOPNOTSUPP;
 
 	stride = a->stride ? a->stride : a->width * 4;
@@ -2220,10 +2218,26 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EIO;
 	}
 
-	row = kvmalloc(row_bytes, GFP_KERNEL);
+	row = kvmalloc(depth ? (size_t)row_bytes * a->height : row_bytes,
+			 GFP_KERNEL);
 	if (!row) {
 		mutex_unlock(&wc->dma_mutex);
 		return -ENOMEM;
+	}
+	if (depth) {
+		ret = wc_depth_readback_locked(wc, a->x, a->y, a->width,
+					       a->height, row);
+		if (ret)
+			goto out;
+		for (y = 0; y < a->height; y++) {
+			if (copy_to_user(
+				u64_to_user_ptr(a->data + (u64)y * stride),
+				row + (size_t)y * a->width, row_bytes)) {
+				ret = -EFAULT;
+				break;
+			}
+		}
+		goto out;
 	}
 	/*
 	 * Read the DRAW image, not IMAGE0.
@@ -2278,6 +2292,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 			break;
 		}
 	}
+out:
 	kvfree(row);
 	mutex_unlock(&wc->dma_mutex);
 	return ret;

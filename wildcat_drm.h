@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	21	/* ABI 1.21: 3D/cube texture targets */
+#define DRM_WILDCAT_ABI_MINOR	22	/* ABI 1.22: raw display depth readback */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -436,25 +436,30 @@ struct drm_wildcat_fb_transfer {
  * glReadPixels return rendered pixels rather than whatever the software
  * rasterizer last put in its own copy of the buffer.
  *
- * Bounded deliberately: it serves only the display-buffer target, the one
- * `display_target=1` selects, which is the live scanout and is plain linear
- * XRGB8888 in the CPU aperture at the hardware stride.  Reading it is then a
- * bounds-checked copy with no engine involvement at all -- no command stream,
- * no DMA, and so no way to wedge.  A private pbuffer target (display_target=0)
- * is refused with -EOPNOTSUPP: it can sit outside the CPU-decodable window,
- * and reading it needs the vendor's ordered engine readback instead.
+ * Flag zero serves only the display-buffer target, the one `display_target=1`
+ * selects, which is the live scanout and is plain linear XRGB8888 in the CPU
+ * aperture at the hardware stride.  Reading it is then a bounds-checked copy
+ * with no engine involvement.  DRM_WILDCAT_READBACK_DEPTH selects the same
+ * display target's hardware depth allocation through the bounded vendor
+ * setup -> device-to-host DB read -> close operation.
+ *
+ * A private pbuffer target (display_target=0) is refused with -EOPNOTSUPP.
  *
  * The caller is responsible for having drained its own rendering first
  * (SUBMIT_FINISH + WAIT_RENDER); this drains the ring and waits for the
  * engine to go idle, but it cannot know which draws the caller cared about.
  *
- * `data` receives height rows of width pixels in canonical XRGB8888, or
- * ARGB8888 when destination alpha was stored, packed at `stride` bytes per row
- * (0 = width*4).  Rows are top-first.
+ * `data` receives height rows of width pixels, packed at `stride` bytes per
+ * row (0 = width*4).  Rows are top-first.  Flag zero returns canonical
+ * XRGB8888, or ARGB8888 when destination alpha was stored.  DEPTH returns one
+ * native-endian __u32 per sample: the raw 24-significant-bit hardware depth
+ * word (the proved maximum is 0xffffff00).
  */
+#define DRM_WILDCAT_READBACK_DEPTH	(1u << 0)
+
 struct drm_wildcat_readback {
 	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* DRM_WILDCAT_READBACK_* */
 	__u32 x;		/* source rectangle, in pixels */
 	__u32 y;
 	__u32 width;

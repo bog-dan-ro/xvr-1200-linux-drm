@@ -1874,6 +1874,109 @@ out:
 #define WC_READBACK_MAX_HEIGHT	32u
 
 /*
+ * Return the live display target's depth words in top-first row order.
+ *
+ * The hardware packet addresses a GL lower-left rectangle and returns its
+ * rows bottom-first.  The ioctl uses the existing display/readback convention
+ * instead, so each bounded DMA chunk is addressed from its lower edge and
+ * reversed while being copied into the caller's native-u32 buffer.
+ *
+ * Caller holds dma_mutex and has drained the asynchronous ring.
+ */
+int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			     u32 width, u32 height, u32 *out)
+{
+	enum {
+		WC_DEPTH_READBACK_SETUP_OFFSET = 0,
+		WC_DEPTH_READBACK_PIXEL_OFFSET = 0x100,
+	};
+	__le32 *setup = (__le32 *)((u8 *)wc->dmabuf +
+				  WC_DEPTH_READBACK_SETUP_OFFSET);
+	__le32 *pixel = (__le32 *)((u8 *)wc->dmabuf +
+				  WC_DEPTH_READBACK_PIXEL_OFFSET);
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	__le32 *cb2 = cb1 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
+	u32 done = 0;
+
+	if (!out || !wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (!wc->context3d.target.valid ||
+	    wc->context3d.target.explicit_base ||
+	    !width || !height || width > WC_READBACK_MAX_WIDTH ||
+	    x >= wc->context3d.target.width ||
+	    y >= wc->context3d.target.height ||
+	    width > wc->context3d.target.width - x ||
+	    height > wc->context3d.target.height - y)
+		return -EINVAL;
+
+	BUILD_BUG_ON(WC3D_READBACK_SETUP_WORDS * sizeof(__le32) >
+		     WC_DEPTH_READBACK_PIXEL_OFFSET);
+	BUILD_BUG_ON(ALIGN(WC_DEPTH_READBACK_PIXEL_OFFSET +
+			   WC_READBACK_MAX_WIDTH *
+			   WC_READBACK_MAX_HEIGHT * sizeof(__le32),
+			   0x100) +
+		     WC3D_READBACK_CLOSE_WORDS * sizeof(__le32) >
+		     WC_DMABUF_SIZE);
+	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
+
+	while (done < height) {
+		u32 rows = min(height - done, WC_READBACK_MAX_HEIGHT);
+		u32 pixel_words = width * rows;
+		u32 pixel_bytes = pixel_words * sizeof(__le32);
+		u32 close_offset = ALIGN(WC_DEPTH_READBACK_PIXEL_OFFSET +
+					 pixel_bytes, 0x100);
+		__le32 *close = (__le32 *)((u8 *)wc->dmabuf + close_offset);
+		u32 gl_y, setup_words, close_words, row, column;
+		int ret;
+
+		/* y is top-origin; the builder consumes the lower GL edge. */
+		gl_y = wc->context3d.target.height - (y + done + rows);
+		ret = wc_3d_build_readback_locked(
+			wc, setup, WC3D_READBACK_SETUP_WORDS,
+			close, WC3D_READBACK_CLOSE_WORDS,
+			x, gl_y, width, rows, true,
+			&setup_words, &close_words);
+		if (ret)
+			return ret;
+
+		memset(pixel, 0xa5, pixel_bytes);
+		wc_dma_build_cb(cb0,
+				wc->dmabuf_bus + WC_DEPTH_READBACK_SETUP_OFFSET,
+				setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
+				cb1_bus);
+		wc_dma_build_cb(cb1,
+				wc->dmabuf_bus + WC_DEPTH_READBACK_PIXEL_OFFSET,
+				pixel_bytes, WC_TBUS_DB_READ, WC_CB_READ,
+				cb2_bus);
+		wc_dma_build_cb(cb2, wc->dmabuf_bus + close_offset,
+				close_words * sizeof(__le32), WC_TBUS_FIFO,
+				WC_CB_INT_EN, 0);
+
+		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+						 "depth readback timeout");
+		if (ret)
+			return ret;
+		dma_rmb();
+
+		for (row = 0; row < rows; row++) {
+			const __le32 *src = pixel + (rows - 1 - row) * width;
+			u32 *dst = out + (done + row) * width;
+
+			for (column = 0; column < width; column++)
+				dst[column] = le32_to_cpu(src[column]);
+		}
+		done += rows;
+	}
+
+	return 0;
+}
+
+/*
  * Copy only the returned diagnostic rectangle into the matching centre of
  * linear IMAGE0.  ReadPixels rows arrive in GL bottom-up order, while scanout
  * rows are top-down.  IMAGE0's proved byte order is [R,G,B,X], staged through
@@ -1983,7 +2086,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 	ret = wc_3d_build_readback_locked(
 		wc, setup, WC3D_READBACK_SETUP_WORDS,
 		close, WC3D_READBACK_CLOSE_WORDS,
-		x, y, width, height,
+		x, y, width, height, false,
 		&setup_words, &close_words);
 	if (ret) {
 		drm_err(&wc->drm,

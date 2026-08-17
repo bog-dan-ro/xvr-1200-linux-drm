@@ -552,7 +552,10 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
+				bool depth,
 				u32 *setup_words, u32 *close_words);
+int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			     u32 width, u32 height, u32 *out);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table);
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,

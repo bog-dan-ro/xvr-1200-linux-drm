@@ -408,7 +408,14 @@ def swap_words(buffer: int, width: int = 1280, height: int = 1024) -> list[int]:
 
 
 def readback_words(
-    target: dict[str, int], x: int, y: int, width: int = 1, height: int = 1
+    target: dict[str, int],
+    x: int,
+    y: int,
+    width: int = 1,
+    height: int = 1,
+    *,
+    display: bool = False,
+    depth: bool = False,
 ) -> list[int]:
     if (
         width < 1
@@ -435,16 +442,16 @@ def readback_words(
         0x5B000002,
         0x5A000000,
         0x00400010,
-        0x54C0FF03,
+        0x54C00303 if display else 0x54C0FF03,
         0x5C0000FF,
         0x64080200,
-        0x02002184,
-        target["pixel_pitch_base"],
+        0x02000104 if display else 0x02002184,
+        0 if display else target["pixel_pitch_base"],
         0x51000000,
         0x51000000,
         0x51000000,
         0x51000000,
-        0x41F08002,
+        0x43001002 if depth else 0x41F08002,
         source,
         (height << 16) | width,
         0x51000000,
@@ -648,6 +655,9 @@ def main() -> int:
     expected_readback = readback_words(target, 640, 512)
     expected_readback_16 = readback_words(target, 632, 504, 16, 16)
     expected_readback_1280x16 = readback_words(target, 0, 504, 1280, 16)
+    expected_display_depth_readback_16 = readback_words(
+        display_target, 632, 504, 16, 16, display=True, depth=True
+    )
     synthetic_segment = bytes(
         (index * 37 + 11) & 0xFF for index in range(0xC00)
     )
@@ -728,6 +738,10 @@ def main() -> int:
     actual_readback_1280x16, readback_1280x16_metadata_raw = run_dump(
         executable, "readback-1280x16"
     )
+    (
+        actual_display_depth_readback_16,
+        display_depth_readback_16_metadata_raw,
+    ) = run_dump(executable, "display-depth-readback-16x16")
     actual_display_first, display_first_metadata_raw = run_dump(
         executable, "display-first-use"
     )
@@ -802,6 +816,11 @@ def main() -> int:
         "readback 1280x16",
         actual_readback_1280x16,
         expected_readback_1280x16,
+    )
+    compare(
+        "display-target depth readback 16x16",
+        actual_display_depth_readback_16,
+        expected_display_depth_readback_16,
     )
     compare(
         "display-target first-use", actual_display_first, expected_display_first
@@ -887,6 +906,11 @@ def main() -> int:
         (
             "readback 1280x16",
             readback_1280x16_metadata_raw,
+            READBACK_WORDS,
+        ),
+        (
+            "display-target depth readback 16x16",
+            display_depth_readback_16_metadata_raw,
             READBACK_WORDS,
         ),
         (
@@ -1051,8 +1075,8 @@ def main() -> int:
         "swap IMAGE0/IMAGE1 17/17, "
         "first-use+clear+restore+depthvis 1948/1948, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
-        "ifb_init+first-use 1934/1934, readback 1x1, 16x16, and 1280x16 "
-        "33/33, execute-address table 92/92, and "
+        "ifb_init+first-use 1934/1934, readback 1x1, 16x16, 1280x16, "
+        "and display-depth 16x16 33/33, execute-address table 92/92, and "
         "first-use+clear+restore+depthvis+execute 2040/2040, and "
         "display-target first-use 1849/1849, dynamic 24/24, "
         "colour, colour+depth, and depth-only clears 24/24, "

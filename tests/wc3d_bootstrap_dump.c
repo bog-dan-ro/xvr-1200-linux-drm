@@ -89,6 +89,7 @@ int main(int argc, char **argv)
 		DUMP_DISPLAY_DEPTH_ONLY,
 		DUMP_DISPLAY_CLEAR_IMAGE1,
 		DUMP_DISPLAY_FIRST_CLEAR_IMAGE1,
+		DUMP_DISPLAY_DEPTH_READBACK_16X16,
 		DUMP_SWAP_IMAGE0,
 		DUMP_SWAP_IMAGE1,
 	} mode = DUMP_FIRST_USE;
@@ -167,6 +168,8 @@ int main(int argc, char **argv)
 			mode = DUMP_DISPLAY_CLEAR_IMAGE1;
 		else if (!strcmp(argv[1], "display-first-clear-image1"))
 			mode = DUMP_DISPLAY_FIRST_CLEAR_IMAGE1;
+		else if (!strcmp(argv[1], "display-depth-readback-16x16"))
+			mode = DUMP_DISPLAY_DEPTH_READBACK_16X16;
 		else if (!strcmp(argv[1], "swap-image0"))
 			mode = DUMP_SWAP_IMAGE0;
 		else if (!strcmp(argv[1], "swap-image1"))
@@ -189,7 +192,8 @@ int main(int argc, char **argv)
 			     mode == DUMP_DISPLAY_DEPTH_CLEAR ||
 			     mode == DUMP_DISPLAY_DEPTH_ONLY ||
 			     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
-			     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1))
+			     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
+			     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16))
 		return 2;
 	if (mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
 	    mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1) {
@@ -246,6 +250,11 @@ int main(int argc, char **argv)
 		if (wc3d_build_preamble(&writer, &target, 1) ||
 		    wc3d_build_pbuffer_clear(&writer, &target, 0xff000000) ||
 		    wc3d_build_preamble(&writer, &target, 0))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_DEPTH_READBACK_16X16) {
+		if (wc3d_build_depth_readback_rect_setup(
+			    &writer, &target, 632, 504, 16, 16) ||
+		    wc3d_build_readback_close(&writer))
 			return 3;
 	} else if (mode == DUMP_SWAP_IMAGE0 || mode == DUMP_SWAP_IMAGE1) {
 		if (wc3d_build_swap(&writer, mode == DUMP_SWAP_IMAGE1,

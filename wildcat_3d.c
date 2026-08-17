@@ -263,14 +263,16 @@ int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
 }
 
 /*
- * Build the two command sides of the vendor pbuffer rectangle readback.  The
- * DMA layer inserts the width*height*4-byte descriptor between them.
+ * Build the two command sides of the vendor rectangle readback.  The DMA
+ * layer inserts the width*height*4-byte descriptor between them.  `depth`
+ * selects the exact raw-depth render command; false preserves the RGBA path.
  * Caller holds dma_mutex, keeping the target generation stable.
  */
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
+				bool depth,
 				u32 *setup_words, u32 *close_words)
 {
 	struct wc_3d_emit_state setup_emit = {
@@ -304,8 +306,11 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 	if (setup_capacity < WC3D_READBACK_SETUP_WORDS ||
 	    close_capacity < WC3D_READBACK_CLOSE_WORDS)
 		return -E2BIG;
-	if (wc3d_build_readback_rect_setup(&setup_writer, target, x, y,
-					    width, height) ||
+	if ((depth ?
+	     wc3d_build_depth_readback_rect_setup(&setup_writer, target, x, y,
+						    width, height) :
+	     wc3d_build_readback_rect_setup(&setup_writer, target, x, y,
+					      width, height)) ||
 	    wc3d_build_readback_close(&close_writer))
 		return -EIO;
 	if (setup_emit.index != setup_writer.count ||
