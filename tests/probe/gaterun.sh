@@ -42,7 +42,10 @@ gate() {
 	echo "### $name gate"
 	"$@" >"$log" 2>&1 || true
 	tail -2 "$log"
-	if ! grep -q ", 0 failed" "$log"; then
+	# Anchor on the suite's FINAL summary line.  Per-test result lines carry
+	# their own "N passed, 0 failed" text, so an unanchored grep passes a run
+	# whose summary says otherwise -- which it did, once, here.
+	if ! grep -q "^== .* 0 failed" "$log"; then
 		echo "### $name GATE FAILED -- refusing to measure; see $log"
 		exit 1
 	fi
