@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	23	/* ABI 1.23: 1024-entry DRAW submissions */
+#define DRM_WILDCAT_ABI_MINOR	24	/* ABI 1.24: both texture units in one pass */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -46,6 +46,26 @@
 #define DRM_WILDCAT_FEATURE_DEST_ALPHA	(1ULL << 14)
 /* Depth-aware texture transfer plus 3D/cube sampler frames and STR vertices. */
 #define DRM_WILDCAT_FEATURE_TEXTURE_TARGETS	(1ULL << 15)
+/*
+ * ABI 1.24.  Both fixed-function texture units in one pass.
+ *
+ * CMD_STATE_TEXTURE gains a two-unit form, CMD_STATE_TEXCOORD carries the four
+ * register blocks the vendor emits unconditionally once unit 1 is enabled, and
+ * CMD_PRIM_* accepts a packed vertex declaring FOUR texture-coordinate floats.
+ *
+ * The unit index is the Cougar index -- C3TexSetMasks@00025f23 gives
+ * allocMask = loadType & 0xff = 1 << unit on the multitexture arm, and
+ * __CGLoadTextureFrames@0010218e routes unit 1's sampler registers with
+ * 0x5c000002.  This driver keeps its mirrored texture residency, so each
+ * Cougar holds both images and only the sampler routing is per unit; that
+ * costs texture memory the vendor saves and buys a change this driver does
+ * not have to make to the allocator.
+ *
+ * Whether the hardware then feeds packed coordinate floats [0..1] to unit 0 and
+ * [2..3] to unit 1 is EXACTLY what the four-component layout is here to test:
+ * see findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 9.
+ */
+#define DRM_WILDCAT_FEATURE_MULTITEXTURE	(1ULL << 16)
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -241,11 +261,34 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_CMD_BDU_LOAD	10	/* reserved: always rejected */
 #define DRM_WILDCAT_CMD_STATE_DEPTH	11	/* framed depth control + geometry-mode enable */
 #define DRM_WILDCAT_CMD_STATE_FRAGMENT	12	/* depth/alpha/blend plus optional RGBA mask/mode */
-#define DRM_WILDCAT_CMD_STATE_TEXTURE	13	/* ABI 1.8: texture unit 0 sampler bind / unbind */
+#define DRM_WILDCAT_CMD_STATE_TEXTURE	13	/* ABI 1.8: sampler bind / unbind (ABI 1.24: both units) */
 #define DRM_WILDCAT_CMD_STATE_POLYOFFSET 14	/* ABI 1.10: Cougar polygon offset registers */
 #define DRM_WILDCAT_CMD_STATE_PRIM_RASTER 15	/* ABI 1.19: complete framed point/line state */
 #define DRM_WILDCAT_CMD_PRIM_POINTS	16	/* ABI 1.18: native point list */
 #define DRM_WILDCAT_CMD_PRIM_LINES	17	/* ABI 1.18: native independent line list */
+/*
+ * ABI 1.24: the per-unit texture matrix and texgen function selectors.
+ *
+ * __TC3ValidateTexturing@00138dc4 sets local_30 = 0x80000000 the moment
+ * dwTextureControl1 & 0x300 is non-zero, and that flag makes BOTH units'
+ * matrix and texgen blocks unconditional -- so a two-unit stream always carries
+ *
+ *   {0x1d02f010, 16 floats}  registers 94..109   unit 0 texture matrix
+ *   {0x10837004, 0xa8 x 4}   registers 110..113  unit 0, no texgen
+ *   {0x1d041010, 16 floats}  registers 130..145  unit 1 texture matrix
+ *   {0x10849004, 0xa8 x 4}   registers 146..149  unit 1, no texgen
+ *
+ * 44 words, one entry.  A single-unit stream still omits them: the 2026-08-01
+ * hardware bisect proved they are not required under dwTexCoordFunction 0xa0
+ * (p3_texcoord_routing_registers_94_113_2026-08-01.md section 11.4).  0xa6 is a
+ * different microcode selector and no bisect covers it, so the two-unit stream
+ * follows the vendor rather than the bisect.
+ *
+ * Only the identity matrix and the no-texgen selector are accepted: the
+ * hardware meaning of 0xa9..0xad is not established, and glMatrixMode(GL_TEXTURE)
+ * is not implemented anywhere above this.
+ */
+#define DRM_WILDCAT_CMD_STATE_TEXCOORD	18
 
 /*
  * Typed entries one DRAW may carry.

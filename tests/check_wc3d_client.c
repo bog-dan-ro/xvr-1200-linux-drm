@@ -717,6 +717,148 @@ int main(void)
 		check(ok, "the s,t,r,g,b,x,y,z payload is emitted verbatim");
 	}
 
+	/*
+	 * ABI 1.24 -- both units in one pass.  Every constant is cited in
+	 * findings/phase7_dri/multitexture_call_chain_2026-08-17.md; the vertex
+	 * LAYOUT is the one hypothesis under test there (section 9).
+	 */
+	{
+		static const uint32_t bind2[] = {
+			0x00400025, 0x5b000002, 0x5a000000, 0x53000000,
+			/* dwTcStateWord00's route/mode field, 0xff -> 0x08. */
+			0x540800ff,
+			0x6d00000f, 0x80021000, 0x00000021, 0x00000021,
+			0x00000000,
+			/* Unit 1's two 4-bit source selectors carry 1, so it
+			 * reads its own texture: 0x80021000 + 0x200 + 0x4000. */
+			0x6d01000f, 0x80025200, 0x00000021, 0x00000021,
+			0x00000000,
+			0x5c000001, 0x62380007, 0x20001000, 0x00000066,
+			0x7c008400, 0x00000000, 0x00000000, 0x00000000,
+			0x62000008, 0x00000000,
+			0x5c000002, 0x62380007, 0x20001000, 0x00000044,
+			0x7c008400, 0x00000000, 0x00000000, 0x00000000,
+			0x62000008, 0x00001000,
+			0x5c0000ff, 0x61000001, 0x80221000,
+			0x00400002, 0x5a000001, 0x5b000001,
+		};
+		const struct wc3c_texture_state tex0 = {
+			.width = 64, .height = 64, .address = 0, .enabled = 1,
+		};
+		const struct wc3c_texture_state tex1 = {
+			.width = 16, .height = 16, .address = 0x1000,
+			.enabled = 1,
+		};
+		uint32_t start, i, first;
+		int ok = 1;
+
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		first = stream.entry_count;
+		wc3c_emit_texture_state_units(&stream, &tex0, &tex1, NULL, NULL);
+		check(!stream.failed, "the two-unit texture state builds");
+		start = stream.entries[first].offset_words;
+		check(stream.entries[first].type == WC3C_CMD_STATE_TEXTURE &&
+		      stream.entries[first].words ==
+		      sizeof(bind2) / sizeof(bind2[0]),
+		      "the two-unit bind block is one 41-word STATE_TEXTURE entry");
+		for (i = 0; i < sizeof(bind2) / sizeof(bind2[0]); i++) {
+			if (words[start + i] != bind2[i]) {
+				printf("  two-unit bind word %u: %08x != %08x\n",
+				       i, words[start + i], bind2[i]);
+				ok = 0;
+			}
+		}
+		check(ok, "each unit's sampler group is routed to its own Cougar");
+
+		/* CMD_STATE_TEXCOORD: unconditional once unit 1 is enabled. */
+		start = stream.entries[first + 1].offset_words;
+		check(stream.entries[first + 1].type == WC3C_CMD_STATE_TEXCOORD &&
+		      stream.entries[first + 1].words == 44 &&
+		      words[start] == 0x1d02f010 &&
+		      words[start + 1] == 0x3f800000 &&
+		      words[start + 17] == 0x10837004 &&
+		      words[start + 18] == 0xa8 &&
+		      words[start + 22] == 0x1d041010 &&
+		      words[start + 23] == 0x3f800000 &&
+		      words[start + 39] == 0x10849004 &&
+		      words[start + 43] == 0xa8,
+		      "both units' identity matrix and no-texgen blocks go out");
+
+		/* The geometry-side deltas that two units force. */
+		ok = 0;
+		for (i = start; i + 1 < stream.count; i++) {
+			if (words[i] == 0x1c019801)
+				check(words[i + 1] == 0xa6,
+				      "texcoord function is 0xa6 for two units");
+			if (words[i] == 0x1080b005)
+				check(words[i + 1] == 0x20064322 &&
+				      words[i + 5] == 0x20064320,
+				      "vertex modes add bit 0x20 for two units");
+			if (words[i] == 0x1c40f002)
+				check(words[i + 1] == 0x96 && words[i + 2] == 0x96,
+				      "clip output is table[0x25] = 0x96");
+			if (words[i] == 0x1c01d001)
+				check(words[i + 1] == 0x21,
+				      "packed-vertex selector is 0x21");
+			if (words[i] == 0x1c453002) {
+				check(words[i + 1] == 0x80000330 &&
+				      words[i + 2] == 8,
+				      "wrap control carries unit 1's nibble and bit 31");
+				ok = 1;
+			}
+			if (words[i] == 0x1c00d801)
+				check(words[i + 1] == 0x30,
+				      "the lighting control still takes only unit 0's nibble");
+		}
+		check(ok, "the wrap-control packet is present");
+
+		/* The four-coordinate layout, and its rejection above two units. */
+		{
+			uint32_t floats = 0, iva = 0;
+
+			check(wc3c_vertex_layout(4, 1, &floats, &iva) &&
+			      floats == WC3C_ST2_RGBA_FLOATS_PER_VERTEX &&
+			      iva == 0x70024400,
+			      "four coordinate floats select IVA 0x70024400");
+			check(wc3c_vertex_layout(4, 0, &floats, &iva) &&
+			      floats == WC3C_ST2_FLOATS_PER_VERTEX &&
+			      iva == 0x70023400,
+			      "four coordinate floats without alpha select 0x70023400");
+			check(!wc3c_vertex_layout(5, 0, &floats, &iva),
+			      "five coordinate floats are refused");
+		}
+
+		/* Two units are 2D-only, and unit 1 alone never reaches here. */
+		{
+			struct wc3c_texture_state cube = tex1;
+			struct wc3c_texture_state off0 = tex0;
+
+			cube.target = WC3C_TEX_TARGET_CUBE;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_texture_state_units(&stream, &tex0, &cube,
+						      NULL, NULL);
+			check(stream.failed, "a cube on unit 1 is refused");
+
+			off0.enabled = 0;
+			off0.width = 0;
+			off0.height = 0;
+			off0.address = 0;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_texture_state_units(&stream, &off0, &tex1,
+						      NULL, NULL);
+			check(stream.failed, "unit 1 without unit 0 is refused");
+		}
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+	}
+
 	{
 		/* Texturing composes with depth on the shared registers. */
 		const struct wc3c_texture_state tex = {

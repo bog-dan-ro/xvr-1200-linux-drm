@@ -300,7 +300,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_HW_TNL |
 				  DRM_WILDCAT_FEATURE_FB_TRANSFER |
 				  DRM_WILDCAT_FEATURE_POINTS_LINES |
-				  DRM_WILDCAT_FEATURE_TEXTURE_TARGETS;
+				  DRM_WILDCAT_FEATURE_TEXTURE_TARGETS |
+				  DRM_WILDCAT_FEATURE_MULTITEXTURE;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -434,6 +435,8 @@ struct wc_cmd_validation {
 	u32 vertex_selector;	/* register 58 / table[vertex-state mask | 0x40] */
 	bool texture_bound;	/* a STATE_TEXTURE enable is in effect */
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
+	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
+	bool texcoord_seen;	/* ABI 1.24: the two-unit CMD_STATE_TEXCOORD block */
 	bool point_raster_seen;
 	bool line_raster_seen;
 	bool line_quality_seen;
@@ -454,6 +457,10 @@ struct wc_cmd_validation {
  * bit 0x8000 adds colour alpha.  The target field adds ST2 for 2D and STR3
  * for native 3D/cube (the closed chain is recorded in
  * texture_targets_formats_call_chain_2026-08-10.md).
+ *
+ * ABI 1.24: bit 0x20 is "two units enabled" (__TC3ValidateFunctions ORs it as
+ * `if (ef & 0x200) uVar6 |= 0x20` and nothing else changes for two 2D units), and
+ * the candidate two-unit layout carries four coordinate floats.
  */
 static u32 wc_vertex_mode_stride(u32 vertex_mode)
 {
@@ -461,12 +468,14 @@ static u32 wc_vertex_mode_stride(u32 vertex_mode)
 
 	switch (vertex_mode & 0x00070000) {
 	case 0:
-		return stride;
+		return (vertex_mode & 0x20) ? 0 : stride;
 	case 0x00060000:
-		return stride + 2;
+		return stride + ((vertex_mode & 0x20) ? 4 : 2);
 	case 0x00070000:
 	case 0x00030000:
-		return stride + 3;
+		/* Two units are 2D-only: the target term is only idempotent for
+		 * equal targets and the layout assumes 2+2 coordinates. */
+		return (vertex_mode & 0x20) ? 0 : stride + 3;
 	default:
 		return 0;
 	}
@@ -521,19 +530,33 @@ static bool wc_rgba_byte_mask_valid(u32 mask)
 	return true;
 }
 
-/* Exact unit-0 triples emitted by RHEL3 __C3ValidateTexturing for the two
- * environments this ABI exposes, across all six legacy GL base formats. */
-static bool wc_tex_env_words_valid(u32 combine, u32 rgb_operand,
-				   u32 alpha_operand)
+/*
+ * Exact per-unit triples emitted by RHEL3 __C3ValidateTexturing for the two
+ * environments this ABI exposes, across all six legacy GL base formats.
+ *
+ * The equation's two 4-bit source selectors hold the unit in their low two bits,
+ * built by `(unit | 0xffc00008) << 9` and `(unit * 0x20 | 0xff800100) << 9`, so
+ * unit 1's words are unit 0's with 0x200 and 0x4000 added.  The one exception is
+ * the GL_REPLACE RGBA/LA/I arm, which the vendor writes unshifted as
+ * `unit | 0x80000008 | unit * 0x20 | 0x100`.  The operand-control words carry no
+ * unit term at all.
+ */
+static bool wc_tex_env_words_valid_unit(u32 combine, u32 rgb_operand,
+					u32 alpha_operand, u32 unit)
 {
-	return (combine == 0x80020000u && rgb_operand == 0x00000081u &&
+	u32 alpha_only = unit ? 0x80024000u : 0x80020000u;
+	u32 rgb_only = unit ? 0x80001200u : 0x80001000u;
+	u32 modulate = unit ? 0x80025200u : 0x80021000u;
+	u32 replace = unit ? 0x80000129u : 0x80000108u;
+
+	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
 		 alpha_operand == 0x00000082u)) ||
-	       (combine == 0x80001000u && alpha_operand == 0x00000081u &&
+	       (combine == rgb_only && alpha_operand == 0x00000081u &&
 		(rgb_operand == 0x00000021u || rgb_operand == 0x00000082u)) ||
-	       (combine == 0x80021000u && rgb_operand == 0x00000021u &&
+	       (combine == modulate && rgb_operand == 0x00000021u &&
 		alpha_operand == 0x00000021u) ||
-	       (combine == 0x80000108u && rgb_operand == 0x00000081u &&
+	       (combine == replace && rgb_operand == 0x00000081u &&
 		alpha_operand == 0x00000081u);
 }
 
@@ -578,6 +601,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 tex_width = 0, tex_height = 0, tex_depth = 0;
 	u32 texture_target = 0, texture_vertex_mode = 0;
 	u32 map_count = 0, tail = 0, texcoords = 0;
+	u32 texture_units = 0, unit1 = 0;
 	bool blend, scissor, destination_alpha, alpha_buffer;
 	bool depth_test, alpha_test, depth_output, alpha_output;
 	bool texture, maps_valid;
@@ -666,7 +690,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (hdr != 0x1080b005 || n != 6)
 			return -EINVAL;
 		vertex_mode = wc_cmd_word(cmd, off + 5);
-		if ((vertex_mode & ~0x00078800u) != 0x20004300)
+		if ((vertex_mode & ~0x00078820u) != 0x20004300)
 			return -EINVAL;
 		top = vertex_mode & 0x00070000;
 		if (top != 0 && top != 0x00060000 &&
@@ -674,6 +698,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		if (top != validation->texture_vertex_mode ||
 		    (!!top != validation->texture_bound))
+			return -EINVAL;
+		/* ABI 1.24: bit 0x20 is set exactly when unit 1 is bound. */
+		if (!!(vertex_mode & 0x20) != (validation->texture_units == 2))
 			return -EINVAL;
 		for (i = 1; i < 5; i++)
 			if (wc_cmd_word(cmd, off + i) != (vertex_mode | 2))
@@ -700,21 +727,30 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * the same explicit teardown as depth and blend because the vendor
 		 * clears bit 17 (& 0xfffdffff) when no unit is active.
 		 */
-		if (n != 31 && n != 36 && n != 20 && n != 10)
+		if (n != 31 && n != 36 && n != 41 && n != 20 && n != 10)
 			return -EINVAL;
-		texture = n == 31 || n == 36;
+		texture = n == 31 || n == 36 || n == 41;
+		unit1 = n == 41;		/* ABI 1.24: both units */
 		/*
 		 * 20 words is the enabled->disabled teardown: both 0x6d records
 		 * re-sent zeroed, which is what actually stops the unit sampling
 		 * (findings p3_sampler_state_and_mesa section 4b).
 		 */
-		if (hdr != (n == 36 ? 0x00400020 :
+		if (hdr != (n == 41 ? 0x00400025 :
+			    n == 36 ? 0x00400020 :
 			    n == 31 ? 0x0040001b :
 			    n == 20 ? 0x00400010 : 0x00400006) ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
-		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    /*
+		     * dwTcStateWord00's route/mode field: 0xff broadcast, 0x08
+		     * multitexture.  __C3ValidateTexturing rewrites the context copy
+		     * to 0x00080000 exactly when unit 1's texture is consumed, and
+		     * C3FillTextureFrame independently picks 0x54080000 on its
+		     * loadType & 0x1000 arm.
+		     */
+		    wc_cmd_word(cmd, off + 4) != (unit1 ? 0x540800ff : 0x54ff00ff) ||
 		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
@@ -756,7 +792,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			default:
 				return -EINVAL;
 			}
-			if (n != 30 + map_count)
+			/* Two units are 2D-only: see wc_vertex_mode_stride. */
+			if (unit1 ? (map_count != 1 ||
+				     texture_vertex_mode != 0x00060000) :
+			    n != 30 + map_count)
 				return -EINVAL;
 
 			/*
@@ -807,17 +846,33 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			combine = wc_cmd_word(cmd, off + 6);
 			rgb_operand = wc_cmd_word(cmd, off + 7);
 			alpha_operand = wc_cmd_word(cmd, off + 8);
-			if (!wc_tex_env_words_valid(combine, rgb_operand,
-						      alpha_operand))
+			if (!wc_tex_env_words_valid_unit(combine, rgb_operand,
+							 alpha_operand, 0))
 				return -EINVAL;
 			if (wc_cmd_word(cmd, off + 5) != 0x6d00000f ||
 			    wc_cmd_word(cmd, off + 9) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 10) != 0x6d01000f ||
-			    wc_cmd_word(cmd, off + 11) != 0x00000000 ||
-			    wc_cmd_word(cmd, off + 12) != 0x00000000 ||
-			    wc_cmd_word(cmd, off + 13) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 14) != 0x00000000)
 				return -EINVAL;
+			/*
+			 * ABI 1.24.  Unit 1's triple comes from the same vendor
+			 * matrix with its two 4-bit source selectors carrying 1
+			 * instead of 0, so it reads its own texture; the operand
+			 * words carry no unit term.  Without unit 1 the three
+			 * words stay zero, which is the teardown the vendor
+			 * writes for an unbound unit.
+			 */
+			if (unit1) {
+				if (!wc_tex_env_words_valid_unit(
+					    wc_cmd_word(cmd, off + 11),
+					    wc_cmd_word(cmd, off + 12),
+					    wc_cmd_word(cmd, off + 13), 1))
+					return -EINVAL;
+			} else if (wc_cmd_word(cmd, off + 11) != 0x00000000 ||
+				   wc_cmd_word(cmd, off + 12) != 0x00000000 ||
+				   wc_cmd_word(cmd, off + 13) != 0x00000000) {
+				return -EINVAL;
+			}
 			/*
 			 * off+18 is the 0x62 unit's register 1, `configuration`
 			 * in ICDTextureLoad: the ONLY place the sampler learns
@@ -844,8 +899,23 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			}
 
-			tail = 24 + map_count;
-			if (wc_cmd_word(cmd, off + 15) != 0x5c000003 ||
+			/*
+			 * Two units append a second ten-word sampler group after
+			 * unit 0's level-0 address, so the shared tail moves from
+			 * 24 + map_count (= 25 for 2D) to 35.
+			 */
+			tail = unit1 ? 35 : 24 + map_count;
+			/*
+			 * The sampler group's route word.  One unit broadcasts to
+			 * both Cougars; two units route each unit's six registers
+			 * and its level-0 address to the Cougar with the same
+			 * index, because C3TexSetMasks takes allocMask = 1 << unit
+			 * on the multitexture arm and __CGLoadTextureFrames sends
+			 * unit 0's register 0 behind 0x5c000001 and unit 1's behind
+			 * 0x5c000002.
+			 */
+			if (wc_cmd_word(cmd, off + 15) !=
+				    (unit1 ? 0x5c000001 : 0x5c000003) ||
 			    wc_cmd_word(cmd, off + 16) != 0x62380007 ||
 			    wc_cmd_word(cmd, off + 19) != 0x7c008400 ||
 			    wc_cmd_word(cmd, off + 20) != 0x00000000 ||
@@ -855,6 +925,37 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, off + tail) != 0x5c0000ff ||
 			    wc_cmd_word(cmd, off + tail + 1) != 0x61000001)
 				return -EINVAL;
+			if (unit1) {
+				const struct wc_tex_alloc *al;
+				u32 w1, h1, cfg1;
+
+				if (wc_cmd_word(cmd, off + 25) != 0x5c000002 ||
+				    wc_cmd_word(cmd, off + 26) != 0x62380007 ||
+				    (wc_cmd_word(cmd, off + 27) & ~0x900u) !=
+					    0x20001000 ||
+				    wc_cmd_word(cmd, off + 29) != 0x7c008400 ||
+				    wc_cmd_word(cmd, off + 30) != 0x00000000 ||
+				    wc_cmd_word(cmd, off + 31) != 0x00000000 ||
+				    wc_cmd_word(cmd, off + 33) != 0x62000008)
+					return -EINVAL;
+				mutex_lock(&wc->dma_mutex);
+				al = wc_tex_find(wc, file,
+						 wc_cmd_word(cmd, off + 34));
+				w1 = al ? al->width : 0;
+				h1 = al ? al->height : 0;
+				maps_valid = al && al->target ==
+					DRM_WILDCAT_TEX_TARGET_2D &&
+					al->depth == 1;
+				mutex_unlock(&wc->dma_mutex);
+				cfg1 = wc_cmd_word(cmd, off + 28);
+				if (!maps_valid || !w1 || !h1 ||
+				    (cfg1 & ~0x001b0000u) !=
+					    (ilog2(w1) | (ilog2(h1) << 4)))
+					return -EINVAL;
+				texture_units = 2;
+			} else {
+				texture_units = 1;
+			}
 			geometry_mode = wc_cmd_word(cmd, off + tail + 2);
 		} else if (n == 20) {
 			geometry_mode = wc_cmd_word(cmd, off + 16);
@@ -881,6 +982,50 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		validation->texture_bound = texture;
 		validation->texture_vertex_mode = texture ? texture_vertex_mode : 0;
+		validation->texture_units = texture ? texture_units : 0;
+		validation->texcoord_seen = false;
+		break;
+	case DRM_WILDCAT_CMD_STATE_TEXCOORD:
+		/*
+		 * ABI 1.24.  The four register blocks __TC3ValidateTexturing emits
+		 * unconditionally once unit 1 is enabled -- `local_30 = 0x80000000`
+		 * makes both units' matrix and texgen gates fall through.  A
+		 * single-unit stream does not send this: the 2026-08-01 bisect
+		 * proved it is not required under dwTexCoordFunction 0xa0, and 0xa6
+		 * is a different selector no bisect covers.
+		 *
+		 * Only the identity matrix and 0xa8 ("no generation function on
+		 * this coordinate, take it from the vertex") are accepted.  The
+		 * hardware meaning of 0xa9..0xad is not established and no caller
+		 * above this implements glMatrixMode(GL_TEXTURE) or texgen.
+		 */
+		if (n != 44 || !validation->texture_bound ||
+		    validation->texture_units != 2)
+			return -EINVAL;
+		for (i = 0; i < 44; i++) {
+			u32 w = wc_cmd_word(cmd, off + i);
+			u32 expect;
+
+			if (i == 0)
+				expect = 0x1d02f010;
+			else if (i < 17)
+				expect = ((i - 1) % 5) ? 0u : 0x3f800000u;
+			else if (i == 17)
+				expect = 0x10837004;
+			else if (i < 22)
+				expect = 0x000000a8;
+			else if (i == 22)
+				expect = 0x1d041010;
+			else if (i < 39)
+				expect = ((i - 23) % 5) ? 0u : 0x3f800000u;
+			else if (i == 39)
+				expect = 0x10849004;
+			else
+				expect = 0x000000a8;
+			if (w != expect)
+				return -EINVAL;
+		}
+		validation->texcoord_seen = true;
 		break;
 	case DRM_WILDCAT_CMD_STATE_DEPTH:
 		/*
@@ -1192,6 +1337,22 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			stride = 10;	/* STR3 + RGBA4 + XYZ3 */
 			texcoords = 3;
 			break;
+		/*
+		 * ABI 1.24, and the one hypothesis in this ABI: four coordinate
+		 * floats for two units.  The code 0x20000 is a proven, decoded part
+		 * of the header format, but that the hardware then splits it 2+2
+		 * across the units is under test -- see
+		 * findings/phase7_dri/multitexture_call_chain_2026-08-17.md
+		 * section 9.  Accepted only with both units bound.
+		 */
+		case 0x70023400:
+			stride = 10;	/* S0T0S1T1 + RGB3  + XYZ3 */
+			texcoords = 4;
+			break;
+		case 0x70024400:
+			stride = 11;	/* S0T0S1T1 + RGBA4 + XYZ3 */
+			texcoords = 4;
+			break;
 		default:
 			return -EINVAL;
 		}
@@ -1218,7 +1379,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * and RASTER classes above already carry.
 		 */
 		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES) {
-			if (validation->texture_vertex_mode == 0x00070000 ||
+			if (validation->texture_units == 2) {
+				/*
+				 * Two units set vertex-state mask bit 0x80 through
+				 * `(ef & 0x300) && (ef & 0x80600)`, the same bit a
+				 * 3D/cube target sets -- so
+				 * __TC3VertexFunctionTable[0x84] = 0x20 selects the
+				 * SAME microcode routine the STR path already
+				 * proves on hardware, and [0x8c] = 0x22 with cull.
+				 */
+				if (exec_fn != 0x20 && exec_fn != 0x22)
+					return -EINVAL;
+			} else if (validation->texture_vertex_mode == 0x00070000 ||
 			    validation->texture_vertex_mode == 0x00030000) {
 				if (exec_fn != 0x20 && exec_fn != 0x22)
 					return -EINVAL;
@@ -1266,15 +1438,27 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		}
 		if (validation->texture_bound) {
 			u32 expected_texcoords =
+				validation->texture_units == 2 ? 4 :
 				validation->texture_vertex_mode == 0x00060000 ? 2 : 3;
 
 			if (texcoords != expected_texcoords)
+				return -EINVAL;
+			/*
+			 * ABI 1.24: two units also require the four register
+			 * blocks the vendor makes unconditional in that state, and
+			 * only a triangle list may carry the four-coordinate
+			 * layout -- the point and line exec tables were derived
+			 * for one and three coordinates only.
+			 */
+			if (validation->texture_units == 2 &&
+			    (!validation->texcoord_seen ||
+			     e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 				return -EINVAL;
 		} else if (texcoords) {
 			return -EINVAL;
 		}
 		if (validation->vertex_selector !=
-		    (texcoords == 3 ? 0x21 : texcoords ? 0x1b : 0x1a))
+		    (texcoords >= 3 ? 0x21 : texcoords ? 0x1b : 0x1a))
 			return -EINVAL;
 		if (n != 3 + count * stride ||
 		    stride != validation->vertex_stride)

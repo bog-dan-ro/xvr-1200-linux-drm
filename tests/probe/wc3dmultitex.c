@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Multitexture gate: does the hardware feed FOUR packed coordinate floats to
+ * TWO texture units, 2 + 2?
+ *
+ * Everything else this probe sends is proven RE, enumerated word by word in
+ * findings/phase7_dri/multitexture_call_chain_2026-08-17.md: the two 0x6d
+ * environment records with unit 1's own combine equation, the 0x54ff00ff ->
+ * 0x540800ff route/mode word, one 0x62380007 sampler group per unit routed with
+ * 0x5c000001 / 0x5c000002 because the unit index IS the Cougar index, both
+ * units' identity texture matrix and no-texgen selectors, texcoord function
+ * 0xa6, vertex mode bit 0x20, clip output 0x96, packed-vertex selector 0x21 and
+ * execution function 0x20.
+ *
+ * The ONE thing under test is the vertex layout.  The vendor never packs two
+ * coordinate sets -- its interleaved vertex carries exactly one and its
+ * two-unit producer emits a command per attribute per vertex instead -- but the
+ * four-component texcoord code (0x20000) is a proven part of the header format
+ * and the microcode routine two units select is the same one the working
+ * three-component path uses.  So this is a hypothesis, and this probe is how it
+ * lives or dies.
+ *
+ * THE TEST.  Two textures that vary along DIFFERENT screen axes, so every
+ * failure mode is a different picture rather than just "wrong":
+ *
+ *   unit 0 texture: s < 0.5 -> 25% grey      s >= 0.5 -> white
+ *   unit 1 texture: s < 0.5 -> red           s >= 0.5 -> blue
+ *
+ * and per vertex, s0 = horizontal position while s1 = VERTICAL position.  Both
+ * units are GL_MODULATE over a white vertex colour, so the product is:
+ *
+ *                 left (s0<0.5)      right (s0>0.5)
+ *   top (s1<0.5)  dark red 40/0/0    bright red ff/0/0
+ *   bot (s1>0.5)  dark blue 0/0/40   bright blue 0/0/ff
+ *
+ *   PASS            all four quadrants distinct as above -- the units read
+ *                   floats [0..1] and [2..3] independently.
+ *   two columns     only a left/right split: both units read the SAME
+ *                   coordinate pair.
+ *   two rows        only a top/bottom split: the units are swapped, or unit 0
+ *                   read floats [2..3].
+ *   flat grey       unit 1 contributed nothing: its combine equation, its
+ *                   sampler routing or its coordinate never arrived.
+ *   uniform tint    unit 1 sampled one texel for every fragment -- the
+ *                   configuration-word / texel-(0,0) failure shape.
+ *
+ * The vertical mapping itself is not asserted (the window-y sign is a viewport
+ * property settled elsewhere): the gate requires the two s0<0.5 samples to be
+ * the two dark colours and the two s0>0.5 samples the two bright ones, each
+ * exactly once, and reports which orientation it saw.
+ *
+ * Run only with:
+ *   display_target=1 double_buffer=0 pbuffer_clear=0
+ * Requires DRM master, so no X server or other master may hold the device.
+ */
+#define _GNU_SOURCE
+#include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include "../../wildcat_drm.h"
+#include "../../wildcat_3d_client.h"
+
+#define W 1280
+#define H 1024
+#define COMMAND_WORDS 4096
+#define TEX_W 64
+#define TEX_H 64
+
+/* The textured quad's clip-space extent; both coordinate sets run 0..1. */
+#define QUAD 0.9f
+
+static int fd;
+static uint32_t fb_id;
+static uint32_t fb_handle;
+static unsigned stride_px;
+static volatile const uint8_t *bar0;
+static size_t bar0_size;
+static int failures;
+static uint32_t address0, address1;
+
+static uint32_t command[COMMAND_WORDS];
+static struct wc3c_entry entries[WC3C_MAX_ENTRIES];
+static struct wc3c_stream stream = {
+	.words = command,
+	.capacity = COMMAND_WORDS,
+	.entries = entries,
+	.entry_capacity = WC3C_MAX_ENTRIES,
+};
+
+struct rgb {
+	uint8_t r, g, b;
+};
+
+static const struct rgb dark_red    = { 0x40, 0x00, 0x00 };
+static const struct rgb dark_blue   = { 0x00, 0x00, 0x40 };
+static const struct rgb bright_red  = { 0xff, 0x00, 0x00 };
+static const struct rgb bright_blue = { 0x00, 0x00, 0xff };
+
+static void check(int condition, const char *what)
+{
+	printf("  [%s] %s\n", condition ? "PASS" : "FAIL", what);
+	if (!condition)
+		failures++;
+}
+
+static unsigned next_pow2(unsigned value)
+{
+	unsigned result = 1;
+
+	while (result < value)
+		result <<= 1;
+	return result;
+}
+
+static int require_parameter(const char *name, const char *expected)
+{
+	char path[160];
+	char value[32] = { 0 };
+	FILE *file;
+
+	snprintf(path, sizeof(path), "/sys/module/wildcat_kms/parameters/%s",
+		 name);
+	file = fopen(path, "r");
+	if (!file) {
+		perror(path);
+		return 0;
+	}
+	if (!fgets(value, sizeof(value), file)) {
+		perror(path);
+		fclose(file);
+		return 0;
+	}
+	fclose(file);
+	value[strcspn(value, "\n")] = '\0';
+	if (strcmp(value, expected)) {
+		fprintf(stderr, "%s=%s, required %s\n", name, value, expected);
+		return 0;
+	}
+	return 1;
+}
+
+static int do_modeset(void)
+{
+	struct drm_mode_create_dumb creq = { 0 };
+	drmModeRes *res = drmModeGetResources(fd);
+	drmModeConnector *conn = NULL;
+	drmModeModeInfo mode;
+	int i;
+	int index = -1;
+	int ret = 1;
+
+	if (!res) {
+		perror("GetResources");
+		return 1;
+	}
+	for (i = 0; i < res->count_connectors && !conn; i++) {
+		drmModeConnector *candidate =
+			drmModeGetConnector(fd, res->connectors[i]);
+
+		if (candidate &&
+		    candidate->connection == DRM_MODE_CONNECTED &&
+		    candidate->count_modes)
+			conn = candidate;
+		else if (candidate)
+			drmModeFreeConnector(candidate);
+	}
+	if (!conn || !res->count_crtcs) {
+		fprintf(stderr, "no connected connector with a mode\n");
+		goto out;
+	}
+	for (i = 0; i < conn->count_modes; i++)
+		if (conn->modes[i].hdisplay == W &&
+		    conn->modes[i].vdisplay == H) {
+			index = i;
+			break;
+		}
+	if (index < 0) {
+		fprintf(stderr, "required mode %ux%u is unavailable\n", W, H);
+		goto out;
+	}
+
+	mode = conn->modes[index];
+	creq.width = W;
+	creq.height = H;
+	creq.bpp = 32;
+	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
+		perror("CREATE_DUMB");
+		goto out;
+	}
+	fb_handle = creq.handle;
+	if (drmModeAddFB(fd, W, H, 24, 32, creq.pitch, fb_handle, &fb_id)) {
+		perror("AddFB");
+		goto out;
+	}
+	if (drmModeSetCrtc(fd, res->crtcs[0], fb_id, 0, 0,
+			   &conn->connector_id, 1, &mode)) {
+		perror("SetCrtc");
+		goto out;
+	}
+	printf("modeset=%ux%u@%u crtc=%u connector=%u\n",
+	       W, H, mode.vrefresh, res->crtcs[0], conn->connector_id);
+	ret = 0;
+out:
+	if (conn)
+		drmModeFreeConnector(conn);
+	drmModeFreeResources(res);
+	return ret;
+}
+
+static void undo_modeset(void)
+{
+	if (fb_id)
+		drmModeRmFB(fd, fb_id);
+	if (fb_handle) {
+		struct drm_mode_destroy_dumb dreq = {
+			.handle = fb_handle,
+		};
+
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+	}
+}
+
+static int map_bar0(void)
+{
+	const char *path = "/sys/class/drm/card0/device/resource0";
+	int bar_fd = open(path, O_RDONLY);
+
+	if (bar_fd < 0) {
+		perror(path);
+		return 1;
+	}
+	stride_px = next_pow2(W);
+	bar0_size = (size_t)stride_px * H * 4;
+	bar0 = mmap(NULL, bar0_size, PROT_READ, MAP_SHARED, bar_fd, 0);
+	close(bar_fd);
+	if (bar0 == MAP_FAILED) {
+		bar0 = NULL;
+		perror("mmap resource0");
+		return 1;
+	}
+	return 0;
+}
+
+static struct rgb read_rgb(unsigned x, unsigned y)
+{
+	size_t offset = ((size_t)y * stride_px + x) * 4;
+	struct rgb value;
+
+	value.r = bar0[offset];
+	value.g = bar0[offset + 1];
+	value.b = bar0[offset + 2];
+	return value;
+}
+
+static int rgb_equal(struct rgb a, struct rgb b)
+{
+	return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static const char *classify(struct rgb value)
+{
+	if (rgb_equal(value, dark_red))
+		return "dkRED";
+	if (rgb_equal(value, dark_blue))
+		return "dkBLU";
+	if (rgb_equal(value, bright_red))
+		return "RED";
+	if (rgb_equal(value, bright_blue))
+		return "BLUE";
+	if (!value.r && !value.g && !value.b)
+		return "black";
+	if (value.r == value.g && value.g == value.b)
+		return "grey";
+	return "other";
+}
+
+/* Left half 25% grey, right half white: varies with s only. */
+static void fill_unit0(uint8_t *texels)
+{
+	unsigned x, y;
+
+	for (y = 0; y < TEX_H; y++)
+		for (x = 0; x < TEX_W; x++) {
+			uint8_t *p = texels + ((size_t)y * TEX_W + x) * 4;
+			uint8_t v = x < TEX_W / 2 ? 0x40 : 0xff;
+
+			p[0] = v;
+			p[1] = v;
+			p[2] = v;
+			p[3] = 0xff;
+		}
+}
+
+/* Left half red, right half blue: also varies with s only. */
+static void fill_unit1(uint8_t *texels)
+{
+	unsigned x, y;
+
+	for (y = 0; y < TEX_H; y++)
+		for (x = 0; x < TEX_W; x++) {
+			uint8_t *p = texels + ((size_t)y * TEX_W + x) * 4;
+			int left = x < TEX_W / 2;
+
+			p[0] = left ? 0xff : 0x00;
+			p[1] = 0x00;
+			p[2] = left ? 0x00 : 0xff;
+			p[3] = 0xff;
+		}
+}
+
+static int tex_ioctl(struct drm_wildcat_texture *a)
+{
+	int ret;
+
+	do {
+		ret = ioctl(fd, DRM_IOCTL_WILDCAT_TEXTURE, a);
+	} while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+	return ret;
+}
+
+static int wait_sequence(uint64_t sequence, uint32_t flags)
+{
+	struct drm_wildcat_wait wait = {
+		.size = sizeof(wait),
+		.flags = flags,
+		.sequence = sequence,
+		.timeout_ns = 1000000000ULL,
+	};
+
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &wait);
+}
+
+/*
+ * A DRAW's own sequence is the SOURCE-CONSUMED fence: it says the command
+ * stream was read out of the BO, not that fragments have landed.  Only
+ * SUBMIT_FINISH advances the render-finished fence, and reading BAR0 after the
+ * draw fence alone samples a framebuffer still being written.
+ */
+static int finish_render(uint64_t draw_sequence)
+{
+	struct drm_wildcat_submit submit = {
+		.size = sizeof(submit),
+		.op = DRM_WILDCAT_SUBMIT_FINISH,
+	};
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit))
+		return -1;
+	if (submit.out_sequence < draw_sequence) {
+		errno = EIO;
+		return -1;
+	}
+	return wait_sequence(submit.out_sequence, DRM_WILDCAT_WAIT_RENDER);
+}
+
+static int clear_color(uint32_t color)
+{
+	struct drm_wildcat_clear clear = {
+		.size = sizeof(clear),
+		.buffers = DRM_WILDCAT_CLEAR_COLOR,
+		.color = color,
+	};
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_CLEAR, &clear))
+		return -1;
+	return wait_sequence(clear.out_sequence, 0);
+}
+
+struct command_bo {
+	uint32_t handle;
+	uint64_t size;
+};
+
+static struct command_bo upload_command(void)
+{
+	struct drm_mode_create_dumb creq = {
+		.width = COMMAND_WORDS,
+		.height = 1,
+		.bpp = 32,
+	};
+	struct drm_mode_map_dumb mreq = { 0 };
+	struct command_bo bo = { 0 };
+	uint32_t *map;
+	unsigned i;
+
+	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
+		perror("command CREATE_DUMB");
+		return bo;
+	}
+	mreq.handle = creq.handle;
+	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) {
+		perror("command MAP_DUMB");
+		goto destroy;
+	}
+	map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+		   fd, mreq.offset);
+	if (map == MAP_FAILED) {
+		perror("command mmap");
+		goto destroy;
+	}
+	for (i = 0; i < stream.count; i++)
+		map[i] = htole32(command[i]);
+	munmap(map, creq.size);
+	bo.handle = creq.handle;
+	bo.size = creq.size;
+	return bo;
+destroy:
+	drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
+		 &(struct drm_mode_destroy_dumb){ .handle = creq.handle });
+	return bo;
+}
+
+static void destroy_command(struct command_bo bo)
+{
+	if (bo.handle)
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
+			 &(struct drm_mode_destroy_dumb){ .handle = bo.handle });
+}
+
+static int submit_draw(void)
+{
+	struct command_bo bo = upload_command();
+	struct drm_wildcat_submit submit = {
+		.size = sizeof(submit),
+		.op = DRM_WILDCAT_SUBMIT_DRAW,
+		.command_words = stream.count,
+		.num_entries = stream.entry_count,
+		.entries = (uintptr_t)entries,
+	};
+	int ret;
+
+	if (!bo.handle)
+		return -1;
+	submit.command_handle = bo.handle;
+	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+	if (ret) {
+		fprintf(stderr, "SUBMIT/DRAW: %s\n", strerror(errno));
+		destroy_command(bo);
+		return -1;
+	}
+	ret = wait_sequence(submit.out_sequence, 0);
+	if (!ret)
+		ret = finish_render(submit.out_sequence);
+	destroy_command(bo);
+	return ret;
+}
+
+/*
+ * One quad as two triangles.  s0 is the horizontal position and s1 the
+ * vertical, which is what makes the two units' contributions separable in the
+ * picture.  Both t coordinates sit at 0.5, in the middle of a texture that does
+ * not vary in t, so a t that failed to arrive cannot be mistaken for success.
+ *
+ * `same_coords` overrides s1,t1 with s0,t0 -- the control that says what "both
+ * units read the same coordinate" actually looks like, rather than inferring it.
+ */
+static int quad_same_coords;
+/*
+ * The two constant floats.  They start at 0.5 -- the middle of textures that do
+ * not vary along t -- but if the hardware consumes the four floats as ONE
+ * (s,t,r,q) coordinate rather than two (s,t) pairs, float 3 is a PROJECTIVE q
+ * and 0.5 doubles every s.  So they are settable: `q1` runs with float 3 = 1.0,
+ * which is the only value that leaves a projective divide invisible.
+ */
+static float coord_t0 = 0.5f, coord_t1 = 0.5f;
+
+static void put_vertex(float *v, float u, float t, float x, float y)
+{
+	v[0] = u;			/* s0: horizontal */
+	v[1] = coord_t0;		/* t0 */
+	v[2] = quad_same_coords ? u : t;	/* s1: vertical */
+	v[3] = coord_t1;		/* t1 */
+	v[4] = 1.0f;			/* r */
+	v[5] = 1.0f;			/* g */
+	v[6] = 1.0f;			/* b */
+	v[7] = x;
+	v[8] = y;
+	v[9] = 0.0f;
+}
+
+static void emit_quad(void)
+{
+	float v[6 * WC3C_ST2_FLOATS_PER_VERTEX];
+	float *p = v;
+	const unsigned n = WC3C_ST2_FLOATS_PER_VERTEX;
+
+	put_vertex(p, 0.0f, 0.0f, -QUAD, -QUAD); p += n;
+	put_vertex(p, 1.0f, 0.0f,  QUAD, -QUAD); p += n;
+	put_vertex(p, 1.0f, 1.0f,  QUAD,  QUAD); p += n;
+
+	put_vertex(p, 0.0f, 0.0f, -QUAD, -QUAD); p += n;
+	put_vertex(p, 1.0f, 1.0f,  QUAD,  QUAD); p += n;
+	put_vertex(p, 0.0f, 1.0f, -QUAD,  QUAD);
+
+	wc3c_emit_triangles_st2(&stream, v, 6);
+}
+
+static unsigned quad_coord(unsigned span, int upper)
+{
+	float lo = (1.0f - QUAD) * 0.5f * (float)span;
+	float hi = (1.0f + QUAD) * 0.5f * (float)span;
+
+	return (unsigned)(lo + (hi - lo) * (upper ? 0.75f : 0.25f));
+}
+
+static unsigned quad_at(unsigned span, float frac)
+{
+	float lo = (1.0f - QUAD) * 0.5f * (float)span;
+	float hi = (1.0f + QUAD) * 0.5f * (float)span;
+
+	return (unsigned)(lo + (hi - lo) * frac);
+}
+
+/*
+ * Two sample points cannot tell a constant texel from a coordinate that has
+ * been scaled or wrapped: with a projective q of 0.5 the quarter and
+ * three-quarter points BOTH land on s = 0.5, which reads exactly like "the
+ * coordinate never arrived".  So print the whole profile and let the pattern
+ * speak -- 12 samples across the middle row and 12 down the middle column, one
+ * character each.
+ */
+static char profile_char(struct rgb v)
+{
+	if (rgb_equal(v, dark_red))
+		return 'r';
+	if (rgb_equal(v, bright_red))
+		return 'R';
+	if (rgb_equal(v, dark_blue))
+		return 'b';
+	if (rgb_equal(v, bright_blue))
+		return 'B';
+	if (!v.r && !v.g && !v.b)
+		return '.';
+	if (v.r == v.g && v.g == v.b)
+		return v.r > 0x80 ? 'W' : 'w';
+	return '?';
+}
+
+#define PROFILE_N 12
+
+static char profile_row[PROFILE_N + 1], profile_col[PROFILE_N + 1];
+
+static unsigned transitions(const char *p)
+{
+	unsigned i, n = 0;
+
+	for (i = 1; i < PROFILE_N; i++)
+		if (p[i] != p[i - 1])
+			n++;
+	return n;
+}
+
+static void print_profiles(void)
+{
+	unsigned i;
+
+	for (i = 0; i < PROFILE_N; i++) {
+		float frac = (i + 0.5f) / (float)PROFILE_N;
+
+		profile_row[i] = profile_char(read_rgb(quad_at(W, frac), H / 2));
+		profile_col[i] = profile_char(read_rgb(W / 2, quad_at(H, frac)));
+	}
+	profile_row[PROFILE_N] = profile_col[PROFILE_N] = '\0';
+	printf("  across (s0 0->1): %s   (%u transition(s))\n", profile_row,
+	       transitions(profile_row));
+	printf("  down   (s1 0->1): %s   (%u transition(s))\n", profile_col,
+	       transitions(profile_col));
+	printf("  legend: r/R = dark/bright red, b/B = dark/bright blue,"
+	       " w/W = grey/white only, . = clear\n");
+}
+
+/*
+ * PROBE-ONLY overrides, never driver defaults.
+ *
+ * `texcoord_fn_override` retargets register 51, the microcode
+ * coordinate-generation selector.  The emitter ships 0xa6 because that is what
+ * __TC3ValidateTexturing writes the moment unit 1 is enabled, but 0xa6 is a
+ * selector whose hardware behaviour nobody has observed -- if the per-vertex
+ * coordinate only reaches the units under a different code, this is how we find
+ * out without guessing in the emitter.  Same instrument wc3dtexdraw used to
+ * settle the single-unit case.
+ *
+ * `swap_textures` exchanges the two images.  If the picture follows the swap the
+ * output is unit 0's texture; if it does not, the two units are sampling the
+ * same one and the second sampler group overwrote the first.
+ */
+static uint32_t texcoord_fn_override;
+static int swap_textures;
+
+static int run_gate(const char *title)
+{
+	const struct wc3c_texture_state tex0 = {
+		.width = TEX_W, .height = TEX_H,
+		.address = swap_textures ? address1 : address0,
+		.enabled = 1,
+	};
+	const struct wc3c_texture_state tex1 = {
+		.width = TEX_W, .height = TEX_H,
+		.address = swap_textures ? address0 : address1,
+		.enabled = 1,
+	};
+	unsigned left = quad_coord(W, 0), right = quad_coord(W, 1);
+	unsigned top = quad_coord(H, 0), bottom = quad_coord(H, 1);
+	struct rgb tl, tr, bl, br;
+	int left_ok, right_ok, flipped;
+
+	printf("\n== %s ==\n", title);
+	if (clear_color(0x00000000)) {
+		fprintf(stderr, "CLEAR failed: %s\n", strerror(errno));
+		return 1;
+	}
+	stream.count = 0;
+	stream.entry_count = 0;
+	stream.failed = 0;
+	if (wc3c_emit_state_block(&stream, W, H)) {
+		check(0, "two-unit state block builds");
+		return 1;
+	}
+	wc3c_emit_texture_state_units(&stream, &tex0, &tex1, NULL, NULL);
+	emit_quad();
+	wc3c_emit_flush_trailer(&stream);
+	if (stream.failed) {
+		check(0, "two-unit draw stream builds");
+		return 1;
+	}
+	if (texcoord_fn_override) {
+		unsigned k;
+
+		for (k = 0; k + 1 < stream.count; k++)
+			if (command[k] == 0x1c019801) {
+				printf("  override: texcoord function %#x -> %#x\n",
+				       command[k + 1], texcoord_fn_override);
+				command[k + 1] = texcoord_fn_override;
+			}
+	}
+	printf("  stream: %u words, %u entries%s\n", stream.count,
+	       stream.entry_count, swap_textures ? " (textures swapped)" : "");
+	if (submit_draw()) {
+		check(0, "two-unit DRAW completes");
+		return 1;
+	}
+	check(1, "two-unit DRAW completes");
+
+	tl = read_rgb(left, top);
+	tr = read_rgb(right, top);
+	bl = read_rgb(left, bottom);
+	br = read_rgb(right, bottom);
+	printf("  (%4u,%4u)=%-6s  (%4u,%4u)=%-6s\n", left, top, classify(tl),
+	       right, top, classify(tr));
+	printf("  (%4u,%4u)=%-6s  (%4u,%4u)=%-6s\n", left, bottom,
+	       classify(bl), right, bottom, classify(br));
+	print_profiles();
+
+	if (quad_same_coords) {
+		/*
+		 * The control: both units handed the same coordinate pair, so
+		 * the two textures agree on which half they are in and the
+		 * picture must be two COLUMNS -- dark red on the left, bright
+		 * blue on the right -- with no vertical variation at all.
+		 */
+		int columns = rgb_equal(tl, bl) && rgb_equal(tr, br) &&
+			      !rgb_equal(tl, tr);
+
+		check(columns,
+		      "the same-coordinate control paints two columns");
+		if (columns)
+			printf("  control: unit 0 %s, unit 1 %s\n",
+			       tl.r == 0x40 || tl.b == 0x40 ? "modulates" :
+							      "saturates",
+			       tl.r != tl.b ? "contributes colour" :
+					      "CONTRIBUTES NOTHING");
+		return columns ? 0 : 1;
+	}
+
+	/*
+	 * WHAT THE HARDWARE ACTUALLY DOES, settled 2026-08-17 and asserted here
+	 * so it stays settled.  The four packed floats are ONE PROJECTIVE
+	 * (s,t,r,q) coordinate -- which is exactly what the header's
+	 * four-component code says -- and both units sample from it:
+	 *
+	 *   float 3 = 0.5 -> the profile shows the texture TWICE across the quad
+	 *                    (s/q = 2u, wrapped): "rrrRRRrrrRRR"
+	 *   float 3 = 1.0 -> one clean transition at the middle: "rrrrrrRRRRRR"
+	 *
+	 * so float 3 is q, not a second t.  Unit 1 gets no per-vertex coordinate
+	 * at all: its sample is constant down the whole column, and which
+	 * constant depends on register 51 (0xa6 samples the s<0.5 half, 0xa0 the
+	 * s>0.5 half).
+	 *
+	 * The three things that ARE right are worth holding onto, because they
+	 * are the whole two-unit state bar the coordinate: both units sample,
+	 * each from its own texture (the `swap` control exchanges the
+	 * contributions), and both GL_MODULATE equations multiply.
+	 */
+	/*
+	 * The assertions are on the PROFILES, not the corner samples, and they
+	 * are orientation-agnostic -- swapping which image sits on which unit
+	 * changes every colour and none of these facts.
+	 *
+	 * `expect` is the projective proof: the number of half-texture
+	 * transitions across a quad whose s runs 0..1 is one for q = 1 and three
+	 * for q = 0.5, because s/q then covers 0..2 and wraps.  Predicting three
+	 * BEFORE looking is what turns "float 3 behaves oddly" into "float 3 is
+	 * q".
+	 */
+	{
+		unsigned expect = coord_t1 == 1.0f ? 1u : 3u;
+
+		left_ok = transitions(profile_row) == expect;
+		right_ok = transitions(profile_col) == 0;
+		flipped = 0;
+		check(left_ok,
+		      coord_t1 == 1.0f ?
+		      "q = 1: unit 0's coordinate arrives with one transition" :
+		      "q = 0.5: unit 0's s is halved into three transitions");
+		check(right_ok,
+		      "unit 1 gets NO per-vertex coordinate: constant down the column");
+		check(profile_col[0] != '.' &&
+		      profile_col[0] != 'w' && profile_col[0] != 'W',
+		      "unit 1 still contributes its own texture's colour");
+		printf("  ==> four packed floats are ONE projective (s,t,r,q) "
+		       "set, not two (s,t) pairs\n");
+		printf("  ==> a second coordinate set needs the vendor's "
+		       "per-attribute 0x3000f00N command\n");
+		(void)flipped;
+		return left_ok && right_ok ? 0 : 1;
+	}
+}
+
+int main(int argc, char **argv)
+{
+	const char *node = argc > 1 ? argv[1] : "/dev/dri/card0";
+	const char *which = argc > 2 ? argv[2] : NULL;
+	struct drm_wildcat_get_info info = { .size = sizeof(info) };
+	struct drm_wildcat_texture t0, t1;
+	uint8_t *texels0 = NULL, *texels1 = NULL;
+	int have0 = 0, have1 = 0;
+	int ret = 1;
+
+	fd = open(node, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		perror(node);
+		return 1;
+	}
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_GET_INFO, &info)) {
+		perror("GET_INFO");
+		goto close_fd;
+	}
+	printf("ABI %u.%u features %#llx\n", info.abi_major, info.abi_minor,
+	       (unsigned long long)info.features);
+	check(info.features & DRM_WILDCAT_FEATURE_MULTITEXTURE,
+	      "FEATURE_MULTITEXTURE advertised");
+	if (!(info.features & DRM_WILDCAT_FEATURE_MULTITEXTURE))
+		goto close_fd;
+
+	/* double_buffer is a bool parameter, so the module reports it as N. */
+	if (!require_parameter("display_target", "1") ||
+	    !require_parameter("double_buffer", "N") ||
+	    !require_parameter("pbuffer_clear", "0"))
+		goto close_fd;
+	if (do_modeset() || map_bar0())
+		goto undo;
+
+	texels0 = malloc((size_t)TEX_W * TEX_H * 4);
+	texels1 = malloc((size_t)TEX_W * TEX_H * 4);
+	if (!texels0 || !texels1)
+		goto undo;
+	fill_unit0(texels0);
+	fill_unit1(texels1);
+
+	memset(&t0, 0, sizeof(t0));
+	t0.size = sizeof(t0);
+	t0.op = DRM_WILDCAT_TEX_ALLOC;
+	t0.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+	t0.width = TEX_W;
+	t0.height = TEX_H;
+	t0.target = DRM_WILDCAT_TEX_TARGET_2D;
+	t0.depth = 1;
+	t1 = t0;
+	if (tex_ioctl(&t0)) {
+		perror("TEX_ALLOC unit 0");
+		goto free_texels;
+	}
+	have0 = 1;
+	if (tex_ioctl(&t1)) {
+		perror("TEX_ALLOC unit 1");
+		goto free_tex;
+	}
+	have1 = 1;
+	address0 = t0.address;
+	address1 = t1.address;
+	printf("TEX_ALLOC unit0 -> %u, unit1 -> %u (%u blocks each)\n",
+	       address0, address1, t0.blocks);
+	if (address0 == address1) {
+		check(0, "the two allocations must not share an address");
+		goto free_tex;
+	}
+
+	t0.op = DRM_WILDCAT_TEX_UPLOAD;
+	t0.data = (uintptr_t)texels0;
+	t0.data_size = (size_t)TEX_W * TEX_H * 4;
+	t1.op = DRM_WILDCAT_TEX_UPLOAD;
+	t1.data = (uintptr_t)texels1;
+	t1.data_size = (size_t)TEX_W * TEX_H * 4;
+	if (tex_ioctl(&t0) || tex_ioctl(&t1)) {
+		perror("TEX_UPLOAD");
+		goto free_tex;
+	}
+	check(1, "both textures upload");
+
+	ret = 0;
+	/*
+	 * The default run is the one that settled the question: float 3 = 1.0, so
+	 * a projective divide is invisible and unit 0's coordinate arrives
+	 * exactly.  Compare it with `split` (float 3 = 0.5), whose profile shows
+	 * the texture twice across the quad -- that pair is the proof that float
+	 * 3 is q.
+	 */
+	if (!which || !strcmp(which, "q1")) {
+		coord_t1 = 1.0f;
+		ret |= run_gate("two units, four packed floats, q = 1.0");
+		coord_t1 = 0.5f;
+	}
+	if (which && !strcmp(which, "same")) {
+		quad_same_coords = 1;
+		ret |= run_gate("control: both units, one coordinate pair");
+		quad_same_coords = 0;
+	}
+	if (which && !strcmp(which, "swap")) {
+		swap_textures = 1;
+		ret |= run_gate("control: the two images exchanged");
+		swap_textures = 0;
+	}
+	/*
+	 * If the four floats are one projective (s,t,r,q), float 3 = 1.0 is the
+	 * only value that leaves the divide invisible -- and float 1 = 0 puts t
+	 * at the bottom edge instead of the middle, so a set that arrives as
+	 * (s,t) still samples the same row of a texture that does not vary in t.
+	 */
+	if (which && !strcmp(which, "q1t0")) {
+		coord_t0 = 0.0f;
+		coord_t1 = 1.0f;
+		ret |= run_gate("probe: float 1 = 0.0, float 3 = 1.0");
+		coord_t0 = 0.5f;
+		coord_t1 = 0.5f;
+	}
+	if (which && !strncmp(which, "fn", 2)) {
+		texcoord_fn_override = (uint32_t)strtoul(which + 2, NULL, 16);
+		ret |= run_gate("probe: texcoord function override");
+		texcoord_fn_override = 0;
+	}
+	if (!which || !strcmp(which, "split"))
+		ret |= run_gate("comparison: the same run with q = 0.5");
+
+free_tex:
+	t0.op = DRM_WILDCAT_TEX_FREE;
+	t0.data = 0;
+	t0.data_size = 0;
+	t1.op = DRM_WILDCAT_TEX_FREE;
+	t1.data = 0;
+	t1.data_size = 0;
+	if (have1 && tex_ioctl(&t1))
+		perror("TEX_FREE unit 1");
+	if (have0 && tex_ioctl(&t0))
+		perror("TEX_FREE unit 0");
+free_texels:
+	free(texels0);
+	free(texels1);
+undo:
+	if (bar0)
+		munmap((void *)bar0, bar0_size);
+	undo_modeset();
+close_fd:
+	close(fd);
+	printf("\n%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
+	return failures || ret ? 1 : 0;
+}

@@ -17,6 +17,7 @@ Run them by hand on the blade:
 |---|---|---|
 | `wcclear.c` | module loaded | reproducer for the open "any 3D op kills 2D" bug — see `findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md`. Issues one `WILDCAT_CLEAR` and nothing else; run `wc2dtest` before and after |
 | `wc3dtexdraw.c` | module loaded, `display_target=1 double_buffer=0 pbuffer_clear=0` | P3 texture SAMPLING bring-up: binds an uploaded texture to unit 0 and draws a textured quad. The DRAW completes but no correct textured pixel has appeared yet, and the disable path breaks a proven untextured triangle — see `findings/phase7_dri/p3_texture_sampling_first_hardware_2026-07-31.md`. Run one sub-gate at a time: `wc3dtexdraw /dev/dri/card0 sample` / `restore` |
+| `wc3dmultitex.c` | module loaded, `display_target=1 double_buffer=0 pbuffer_clear=0` | ABI 1.24 multitexture. Everything it sends but the vertex LAYOUT is proven RE (`findings/phase7_dri/multitexture_call_chain_2026-08-17.md`); the layout is a hypothesis — that a packed vertex declaring four coordinate floats feeds `[0..1]` to unit 0 and `[2..3]` to unit 1. Two textures varying along different screen axes make every failure mode a different picture. Run `wc3dmultitex /dev/dri/card0 same` (the one-coordinate control) before `split` |
 | `x11scancheck.c` | a live X server | X11 scanout integrity vs the IMAGE0 aperture |
 | `x11windowcheck.c` | a live X server + xterm | compare a window's server-side pixels with IMAGE0 |
 | `x11typestress.c` | a live X server + xterm | XTEST type/backspace storm; catches stale glyphs |

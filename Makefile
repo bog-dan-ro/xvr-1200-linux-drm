@@ -125,7 +125,36 @@ test-drm test-fb: test-%: test-deploy
 test: test-host test-deploy
 	ssh $(SSH_OPTS) $(BLADE) '/root/wildcat/tests/run-suite.sh regression'
 
-.PHONY: test test-host test-deploy test-drm test-fb test-depth
+# Bring-up probes.  Deliberately not part of `make test` (see
+# tests/probe/README.md) -- but they still have to reach the blade and be built
+# there, and doing that by hand is how a probe ends up compiled against a stale
+# copy of the ABI header.  This target always refreshes /root/wildcat/*.h too.
+#
+# Two directories are involved on purpose.  A probe is BUILT in
+# /root/wildcat/tests/probe/, which mirrors the repo so its
+# `#include "../../wildcat_drm.h"` resolves to the freshly copied header; the
+# binary is then installed into /root/wildcat/probe/, which is where
+# run-suite.sh looks (its DIR is /root/wildcat).  Building directly in the
+# latter would resolve that include one level too high.
+#
+#   make probe-deploy                    just the default list
+#   make probe-deploy PROBES="wcclear"    one probe
+PROBES ?= wc3dmultitex wc3dtexdraw
+probe-deploy:
+	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
+	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES))) \
+		$(BLADE):/root/wildcat/tests/probe/
+	scp $(SSH_OPTS) tests/run-suite.sh $(BLADE):/root/wildcat/tests/
+	scp $(SSH_OPTS) $(TEST_HDRS) $(BLADE):/root/wildcat/
+	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/probe && \
+		cd /root/wildcat/tests/probe && \
+		for p in $(PROBES); do \
+			gcc -O2 -Wall -Wextra -Wno-unused-const-variable \
+			    -I/usr/include/libdrm -o $$p $$p.c -ldrm -lm || exit 1; \
+			cp $$p /root/wildcat/probe/$$p; \
+		done && echo "probes rebuilt: $(PROBES)"'
+
+.PHONY: test test-host test-deploy test-drm test-fb test-depth probe-deploy
 
 # Cross-build and copy the module to the blade (does NOT load it).
 deploy: all

@@ -162,6 +162,18 @@ group_texdraw() {
 	probe wc3dtexdraw_restore 120 ./probe/wc3dtexdraw "$NODE" restore
 }
 
+# ABI 1.24 multitexture.  A probe, not a gate: everything it sends but the
+# vertex LAYOUT is proven RE, and the layout is the hypothesis it exists to
+# settle -- findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 9.
+# Run the control first so "both units read one coordinate" is a measured
+# picture rather than an inference from the split run's failure.
+group_multitex() {
+	have_module || { emit multitex SKIP "no $NODE"; return; }
+	probe wc3dmultitex_q1    120 ./probe/wc3dmultitex "$NODE" q1
+	probe wc3dmultitex_split 120 ./probe/wc3dmultitex "$NODE" split
+	probe wc3dmultitex_swap  120 ./probe/wc3dmultitex "$NODE" swap
+}
+
 group_fb() {
 	[ -e /dev/fb0 ] || { emit fb SKIP "no /dev/fb0"; return; }
 	reg fbgrad 60 python3 tests/fbgrad.py
@@ -241,10 +253,11 @@ drm)        group_drm ;;
 fb)         group_fb ;;
 depth)      group_depth ;;
 texdraw)    group_texdraw ;;
+multitex)   group_multitex ;;
 xorg)       group_xorg ;;
 mesa)       group_mesa ;;
 all)        group_drm; group_fb; group_depth; group_xorg; group_mesa ;;
-*) echo "usage: $0 [regression|probe|drm|fb|depth|texdraw|xorg|mesa|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [regression|probe|drm|fb|depth|texdraw|multitex|xorg|mesa|all]" >&2; exit 2 ;;
 esac
 
 echo

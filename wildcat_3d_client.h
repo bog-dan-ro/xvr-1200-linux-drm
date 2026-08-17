@@ -45,6 +45,7 @@
 #define WC3C_CMD_STATE_PRIM_RASTER	15u
 #define WC3C_CMD_PRIM_POINTS		16u
 #define WC3C_CMD_PRIM_LINES		17u
+#define WC3C_CMD_STATE_TEXCOORD		18u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -104,7 +105,31 @@
 #define WC3C_ST_RGBA_FLOATS_PER_VERTEX	9u	/* s,t,r,g,b,a,x,y,z */
 #define WC3C_STR_FLOATS_PER_VERTEX	9u	/* s,t,p,R,G,B,x,y,z */
 #define WC3C_STR_RGBA_FLOATS_PER_VERTEX	10u	/* s,t,p,R,G,B,A,x,y,z */
-#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_STR_RGBA_FLOATS_PER_VERTEX
+/*
+ * ABI 1.24, the two-unit candidate layout, and the one thing about multitexture
+ * this driver is guessing at.
+ *
+ * The vendor never packs two coordinate sets: its interleaved vertex carries
+ * exactly one, proven exhaustively in
+ * findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 0 fact 2 --
+ * two IVA header producers program-wide, no writer of WCGLContext+0x44 anywhere,
+ * and __TCMultiTexCoord2f's unit-1 packed guard testing bits 32..35 of a 32-bit
+ * word.  Its two-unit producer __TCDrawArraysGeneric@0016e992 emits one command
+ * per attribute per vertex instead, at 15 words per vertex against these 11.
+ *
+ * The four-component texcoord code (0x20000) is nevertheless a proven, decoded
+ * part of the header format, and the vertex-state mask bit that two units set
+ * (0x80) selects microcode routine 0x20 -- the SAME routine the hardware-proven
+ * three-component STR path uses, i.e. the routine that consumes more than two
+ * coordinate floats.  So [s0,t0,s1,t1] MAY be what the two units read.
+ *
+ * That is a hypothesis under test, not a derivation.  If the hardware feeds both
+ * units the same coordinate, or unit 1 samples texel (0,0), this layout is wrong
+ * and the answer is the vendor's command-per-attribute stream.
+ */
+#define WC3C_ST2_FLOATS_PER_VERTEX	10u	/* s0,t0,s1,t1,r,g,b,x,y,z */
+#define WC3C_ST2_RGBA_FLOATS_PER_VERTEX	11u	/* s0,t0,s1,t1,r,g,b,a,x,y,z */
+#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_ST2_RGBA_FLOATS_PER_VERTEX
 
 /* __CGBlendFactorTable hardware selectors.  Constant factors (10-13) need
  * the separate blend-colour register and are intentionally not exposed yet. */
@@ -338,13 +363,34 @@ struct wc3c_primitive_raster_state {
 	int line_stipple;
 };
 
-/* __TC3ClipOutputFunctionsTable selectors for the bounded texture states. */
-static inline uint32_t wc3c_clip_output_function(
-	const struct wc3c_primitive_raster_state *raster, int textured)
+/*
+ * __TC3ClipOutputFunctionsTable selectors for the bounded texture states.
+ *
+ * The table is uchar[64], not the 16 bytes an earlier transcription recorded.
+ * __TC3ValidateFunctions@00139acc assembles the index as base 1, | 4 when any
+ * unit is enabled, | 0x20 when unit 1 is enabled, | 8 for GL_FLAT:
+ *
+ *   index 1    -> 0x8f   untextured smooth      index 9    -> 0x92  flat
+ *   index 5    -> 0x91   one unit  smooth       index 13   -> 0x93  flat
+ *   index 0x25 -> 0x96   two units smooth       index 0x2d -> 0x97  flat
+ */
+static inline uint32_t wc3c_clip_output_function_units(
+	const struct wc3c_primitive_raster_state *raster, int textured,
+	uint32_t units)
 {
+	if (units > 1u)
+		return raster && raster->flatshade ? 0x00000097u :
+						     0x00000096u;
 	if (raster && raster->flatshade)
 		return textured ? 0x00000093u : 0x00000092u;
 	return textured ? 0x00000091u : 0x0000008fu;
+}
+
+static inline uint32_t wc3c_clip_output_function(
+	const struct wc3c_primitive_raster_state *raster, int textured)
+{
+	return wc3c_clip_output_function_units(raster, textured,
+					       textured ? 1u : 0u);
 }
 
 static inline float wc3c_point_size(
@@ -518,25 +564,40 @@ struct wc3c_texture_state {
 #define WC3C_TEX_BASE_LUMINANCE_ALPHA	4u
 #define WC3C_TEX_BASE_INTENSITY		5u
 
+/*
+ * ABI 1.24, per unit.  __C3ValidateTexturing builds each combine equation from
+ * two truncating `<< 9` shifts whose pre-shift operands carry the unit index:
+ *
+ *   (unit | 0xffc00008) << 9              contributes unit << 9   and 0x1000
+ *   (unit * 0x20 | 0xff800100) << 9       contributes unit << 14  and 0x20000
+ *
+ * so each 4-bit source selector holds the unit in its low two bits and bit 3
+ * marks "the source is a texture".  Unit 1 therefore reads its OWN texture, and
+ * the operand-control words carry no unit term at all.
+ *
+ * The one exception is the GL_REPLACE RGBA/LA/I arm, which the vendor writes
+ * UNSHIFTED (`unit | 0x80000008 | unit*0x20 | 0x100`), putting the same two
+ * fields at bits [1:0] and [5].  Transcribed, not rationalised.
+ */
 static inline int
-wc3c_tex_env_words(uint32_t env_mode, uint32_t base_format,
-		   uint32_t *combine, uint32_t *rgb_operand,
-		   uint32_t *alpha_operand)
+wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
+			uint32_t *combine, uint32_t *rgb_operand,
+			uint32_t *alpha_operand)
 {
 	if (!combine || !rgb_operand || !alpha_operand ||
-	    env_mode > WC3C_TEXENV_REPLACE)
+	    env_mode > WC3C_TEXENV_REPLACE || unit > 1u)
 		return 0;
 
 	switch (base_format) {
 	case WC3C_TEX_BASE_ALPHA:
-		*combine = 0x80020000u;
+		*combine = unit ? 0x80024000u : 0x80020000u;
 		*rgb_operand = 0x00000081u;
 		*alpha_operand = env_mode == WC3C_TEXENV_REPLACE ?
 			0x00000082u : 0x00000021u;
 		break;
 	case WC3C_TEX_BASE_RGB:
 	case WC3C_TEX_BASE_LUMINANCE:
-		*combine = 0x80001000u;
+		*combine = unit ? 0x80001200u : 0x80001000u;
 		*rgb_operand = env_mode == WC3C_TEXENV_REPLACE ?
 			0x00000082u : 0x00000021u;
 		*alpha_operand = 0x00000081u;
@@ -545,11 +606,11 @@ wc3c_tex_env_words(uint32_t env_mode, uint32_t base_format,
 	case WC3C_TEX_BASE_LUMINANCE_ALPHA:
 	case WC3C_TEX_BASE_INTENSITY:
 		if (env_mode == WC3C_TEXENV_REPLACE) {
-			*combine = 0x80000108u;
+			*combine = unit ? 0x80000129u : 0x80000108u;
 			*rgb_operand = 0x00000081u;
 			*alpha_operand = 0x00000081u;
 		} else {
-			*combine = 0x80021000u;
+			*combine = unit ? 0x80025200u : 0x80021000u;
 			*rgb_operand = 0x00000021u;
 			*alpha_operand = 0x00000021u;
 		}
@@ -561,18 +622,40 @@ wc3c_tex_env_words(uint32_t env_mode, uint32_t base_format,
 }
 
 static inline int
+wc3c_tex_env_words(uint32_t env_mode, uint32_t base_format,
+		   uint32_t *combine, uint32_t *rgb_operand,
+		   uint32_t *alpha_operand)
+{
+	return wc3c_tex_env_words_unit(env_mode, base_format, 0, combine,
+				       rgb_operand, alpha_operand);
+}
+
+static inline int
+wc3c_tex_env_words_valid_unit(uint32_t combine, uint32_t rgb_operand,
+			      uint32_t alpha_operand, uint32_t unit)
+{
+	uint32_t alpha_only = unit ? 0x80024000u : 0x80020000u;
+	uint32_t rgb_only = unit ? 0x80001200u : 0x80001000u;
+	uint32_t modulate = unit ? 0x80025200u : 0x80021000u;
+	uint32_t replace = unit ? 0x80000129u : 0x80000108u;
+
+	return (combine == alpha_only && rgb_operand == 0x00000081u &&
+		(alpha_operand == 0x00000021u ||
+		 alpha_operand == 0x00000082u)) ||
+	       (combine == rgb_only && alpha_operand == 0x00000081u &&
+		(rgb_operand == 0x00000021u || rgb_operand == 0x00000082u)) ||
+	       (combine == modulate && rgb_operand == 0x00000021u &&
+		alpha_operand == 0x00000021u) ||
+	       (combine == replace && rgb_operand == 0x00000081u &&
+		alpha_operand == 0x00000081u);
+}
+
+static inline int
 wc3c_tex_env_words_valid(uint32_t combine, uint32_t rgb_operand,
 			 uint32_t alpha_operand)
 {
-	return (combine == 0x80020000u && rgb_operand == 0x00000081u &&
-		(alpha_operand == 0x00000021u ||
-		 alpha_operand == 0x00000082u)) ||
-	       (combine == 0x80001000u && alpha_operand == 0x00000081u &&
-		(rgb_operand == 0x00000021u || rgb_operand == 0x00000082u)) ||
-	       (combine == 0x80021000u && rgb_operand == 0x00000021u &&
-		alpha_operand == 0x00000021u) ||
-	       (combine == 0x80000108u && rgb_operand == 0x00000081u &&
-		alpha_operand == 0x00000081u);
+	return wc3c_tex_env_words_valid_unit(combine, rgb_operand,
+					     alpha_operand, 0);
 }
 
 /* The configuration register carries log2 of each extent, so only powers of two
@@ -721,8 +804,14 @@ static inline uint32_t wc3c_tex_repeat_mask(uint32_t target, uint32_t wrap_s,
  * enabled path and clears it (& 0xfffdffff) when no unit is active, so it needs
  * the same explicit restore discipline as depth and blend.
  */
-static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
-				       uint32_t texture_bits)
+/*
+ * `units` is how many texture units are enabled.  Two units add bit 0x20 and
+ * nothing else: __TC3ValidateFunctions ORs the SAME target term for each enabled
+ * unit (idempotent when both are 2D) and then `if (ef & 0x200) uVar6 |= 0x20`.
+ */
+static inline uint32_t wc3c_vertex_mode_units(int depth_output, int alpha_output,
+					      uint32_t texture_bits,
+					      uint32_t units)
 {
 	uint32_t mode = 0x20004300;
 
@@ -734,7 +823,16 @@ static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
 	if (alpha_output)
 		mode |= 0x00008000;
 	mode |= texture_bits;
+	if (units > 1u)
+		mode |= 0x00000020;
 	return mode;
+}
+
+static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
+				       uint32_t texture_bits)
+{
+	return wc3c_vertex_mode_units(depth_output, alpha_output, texture_bits,
+				      texture_bits ? 1u : 0u);
 }
 
 static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
@@ -1400,8 +1498,9 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * 5a-5i and 8, and the load/use frame of p3_texture_word_level_spec section 7.
  */
 static inline void
-wc3c_emit_texture_state_raster(
+wc3c_emit_texture_state_units(
 	struct wc3c_stream *s, const struct wc3c_texture_state *tex,
+	const struct wc3c_texture_state *tex1,
 	const struct wc3c_fragment_state *frag,
 	const struct wc3c_primitive_raster_state *raster)
 {
@@ -1412,8 +1511,11 @@ wc3c_emit_texture_state_raster(
 	uint32_t wrap;
 	uint32_t target_mode;
 	uint32_t combine, rgb_operand, alpha_operand;
+	uint32_t combine1 = 0, rgb_operand1 = 0, alpha_operand1 = 0;
+	uint32_t target_mode1 = 0;
 	uint32_t depth;
 	uint32_t map_count;
+	uint32_t units;
 	uint32_t i;
 	int enabled;
 
@@ -1421,6 +1523,24 @@ wc3c_emit_texture_state_raster(
 		s->failed = 1;
 		return;
 	}
+	if (tex1 && !tex1->enabled)
+		tex1 = (const struct wc3c_texture_state *)0;
+	/*
+	 * Unit 1 without unit 0 is not a state this driver builds.  The vendor
+	 * does reach it -- __C3ValidateTexturing keeps the two units independent
+	 * and only kills a unit whose combiner names an unbound texture -- but
+	 * every value below assumes both units carry the same 2D target, which is
+	 * what makes the vertex mode's target term idempotent and the packed
+	 * layout exactly four coordinate floats.  A lone unit 1 is lowered onto
+	 * unit 0 in Mesa (commit eff8587a608) and never reaches here.
+	 */
+	if (tex1 && (!tex->enabled ||
+		     tex->target != WC3C_TEX_TARGET_2D ||
+		     tex1->target != WC3C_TEX_TARGET_2D)) {
+		s->failed = 1;
+		return;
+	}
+	units = tex1 ? 2u : (tex->enabled ? 1u : 0u);
 	enabled = tex->enabled ? 1 : 0;
 	texture_bits = enabled ? wc3c_tex_vertex_bits(tex->target) : 0;
 	if (!wc3c_tex_target_valid(tex->target) ||
@@ -1471,10 +1591,34 @@ wc3c_emit_texture_state_raster(
 	target_mode = wc3c_tex_target_mode(tex->target) |
 		      (tex->min_filter == WC3C_TEXFILTER_LINEAR ? 0x100u : 0u) |
 		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u);
-	if (!wc3c_tex_env_words(tex->env_mode, tex->base_format, &combine,
-				&rgb_operand, &alpha_operand)) {
+	if (!wc3c_tex_env_words_unit(tex->env_mode, tex->base_format, 0, &combine,
+				     &rgb_operand, &alpha_operand)) {
 		s->failed = 1;
 		return;
+	}
+	if (tex1) {
+		if (tex1->min_filter > WC3C_TEXFILTER_LINEAR ||
+		    tex1->mag_filter > WC3C_TEXFILTER_LINEAR ||
+		    tex1->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
+		    tex1->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
+		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
+		    tex1->env_mode > WC3C_TEXENV_REPLACE ||
+		    tex1->base_format > WC3C_TEX_BASE_INTENSITY ||
+		    !wc3c_tex_extent_valid(tex1->width) ||
+		    !wc3c_tex_extent_valid(tex1->height) ||
+		    (tex1->depth && tex1->depth != 1u) ||
+		    tex1->cube_address[0] || tex1->cube_address[1] ||
+		    tex1->cube_address[2] || tex1->cube_address[3] ||
+		    tex1->cube_address[4] ||
+		    !wc3c_tex_env_words_unit(tex1->env_mode, tex1->base_format, 1,
+					     &combine1, &rgb_operand1,
+					     &alpha_operand1)) {
+			s->failed = 1;
+			return;
+		}
+		target_mode1 = wc3c_tex_target_mode(WC3C_TEX_TARGET_2D) |
+			(tex1->min_filter == WC3C_TEXFILTER_LINEAR ? 0x100u : 0u) |
+			(tex1->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u);
 	}
 
 	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,
@@ -1482,19 +1626,41 @@ wc3c_emit_texture_state_raster(
 					  frag->alpha_func != 7,
 					  frag && frag->blend, enabled,
 					  frag && frag->scissor);
-	vertex_mode = wc3c_vertex_mode(wc3c_fragment_needs_depth(frag),
-				       wc3c_fragment_needs_alpha(frag), texture_bits);
-	clip_output = wc3c_clip_output_function(raster, enabled);
+	vertex_mode = wc3c_vertex_mode_units(wc3c_fragment_needs_depth(frag),
+					     wc3c_fragment_needs_alpha(frag),
+					     texture_bits, units);
+	clip_output = wc3c_clip_output_function_units(raster, enabled, units);
+	/*
+	 * Register 166.  Unit 1's nibble is the same three tests shifted four
+	 * bits (0x10 << unit*4), and bit 31 is the `local_30 = 0x80000000` that
+	 * unit 1's own enable set in __TC3ValidateTexturing -- the vendor writes
+	 * that flag straight into the register, so it goes out here too.  Only
+	 * unit 0's nibble reaches the geometry lighting control (packet C), which
+	 * masks with 0xf0.
+	 */
 	wrap = enabled ? wc3c_tex_repeat_mask(tex->target, tex->wrap_s,
 					     tex->wrap_t, tex->wrap_r) : 0;
+	if (tex1)
+		wrap |= 0x80000000u |
+			(wc3c_tex_repeat_mask(WC3C_TEX_TARGET_2D, tex1->wrap_s,
+					      tex1->wrap_t, tex1->wrap_r) << 4);
 
 	wc3c_begin(s, WC3C_CMD_STATE_TEXTURE);
 	if (enabled) {
-		wc3c_put(s, map_count == 6 ? 0x00400020u : 0x0040001bu);
+		wc3c_put(s, tex1 ? 0x00400025u :
+			 map_count == 6 ? 0x00400020u : 0x0040001bu);
 		wc3c_put(s, 0x5b000002);
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
-		wc3c_put(s, 0x54ff00ff);
+		/*
+		 * Word 4 is dwTcStateWord00, whose bits [23:16] are a route/mode
+		 * code: 0xff broadcast, 0x08 multitexture.  __C3ValidateTexturing
+		 * rewrites the context's copy as `(old & 0xff00ffff) | 0x00080000`
+		 * exactly when unit 1's texture is consumed, and the kernel's
+		 * C3FillTextureFrame@00026220 independently picks 0x54080000 on its
+		 * loadType & 0x1000 arm.  Two witnesses, one substitution.
+		 */
+		wc3c_put(s, tex1 ? 0x540800ffu : 0x54ff00ffu);
 		/*
 		 * The two five-word texture-environment records.
 		 * __C3ValidateTexturing emits BOTH unconditionally, ahead of the
@@ -1502,12 +1668,13 @@ wc3c_emit_texture_state_raster(
 		 * without the combine equation the unit contributes nothing and a
 		 * textured draw comes out as pure vertex colour.
 		 *
-		 * Unit 0's combine/RGB/alpha triple is selected above from the
-		 * exact vendor base-format matrix.  The packed environment colour
-		 * remains zero for the two modes exposed here.
-		 * Unit 1 has no bound texture, so its combine equation is
-		 * explicitly zeroed and the other three words keep their zero
-		 * initialisation.
+		 * Each unit's combine/RGB/alpha triple comes from the exact vendor
+		 * base-format matrix, with unit 1's two 4-bit source selectors
+		 * carrying 1 instead of 0 so it reads its own texture.  The packed
+		 * environment colour remains zero for the two modes exposed here.
+		 * With no bound unit-1 texture the vendor explicitly zeroes its
+		 * combine equation and leaves the other three words at their zero
+		 * initialisation, which is what tears the unit down.
 		 */
 		wc3c_put(s, 0x6d00000f);
 		wc3c_put(s, combine);
@@ -1515,11 +1682,22 @@ wc3c_emit_texture_state_raster(
 		wc3c_put(s, alpha_operand);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x6d01000f);
+		wc3c_put(s, combine1);
+		wc3c_put(s, rgb_operand1);
+		wc3c_put(s, alpha_operand1);
 		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x5c000003);		/* both Cougars */
+		/*
+		 * The sampler group.  With one unit it is broadcast to both
+		 * Cougars, which is what makes a single texture usable by either.
+		 * With two units the unit index IS the Cougar index -- C3TexSetMasks
+		 * takes allocMask = 1 << unit and __CGLoadTextureFrames routes
+		 * unit 0 with 0x5c000001 and unit 1 with 0x5c000002 -- so each
+		 * unit's six registers and its level-0 address go to its own
+		 * Cougar.  The texels stay mirrored on both (this driver's
+		 * allocator has one address space), so each Cougar can serve
+		 * whichever image its unit names.
+		 */
+		wc3c_put(s, tex1 ? 0x5c000001u : 0x5c000003u);
 		wc3c_put(s, 0x62380007);		/* 6 sampler registers */
 		wc3c_put(s, target_mode);		/* target + min/mag filter */
 		/* configuration: log2 extents + format + wrap.  See
@@ -1537,6 +1715,21 @@ wc3c_emit_texture_state_raster(
 		wc3c_put(s, tex->address);
 		for (i = 0; i + 1 < map_count; i++)
 			wc3c_put(s, tex->cube_address[i]);
+		if (tex1) {
+			wc3c_put(s, 0x5c000002);		/* unit 1 == Cougar 1 */
+			wc3c_put(s, 0x62380007);
+			wc3c_put(s, target_mode1);
+			wc3c_put(s, wc3c_tex_configuration(tex1->width,
+							   tex1->height, 1u,
+							   tex1->wrap_s,
+							   tex1->wrap_t, 0));
+			wc3c_put(s, 0x7c008400);
+			wc3c_put(s, 0x00000000);
+			wc3c_put(s, 0x00000000);
+			wc3c_put(s, tex1->border_color);
+			wc3c_put(s, 0x62000008);
+			wc3c_put(s, tex1->address);
+		}
 		wc3c_put(s, 0x5c0000ff);
 		wc3c_put(s, 0x61000001);
 		wc3c_put(s, geometry_mode);
@@ -1596,7 +1789,7 @@ wc3c_emit_texture_state_raster(
 	wc3c_end(s);
 
 	/*
-	 * DELIBERATELY NOT EMITTED: the unit-0 texture matrix (registers 94..109,
+	 * NOT EMITTED FOR ONE UNIT: the unit-0 texture matrix (registers 94..109,
 	 * packet 0x1d02f010) and the four texgen function selectors (registers
 	 * 110..113, packet 0x10837004 with 0xa8 = "no texgen, take this
 	 * coordinate from the vertex").
@@ -1614,11 +1807,30 @@ wc3c_emit_texture_state_raster(
 	 * dwTexCoordFunction 0xa0 means "no texgen, identity matrix", and the
 	 * hardware evidently consults neither register block under it.
 	 *
-	 * Add them (as a new command class) when glMatrixMode(GL_TEXTURE) or
-	 * texgen lands and 0xa1/0xa2..0xa5 actually select them.  Evidence and the
-	 * exact words:
-	 * findings/phase7_dri/p3_texcoord_routing_registers_94_113_2026-08-01.md.
+	 * TWO UNITS ARE DIFFERENT.  `local_30 = 0x80000000` the moment unit 1 is
+	 * enabled makes both units' matrix and texgen blocks unconditional, and
+	 * dwTexCoordFunction becomes 0xa6 -- a different microcode selector that no
+	 * bisect covers.  So the two-unit stream follows the vendor and sends all
+	 * four blocks, as CMD_STATE_TEXCOORD.  glMatrixMode(GL_TEXTURE) and texgen
+	 * are still not implemented anywhere above this, so only the identity
+	 * matrix and 0xa8 ever go out.
 	 */
+	if (tex1) {
+		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
+		wc3c_put(s, 0x1d02f010);		/* registers 94..109 */
+		for (i = 0; i < 16; i++)
+			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+		wc3c_put(s, 0x10837004);		/* registers 110..113 */
+		for (i = 0; i < 4; i++)
+			wc3c_put(s, 0x000000a8);
+		wc3c_put(s, 0x1d041010);		/* registers 130..145 */
+		for (i = 0; i < 16; i++)
+			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+		wc3c_put(s, 0x10849004);		/* registers 146..149 */
+		for (i = 0; i < 4; i++)
+			wc3c_put(s, 0x000000a8);
+		wc3c_end(s);
+	}
 
 	/*
 	 * B: wrap control.  The vendor gates this on "at least one unit is
@@ -1644,7 +1856,13 @@ wc3c_emit_texture_state_raster(
 	if (enabled || tex->prev_enabled) {
 		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 		wc3c_put(s, 0x1c019801);
-		wc3c_put(s, enabled ? 0x000000a0 : 0x00000000);
+		/*
+		 * 0xa6 for two units, from __TC3ValidateTexturing's own `else`:
+		 * once dwTextureControl1 & 0x300 is set it writes 0xa6 with no
+		 * texgen or matrix sub-case at all.
+		 */
+		wc3c_put(s, tex1 ? 0x000000a6u :
+			 enabled ? 0x000000a0u : 0x00000000u);
 		wc3c_end(s);
 	}
 
@@ -1668,10 +1886,16 @@ wc3c_emit_texture_state_raster(
 	wc3c_put(s, clip_output);
 	wc3c_end(s);
 
+	/*
+	 * Register 58.  Vertex-state mask bit 0x80 -- set by a 3D/cube target OR
+	 * by unit 1 (`(ef & 0x300) && (ef & 0x80600)`) -- selects
+	 * __TC3VertexFunctionTable[mask | 0x40] = 0x21 either way.
+	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
 	wc3c_put(s, 0x1c01d001);
 	wc3c_put(s, !enabled ? 0x0000001a :
-		 tex->target == WC3C_TEX_TARGET_2D ? 0x0000001b : 0x00000021);
+		 (!tex1 && tex->target == WC3C_TEX_TARGET_2D) ? 0x0000001b :
+		 0x00000021);
 	wc3c_end(s);
 
 	/*
@@ -1679,12 +1903,17 @@ wc3c_emit_texture_state_raster(
 	 * nibble.  The vendor emits it only when the post-validator value
 	 * differs from the pre-validation snapshot: on/off transitions and an
 	 * enabled sampler changing between REPEAT and a clamp mode.
+	 *
+	 * Only unit 0's nibble reaches this register: the producer is
+	 * `glc = (glc & 0xffffff0f) | (local_30 & 0xf0)`, so unit 1's bits
+	 * 0x100..0x800 and the 0x80000000 flag are masked off here even though
+	 * they DO go out in register 166 above.
 	 */
 	if (enabled != !!tex->prev_enabled ||
 	    (enabled && wrap != tex->prev_wrap)) {
 		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 		wc3c_put(s, 0x1c00d801);
-		wc3c_put(s, wrap);
+		wc3c_put(s, wrap & 0xf0u);
 		wc3c_end(s);
 	}
 
@@ -1694,6 +1923,17 @@ wc3c_emit_texture_state_raster(
 	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
 	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
 	wc3c_end(s);
+}
+
+/* One texture unit: the byte-identical pre-1.24 form. */
+static inline void
+wc3c_emit_texture_state_raster(
+	struct wc3c_stream *s, const struct wc3c_texture_state *tex,
+	const struct wc3c_fragment_state *frag,
+	const struct wc3c_primitive_raster_state *raster)
+{
+	wc3c_emit_texture_state_units(s, tex,
+		(const struct wc3c_texture_state *)0, frag, raster);
 }
 
 /* Compatibility form for callers whose draw state is known to be smooth. */
@@ -1903,6 +2143,12 @@ static inline int wc3c_vertex_layout(uint32_t texcoords, int rgba,
 		*iva = rgba ? 0x7001c400u : 0x7001b400u;
 		return 1;
 	}
+	if (texcoords == 4) {		/* ABI 1.24: two units, [s0,t0,s1,t1] */
+		*floats = rgba ? WC3C_ST2_RGBA_FLOATS_PER_VERTEX :
+				 WC3C_ST2_FLOATS_PER_VERTEX;
+		*iva = rgba ? 0x70024400u : 0x70023400u;
+		return 1;
+	}
 	return 0;
 }
 
@@ -1991,6 +2237,33 @@ static inline void wc3c_emit_triangles_st_rgba(struct wc3c_stream *s,
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
 				WC3C_ST_RGBA_FLOATS_PER_VERTEX, 0x70014400,
 				WC3C_EXEC_FUNCTION);
+}
+
+/*
+ * ABI 1.24.  Two texture units: 10 floats per vertex, [s0,t0,s1,t1,r,g,b,x,y,z],
+ * or 11 with vertex alpha.  Execution function 0x20 -- the vertex-state mask bit
+ * 0x80 that two units set is the same bit a 3D/cube target sets, and
+ * __TC3VertexFunctionTable[0x84] is 0x20 just as [0x8?] is for STR.
+ *
+ * That the hardware then hands floats [0..1] to unit 0 and [2..3] to unit 1 is
+ * the hypothesis this layout exists to test; see WC3C_ST2_FLOATS_PER_VERTEX.
+ */
+static inline void wc3c_emit_triangles_st2(struct wc3c_stream *s,
+					   const float *vertices,
+					   uint32_t n_vertices)
+{
+	wc3c_emit_triangles_iva(s, vertices, n_vertices,
+				WC3C_ST2_FLOATS_PER_VERTEX, 0x70023400,
+				WC3C_EXEC_FUNCTION_STR);
+}
+
+static inline void wc3c_emit_triangles_st2_rgba(struct wc3c_stream *s,
+						const float *vertices,
+						uint32_t n_vertices)
+{
+	wc3c_emit_triangles_iva(s, vertices, n_vertices,
+				WC3C_ST2_RGBA_FLOATS_PER_VERTEX, 0x70024400,
+				WC3C_EXEC_FUNCTION_STR);
 }
 
 /*
