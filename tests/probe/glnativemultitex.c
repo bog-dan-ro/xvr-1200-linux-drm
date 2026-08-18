@@ -77,6 +77,11 @@
  *   draw module's CPU vertex pipeline.  That fallback is what costs Quake III
  *   28.2 -> 23.0 fps, and this is where it can be measured without Quake III.
  *
+ *   ONE CELL AT A TIME IS POSSIBLE.  `-c <indices>` runs only the listed cells,
+ *   because a `perf record` over all six attributes nothing: they get equal wall
+ *   time, so the profile is half one-unit work.  `-c 1` against `-c 0` is the
+ *   second unit's cost and `-c 3` is the culling fallback alone.
+ *
  *   AN EMPTY FRAME CANNOT LOOK FAST.  Each configuration draws and CHECKS one
  *   frame before it is timed, and a configuration whose centre pixel is still
  *   the clear colour is reported as BROKEN with no rate at all.  A benchmark
@@ -837,6 +842,17 @@ static int bench_main(int argc, char **argv, GLuint tex_r, GLuint tex_b)
 	const unsigned ncfg = sizeof(cfg) / sizeof(cfg[0]);
 	unsigned tess = 24, draws = 8, passes = 1;
 	double min_s = 2.0;
+	/*
+	 * `-c` selects which cells of the matrix run, as a comma list of the
+	 * indices printed in the table's leftmost column order (0..5).  It exists
+	 * for `perf record`: with all six cells running for the same wall time,
+	 * a profile is an even mix of one-unit and two-unit work and attributes
+	 * nothing.  `-c 1` then `-c 0` gives the two profiles whose DIFFERENCE is
+	 * the second unit's cost, and `-c 3` isolates the culling fallback.
+	 * Default is every cell, so the table above and run-suite.sh are
+	 * unchanged.
+	 */
+	unsigned sel = (1u << (sizeof(cfg) / sizeof(cfg[0]))) - 1u;
 	struct bench_result res[6];
 	unsigned k;
 	int i;
@@ -850,10 +866,31 @@ static int bench_main(int argc, char **argv, GLuint tex_r, GLuint tex_b)
 			passes = (unsigned)strtoul(argv[++i], NULL, 0);
 		else if (!strcmp(argv[i], "-s") && i + 1 < argc)
 			min_s = strtod(argv[++i], NULL);
-		else {
+		else if (!strcmp(argv[i], "-c") && i + 1 < argc) {
+			const char *q = argv[++i];
+
+			sel = 0;
+			while (*q) {
+				if (*q >= '0' && *q < '0' + (int)ncfg)
+					sel |= 1u << (*q - '0');
+				else if (*q != ',' && *q != ' ') {
+					fprintf(stderr, "bench: -c takes a "
+						"comma list of cell indices "
+						"0..%u\n", ncfg - 1);
+					return 1;
+				}
+				q++;
+			}
+			if (!sel) {
+				fprintf(stderr, "bench: -c selected no "
+					"cells\n");
+				return 1;
+			}
+		} else {
 			fprintf(stderr,
 				"usage: glnativemultitex [node] bench "
-				"[-t tess] [-d draws] [-p passes] [-s secs]\n");
+				"[-t tess] [-d draws] [-p passes] [-s secs] "
+				"[-c cells]\n");
 			return 1;
 		}
 	}
@@ -874,13 +911,24 @@ static int bench_main(int argc, char **argv, GLuint tex_r, GLuint tex_b)
 	       "front-facing, so cull removes nothing\n",
 	       0.81 * (double)FBO_W * FBO_H / 1e6);
 
-	for (k = 0; k < ncfg; k++)
+	for (k = 0; k < ncfg; k++) {
+		if (!(sel & (1u << k))) {
+			res[k] = (struct bench_result){ 0, 0.0, 0.0, 0.0, 0 };
+			continue;
+		}
 		res[k] = run_bench(cfg[k].units, cfg[k].cull, draws,
 				   passes * cfg[k].mul, min_s, tex_r, tex_b);
+	}
 
 	printf("\n   units  passes  cull    ms/frame      Mtri/s   MPixel/s   "
 	       "frames\n");
 	for (k = 0; k < ncfg; k++) {
+		if (!(sel & (1u << k))) {
+			printf("   %5u  %6u  %s   -- not selected (-c) --\n",
+			       cfg[k].units, passes * cfg[k].mul,
+			       cfg[k].cull ? "on " : "off");
+			continue;
+		}
 		if (!res[k].drew) {
 			printf("   %5u  %6u  %s   BROKEN: the frame is still "
 			       "the clear colour, so there is no rate to "

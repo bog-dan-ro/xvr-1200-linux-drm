@@ -906,6 +906,46 @@ static inline void wc3c_put_f(struct wc3c_stream *s, float value)
 	wc3c_put(s, bits.u);
 }
 
+/* The host-order word bits of one float, for a caller writing words itself. */
+static inline uint32_t wc3c_float_bits(float value)
+{
+	union { float f; uint32_t u; } bits;
+
+	bits.f = value;
+	return bits.u;
+}
+
+/*
+ * Reserve `words` words at the write cursor and return a plain pointer to them,
+ * or NULL (with `failed` set) when they do not fit.
+ *
+ * Why this exists: wc3c_put checks capacity and updates s->count on EVERY word,
+ * and the compiler cannot keep either in a register across the store into
+ * s->words[] -- the store may alias the struct as far as it knows.  That is six
+ * memory operations per word instead of one, and it is measurable: profiling
+ * `glnativemultitex bench -c 1` (two units, the per-attribute stream, 15 words a
+ * vertex) put wc3c_emit_triangles_attr at 21.9% of the frame with 51% of that
+ * inside the capacity check alone -- ~11 cycles per word to decide the word
+ * fits.  A producer that knows its exact word count up front should check once.
+ *
+ * The caller MUST write exactly `words` words and then call wc3c_commit(); a
+ * reserve that fails leaves the stream untouched apart from `failed`, which the
+ * submit path already treats as fatal.
+ */
+static inline uint32_t *wc3c_reserve(struct wc3c_stream *s, uint32_t words)
+{
+	if (s->failed || words > s->capacity - s->count) {
+		s->failed = 1;
+		return NULL;
+	}
+	return s->words + s->count;
+}
+
+static inline void wc3c_commit(struct wc3c_stream *s, uint32_t words)
+{
+	s->count += words;
+}
+
 static inline void wc3c_begin(struct wc3c_stream *s, uint32_t type)
 {
 	if (s->entry_count >= s->entry_capacity) {
@@ -2345,6 +2385,12 @@ static inline void wc3c_emit_triangles_st2_rgba(struct wc3c_stream *s,
 				WC3C_EXEC_FUNCTION_STR);
 }
 
+/* Words one per-attribute vertex occupies: four command words plus its floats. */
+static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
+{
+	return 2u + n_vertices * (4u + (4u + (rgba ? 4u : 3u) + 3u));
+}
+
 /*
  * ABI 1.25 -- the per-attribute triangle list, and the only stream that carries
  * TWO texture coordinate sets.
@@ -2388,6 +2434,8 @@ static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
 	uint32_t color_cmd = rgba ? 0x30004004u : 0x30004003u;
 	uint32_t color_n = rgba ? 4u : 3u;
 	uint32_t stride = 4u + color_n + 3u;
+	uint32_t need = wc3c_triangles_attr_words(n_vertices, rgba);
+	uint32_t *w;
 	uint32_t v;
 
 	if (!n_vertices || n_vertices % 3u ||
@@ -2396,32 +2444,39 @@ static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
 		return;
 	}
 	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES_ATTR);
-	wc3c_put(s, 0x6201433a);
+	/*
+	 * This is the one emitter whose payload is INTERLEAVED with command
+	 * words, so it cannot hand its floats to wc3c_emit_primitive_iva's
+	 * memcpy.  It writes the most words per vertex of any path (15 with
+	 * alpha), which made wc3c_put's per-word capacity check the single
+	 * largest item in a two-unit frame -- see wc3c_reserve.  The word count
+	 * is exact and comes from the same helper the oracle checks the entry
+	 * length against, so one reserve replaces all of them.
+	 */
+	w = wc3c_reserve(s, need);
+	if (!w)
+		return;
+	*w++ = 0x6201433a;
 	for (v = 0; v < n_vertices; v++) {
 		const float *p = vertices + (size_t)v * stride;
 		uint32_t i;
 
-		wc3c_put(s, 0x30002002);
-		wc3c_put_f(s, p[0]);
-		wc3c_put_f(s, p[1]);
-		wc3c_put(s, 0x3000f002);
-		wc3c_put_f(s, p[2]);
-		wc3c_put_f(s, p[3]);
-		wc3c_put(s, color_cmd);
+		*w++ = 0x30002002;
+		*w++ = wc3c_float_bits(p[0]);
+		*w++ = wc3c_float_bits(p[1]);
+		*w++ = 0x3000f002;
+		*w++ = wc3c_float_bits(p[2]);
+		*w++ = wc3c_float_bits(p[3]);
+		*w++ = color_cmd;
 		for (i = 0; i < color_n; i++)
-			wc3c_put_f(s, p[4 + i]);
-		wc3c_put(s, vertex_cmd);
+			*w++ = wc3c_float_bits(p[4 + i]);
+		*w++ = vertex_cmd;
 		for (i = 0; i < 3u; i++)
-			wc3c_put_f(s, p[4 + color_n + i]);
+			*w++ = wc3c_float_bits(p[4 + color_n + i]);
 	}
-	wc3c_put(s, 0x61c00000);
+	*w++ = 0x61c00000;
+	wc3c_commit(s, need);
 	wc3c_end(s);
-}
-
-/* Words one per-attribute vertex occupies: four command words plus its floats. */
-static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
-{
-	return 2u + n_vertices * (4u + (4u + (rgba ? 4u : 3u) + 3u));
 }
 
 /*
