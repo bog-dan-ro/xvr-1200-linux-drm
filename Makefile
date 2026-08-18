@@ -59,11 +59,24 @@ oracle: $(ORACLE_BIN) $(CLIENT_ORACLE)
 
 # Gate the command streams the Mesa Gallium driver emits.  DUMP is the output of
 #   WILDCAT_NATIVE=1 WILDCAT_NO_SUBMIT=1 WILDCAT_DUMP_STREAM=1 \
-#       wildcat-triangle-probe /dev/dri/card0 modeset
+#       wildcat-triangle-probe /dev/dri/card0 modeset [fragment]
 # captured on the blade.  That run reaches no engine, so it is always safe.
 mesa-stream-check:
 	@test -n "$(DUMP)" || { echo "usage: make mesa-stream-check DUMP=<file>"; exit 2; }
 	python3 tests/check_mesa_draw_stream.py $(DUMP)
+
+# Capture BOTH arms from the blade and check them, in one command.
+#
+# This exists because the manual form above is why the gate rotted: capturing a
+# dump by hand is a step nobody takes, so the checker drifted three ABI
+# revisions behind the driver and reported 14 failures against a correct one for
+# weeks.  The probe reaches no engine under WILDCAT_NO_SUBMIT, so this is safe
+# with X up or down and needs no DRM master.
+MESA_DUMP_DIR ?= /tmp
+mesa-stream-gate:
+	@set -e; 	for arm in "" fragment; do 		echo "### stream gate arm: $${arm:-default}"; 		ssh $(SSH_OPTS) $(BLADE) "cd /root/mesa && meson devenv -C b-wildcat 			env WILDCAT_NATIVE=1 WILDCAT_NO_SUBMIT=1 WILDCAT_DUMP_STREAM=1 			/root/mesa/b-wildcat/src/gallium/targets/dri/wildcat-triangle-probe 			/dev/dri/card0 modeset $$arm" > $(MESA_DUMP_DIR)/wcstream$${arm}.txt 2>&1; 		python3 tests/check_mesa_draw_stream.py $(MESA_DUMP_DIR)/wcstream$${arm}.txt; 	done
+
+.PHONY: mesa-stream-check mesa-stream-gate
 
 # ---- test framework -----------------------------------------------------
 #
