@@ -1685,6 +1685,41 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		ret = -ENOMEM;
 		goto vunmap;
 	}
+	/*
+	 * FLUSH THE USER MAPPING'S D-CACHE ALIASES BEFORE READING.
+	 *
+	 * The client wrote this stream through its own mmap of the same shmem
+	 * pages; we are about to read them through drm_gem_vmap's KERNEL
+	 * mapping, which is a different virtual address for the same physical
+	 * page.  sparc64 sets ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE precisely
+	 * because its D-cache indexes on virtual bits above the page offset, so
+	 * the two aliases are different cache sets and the kernel one can hold
+	 * whatever was at this arena offset on a PREVIOUS trip round the ring.
+	 *
+	 * Without this the validator intermittently reads a word the client
+	 * never wrote there and refuses the draw -- observed as
+	 *   DRAW rejected: entry 0/27 type 1 ... hdr 0x3f782b46
+	 * where the header should be 0x1d000010 and 0x3f782b46 is a vertex
+	 * float from an earlier submission.  It is rate-dependent, which is why
+	 * it surfaced when the userland driver got faster rather than when this
+	 * code was written.
+	 *
+	 * Only the pages this submission actually spans, so the cost scales
+	 * with the stream and not with the arena.
+	 */
+	{
+		struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+
+		if (shmem->pages) {
+			size_t first = a->command_offset >> PAGE_SHIFT;
+			size_t last = (a->command_offset +
+				       (size_t)words * 4 - 1) >> PAGE_SHIFT;
+			size_t p;
+
+			for (p = first; p <= last; p++)
+				flush_dcache_page(shmem->pages[p]);
+		}
+	}
 	memcpy(cmd, (const u8 *)map.vaddr + a->command_offset, (size_t)words * 4);
 
 	for (i = 0; i < a->num_entries; i++) {
