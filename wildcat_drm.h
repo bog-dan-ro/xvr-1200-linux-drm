@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	25	/* ABI 1.25: per-attribute two-unit triangles */
+#define DRM_WILDCAT_ABI_MINOR	26	/* ABI 1.26: two units with fragment state */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -73,6 +73,20 @@
  * coordinate set to them.
  */
 #define DRM_WILDCAT_FEATURE_MULTITEX_COORDS	(1ULL << 17)
+/*
+ * ABI 1.26 carries no new feature bit: it FIXES the two above.
+ *
+ * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
+ * expected-mode composition behind wc_cmd_require_vertex_mode did not, so any
+ * two-unit stream containing depth or fragment state armed an expectation that
+ * no VMODES packet could satisfy and the whole submission was refused.  The
+ * probe streams that proved 1.24 and 1.25 carry no fragment state, which is why
+ * the hardware results stand and why nothing noticed until a real GL client
+ * emitted the first one.
+ *
+ * So the two feature bits mean "usable" only from 1.26 up; a client that wants
+ * two units through anything resembling GL must check the minor as well.
+ */
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.

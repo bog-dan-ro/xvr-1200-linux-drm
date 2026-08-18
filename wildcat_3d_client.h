@@ -253,6 +253,22 @@ struct wc3c_fragment_state {
 	 */
 	uint32_t texture;
 	/*
+	 * How many texture units are enabled: 0, 1 or 2.  Zero means "derive it
+	 * from `texture`", which is what every pre-1.24 caller gets and is why
+	 * their stream stays byte-identical.
+	 *
+	 * The vendor composes ONE vertex mode from every contribution and writes it
+	 * in ONE place -- __TC3ValidateFunctions@00139acc, whose gates include the
+	 * fragment validator's own dirty bit (`dwFragmentDirtyMask & 0x2000`), and
+	 * whose two-unit term is `if (ef & 0x200) uVar6 |= 0x20`.  This emitter
+	 * splits that word across the texture and fragment blocks, so BOTH must
+	 * recompose the same value or whichever goes out last wins: a fragment
+	 * block that omitted 0x20 would drop the two-unit routine on the floor, and
+	 * the kernel refuses it outright (`!!(vertex_mode & 0x20) !=
+	 * (validation->texture_units == 2)` in wc_check_cmd_entry).
+	 */
+	uint32_t texture_units;
+	/*
 	 * GL_SCISSOR_TEST.  `scissor_min`/`scissor_max` are the two packed
 	 * hardware words for bank-0x63 registers 3 and 4, already in TARGET
 	 * device coordinates with INCLUSIVE bounds:
@@ -836,6 +852,25 @@ static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
 				      texture_bits ? 1u : 0u);
 }
 
+/*
+ * dwTcStateWord00, the routing/mode word every state envelope carries.  Bits
+ * [23:16] are the route code: 0xff broadcast, 0x08 multitexture.
+ *
+ * IT IS SHARED STATE, exactly like the geometry and vertex modes, so every block
+ * emitted while unit 1 is live must carry the same value: a later envelope that
+ * re-broadcasts undoes the routing an earlier one established.  Measured on
+ * hardware -- appending a fragment block with the broadcast word to an otherwise
+ * proven two-unit per-attribute draw leaves unit 0 sampling correctly and unit 1
+ * contributing NOTHING (tests/probe/wc3dmultitex attrfrag).
+ *
+ * `units` is the count of enabled texture units; anything below two keeps the
+ * broadcast word, which is what makes every pre-1.24 stream byte-identical.
+ */
+static inline uint32_t wc3c_route_word(uint32_t units)
+{
+	return units > 1u ? 0x540800ffu : 0x54ff00ffu;
+}
+
 static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
 					  int blend, int texture, int scissor)
 {
@@ -1199,6 +1234,19 @@ static inline void wc3c_emit_default_state(struct wc3c_stream *s)
  * optimization only when the test can consume or write depth: NEVER and
  * read-only ALWAYS retain the default mode exactly as the vendor does.
  */
+/*
+ * NOT USABLE WITH TWO TEXTURE UNITS, and the kernel enforces that rather than
+ * letting it pass quietly.  This block carries the broadcast routing word with
+ * no way to compose the live one (it has no unit count to compose it from), and
+ * since ABI 1.26 the validator expects the live word in every block that follows
+ * the texture block -- so a two-unit stream containing this one is refused.
+ *
+ * That combination cannot arise: this is the pre-1.6 depth-only path, taken only
+ * when the kernel lacks FEATURE_BLEND, and a kernel old enough for that has no
+ * FEATURE_MULTITEXTURE either.  The refusal exists so a future caller that does
+ * reach it fails loudly instead of drawing with unit 1 silently switched off --
+ * which is exactly what the broadcast word does (see wc3c_route_word).
+ */
 static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 					 uint32_t function,
 					 int depth_write,
@@ -1317,6 +1365,14 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 
 	if (!state || state->depth_func > 7 || state->alpha_func > 7 ||
 	    state->alpha_ref > 255 || state->blend_func > WC3C_BLEND_MAX ||
+	    state->texture_units > 2u ||
+	    /* Two units are 2D-only: the vertex mode's target term is idempotent
+	     * only for equal targets, and wc_vertex_mode_stride returns 0 -- an
+	     * outright refusal -- for 0x20 with any other target. */
+	    (state->texture_units == 2u &&
+	     (state->texture == 1u ? 0x00060000u : state->texture) !=
+		     0x00060000u) ||
+	    (state->texture_units && !state->texture) ||
 	    (state->destination_alpha &&
 	     (!wc3c_color_write_mask_valid(state->color_write_mask) ||
 	      (!state->alpha_buffer &&
@@ -1394,8 +1450,11 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	geometry_mode = wc3c_geometry_mode(state->depth_test, alpha_effective,
 					  state->blend, state->texture,
 					  state->scissor);
-	vertex_mode = wc3c_vertex_mode(depth_output, alpha_output,
-				       state->texture);
+	vertex_mode = wc3c_vertex_mode_units(depth_output, alpha_output,
+					     state->texture,
+					     state->texture_units ?
+						state->texture_units :
+						(state->texture ? 1u : 0u));
 
 	/*
 	 * The frame's low header bits are the payload word count: 8 for the
@@ -1409,7 +1468,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
-	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, wc3c_route_word(state->texture_units));
 	/* The enhanced form follows __CGValidateFragmentRegisters' producer order. */
 	if (state->destination_alpha && state->scissor) {
 		wc3c_put(s, 0x63000018);
@@ -1546,7 +1605,17 @@ wc3c_emit_texture_state_units(
 	texture_bits = enabled ? wc3c_tex_vertex_bits(tex->target) : 0;
 	if (!wc3c_tex_target_valid(tex->target) ||
 	    (frag && (frag->texture == 1u ? 0x00060000u : frag->texture) !=
-	     texture_bits)) {
+	     texture_bits) ||
+	    /*
+	     * The unit COUNT has to agree as well, for the same reason the target
+	     * bits do: both blocks recompose one vertex-mode register, and the
+	     * fragment block goes out last.  A two-unit texture block against a
+	     * fragment state that still says one unit would emit 0x20 here and
+	     * clear it there, which the kernel refuses for the whole submission.
+	     * Zero keeps meaning "derive", so it is only wrong when it would
+	     * derive 1 against a real second unit.
+	     */
+	    (frag && units == 2u && frag->texture_units != 2u)) {
 		s->failed = 1;
 		return;
 	}
@@ -1973,9 +2042,10 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
  * by every submission's default state block, and the vendor's own disable
  * leaves registers 13/14 stale too.
  */
-static inline void wc3c_emit_polygon_offset_state_raster(
+static inline void wc3c_emit_polygon_offset_state_units(
 	struct wc3c_stream *s, const struct wc3c_polygon_offset_state *po,
-	int textured, const struct wc3c_primitive_raster_state *raster)
+	int textured, const struct wc3c_primitive_raster_state *raster,
+	uint32_t units)
 {
 	int armed = wc3c_polygon_offset_armed(po);
 	int routines = armed && po->factor != 1.0f;
@@ -1998,7 +2068,7 @@ static inline void wc3c_emit_polygon_offset_state_raster(
 		wc3c_put(s, 0x5b000002);
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
-		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, wc3c_route_word(units));
 		wc3c_put(s, 0x61000080);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00400002);
@@ -2013,7 +2083,7 @@ static inline void wc3c_emit_polygon_offset_state_raster(
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
-	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, wc3c_route_word(units));
 	wc3c_put(s, 0x61000080);
 	wc3c_put(s, 0x00800000);
 	wc3c_put(s, 0x61006000);
@@ -2043,6 +2113,14 @@ static inline void wc3c_emit_polygon_offset_state_raster(
 }
 
 /* Compatibility form for callers whose draw state is known to be smooth. */
+/* One unit or none: the byte-identical pre-1.26 form. */
+static inline void wc3c_emit_polygon_offset_state_raster(
+	struct wc3c_stream *s, const struct wc3c_polygon_offset_state *po,
+	int textured, const struct wc3c_primitive_raster_state *raster)
+{
+	wc3c_emit_polygon_offset_state_units(s, po, textured, raster, 0u);
+}
+
 static inline void wc3c_emit_polygon_offset_state(
 	struct wc3c_stream *s, const struct wc3c_polygon_offset_state *po,
 	int textured)

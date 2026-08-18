@@ -201,6 +201,12 @@ group_multitex() {
 	probe wc3dmultitex_split 120 ./probe/wc3dmultitex "$NODE" split
 	probe wc3dmultitex_swap  120 ./probe/wc3dmultitex "$NODE" swap
 	probe wc3dmultitex_attr  120 ./probe/wc3dmultitex "$NODE" attr
+	# The same per-attribute draw with a CMD_STATE_FRAGMENT block appended --
+	# the one thing a real GL client's stream adds that these gates never had.
+	# It is here because it FAILED when it was first run: the fragment block's
+	# routing word re-broadcast and unit 1 went silent while unit 0 kept
+	# sampling, which is invisible in any gate that omits the block.
+	probe wc3dmultitex_attrfrag 120 ./probe/wc3dmultitex "$NODE" attrfrag
 	# The performance question multitexture exists to answer, and the sweep
 	# that answers it honestly: fixed coverage, varying tessellation.  The
 	# `bench` quad sweep alone reads as a 1.3x per-pixel penalty that is
@@ -265,6 +271,13 @@ group_mesa() {
 	mesa_probe glnativedrawpixels 120 2 ./probe/glnativedrawpixels
 	mesa_probe glnativereadpixels 120 2 ./probe/glnativereadpixels
 	mesa_probe glnativescissor    120 2 ./probe/glnativescissor
+	# MULTITEXTURE through real GL, promoted straight to a gate: it passed on
+	# hardware the day the Mesa two-unit path landed (ABI 1.26).  Two units,
+	# two coordinate sets on different axes, the image swap that proves each
+	# unit samples its own, the teardown to one unit and back, and both
+	# GL_MODULATE arms -- none of which any direct-DRM probe can reach,
+	# because the environment only exists as compiled fragment-program tokens.
+	mesa_run reg glnativemultitex 180 2 ./probe/glnativemultitex
 	mesa_probe eglgbmtriangle     120 1 ./probe/eglgbmtriangle
 	# Promoted from probe to gate 2026-08-08: passes on hardware once run on
 	# the native path.  It is the only test of a real EGL window surface's

@@ -140,9 +140,14 @@ test: test-host test-deploy
 #   make probe-deploy                    just the default list
 #   make probe-deploy PROBES="wcclear"    one probe
 PROBES ?= wc3dmultitex wc3dtexdraw
+# Probes that are real GL clients, so they link EGL/GL and cannot share the
+# plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
+# two-unit path through the state tracker, its compiled fragment program and the
+# vbuf backend's recognizer, which no direct-DRM probe can reach.
+GL_PROBES ?= glnativemultitex
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
-	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES))) \
+	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES))) \
 		$(BLADE):/root/wildcat/tests/probe/
 	scp $(SSH_OPTS) tests/run-suite.sh $(BLADE):/root/wildcat/tests/
 	scp $(SSH_OPTS) $(TEST_HDRS) $(BLADE):/root/wildcat/
@@ -152,7 +157,13 @@ probe-deploy:
 			gcc -O2 -Wall -Wextra -Wno-unused-const-variable \
 			    -I/usr/include/libdrm -o $$p $$p.c -ldrm -lm || exit 1; \
 			cp $$p /root/wildcat/probe/$$p; \
-		done && echo "probes rebuilt: $(PROBES)"'
+		done && \
+		for p in $(GL_PROBES); do \
+			gcc -O2 -Wall -Wextra -Wno-unused-const-variable \
+			    -I/usr/include/libdrm -o $$p $$p.c \
+			    $(GL_TEST_LIBS) || exit 1; \
+			cp $$p /root/wildcat/probe/$$p; \
+		done && echo "probes rebuilt: $(PROBES) $(GL_PROBES)"'
 
 .PHONY: test test-host test-deploy test-drm test-fb test-depth probe-deploy
 

@@ -915,6 +915,16 @@ static void print_profiles(void)
  */
 static uint32_t texcoord_fn_override;
 static int swap_textures;
+/*
+ * `frag_block` appends the CMD_STATE_FRAGMENT block, which is the ONE structural
+ * thing a real GL client's two-unit stream has and these gates do not: Mesa emits
+ * it on every draw (wildcat_cs_begin), the probe never did, and a Mesa two-unit
+ * draw comes out invisible while the same stream without the block draws.  So it
+ * is the suspect, and this is the A/B that says whether the hardware cares --
+ * with no depth, alpha, blend or scissor, so the block carries only the shared
+ * geometry and vertex modes the texture block already established.
+ */
+static int frag_block;
 
 static int run_gate(const char *title)
 {
@@ -945,8 +955,20 @@ static int run_gate(const char *title)
 		check(0, "two-unit state block builds");
 		return 1;
 	}
-	wc3c_emit_texture_state_units(&stream, &tex0, &tex1, NULL, NULL);
-	emit_quad();
+	{
+		const struct wc3c_fragment_state frag = {
+			.texture = 0x00060000u,
+			.texture_units = 2u,
+		};
+
+		wc3c_emit_texture_state_units(&stream, &tex0, &tex1,
+					      frag_block ? &frag : NULL, NULL);
+		/* LAST among the state blocks, as wildcat_cs_begin emits it and
+		 * as the kernel's "next entry must be VMODES" arming requires. */
+		if (frag_block)
+			wc3c_emit_fragment_state(&stream, &frag);
+		emit_quad();
+	}
 	wc3c_emit_flush_trailer(&stream);
 	if (stream.failed) {
 		check(0, "two-unit draw stream builds");
@@ -964,6 +986,23 @@ static int run_gate(const char *title)
 	}
 	printf("  stream: %u words, %u entries%s\n", stream.count,
 	       stream.entry_count, swap_textures ? " (textures swapped)" : "");
+	/*
+	 * WC3D_DUMP_STREAM prints the built stream in the same host word order
+	 * Mesa's WILDCAT_DUMP_STREAM uses, so a stream that draws here and one
+	 * that does not draw there can be diffed word for word.  That comparison
+	 * is what found the shared routing word; without it the only handle on a
+	 * Mesa-only failure is guesswork about which of ~30 packets differs.
+	 */
+	if (getenv("WC3D_DUMP_STREAM")) {
+		unsigned k;
+
+		printf("stream dump %u words\n", stream.count);
+		for (k = 0; k < stream.count; k++)
+			printf(" %08x%s", command[k],
+			       (k % 8) == 7 ? "\n" : "");
+		if (stream.count % 8)
+			printf("\n");
+	}
 	if (submit_draw()) {
 		check(0, "two-unit DRAW completes");
 		return 1;
@@ -1225,6 +1264,28 @@ int main(int argc, char **argv)
 			coord_t1 = 1.0f;
 			ret |= run_gate("per-attribute stream: two coordinate sets");
 			coord_t1 = 0.5f;
+			attr_stream = 0;
+		}
+	}
+	/*
+	 * The same per-attribute gate with a CMD_STATE_FRAGMENT block appended --
+	 * the one thing a real GL client's stream adds and these gates never did.
+	 * If the picture survives, the block is innocent and a Mesa two-unit draw
+	 * that comes out invisible is failing on something else; if it does not,
+	 * this is where two units and fragment state disagree.
+	 */
+	if (which && !strcmp(which, "attrfrag")) {
+		if (!(info.features & DRM_WILDCAT_FEATURE_MULTITEX_COORDS)) {
+			check(0, "FEATURE_MULTITEX_COORDS advertised");
+			ret |= 1;
+		} else {
+			attr_stream = 1;
+			frag_block = 1;
+			coord_t1 = 1.0f;
+			ret |= run_gate("per-attribute stream + fragment state "
+					"block");
+			coord_t1 = 0.5f;
+			frag_block = 0;
 			attr_stream = 0;
 		}
 	}

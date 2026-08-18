@@ -488,6 +488,42 @@ static u32 wc_vertex_mode_stride(u32 vertex_mode)
  * already established.  `vertex_mode` is 0 until the first VMODES entry, so a
  * stream that never establishes one is still forced to before it can draw.
  */
+/*
+ * Bit 0x20 of the vertex mode: set exactly while unit 1 is bound (ABI 1.24).
+ *
+ * IT BELONGS IN EVERY EXPECTED MODE TOO, not just in the VMODES check.  The
+ * CMD_STATE_VMODES arm refuses a packet whose 0x20 disagrees with the unit count,
+ * so a required mode composed without it is a mode no packet can satisfy: with
+ * two units bound, a depth or fragment transition made every following VMODES
+ * packet -EINVAL and took the whole submission with it.
+ *
+ * Nothing could reach that before ABI 1.26.  The two-unit streams that proved
+ * 1.24 and 1.25 on hardware are probe streams with no fragment state at all
+ * (wc3dmultitex passes frag = NULL), so they arm no expectation; a real GL client
+ * always carries one, and the first one to try -- glnativemultitex -- was
+ * rejected at its fragment block's VMODES packet.
+ */
+/*
+ * The routing/mode word every state envelope carries (dwTcStateWord00).  Bits
+ * [23:16] are a route code: 0xff broadcast, 0x08 multitexture.
+ *
+ * IT IS SHARED STATE, like the geometry and vertex modes, so every block emitted
+ * while unit 1 is live has to carry the SAME value -- a later envelope that
+ * re-broadcasts undoes the routing an earlier one established.  Measured on
+ * hardware: appending a fragment block with 0xff to an otherwise-proven two-unit
+ * per-attribute draw leaves unit 0 sampling correctly and unit 1 contributing
+ * NOTHING (wc3dmultitex attrfrag).
+ */
+static u32 wc_cmd_route_word(const struct wc_cmd_validation *validation)
+{
+	return validation->texture_units == 2 ? 0x540800ffu : 0x54ff00ffu;
+}
+
+static u32 wc_cmd_unit1_mode_bit(const struct wc_cmd_validation *validation)
+{
+	return validation->texture_units == 2 ? 0x00000020u : 0u;
+}
+
 static void wc_cmd_require_vertex_mode(struct wc_cmd_validation *validation,
 				       u32 required)
 {
@@ -1047,7 +1083,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
-		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != 0x63000080 ||
 		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
 		    wc_cmd_word(cmd, off + 7) != 0x61000001 ||
@@ -1067,7 +1103,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			       ((alpha_depth & 0x80000000) || depth_func != 7);
 		wc_cmd_require_vertex_mode(validation,
 			0x20004300 | (depth_output ? 0x00000800 : 0) |
-			validation->texture_vertex_mode);
+			validation->texture_vertex_mode |
+			wc_cmd_unit1_mode_bit(validation));
 		break;
 	case DRM_WILDCAT_CMD_STATE_FRAGMENT:
 		/*
@@ -1110,7 +1147,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
-		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff)
+		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation))
 			return -EINVAL;
 		i = 5;
 		if (destination_alpha && scissor) {
@@ -1208,7 +1245,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			0x20004300 |
 			(depth_output ? 0x00000800 : 0) |
 			(alpha_output ? 0x00008000 : 0) |
-			validation->texture_vertex_mode);
+			validation->texture_vertex_mode |
+			wc_cmd_unit1_mode_bit(validation));
 		break;
 	case DRM_WILDCAT_CMD_STATE_POLYOFFSET:
 		/*
@@ -1230,7 +1268,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
-		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
+		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != 0x61000080 ||
 		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
@@ -1260,6 +1298,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    /*
+		     * Broadcast, always.  This block precedes the STATE_TEXTURE
+		     * that establishes the units, so whatever route it leaves is
+		     * overwritten before any primitive runs -- and two units are
+		     * triangle-list only, while this block exists only for points
+		     * and lines.
+		     */
 		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
 		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
