@@ -71,7 +71,13 @@ Q2W="$W" Q2H="$H" \
 # A run that renders nothing still burns the blade and blocks the lock, and a
 # client left alive is the hazard the hygiene rules exist for.  When the cap
 # fires the result is INVALID by construction and says so.
-CAP=${Q2CAP:-180}
+# 80 s, not 180: yquake2 does not always reach the demo.  It can come up and sit
+# in the MENU -- and a menu that renders forever looks exactly like a demo that
+# is running slowly, so a long cap turns "it never started" into three lost
+# minutes and an invalid result.  demo1 renders in ~48 s but the level load in
+# front of it is not free, and 60 s cut a legitimate run short; 80 is the whole
+# thing plus headroom and no more.
+CAP=${Q2CAP:-80}
 n=0
 sleep 5
 while pgrep -x quake2 >/dev/null; do
@@ -101,4 +107,28 @@ grep -a "frames,.*seconds:.*fps" "$LOG" || echo "NO TIMEDEMO LINE -- the run did
 echo "### wildcat_drops"
 grep -a "wildcat_drops\|drops=\|draws=" "$LOG" | tail -20 || true
 /root/q2count.sh
+# 8. DID THE KERNEL REFUSE ANY DRAW?
+#
+# Nothing used to look, and that is how a validator rejection hid for weeks: a
+# lost draw in one frame of a timedemo does not change the picture enough to
+# notice and does not change the fps enough to see, so the run just reports a
+# number and nobody is any the wiser.  The client prints its diagnostic ONCE per
+# process and the kernel's drm_warn_once fires ONCE per module load, so both
+# have to be checked here or a run that dropped draws reads as a clean one.
+#
+# A rejection does not invalidate the timing, but it does mean the frames were
+# not the frames the client asked for -- so say so loudly, next to the number.
+rejects=$(grep -ac "SUBMIT/DRAW failed" "$LOG" 2>/dev/null || echo 0)
+if [ "$rejects" != "0" ]; then
+	echo "### !!! THE KERNEL REFUSED AT LEAST ONE DRAW IN THIS RUN !!!"
+	echo "### the client reports its rejection once per process, so this is"
+	echo "### a floor, not a count.  The frames rendered are NOT the frames"
+	echo "### the client asked for.  Kernel side (once per module load):"
+	dmesg | grep "DRAW rejected" | tail -3
+	echo "### rmmod/insmod before chasing it, or drm_warn_once will show you"
+	echo "### a message from an earlier run whose entry index will not match."
+else
+	echo "### no DRAW was refused by the kernel in this run"
+fi
+
 echo "### log kept at $LOG"

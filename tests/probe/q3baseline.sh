@@ -138,4 +138,28 @@ echo "### Mesa driver counters (atexit; needs Q3QUIT=1)"
 grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|texture residency\|texture path TOTAL\|SWAP split\|wildcat_drops\|drops=\|draws=" \
 	"$LOG" | tail -20 || true
 /root/q3count.sh
+# 8. DID THE KERNEL REFUSE ANY DRAW?
+#
+# Nothing used to look, and that is how a validator rejection hid for weeks: a
+# lost draw in one frame of a timedemo does not change the picture enough to
+# notice and does not change the fps enough to see, so the run just reports a
+# number and nobody is any the wiser.  The client prints its diagnostic ONCE per
+# process and the kernel's drm_warn_once fires ONCE per module load, so both
+# have to be checked here or a run that dropped draws reads as a clean one.
+#
+# A rejection does not invalidate the timing, but it does mean the frames were
+# not the frames the client asked for -- so say so loudly, next to the number.
+rejects=$(grep -ac "SUBMIT/DRAW failed" "$LOG" 2>/dev/null || echo 0)
+if [ "$rejects" != "0" ]; then
+	echo "### !!! THE KERNEL REFUSED AT LEAST ONE DRAW IN THIS RUN !!!"
+	echo "### the client reports its rejection once per process, so this is"
+	echo "### a floor, not a count.  The frames rendered are NOT the frames"
+	echo "### the client asked for.  Kernel side (once per module load):"
+	dmesg | grep "DRAW rejected" | tail -3
+	echo "### rmmod/insmod before chasing it, or drm_warn_once will show you"
+	echo "### a message from an earlier run whose entry index will not match."
+else
+	echo "### no DRAW was refused by the kernel in this run"
+fi
+
 echo "### log kept at $LOG"

@@ -11,11 +11,21 @@
 #
 #   1. X down  -> tests/run-suite.sh regression   (needs DRM master)
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
-#   3. X up    -> q3vogons.sh <tag>
+#   3. X down  -> run-suite.sh multitex
+#   4. X up    -> q3vogons.sh <tag>            Quake III
+#   5. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
 #
-# Exits non-zero, and does NOT measure, if either gate fails.  GATE=0 skips the
+# Exits non-zero, and does NOT measure, if any gate fails.  GATE=0 skips the
 # gates for a pure A/B sweep of one unchanged build -- use it only when the
 # build has already been gated in this session.
+#
+# WHY TWO GAMES.  They are not redundant: on 2026-08-18 yquake2 refused a DRAW
+# on 2 runs out of 2 where Quake III refused one on 3 out of 12, and it was the
+# yquake2 run that made the failure impossible to dismiss as noise.  The two also
+# stress different state -- Quake II drives depth, alpha and texturing together
+# through a combined fragment block Quake III never emits.  A single-workload
+# gate is a gate against one game's habits.  Q2=0 skips it when only the Quake
+# III number is wanted.
 set -e
 TAG=${1:-run}
 shift 2>/dev/null || true
@@ -65,7 +75,22 @@ if [ "${GATE:-1}" = "1" ]; then
 	x_down
 	gate regression /root/wildcat/tests/run-suite.sh regression
 	WILDCAT_MESA=1 gate mesa /root/wildcat/tests/run-suite.sh mesa
+	gate multitex /root/wildcat/tests/run-suite.sh multitex
 fi
 
 x_up
-exec /root/wildcat/bench/q3vogons.sh "$TAG" "$@"
+/root/wildcat/bench/q3vogons.sh "$TAG" "$@"
+
+# yquake2 second, and NOT exec'd, so its result is reached.  It modesets the
+# CRTC to whatever its config says and a killed run leaves it there, so restore
+# the X mode afterwards or the next measurement silently runs at the wrong size.
+if [ "${Q2:-1}" = "1" ]; then
+	echo
+	echo "### yquake2"
+	Q2W=1024 Q2H=768 /root/wildcat/bench/benchlock.sh \
+		/tmp/gate_q2_$TAG.log \
+		/root/wildcat/bench/q2baseline.sh "$TAG" "$@" || true
+	grep -aE "frames,.*seconds:.*fps|REFUSED AT LEAST ONE DRAW|no DRAW was refused" \
+		/tmp/gate_q2_$TAG.log || echo "### yquake2 produced no result line"
+	DISPLAY=:1 xrandr --output DVI-I-1 --mode 1024x768 >/dev/null 2>&1 || true
+fi
