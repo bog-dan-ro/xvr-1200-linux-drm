@@ -212,6 +212,14 @@ group_multitex() {
 	# `bench` quad sweep alone reads as a 1.3x per-pixel penalty that is
 	# really a two-enormous-triangles pipeline stall.
 	probe wc3dmultitex_tess  300 ./probe/wc3dmultitex "$NODE" tess
+	# ABI 1.27: two units WITH backface culling, which is what makes
+	# multitexture worth enabling.  It answers three things no static analysis
+	# could: routine 0x22 alone does not cull, the 0xc6 per-face cull function
+	# alone does not either, and together they cull the same winding the
+	# one-unit reference path does.  Two windings of the same quad in two screen
+	# halves, so the gate reports which survived instead of assuming which face
+	# is front.
+	probe wc3dmultitex_cull  180 ./probe/wc3dmultitex "$NODE" cull
 }
 
 group_fb() {

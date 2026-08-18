@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	26	/* ABI 1.26: two units with fragment state */
+#define DRM_WILDCAT_ABI_MINOR	27	/* ABI 1.27: two units with backface culling */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -86,6 +86,21 @@
  *
  * So the two feature bits mean "usable" only from 1.26 up; a client that wants
  * two units through anything resembling GL must check the minor as well.
+ *
+ * ABI 1.27 carries no new feature bit either: it widens the per-attribute
+ * primitive's accepted position word to the CULLING execution routine.
+ *
+ * 1.25 and 1.26 pinned the routine field to 0x20, the non-culling two-unit
+ * routine, because that is what a capture contained.  The vendor selects it from
+ * __TC3VertexFunctionTable[vertex-state mask] and culling is mask bit 8, so the
+ * culling two-unit routine is [0x8c] = 0x22 -- and the per-attribute producer
+ * takes the word from the same table every other producer does (the chain is
+ * cited above wc3c_emit_triangles_attr_exec in wildcat_3d_client.h).  Without
+ * this, a GL client had to keep every two-unit draw with GL_CULL_FACE enabled off
+ * the hardware path entirely.
+ *
+ * A client that wants to emit routine 0x22 must therefore require minor >= 27;
+ * against 1.26 the submission is refused, not silently drawn uncalled.
  */
 
 /*

@@ -902,6 +902,38 @@ int main(void)
 			wc3c_emit_triangles_attr(&stream, v, 2, 0);
 			check(stream.failed,
 			      "a per-attribute vertex count that is not a multiple of three is refused");
+
+			/*
+			 * ABI 1.27: the culling routine.  Only the position word
+			 * changes -- 0x22 in bits [27:22] instead of 0x20 -- and
+			 * every other word, including all ten floats, is the word
+			 * the non-culling form emits.
+			 */
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_triangles_attr_exec(&stream, v, 3, 0,
+						      WC3C_EXEC_FUNCTION_CULL_STR);
+			start = stream.entries[0].offset_words;
+			words_ok = !stream.failed &&
+				stream.entries[0].words ==
+				wc3c_triangles_attr_words(3, 0);
+			for (k = 0; k < 3; k++) {
+				uint32_t g = start + 1 + k * 14;
+
+				if (words[g + 10] != 0x78800401)
+					words_ok = 0;
+			}
+			check(words_ok,
+			      "routine 0x22 emits position word 0x78800401, same 44 words otherwise");
+
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_triangles_attr_exec(&stream, v, 3, 0,
+						      WC3C_EXEC_FUNCTION);
+			check(stream.failed,
+			      "a per-attribute execution routine other than 0x20 or 0x22 is refused");
 		}
 
 		/* Two units are 2D-only, and unit 1 alone never reaches here. */

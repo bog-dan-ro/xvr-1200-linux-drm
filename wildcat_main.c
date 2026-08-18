@@ -1537,7 +1537,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * none; the count is derived from the word span and must still
 		 * be a multiple of three.
 		 */
-		u32 vstride, nverts, color_n, v;
+		u32 vstride, nverts, color_n, v, attr_exec_fn = 0;
 
 		if (n < 2 + 14 || hdr != 0x6201433a ||
 		    wc_cmd_word(cmd, off + n - 1) != 0x61c00000)
@@ -1572,14 +1572,42 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    validation->vertex_selector != 0x21 ||
 		    validation->vertex_stride != vstride - 4)
 			return -EINVAL;
+		/*
+		 * ABI 1.27: the position word's execution-routine field, bits
+		 * [27:22], is the ONE part of this word the client may choose.
+		 * Every other bit is pinned -- bit 10 is XYZ3 and bit 0 the
+		 * per-command vertex count of one -- so the mask below admits the
+		 * routine and nothing else.
+		 *
+		 * Two routines are reachable: __TC3VertexFunctionTable[0x84] =
+		 * 0x20 without culling and [0x8c] = 0x22 with it, the two-unit
+		 * mask bit 0x80 being set by `(ef & 0x300) && (ef & 0x80600)` and
+		 * the cull bit 8 by bCullFaceEnabled in
+		 * __TC3ValidateFunctions@00139acc.  The per-attribute producer
+		 * __TCDrawArraysGeneric@0016e992 takes the word from
+		 * aSegmentIds[mode + 0xc], which the WCGLContext layout makes
+		 * identical to activeVertexExecAddresses[mode] -- so the vendor's
+		 * own two-unit stream carries whichever of the two the state
+		 * selected.  The packed arm above accepts exactly this pair.
+		 *
+		 * All vertices of one primitive must agree: the vendor writes the
+		 * same word every vertex, having read it once per draw.
+		 */
 		for (v = 0; v < nverts; v++) {
 			u32 g = off + 1 + v * vstride;
+			u32 pos = wc_cmd_word(cmd, g + 7 + color_n);
+			u32 pos_fn = (pos >> 22) & 0x3f;
 
 			if (wc_cmd_word(cmd, g) != 0x30002002 ||
 			    wc_cmd_word(cmd, g + 3) != 0x3000f002 ||
 			    wc_cmd_word(cmd, g + 6) !=
 				    (color_n == 4 ? 0x30004004 : 0x30004003) ||
-			    wc_cmd_word(cmd, g + 7 + color_n) != 0x78000401)
+			    (pos & ~0x0fc00000u) != 0x70000401u ||
+			    (pos_fn != 0x20 && pos_fn != 0x22))
+				return -EINVAL;
+			if (v == 0)
+				attr_exec_fn = pos_fn;
+			else if (pos_fn != attr_exec_fn)
 				return -EINVAL;
 		}
 		break;

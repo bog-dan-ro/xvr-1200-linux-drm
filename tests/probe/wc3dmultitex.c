@@ -24,6 +24,12 @@
  *       per vertex, which is what the vendor's own __TCDrawArraysGeneric emits.
  *       This is the stream that must separate the units.
  *
+ *   cull (ABI 1.27)  the same stream with execution routine 0x22 and the cull
+ *       packets armed.  Two windings of the same quad in two screen halves, so
+ *       the gate says which survived rather than assuming which is front, plus a
+ *       glCullFace flip and a routine-0x20 control.  The one question multitexture
+ *       performance turns on; see run_cull().
+ *
  * THE TEST.  Two textures that vary along the SAME texture axis, driven by
  * DIFFERENT vertex floats, so the two units' contributions land on different
  * SCREEN axes and every failure mode is a different picture:
@@ -926,6 +932,342 @@ static int swap_textures;
  */
 static int frag_block;
 
+/*
+ * THE CULL GATE -- does execution routine 0x22 cull in the per-attribute stream?
+ *
+ * This is the one question standing between multitexture and being worth
+ * enabling.  Two texture units and backface culling cannot be combined today:
+ * the per-attribute position command carried routine 0x20, the non-culling one,
+ * so Mesa refuses the hardware path for any two-unit draw with GL_CULL_FACE on
+ * and a quarter of Quake III's draws fall onto softpipe's CPU vertex pipeline.
+ *
+ * The vendor's answer is routine 0x22 (__TC3VertexFunctionTable[0x8c], the
+ * two-unit mask 0x84 plus the cull bit 8; the whole chain is cited above
+ * wc3c_emit_triangles_attr_exec).  What the vendor image CANNOT say is whether
+ * that routine actually culls when it is reached through this stream rather than
+ * the packed one.  Only hardware can, and this is the instrument.
+ *
+ * SELF-CALIBRATING, deliberately.  Whether a given winding is front or back in
+ * hardware device space is exactly what a y-flip argument gets wrong, so the
+ * gate does not assume it: it draws the SAME quad twice, once in each winding,
+ * in two separate screen regions, and reports which survived.
+ *
+ *   left  half   vertices in the order given          ("winding A")
+ *   right half   the same triangles with two corners swapped ("winding B")
+ *
+ * Three outcomes are possible and all three are distinguished:
+ *
+ *   exactly one half painted  CULLED -- and the pass says which winding lived
+ *   both halves painted       NOT CULLED (the routine draws, it just does not cull)
+ *   neither half painted      NOTHING DRAWN (0x22 is wrong for this stream)
+ *
+ * Then it flips glCullFace between BACK and FRONT and requires the OTHER half to
+ * survive.  Without that second run, a quad that vanished for any other reason
+ * (a degenerate winding, a clip, a coordinate mistake) would read as a cull.
+ */
+enum cull_kind {
+	CULL_ATTR2,	/* per-attribute, two units -- the subject */
+	CULL_PACKED2,	/* packed ST2, two units -- same state, other stream */
+	CULL_PACKED1,	/* packed ST, one unit -- the proven-culling control */
+};
+
+/*
+ * Two triangles of a quad confined to one half of the viewport, in `stride`-float
+ * vertices.  `winding_b` swaps the second and third corner of each triangle:
+ * the same pixels, the opposite winding.
+ */
+static unsigned cull_quad_half(float *v, unsigned stride, int one_unit,
+			       int right_half, int winding_b)
+{
+	static const unsigned order_a[6] = { 0, 1, 2, 0, 2, 3 };
+	static const unsigned order_b[6] = { 0, 2, 1, 0, 3, 2 };
+	const unsigned *order = winding_b ? order_b : order_a;
+	const float x0 = right_half ?  0.05f : -QUAD;
+	const float x1 = right_half ?  QUAD  : -0.05f;
+	const float corner[4][2] = {
+		{ x0, -QUAD }, { x1, -QUAD }, { x1, QUAD }, { x0, QUAD },
+	};
+	const float uv[4][2] = {
+		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f },
+	};
+	unsigned i;
+
+	for (i = 0; i < 6; i++) {
+		float *p = v + (size_t)i * stride;
+		unsigned c = order[i];
+
+		if (one_unit) {
+			/* [s,t,r,g,b,x,y,z] */
+			p[0] = uv[c][0];
+			p[1] = coord_t0;
+			p[2] = p[3] = p[4] = 1.0f;
+			p[5] = corner[c][0];
+			p[6] = corner[c][1];
+			p[7] = 0.0f;
+		} else {
+			put_vertex(p, uv[c][0], uv[c][1], corner[c][0],
+				   corner[c][1]);
+		}
+	}
+	return 6;
+}
+
+/* Is the centre of one half painted at all? */
+static int half_painted(int right_half)
+{
+	unsigned x = right_half ? quad_at(W, 0.75f) : quad_at(W, 0.25f);
+	unsigned y = quad_at(H, 0.5f);
+	struct rgb v = read_rgb(x, y);
+
+	return !(v.r == 0 && v.g == 0 && v.b == 0);
+}
+
+/*
+ * PROBE-ONLY: the vendor's THIRD cull mechanism, which this driver never emits.
+ *
+ * __TC3ValidateSystem@0013738c writes the per-face cull functions as
+ *
+ *     base = (dwVertexOutputFunction == 0xbe) ? 0xc5 : 0xc4;
+ *     front face CCW:  back  = (cull && mode == GL_FRONT) ? 0xc6 : base;
+ *                      front = (cull && mode == GL_BACK)  ? 0xc6 : base;
+ *     emit {0x1c413002, front, back}
+ *
+ * so 0xc6 IS the discard function and 0xc4/0xc5 are the pass-through pair for the
+ * untextured and textured vertex output functions.  wc3c_emit_default_state_cull
+ * and wc3c_emit_texture_state_units both write only the pass-through pair, and
+ * the single-unit path still culls -- routine 0x1b does it on its own.  Whether
+ * the two-unit routine 0x22 needs the 0xc6 packet is exactly what this override
+ * answers, and it needs no kernel change: the STATE_RASTER class validates the
+ * header and the length of 0x1c413002 and not its payload.
+ */
+static int cull_fn_packet;	/* 1 = vendor slots, 2 = swapped, 3 = both 0xc6 */
+
+static const char *cull_kind_name(enum cull_kind kind)
+{
+	return kind == CULL_ATTR2 ? "per-attribute, two units" :
+	       kind == CULL_PACKED2 ? "packed ST2, two units" :
+	       "packed ST, one unit";
+}
+
+static int run_cull_gate(enum cull_kind kind, int cull_front,
+			 uint32_t exec_function, int *out_a, int *out_b)
+{
+	const int one_unit = kind == CULL_PACKED1;
+	const unsigned stride = one_unit ? WC3C_ST_FLOATS_PER_VERTEX :
+					   WC3C_ST2_FLOATS_PER_VERTEX;
+	const struct wc3c_texture_state tex0 = {
+		.width = TEX_W, .height = TEX_H, .address = address0, .enabled = 1,
+	};
+	const struct wc3c_texture_state tex1 = {
+		.width = TEX_W, .height = TEX_H, .address = address1, .enabled = 1,
+	};
+	const struct wc3c_cull_state cull = {
+		.enabled = 1, .cull_front = cull_front, .front_ccw = 1,
+	};
+	const struct wc3c_fragment_state frag = {
+		.texture = 0x00060000u,
+		.texture_units = one_unit ? 1u : 2u,
+	};
+	float v[12 * WC3C_ST2_FLOATS_PER_VERTEX];
+	unsigned nv;
+
+	*out_a = *out_b = 0;
+	if (clear_color(0x00000000)) {
+		fprintf(stderr, "CLEAR failed: %s\n", strerror(errno));
+		return 1;
+	}
+	if (wc3c_emit_state_block_hw(&stream, W, H, (const float *)0, &cull)) {
+		check(0, "state block with culling builds");
+		return 1;
+	}
+	wc3c_emit_texture_state_units(&stream, &tex0,
+				      one_unit ? (const struct wc3c_texture_state *)0 :
+						 &tex1, &frag, NULL);
+	wc3c_emit_fragment_state(&stream, &frag);
+	if (cull_fn_packet == 1) {
+		/* What the driver now ships: the emitter's own composition. */
+		wc3c_emit_cull_functions(&stream, &cull, 1);
+	} else if (cull_fn_packet) {
+		/*
+		 * The two alternatives the first hardware run had to distinguish,
+		 * kept because they are what PROVED the rule: mode 2 is the
+		 * emitter's pair swapped -- the assignment a literal reading of
+		 * the vendor's field names gives -- and mode 3 sets both, which is
+		 * what showed 0xc6 to be "discard this face".
+		 */
+		uint32_t fn[2];
+
+		wc3c_cull_functions(&cull, 1, fn);
+		if (cull_fn_packet == 3)
+			fn[0] = fn[1] = 0xc6u;
+		wc3c_begin(&stream, WC3C_CMD_STATE_RASTER);
+		wc3c_put(&stream, 0x1c413002);
+		wc3c_put(&stream, cull_fn_packet == 3 ? fn[0] : fn[1]);
+		wc3c_put(&stream, cull_fn_packet == 3 ? fn[1] : fn[0]);
+		wc3c_end(&stream);
+	}
+	/* Winding A on the left, winding B on the right, in ONE primitive, so
+	 * the only difference between the halves is the vertex order. */
+	nv = cull_quad_half(v, stride, one_unit, 0, 0);
+	nv += cull_quad_half(v + (size_t)nv * stride, stride, one_unit, 1, 1);
+	switch (kind) {
+	case CULL_ATTR2:
+		wc3c_emit_triangles_attr_exec(&stream, v, nv, 0, exec_function);
+		break;
+	case CULL_PACKED2:
+		wc3c_emit_triangles_iva(&stream, v, nv, stride, 0x70023400,
+					exec_function);
+		break;
+	case CULL_PACKED1:
+		wc3c_emit_triangles_iva(&stream, v, nv, stride, 0x70013400,
+					exec_function);
+		break;
+	}
+	wc3c_emit_flush_trailer(&stream);
+	if (stream.failed) {
+		check(0, "culling draw stream builds");
+		return 1;
+	}
+	printf("  %s, routine %#x, cull %s%s: %u words, %u entries\n",
+	       cull_kind_name(kind), exec_function,
+	       cull_front ? "FRONT" : "BACK",
+	       cull_fn_packet == 1 ? ", + 0xc6 cull fn" :
+	       cull_fn_packet == 2 ? ", + 0xc6 cull fn (slots swapped)" :
+	       cull_fn_packet == 3 ? ", + 0xc6 in BOTH slots" : "",
+	       stream.count, stream.entry_count);
+	if (getenv("WC3D_DUMP_STREAM")) {
+		unsigned k;
+
+		printf("stream dump %u words\n", stream.count);
+		for (k = 0; k < stream.count; k++)
+			printf(" %08x%s", command[k], (k % 8) == 7 ? "\n" : "");
+		if (stream.count % 8)
+			printf("\n");
+	}
+	if (submit_draw()) {
+		/* A REJECTED submission is a result, not an error: the kernel
+		 * validator may not accept this routine.  Say which. */
+		printf("  ==> REFUSED (kernel validator or unfinished DRAW)\n");
+		return 1;
+	}
+	*out_a = half_painted(0);
+	*out_b = half_painted(1);
+	printf("    winding A (left) %s, winding B (right) %s\n",
+	       *out_a ? "PAINTED" : "absent", *out_b ? "PAINTED" : "absent");
+	return 0;
+}
+
+/*
+ * Report one configuration's verdict without asserting it, so the three
+ * configurations can be compared afterwards.
+ */
+static const char *cull_verdict(int a, int b)
+{
+	if (a && b)
+		return "BOTH DREW -- no culling";
+	if (!a && !b)
+		return "NEITHER DREW -- the routine is wrong for this stream";
+	return a ? "CULLED, winding A survived" : "CULLED, winding B survived";
+}
+
+static int run_cull(void)
+{
+	int ref_a, ref_b, a, b, ok;
+
+	printf("\n== two units and backface culling ==\n");
+	/*
+	 * THE REFERENCE.  One textured unit with routine 0x1b is the path Quake III
+	 * runs on today, so it defines which winding is supposed to survive.  If
+	 * this does not cull, nothing below means anything and the fault is in the
+	 * probe's own state rather than in the two-unit path.
+	 */
+	if (run_cull_gate(CULL_PACKED1, 0, WC3C_EXEC_FUNCTION_CULL_TEX,
+			  &ref_a, &ref_b))
+		return 1;
+	printf("    => %s\n", cull_verdict(ref_a, ref_b));
+	check(ref_a != ref_b,
+	      "REFERENCE: one unit, routine 0x1b, culls one winding");
+	if (ref_a == ref_b)
+		return 1;
+
+	/* THE SUBJECT: what the driver now emits for two units with culling --
+	 * the per-attribute stream, routine 0x22, and the 0xc6 cull function. */
+	cull_fn_packet = 1;
+	if (run_cull_gate(CULL_ATTR2, 0, WC3C_EXEC_FUNCTION_CULL_STR, &a, &b)) {
+		cull_fn_packet = 0;
+		return 1;
+	}
+	printf("    => %s\n", cull_verdict(a, b));
+	ok = (a == ref_a && b == ref_b);
+	check(ok, "two units cull the SAME winding as the one-unit reference");
+
+	/* The direction has to be ours to choose. */
+	if (!run_cull_gate(CULL_ATTR2, 1, WC3C_EXEC_FUNCTION_CULL_STR, &a, &b)) {
+		printf("    => %s\n", cull_verdict(a, b));
+		check(a == ref_b && b == ref_a,
+		      "glCullFace(GL_FRONT) culls the other winding");
+	} else {
+		ok = 0;
+	}
+
+	/* The same state through the packed two-unit stream: the mechanism is the
+	 * routine and the register, not the primitive form. */
+	if (!run_cull_gate(CULL_PACKED2, 0, WC3C_EXEC_FUNCTION_CULL_STR, &a, &b)) {
+		printf("    => %s\n", cull_verdict(a, b));
+		check(a == ref_a && b == ref_b,
+		      "the packed two-unit stream culls the same winding");
+	} else {
+		ok = 0;
+	}
+
+	/*
+	 * BOTH HALVES OF THE MECHANISM ARE NECESSARY, and these two runs are what
+	 * say so: the routine without the register, and the register without the
+	 * routine.  Each must draw BOTH windings.
+	 */
+	if (!run_cull_gate(CULL_ATTR2, 0, WC3C_EXEC_FUNCTION_STR, &a, &b)) {
+		printf("    => %s\n", cull_verdict(a, b));
+		check(a && b, "routine 0x20 with the 0xc6 register draws both -- "
+		      "the routine is necessary");
+	} else {
+		ok = 0;
+	}
+	cull_fn_packet = 0;
+	if (!run_cull_gate(CULL_ATTR2, 0, WC3C_EXEC_FUNCTION_CULL_STR, &a, &b)) {
+		printf("    => %s\n", cull_verdict(a, b));
+		check(a && b, "routine 0x22 without the 0xc6 register draws both "
+		      "-- the register is necessary");
+	} else {
+		ok = 0;
+	}
+
+	/*
+	 * The two readings the first hardware run had to separate, kept as a
+	 * regression on the polarity: the swapped pair culls the WRONG winding and
+	 * 0xc6 in both slots draws nothing.  If either of these ever changes, the
+	 * rule in wc3c_cull_functions is wrong for the new firmware.
+	 */
+	cull_fn_packet = 2;
+	if (!run_cull_gate(CULL_ATTR2, 0, WC3C_EXEC_FUNCTION_CULL_STR, &a, &b)) {
+		printf("    => %s\n", cull_verdict(a, b));
+		check(a == ref_b && b == ref_a,
+		      "the swapped pair culls the OTHER winding -- the slot order "
+		      "is what the hardware run pinned");
+	} else {
+		ok = 0;
+	}
+	cull_fn_packet = 3;
+	if (!run_cull_gate(CULL_ATTR2, 0, WC3C_EXEC_FUNCTION_CULL_STR, &a, &b)) {
+		printf("    => %s\n", cull_verdict(a, b));
+		check(!a && !b, "0xc6 in both slots draws nothing -- 0xc6 is "
+		      "discard this face");
+	} else {
+		ok = 0;
+	}
+	cull_fn_packet = 0;
+	return ok ? 0 : 1;
+}
+
 static int run_gate(const char *title)
 {
 	const struct wc3c_texture_state tex0 = {
@@ -1274,6 +1616,21 @@ int main(int argc, char **argv)
 	 * that comes out invisible is failing on something else; if it does not,
 	 * this is where two units and fragment state disagree.
 	 */
+	/*
+	 * ABI 1.27: culling through the per-attribute stream.  Needs the widened
+	 * validator; against an older kernel the DRAW is rejected and the gate
+	 * says so instead of reporting a verdict.
+	 */
+	if (which && !strcmp(which, "cull")) {
+		if (!(info.features & DRM_WILDCAT_FEATURE_MULTITEX_COORDS)) {
+			check(0, "FEATURE_MULTITEX_COORDS advertised");
+			ret |= 1;
+		} else {
+			coord_t1 = 1.0f;
+			ret |= run_cull();
+			coord_t1 = 0.5f;
+		}
+	}
 	if (which && !strcmp(which, "attrfrag")) {
 		if (!(info.features & DRM_WILDCAT_FEATURE_MULTITEX_COORDS)) {
 			check(0, "FEATURE_MULTITEX_COORDS advertised");

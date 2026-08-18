@@ -354,6 +354,56 @@ static inline uint32_t wc3c_cull_packed_functions(const uint32_t fn[3])
 	return (fn[0] & 3u) | ((fn[2] & 3u) << 3) | ((fn[1] & 3u) << 6);
 }
 
+/*
+ * THE PER-FACE CULL FUNCTIONS, register 122 (`0x1c413002`), and the third cull
+ * mechanism this hardware has.
+ *
+ * __TC3ValidateSystem@0013738c composes them:
+ *
+ *     base = (dwVertexOutputFunction == 0xbe) ? 0xc5 : 0xc4;   textured : not
+ *     glimFrontFace == GL_CW:  front = (cull && mode == GL_FRONT) ? 0xc6 : base;
+ *                              back  = (cull && mode == GL_BACK)  ? 0xc6 : base;
+ *     glimFrontFace == GL_CCW: back  = (cull && mode == GL_FRONT) ? 0xc6 : base;
+ *                              front = (cull && mode == GL_BACK)  ? 0xc6 : base;
+ *     emit { 0x1c413002, front, back }
+ *
+ * 0xc6 is DISCARD THIS FACE, measured: with 0xc6 in both slots a two-unit draw
+ * paints nothing at all, and with it in one slot exactly that winding vanishes
+ * (wc3dmultitex `cull`, 2026-08-18).
+ *
+ * WHY THIS EXISTS AS A SEPARATE HELPER, and why the single-unit stream does not
+ * use it.  Measured on hardware, same geometry and same state block:
+ *
+ *   one unit,  routine 0x1b   culls, and the 0xc6 packet makes NO difference
+ *   two units, routine 0x22   does NOT cull on its own; 0xc6 is what culls
+ *   two units, routine 0x20   does not cull even WITH 0xc6
+ *
+ * So the one-unit cull routines carry the test inside the microcode, the two-unit
+ * one consults this register, and both the routine and the register are required.
+ * Emitting 0xc6 on the single-unit path would be harmless but would change every
+ * byte-identical stream this driver has proved, so it is deliberately not done.
+ *
+ * `front_ccw` is this client's device-space flag, which is the INVERSE of the
+ * vendor's glimFrontFace (see wc3c_cull_control, where front_ccw picks the
+ * vendor's GL_CW word).  Substituting it into the rule above collapses to: the
+ * front slot takes 0xc6 when front_ccw and cull_front agree, the back slot when
+ * they differ -- and that is the assignment the hardware run confirmed, the other
+ * one culling the wrong face.
+ */
+static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
+				       int textured, uint32_t fn[2])
+{
+	uint32_t base = textured ? 0xc5u : 0xc4u;
+
+	fn[0] = fn[1] = base;
+	if (!cull || !cull->enabled)
+		return;
+	if (!cull->front_ccw == !cull->cull_front)
+		fn[0] = 0xc6u;		/* front */
+	else
+		fn[1] = 0xc6u;		/* back */
+}
+
 /* The execution function this cull/texture combination selects. */
 static inline uint32_t wc3c_cull_exec_function(const struct wc3c_cull_state *c,
 					       int textured)
@@ -2027,11 +2077,36 @@ wc3c_emit_texture_state_units(
 		wc3c_end(s);
 	}
 
-	/* Cull functions follow the vertex output function: 0xc5 when it is 0xbe. */
+	/* Cull functions follow the vertex output function: 0xc5 when it is 0xbe.
+	 * A two-unit stream that culls REPLACES this pair afterwards -- see
+	 * wc3c_emit_cull_functions, which is why this one stays unconditional and
+	 * every single-unit stream is byte-identical. */
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
 	wc3c_put(s, 0x1c413002);
 	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
 	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
+	wc3c_end(s);
+}
+
+/*
+ * The per-face cull functions again, for a TWO-UNIT stream that culls.
+ *
+ * Emit this AFTER the texture block (which writes the pass-through pair) and
+ * after any fragment block, i.e. last among the state entries -- that is the
+ * position the hardware run used.  Nothing else needs it: with one unit the cull
+ * routines do their own test and this register is inert.
+ */
+static inline void wc3c_emit_cull_functions(struct wc3c_stream *s,
+					   const struct wc3c_cull_state *cull,
+					   int textured)
+{
+	uint32_t fn[2];
+
+	wc3c_cull_functions(cull, textured, fn);
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c413002);
+	wc3c_put(s, fn[0]);
+	wc3c_put(s, fn[1]);
 	wc3c_end(s);
 }
 
@@ -2424,12 +2499,42 @@ static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
  *
  * There is no total vertex count anywhere: the primitive ends at 0x61c00000, and
  * the vendor's producer supplies no count either.
+ *
+ * `exec_function` IS A REAL PARAMETER IN THE VENDOR, and the whole culling
+ * question turns on it.  The chain, all of it read out of /clean/rhel3_wildcat_dri:
+ *
+ *   1. __TC3ValidateFunctions@00139acc builds the vertex-state mask:
+ *        uVar5 = polygonModeFront != Back ? 0x20 : 0;
+ *        uVar5 |= bCullFaceEnabled ? 8 : 0;          <-- CULL IS BIT 3
+ *        mask |= 0x80 when ((ef & 0x300) && (ef & 0x80600))   <-- two units
+ *        mask |= 4    when ((ef & 0x300) || fog)              <-- textured
+ *   2. __TC3FillVertexExecAddressTable@001399ba then sets
+ *        dwTrianglesExecAddress = __TC3VertexFunctionTable[mask] << 22 | 0x70000401
+ *   3. __TC3VertexFunctionTable@0022fb60, bytes read directly: indices 0x80..0x87
+ *      are all 0x20 and 0x88..0x9f are all 0x22.  So two units select 0x20, and
+ *      two units with ANY cull bit select 0x22.
+ *   4. __TCDrawArraysGeneric@0016e992 -- the per-attribute producer itself --
+ *      builds the position word from `aSegmentIds[mode + 0xc]`, and the
+ *      WCGLContext layout makes that identity exact: aSegmentIds is at 82812 and
+ *      activeVertexExecAddresses at 82860 = 82812 + 4 * 0xc, so
+ *      aSegmentIds[mode + 0xc] IS activeVertexExecAddresses[mode].  For
+ *      GL_TRIANGLES that is dwTrianglesExecAddress from step 2.
+ *
+ * Two units + culling + XYZ3 therefore emits 0x78800401, and only two routines
+ * are reachable this way, which is why anything else is refused.
+ *
+ * One boundary the same functions draw, worth knowing before widening this:
+ * with user clip planes enabled the vendor overwrites the whole exec table with
+ * 0x79000401 (routine 0x24), and (mask & 0x18) == 0x18 with
+ * glimCullFaceMode == GL_FRONT_AND_BACK clears mask bit 0x10.  This client emits
+ * neither user clip planes nor GL_FRONT_AND_BACK culling (see wc3c_cull_state).
  */
-static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
-					    const float *vertices,
-					    uint32_t n_vertices, int rgba)
+static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
+						const float *vertices,
+						uint32_t n_vertices, int rgba,
+						uint32_t exec_function)
 {
-	uint32_t exec_word = (WC3C_EXEC_FUNCTION_STR << 22) | 0x70000401;
+	uint32_t exec_word = (exec_function << 22) | 0x70000401;
 	uint32_t vertex_cmd = (exec_word & 0x8ffffbfe) | 0x70000401 | 1;
 	uint32_t color_cmd = rgba ? 0x30004004u : 0x30004003u;
 	uint32_t color_n = rgba ? 4u : 3u;
@@ -2439,7 +2544,9 @@ static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
 	uint32_t v;
 
 	if (!n_vertices || n_vertices % 3u ||
-	    n_vertices > WC3C_MAX_PRIM_TRI_VERTICES) {
+	    n_vertices > WC3C_MAX_PRIM_TRI_VERTICES ||
+	    (exec_function != WC3C_EXEC_FUNCTION_STR &&
+	     exec_function != WC3C_EXEC_FUNCTION_CULL_STR)) {
 		s->failed = 1;
 		return;
 	}
@@ -2477,6 +2584,18 @@ static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
 	*w++ = 0x61c00000;
 	wc3c_commit(s, need);
 	wc3c_end(s);
+}
+
+/*
+ * The non-culling form, kept so every existing caller and the oracle see an
+ * unchanged word sequence.
+ */
+static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
+					    const float *vertices,
+					    uint32_t n_vertices, int rgba)
+{
+	wc3c_emit_triangles_attr_exec(s, vertices, n_vertices, rgba,
+				      WC3C_EXEC_FUNCTION_STR);
 }
 
 /*
