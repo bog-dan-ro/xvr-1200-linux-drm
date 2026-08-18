@@ -155,6 +155,108 @@ static unsigned next_pow2(unsigned v)
 	return n;
 }
 
+/* One aperture pixel as R,G,B (bytes ascending are R,G,B,X). */
+static void read_px(const uint8_t *px, unsigned stride_px, unsigned x,
+		    unsigned y, uint8_t out[3])
+{
+	const volatile uint8_t *p = px + ((size_t)y * stride_px + x) * 4;
+
+	out[0] = p[0];
+	out[1] = p[1];
+	out[2] = p[2];
+}
+
+static int px_is(const uint8_t got[3], const uint8_t want[3])
+{
+	return got[0] == want[0] && got[1] == want[1] && got[2] == want[2];
+}
+
+/*
+ * Explain the FIRST bad sample instead of just naming it.
+ *
+ * Three different faults look identical from a single read and have opposite
+ * fixes, so the diagnosis has to be captured when it fires -- this failure has
+ * historically been 2 runs in 12 and would not reproduce for a whole session
+ * afterwards (findings/profile/handoff_multitexture_mesa_2026-08-18.md step 1).
+ *
+ *   RE-READ DIFFERS       the first read raced the write.  This host has shown
+ *                         BAR0 read-coherency problems before; wc3dtexdraw
+ *                         carries the same diagnostic.  Then the ordering bug
+ *                         is in the TEST, not the driver.
+ *   STABLE, == the clear  the rasteriser genuinely never wrote the pixel.  Its
+ *                         position says where: x = 0 is the first column of
+ *                         Cougar 0's half of the column-split target, and
+ *                         x = W/2 the first column of Cougar 1's.
+ *   STABLE, something else  somebody overwrote it after the draw.  A framebuffer
+ *                         console flush used to do exactly this -- fbcon shares
+ *                         IMAGE0 and its damage worker had no ownership test --
+ *                         which is why wildcat_fb_dirty now drops console damage
+ *                         while a DRM master owns the scanout.  Console pixels
+ *                         here mean that guard is missing or bypassed.
+ *
+ * The sweeps say whether the miss is one pixel, a whole column (a per-Cougar
+ * edge), or a whole row (a stride or scissor edge).
+ */
+static void explain_bad_pixel(const uint8_t *px, unsigned stride_px,
+			      unsigned bx, unsigned by, const uint8_t want[3])
+{
+	uint8_t first[3], again[3], c[3];
+	unsigned x, y, col_bad = 0, row_bad = 0, shown;
+
+	read_px(px, stride_px, bx, by, first);
+	read_px(px, stride_px, bx, by, again);
+	printf("  DIAG (%u,%u): first read %u,%u,%u  re-read %u,%u,%u -- %s\n",
+	       bx, by, first[0], first[1], first[2], again[0], again[1],
+	       again[2],
+	       !px_is(first, again) ? "UNSTABLE: the aperture read raced the "
+				      "write, fix the test's ordering" :
+	       px_is(again, want) ? "now CORRECT: the first read was early" :
+	       (!again[0] && !again[1] && !again[2]) ?
+			"STABLE and the CLEAR colour: the pixel was never "
+			"written" :
+			"STABLE and neither the clear nor the fill: something "
+			"overwrote it after the draw");
+
+	printf("  DIAG neighbourhood (x %u..%u, y %u..%u), '.' = correct:\n",
+	       bx, bx + 7, by, by + 3);
+	for (y = by; y < by + 4 && y < H; y++) {
+		printf("    y=%-5u", y);
+		for (x = bx; x < bx + 8 && x < W; x++) {
+			read_px(px, stride_px, x, y, c);
+			if (px_is(c, want))
+				printf("  .        ");
+			else
+				printf("  %3u,%3u,%3u", c[0], c[1], c[2]);
+		}
+		printf("\n");
+	}
+
+	for (y = 0; y < H; y++) {
+		read_px(px, stride_px, bx, y, c);
+		col_bad += !px_is(c, want);
+	}
+	for (x = 0; x < W; x++) {
+		read_px(px, stride_px, x, by, c);
+		row_bad += !px_is(c, want);
+	}
+	printf("  DIAG column x=%u: %u/%u rows wrong;  row y=%u: %u/%u columns "
+	       "wrong\n", bx, col_bad, H, by, row_bad, W);
+
+	/* The other Cougar's first column, for the same row and for its own
+	 * whole column: a column-split artefact is symmetric, a one-off is not. */
+	shown = W / 2;
+	read_px(px, stride_px, shown, by, c);
+	col_bad = 0;
+	for (y = 0; y < H; y++) {
+		uint8_t v[3];
+
+		read_px(px, stride_px, shown, y, v);
+		col_bad += !px_is(v, want);
+	}
+	printf("  DIAG Cougar 1 first column x=%u: (%u,%u)=%u,%u,%u, %u/%u "
+	       "rows wrong\n", shown, shown, by, c[0], c[1], c[2], col_bad, H);
+}
+
 /*
  * Verify every sampled pixel of IMAGE0 is the last quad's colour.  Returns 0 on
  * success.  Samples a lattice rather than the whole frame: a fill that missed
@@ -188,6 +290,10 @@ static int check_fill_image(unsigned quads)
 				printf("  FAIL at (%u,%u): got %u,%u,%u "
 				       "want %u,%u,%u\n", x, y, p[0], p[1],
 				       p[2], want[0], want[1], want[2]);
+			/* Diagnose the first one only: the sweeps it runs are
+			 * a whole column and a whole row of aperture reads. */
+			if (!bad)
+				explain_bad_pixel(px, stride_px, x, y, want);
 			bad++;
 		}
 	/* The four exact corners matter most -- they are where a viewport or
@@ -208,6 +314,10 @@ static int check_fill_image(unsigned quads)
 				       "%u,%u,%u want %u,%u,%u\n", c[i].x,
 				       c[i].y, p[0], p[1], p[2], want[0],
 				       want[1], want[2]);
+				if (!bad)
+					explain_bad_pixel(px, stride_px,
+							  c[i].x, c[i].y,
+							  want);
 				bad++;
 			}
 		}

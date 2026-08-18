@@ -378,6 +378,27 @@ const struct drm_connector_funcs wildcat_conn_funcs = {
 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
 };
 
+/*
+ * Does a userspace DRM master own the device right now?
+ *
+ * Exactly the test drm_master_internal_acquire() makes.  That helper is
+ * EXPORT_SYMBOL'd but declared only in drivers/gpu/drm/drm_internal.h, and both
+ * fields it reads are public (include/drm/drm_device.h), so the test is made
+ * here rather than reaching into a private header.  Unlike the helper this
+ * returns with the mutex DROPPED: the caller only needs the answer, not the
+ * exclusion, because a master that appears immediately afterwards is a master
+ * whose own first commit will repaint anyway.
+ */
+static bool wc_userspace_master_owns(struct drm_device *dev)
+{
+	bool owned;
+
+	mutex_lock(&dev->master_mutex);
+	owned = dev->master != NULL;
+	mutex_unlock(&dev->master_mutex);
+	return owned;
+}
+
 /* DIRTYFB defines num_clips==0 as a full-frame update.  Preserve that
  * distinction by turning it into an explicit clip before the atomic helper:
  * wildcat_pipe_update deliberately skips an unchanged primary plane with no
@@ -391,6 +412,41 @@ static int wildcat_fb_dirty(struct drm_framebuffer *fb,
 			    unsigned int num_clips)
 {
 	struct drm_clip_rect full;
+
+	/*
+	 * THE CONSOLE MUST NOT WRITE A SCANOUT BUFFER SOMEBODY ELSE OWNS.
+	 *
+	 * fbcon shares IMAGE0 with whoever is drawing into it -- wc3d_plan_target's
+	 * display target is at VRAM offset 0, which is also where the fbdev
+	 * framebuffer is flushed -- and in 6.12 nothing upstream keeps the two
+	 * apart.  drm_fb_helper_fb_dirty() calls .dirty from its damage worker with
+	 * no ownership test whatsoever; the drm_master_internal_acquire() guards in
+	 * drm_fb_helper.c sit on setcmap, pan, blank and restore, never on damage.
+	 * So one printk or one `echo > /dev/tty0` blits shmem console pixels into
+	 * the render target, on a workqueue, at a moment neither side chose.
+	 *
+	 * Measured before this guard existed: with `echo > /dev/tty0` looping,
+	 * tests/wc3dscene -F 3 -C failed 5 runs in 8, its viewport fill coming back
+	 * as console pixels instead of the last quad's colour.  Xorg's screen is
+	 * exposed to exactly the same overwrite.
+	 *
+	 * The in-kernel console client is the side that yields, and it can be told
+	 * apart for free: drm_fbdev_shmem_helper_fb_dirty passes file_priv == NULL,
+	 * while every userspace DIRTYFB arrives from drm_mode_dirtyfb_ioctl with a
+	 * real file.  So this cannot affect Xorg's own damage.
+	 *
+	 * Skipped console damage is DROPPED, not deferred: the helper has already
+	 * consumed the clip, and returning an error to make it retry would trip its
+	 * drm_WARN_ONCE.  That is the same thing that happens to console text
+	 * written while X owns the screen from another VT -- and it comes back the
+	 * same way, because dropping the master runs drm_client_dev_restore(), whose
+	 * modeset changes the plane's framebuffer and so repaints the whole console.
+	 */
+	if (!file_priv && wc_userspace_master_owns(fb->dev)) {
+		drm_dbg_kms(fb->dev,
+			    "console damage dropped: a DRM master owns the scanout\n");
+		return 0;
+	}
 
 	if (!num_clips) {
 		full.x1 = 0;
