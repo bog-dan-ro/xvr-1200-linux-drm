@@ -176,7 +176,7 @@ static void build_triangle(uint32_t exec_fn, int order)
 	uint32_t begin1 = (exec_word & 0x8ffffbfe) | iva | 3;	/* count=3 in bits[8:0] */
 	float xscale = (float)W * 0.5f;
 	float yscale = (float)H * 0.5f;
-	float zscale = (float)(0.5 * 2147483647.0);
+	float zscale = (float)(0.5 * 4294967040.0);	/* RHEL3 dwDepthMaxValue */
 	/* 3 verts: RGB colour + NDC position. order 0 = colour-first [r,g,b,x,y,z]
 	 * (§16); order 1 = position-first [x,y,z,r,g,b] (tests the IVA layout). */
 	static const float V[3][6] = {

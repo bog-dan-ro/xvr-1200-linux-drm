@@ -82,7 +82,7 @@ static void build_triangle(const float mvp[16])
 	uint32_t begin1 = (exec_word & 0x8ffffbfe) | iva | 3;
 	float xscale = (float)W * 0.5f;
 	float yscale = (float)H * 0.5f;
-	float zscale = (float)(0.5 * 2147483647.0);
+	float zscale = (float)(0.5 * 4294967040.0);	/* RHEL3 dwDepthMaxValue */
 	static const float V[3][6] = {
 		{ 1,0,0,  0.0f,  0.8f, 0 },	/* red   top          */
 		{ 0,1,0, -0.8f, -0.8f, 0 },	/* green bottom-left  */

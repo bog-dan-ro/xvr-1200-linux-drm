@@ -1137,11 +1137,33 @@ static inline void wc3c_emit_transform_identity(struct wc3c_stream *s)
 }
 
 /*
- * Exact Solaris ogl_ifb_eval_vp_xform transaction for a full-surface viewport
- * at (0,0) with depth range [0,1], followed by the companion block the same
- * validator always appends.  The vendor performs the centre addition in double
- * precision against the constant 4096.005 and derives the depth scale from the
- * double 2147483647.0; both are reproduced exactly here.
+ * The full-surface viewport at (0,0) with depth range [0,1], followed by the
+ * companion block the vendor validator always appends.  The x/y operands are
+ * the Solaris ogl_ifb_eval_vp_xform transaction: the centre addition is done in
+ * double precision against the constant 4096.005, reproduced exactly here.
+ *
+ * THE Z OPERANDS ARE RHEL3'S, NOT SOLARIS'S, AND THEY DIFFER BY A FACTOR OF TWO.
+ * RHEL3 __CGValidateGeometry@000fc134 (/clean/rhel3_wildcat_dri) computes
+ *
+ *   half    = (double)(unsigned)dwDepthMaxValue * 0.5   ; 0.5 is [0x0022c808]
+ *   ZScale  = (glimDepthFar - glimDepthNear) * half
+ *   ZCenter = (glimDepthNear + glimDepthFar) * half
+ *
+ * and WCRendInitializeContext@0004f042 sets dwDepthMaxValue = 0xffffff00, so a
+ * [0,1] range gives ZScale = ZCenter = 0.5 * 0xffffff00 = 2147483520.0.  That
+ * maps normalized device z [-1,1] onto [0, 0xffffff00] -- exactly the range the
+ * CLEAR ioctl converts a UNORM32 clear value into (wc_depth_unorm_to_native(),
+ * the same 0xffffff00), and exactly what RHEL3's own
+ * flReadPixelsDepthNormalizationScale = 2^-32 reads back.
+ *
+ * Solaris arrives at half that: diDrdSetDepthRange@0x001778a0 halves the range
+ * itself and ogl_ifb_eval_vp_xform then scales by 2147483647.0, giving
+ * 1073741823.5 (0x4e800000).  This emitter used that value, so every fragment
+ * landed at half the depth the CLEAR wrote -- invisible while a frame clears
+ * depth to 1.0 (everything passes either way, which is every game frame) and
+ * wrong the moment anything clears depth to a middle value or reads a rendered
+ * depth back.  Measured before the fix with piglit `readpix-z`: a fragment at
+ * window z 1.0 read back 0.4987 and one at 0.5 read back 0.2512.
  *
  * The kernel validator accepts only these fixed companion words and checks the
  * window-extent operand against its own target, so `height` must be the live
@@ -1152,7 +1174,7 @@ static inline void wc3c_emit_viewport(struct wc3c_stream *s,
 {
 	float xscale = (float)width * 0.5f;
 	float yscale = (float)height * 0.5f;
-	float zscale = (float)(0.5 * 2147483647.0);
+	float zscale = (float)(0.5 * 4294967040.0);
 
 	wc3c_begin(s, WC3C_CMD_STATE_VIEWPORT);
 	wc3c_put(s, 0x10808006);

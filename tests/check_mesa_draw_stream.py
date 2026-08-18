@@ -302,7 +302,8 @@ def expected_viewport(width, height):
     """wc3c_emit_viewport for this target, derived independently."""
     xscale = f32(width * 0.5)
     yscale = f32(height * 0.5)
-    zscale = f32(0.5 * 2147483647.0)
+    # RHEL3 __CGValidateGeometry@000fc134: 0.5 * (double)(unsigned)0xffffff00
+    zscale = f32(0.5 * 4294967040.0)
     words = [
         0x10808006,
         f32_bits(xscale),
