@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	24	/* ABI 1.24: both texture units in one pass */
+#define DRM_WILDCAT_ABI_MINOR	25	/* ABI 1.25: per-attribute two-unit triangles */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -66,6 +66,13 @@
  * see findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 9.
  */
 #define DRM_WILDCAT_FEATURE_MULTITEXTURE	(1ULL << 16)
+/*
+ * ABI 1.25.  CMD_PRIM_TRIANGLES_ATTR: the per-attribute vertex stream, which is
+ * what actually delivers a second texture coordinate set.  Separate from
+ * FEATURE_MULTITEXTURE because 1.24 can bind both units and still only feed one
+ * coordinate set to them.
+ */
+#define DRM_WILDCAT_FEATURE_MULTITEX_COORDS	(1ULL << 17)
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -289,6 +296,38 @@ struct drm_wildcat_2d {
  * is not implemented anywhere above this.
  */
 #define DRM_WILDCAT_CMD_STATE_TEXCOORD	18
+/*
+ * ABI 1.25: a triangle list built from PER-ATTRIBUTE commands instead of packed
+ * vertices -- the only way to carry two texture coordinate sets.
+ *
+ * The packed interleaved vertex has exactly one texcoord field, and its
+ * four-component code is one PROJECTIVE (s,t,r,q): hardware-measured, one
+ * half-texture transition across a quad at q=1 and three at q=0.5, with unit 1
+ * receiving no per-vertex coordinate at all
+ * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).  The
+ * vendor's own two-unit producer __TCDrawArraysGeneric@0016e992 therefore emits
+ * one command per attribute per vertex, and this class transcribes it:
+ *
+ *   0x6201433a                          begin GL_TRIANGLES, one word
+ *   per vertex, in the vendor's order:
+ *     0x30002002  s0 t0                 unit 0 coordinate
+ *     0x3000f002  s1 t1                 unit 1 coordinate
+ *     0x30004003  r g b                 colour, or 0x30004004 + r g b a
+ *     0x78000401  x y z                 position, vertex count 1 in bit 0
+ *   0x61c00000                          end
+ *
+ * The attribute field is bits [15:12] of the 0x3 class: 0x2 is coordinate set 0
+ * and 0xf is set 1 (__TCTexCoordCmds@00233c40, confirmed against the two literal
+ * stores in __TCMultiTexCoord2f@0021b174/0021b17c), 0x4 is colour
+ * (__TCVertexCmds@00233c2c indexed by component count).  The position word is
+ * (exec & 0x8ffffbfe) | 0x70000401 | 1, which for two units' execution routine
+ * 0x20 is exactly the execution address itself.
+ *
+ * 14 words per vertex, or 15 with vertex alpha, against the 9 a packed
+ * single-texture vertex costs -- but half as many vertices, draws and state
+ * blocks, which is the point.
+ */
+#define DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR	19
 
 /*
  * Typed entries one DRAW may carry.

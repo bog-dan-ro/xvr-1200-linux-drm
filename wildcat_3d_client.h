@@ -46,6 +46,7 @@
 #define WC3C_CMD_PRIM_POINTS		16u
 #define WC3C_CMD_PRIM_LINES		17u
 #define WC3C_CMD_STATE_TEXCOORD		18u
+#define WC3C_CMD_PRIM_TRIANGLES_ATTR	19u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -2264,6 +2265,85 @@ static inline void wc3c_emit_triangles_st2_rgba(struct wc3c_stream *s,
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
 				WC3C_ST2_RGBA_FLOATS_PER_VERTEX, 0x70024400,
 				WC3C_EXEC_FUNCTION_STR);
+}
+
+/*
+ * ABI 1.25 -- the per-attribute triangle list, and the only stream that carries
+ * TWO texture coordinate sets.
+ *
+ * The packed vertex cannot: its four-component texcoord code is one PROJECTIVE
+ * (s,t,r,q), measured on hardware as one half-texture transition across a quad
+ * at q=1 and three at q=0.5, with unit 1 getting no per-vertex coordinate at all
+ * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).  So
+ * this transcribes what the vendor's own two-unit producer
+ * __TCDrawArraysGeneric@0016e992 emits, in its order: unit 0's coordinate, unit
+ * 1's coordinate, colour, position -- one command each, every vertex.
+ *
+ * `vertices` is the SAME layout the packed two-unit form takes,
+ * [s0,t0,s1,t1,r,g,b,x,y,z] or [s0,t0,s1,t1,r,g,b,a,x,y,z], so a caller can
+ * switch emitters without repacking.
+ *
+ * Command words, all from tables read out of the vendor image:
+ *   0x30002002 / 0x3000f002  __TCTexCoordCmds@00233c40, attribute field
+ *                            bits [15:12] = 0x2 for coordinate set 0 and 0xf for
+ *                            set 1, low byte the component count.  Confirmed
+ *                            against the two literal stores in
+ *                            __TCMultiTexCoord2f@0021b174 / 0021b17c.
+ *   0x30004003 / 0x30004004  __TCVertexCmds@00233c2c indexed by colour component
+ *                            count (the label sits three words earlier; the
+ *                            compiler indexes one contiguous region).
+ *   (exec & 0x8ffffbfe) | 0x70000401 | 1   position, from
+ *                            __TCCacheDrawArraysV4CITable[vertexComponents + 4].
+ *                            For two units' routine 0x20 that is 0x78000401 --
+ *                            the execution address itself, because bit 0 is the
+ *                            per-command vertex count of one.
+ *
+ * There is no total vertex count anywhere: the primitive ends at 0x61c00000, and
+ * the vendor's producer supplies no count either.
+ */
+static inline void wc3c_emit_triangles_attr(struct wc3c_stream *s,
+					    const float *vertices,
+					    uint32_t n_vertices, int rgba)
+{
+	uint32_t exec_word = (WC3C_EXEC_FUNCTION_STR << 22) | 0x70000401;
+	uint32_t vertex_cmd = (exec_word & 0x8ffffbfe) | 0x70000401 | 1;
+	uint32_t color_cmd = rgba ? 0x30004004u : 0x30004003u;
+	uint32_t color_n = rgba ? 4u : 3u;
+	uint32_t stride = 4u + color_n + 3u;
+	uint32_t v;
+
+	if (!n_vertices || n_vertices % 3u ||
+	    n_vertices > WC3C_MAX_PRIM_TRI_VERTICES) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES_ATTR);
+	wc3c_put(s, 0x6201433a);
+	for (v = 0; v < n_vertices; v++) {
+		const float *p = vertices + (size_t)v * stride;
+		uint32_t i;
+
+		wc3c_put(s, 0x30002002);
+		wc3c_put_f(s, p[0]);
+		wc3c_put_f(s, p[1]);
+		wc3c_put(s, 0x3000f002);
+		wc3c_put_f(s, p[2]);
+		wc3c_put_f(s, p[3]);
+		wc3c_put(s, color_cmd);
+		for (i = 0; i < color_n; i++)
+			wc3c_put_f(s, p[4 + i]);
+		wc3c_put(s, vertex_cmd);
+		for (i = 0; i < 3u; i++)
+			wc3c_put_f(s, p[4 + color_n + i]);
+	}
+	wc3c_put(s, 0x61c00000);
+	wc3c_end(s);
+}
+
+/* Words one per-attribute vertex occupies: four command words plus its floats. */
+static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
+{
+	return 2u + n_vertices * (4u + (4u + (rgba ? 4u : 3u) + 3u));
 }
 
 /*

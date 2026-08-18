@@ -1,53 +1,49 @@
 // SPDX-License-Identifier: MIT
 /*
- * Multitexture gate: does the hardware feed FOUR packed coordinate floats to
- * TWO texture units, 2 + 2?
+ * Multitexture on hardware: does either vertex stream deliver TWO texture
+ * coordinate sets?
  *
- * Everything else this probe sends is proven RE, enumerated word by word in
+ * Everything but the vertex stream is proven RE, enumerated word by word in
  * findings/phase7_dri/multitexture_call_chain_2026-08-17.md: the two 0x6d
  * environment records with unit 1's own combine equation, the 0x54ff00ff ->
  * 0x540800ff route/mode word, one 0x62380007 sampler group per unit routed with
  * 0x5c000001 / 0x5c000002 because the unit index IS the Cougar index, both
  * units' identity texture matrix and no-texgen selectors, texcoord function
  * 0xa6, vertex mode bit 0x20, clip output 0x96, packed-vertex selector 0x21 and
- * execution function 0x20.
+ * execution routine 0x20.
  *
- * The ONE thing under test is the vertex layout.  The vendor never packs two
- * coordinate sets -- its interleaved vertex carries exactly one and its
- * two-unit producer emits a command per attribute per vertex instead -- but the
- * four-component texcoord code (0x20000) is a proven part of the header format
- * and the microcode routine two units select is the same one the working
- * three-component path uses.  So this is a hypothesis, and this probe is how it
- * lives or dies.
+ * TWO STREAMS, one question:
  *
- * THE TEST.  Two textures that vary along DIFFERENT screen axes, so every
- * failure mode is a different picture rather than just "wrong":
+ *   q1 / split (ABI 1.24, packed)  a vertex declaring four coordinate floats.
+ *       ANSWERED: they are ONE PROJECTIVE (s,t,r,q), not two (s,t) pairs.  With
+ *       float 3 = 1.0 the half-texture boundary crosses the quad once; with 0.5
+ *       it crosses three times, because s/q then covers 0..2 and wraps.  Unit 1
+ *       gets no per-vertex coordinate at all.
+ *
+ *   attr (ABI 1.25, per attribute)  one 0x3000200N / 0x3000f00N command per unit
+ *       per vertex, which is what the vendor's own __TCDrawArraysGeneric emits.
+ *       This is the stream that must separate the units.
+ *
+ * THE TEST.  Two textures that vary along the SAME texture axis, driven by
+ * DIFFERENT vertex floats, so the two units' contributions land on different
+ * SCREEN axes and every failure mode is a different picture:
  *
  *   unit 0 texture: s < 0.5 -> 25% grey      s >= 0.5 -> white
  *   unit 1 texture: s < 0.5 -> red           s >= 0.5 -> blue
  *
- * and per vertex, s0 = horizontal position while s1 = VERTICAL position.  Both
- * units are GL_MODULATE over a white vertex colour, so the product is:
+ * float 0 is the horizontal position and float 2 the vertical, both units
+ * GL_MODULATE over a white vertex colour, so a correct two-set stream paints:
  *
- *                 left (s0<0.5)      right (s0>0.5)
- *   top (s1<0.5)  dark red 40/0/0    bright red ff/0/0
- *   bot (s1>0.5)  dark blue 0/0/40   bright blue 0/0/ff
+ *                 left (float0<0.5)   right (float0>0.5)
+ *   top  (f2<0.5) dark red 40/0/0     bright red ff/0/0
+ *   bot  (f2>0.5) dark blue 0/0/40    bright blue 0/0/ff
  *
- *   PASS            all four quadrants distinct as above -- the units read
- *                   floats [0..1] and [2..3] independently.
- *   two columns     only a left/right split: both units read the SAME
- *                   coordinate pair.
- *   two rows        only a top/bottom split: the units are swapped, or unit 0
- *                   read floats [2..3].
- *   flat grey       unit 1 contributed nothing: its combine equation, its
- *                   sampler routing or its coordinate never arrived.
- *   uniform tint    unit 1 sampled one texel for every fragment -- the
- *                   configuration-word / texel-(0,0) failure shape.
- *
- * The vertical mapping itself is not asserted (the window-y sign is a viewport
- * property settled elsewhere): the gate requires the two s0<0.5 samples to be
- * the two dark colours and the two s0>0.5 samples the two bright ones, each
- * exactly once, and reports which orientation it saw.
+ * Two sample points cannot tell a constant texel from a scaled or wrapped
+ * coordinate, so the verdict is taken from PROFILES -- twelve samples across the
+ * middle row and twelve down the middle column -- and from the transition count
+ * on each axis.  `swap` exchanges the two images: if the contributions exchange,
+ * each unit really is sampling its own texture through its own routed sampler
+ * group, which is how that was established rather than assumed.
  *
  * Run only with:
  *   display_target=1 double_buffer=0 pbuffer_clear=0
@@ -489,6 +485,13 @@ static void put_vertex(float *v, float u, float t, float x, float y)
 	v[9] = 0.0f;
 }
 
+/*
+ * `attr_stream` picks the per-attribute primitive (ABI 1.25) over the packed one.
+ * Same vertex array either way -- that is the whole point of matching the
+ * layouts -- so this is a clean A/B on the ONE thing that differs.
+ */
+static int attr_stream;
+
 static void emit_quad(void)
 {
 	float v[6 * WC3C_ST2_FLOATS_PER_VERTEX];
@@ -503,7 +506,10 @@ static void emit_quad(void)
 	put_vertex(p, 1.0f, 1.0f,  QUAD,  QUAD); p += n;
 	put_vertex(p, 0.0f, 1.0f, -QUAD,  QUAD);
 
-	wc3c_emit_triangles_st2(&stream, v, 6);
+	if (attr_stream)
+		wc3c_emit_triangles_attr(&stream, v, 6, 0);
+	else
+		wc3c_emit_triangles_st2(&stream, v, 6);
 }
 
 static unsigned quad_coord(unsigned span, int upper)
@@ -714,6 +720,32 @@ static int run_gate(const char *title)
 	 * BEFORE looking is what turns "float 3 behaves oddly" into "float 3 is
 	 * q".
 	 */
+	if (attr_stream) {
+		/*
+		 * THE PER-ATTRIBUTE STREAM.  Each unit now gets its own
+		 * 0x3000200N / 0x3000f00N command every vertex, so float 0 must
+		 * move unit 0's sample across the quad and float 2 must move
+		 * unit 1's down it -- one transition on EACH axis, independently.
+		 * That is the thing the packed vertex could not do.
+		 */
+		left_ok = transitions(profile_row) == 1;
+		right_ok = transitions(profile_col) == 1;
+		check(left_ok,
+		      "unit 0's coordinate varies across: one transition");
+		check(right_ok,
+		      "unit 1's OWN coordinate varies down: one transition");
+		check(left_ok && right_ok &&
+		      (profile_row[0] != profile_col[PROFILE_N - 1]),
+		      "the two units sample independently, on different axes");
+		if (left_ok && right_ok)
+			printf("  ==> 0x3000f002 delivers a SECOND per-vertex "
+			       "coordinate set to unit 1\n");
+		else
+			printf("  ==> the per-attribute stream did not separate "
+			       "the two units\n");
+		return left_ok && right_ok ? 0 : 1;
+	}
+
 	{
 		unsigned expect = coord_t1 == 1.0f ? 1u : 3u;
 
@@ -862,6 +894,19 @@ int main(int argc, char **argv)
 	}
 	if (!which || !strcmp(which, "split"))
 		ret |= run_gate("comparison: the same run with q = 0.5");
+	/* ABI 1.25: the same quad through the per-attribute stream. */
+	if (!which || !strcmp(which, "attr")) {
+		if (!(info.features & DRM_WILDCAT_FEATURE_MULTITEX_COORDS)) {
+			check(0, "FEATURE_MULTITEX_COORDS advertised");
+			ret |= 1;
+		} else {
+			attr_stream = 1;
+			coord_t1 = 1.0f;
+			ret |= run_gate("per-attribute stream: two coordinate sets");
+			coord_t1 = 0.5f;
+			attr_stream = 0;
+		}
+	}
 
 free_tex:
 	t0.op = DRM_WILDCAT_TEX_FREE;

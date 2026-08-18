@@ -162,16 +162,19 @@ group_texdraw() {
 	probe wc3dtexdraw_restore 120 ./probe/wc3dtexdraw "$NODE" restore
 }
 
-# ABI 1.24 multitexture.  A probe, not a gate: everything it sends but the
-# vertex LAYOUT is proven RE, and the layout is the hypothesis it exists to
-# settle -- findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 9.
-# Run the control first so "both units read one coordinate" is a measured
-# picture rather than an inference from the split run's failure.
+# Multitexture.  A probe, not a gate: everything but the vertex stream is proven
+# RE (findings/phase7_dri/multitexture_call_chain_2026-08-17.md), and the streams
+# are what these settle.  q1 and split are the ABI 1.24 packed vertex and assert
+# what it really does -- ONE projective (s,t,r,q), unit 1 getting no per-vertex
+# coordinate.  swap is the control that proves each unit samples its own texture
+# rather than assuming it.  attr is the ABI 1.25 per-attribute stream, the one
+# that has to separate the two units.
 group_multitex() {
 	have_module || { emit multitex SKIP "no $NODE"; return; }
 	probe wc3dmultitex_q1    120 ./probe/wc3dmultitex "$NODE" q1
 	probe wc3dmultitex_split 120 ./probe/wc3dmultitex "$NODE" split
 	probe wc3dmultitex_swap  120 ./probe/wc3dmultitex "$NODE" swap
+	probe wc3dmultitex_attr  120 ./probe/wc3dmultitex "$NODE" attr
 }
 
 group_fb() {

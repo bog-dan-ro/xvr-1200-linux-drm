@@ -830,6 +830,80 @@ int main(void)
 			      "five coordinate floats are refused");
 		}
 
+		/*
+		 * ABI 1.25: the per-attribute stream, the only one that carries
+		 * two coordinate sets.  Same vertex layout as the packed form,
+		 * different emission.
+		 */
+		{
+			float v[3 * WC3C_ST2_FLOATS_PER_VERTEX];
+			uint32_t start, k, w;
+			int words_ok = 1;
+
+			for (k = 0; k < 3 * WC3C_ST2_FLOATS_PER_VERTEX; k++)
+				v[k] = (float)k;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_triangles_attr(&stream, v, 3, 0);
+			check(!stream.failed &&
+			      stream.entries[0].type ==
+			      WC3C_CMD_PRIM_TRIANGLES_ATTR &&
+			      stream.entries[0].words ==
+			      wc3c_triangles_attr_words(3, 0) &&
+			      stream.entries[0].words == 44,
+			      "three per-attribute vertices are 44 words");
+			start = stream.entries[0].offset_words;
+			if (words[start] != 0x6201433a ||
+			    words[start + 43] != 0x61c00000)
+				words_ok = 0;
+			for (k = 0; k < 3; k++) {
+				uint32_t g = start + 1 + k * 14;
+				union { float f; uint32_t u; } bits;
+
+				if (words[g] != 0x30002002 ||
+				    words[g + 3] != 0x3000f002 ||
+				    words[g + 6] != 0x30004003 ||
+				    words[g + 10] != 0x78000401)
+					words_ok = 0;
+				/* the ten floats, in order, unmodified */
+				for (w = 0; w < 10; w++) {
+					uint32_t at = w < 2 ? g + 1 + w :
+						w < 4 ? g + 4 + (w - 2) :
+						w < 7 ? g + 7 + (w - 4) :
+							g + 11 + (w - 7);
+
+					bits.f = v[k * 10 + w];
+					if (words[at] != bits.u)
+						words_ok = 0;
+				}
+			}
+			check(words_ok,
+			      "each vertex is tex0, tex1, colour, position with its floats verbatim");
+			/* start is the begin word, so vertex 0's group starts at +1. */
+			check(words[start + 11] == 0x78000401,
+			      "the position word is execution routine 0x20, XYZ3, count 1");
+
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_triangles_attr(&stream, v, 3, 1);
+			check(!stream.failed &&
+			      stream.entries[0].words ==
+			      wc3c_triangles_attr_words(3, 1) &&
+			      stream.entries[0].words == 47 &&
+			      words[stream.entries[0].offset_words + 7] ==
+			      0x30004004,
+			      "vertex alpha selects colour command 0x30004004, 47 words");
+
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_triangles_attr(&stream, v, 2, 0);
+			check(stream.failed,
+			      "a per-attribute vertex count that is not a multiple of three is refused");
+		}
+
 		/* Two units are 2D-only, and unit 1 alone never reaches here. */
 		{
 			struct wc3c_texture_state cube = tex1;

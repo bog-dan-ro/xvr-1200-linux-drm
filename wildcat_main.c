@@ -301,7 +301,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_FB_TRANSFER |
 				  DRM_WILDCAT_FEATURE_POINTS_LINES |
 				  DRM_WILDCAT_FEATURE_TEXTURE_TARGETS |
-				  DRM_WILDCAT_FEATURE_MULTITEXTURE;
+				  DRM_WILDCAT_FEATURE_MULTITEXTURE |
+				  DRM_WILDCAT_FEATURE_MULTITEX_COORDS;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -1464,6 +1465,80 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    stride != validation->vertex_stride)
 			return -EINVAL;
 		break;
+	case DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR: {
+		/*
+		 * ABI 1.25.  A triangle list built from per-attribute commands,
+		 * the only stream that carries two texture coordinate sets --
+		 * the packed vertex's four-component code is one projective
+		 * (s,t,r,q) and unit 1 gets nothing from it
+		 * (multitexture_call_chain_2026-08-17.md section 10).
+		 *
+		 * Transcribed from __TCDrawArraysGeneric@0016e992, in its order:
+		 *
+		 *   0x6201433a                    begin, one word
+		 *   0x30002002 s0 t0              unit 0 coordinate
+		 *   0x3000f002 s1 t1              unit 1 coordinate
+		 *   0x30004003 r g b              colour, or 0x30004004 + a
+		 *   0x78000401 x y z              position; bits [27:22] are
+		 *                                 execution routine 0x20, bit 10
+		 *                                 is XYZ3 and bit 0 the count of
+		 *                                 one, so the literal pins all
+		 *                                 three
+		 *   0x61c00000                    end
+		 *
+		 * Every command word is pinned, so nothing but coordinates,
+		 * colours and positions can travel here.  There is no total
+		 * vertex count in the stream and the vendor's producer supplies
+		 * none; the count is derived from the word span and must still
+		 * be a multiple of three.
+		 */
+		u32 vstride, nverts, color_n, v;
+
+		if (n < 2 + 14 || hdr != 0x6201433a ||
+		    wc_cmd_word(cmd, off + n - 1) != 0x61c00000)
+			return -EINVAL;
+		switch (wc_cmd_word(cmd, off + 7)) {
+		case 0x30004003:
+			vstride = 14;
+			break;
+		case 0x30004004:
+			vstride = 15;
+			break;
+		default:
+			return -EINVAL;
+		}
+		color_n = vstride - 11;
+		if ((n - 2) % vstride)
+			return -EINVAL;
+		nverts = (n - 2) / vstride;
+		if (!nverts || nverts % 3 || nverts > 510)
+			return -EINVAL;
+		/*
+		 * The state this stream requires: both units bound, their
+		 * register blocks sent, the packed-vertex selector the two-unit
+		 * mask selects, and a vertex mode whose alpha bit agrees with
+		 * the colour command -- wc_vertex_mode_stride's two-unit 2D
+		 * answer is exactly four coordinate floats plus the colour plus
+		 * the position.
+		 */
+		if (validation->texture_units != 2 ||
+		    !validation->texture_bound ||
+		    !validation->texcoord_seen ||
+		    validation->vertex_selector != 0x21 ||
+		    validation->vertex_stride != vstride - 4)
+			return -EINVAL;
+		for (v = 0; v < nverts; v++) {
+			u32 g = off + 1 + v * vstride;
+
+			if (wc_cmd_word(cmd, g) != 0x30002002 ||
+			    wc_cmd_word(cmd, g + 3) != 0x3000f002 ||
+			    wc_cmd_word(cmd, g + 6) !=
+				    (color_n == 4 ? 0x30004004 : 0x30004003) ||
+			    wc_cmd_word(cmd, g + 7 + color_n) != 0x78000401)
+				return -EINVAL;
+		}
+		break;
+	}
 	case DRM_WILDCAT_CMD_FLUSH_TRAILER:		/* 7-word PassThrough trailer */
 		if (n != ARRAY_SIZE(wc_flush_trailer))
 			return -EINVAL;
