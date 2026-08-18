@@ -51,6 +51,7 @@
  */
 #define _GNU_SOURCE
 #include <endian.h>
+#include <time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -70,7 +71,7 @@
 
 #define W 1280
 #define H 1024
-#define COMMAND_WORDS 4096
+#define COMMAND_WORDS 16384
 #define TEX_W 64
 #define TEX_H 64
 
@@ -512,6 +513,317 @@ static void emit_quad(void)
 		wc3c_emit_triangles_st2(&stream, v, 6);
 }
 
+/*
+ * THE MEASUREMENT MULTITEXTURE IS FOR.
+ *
+ * Draw the same covered pixels two ways and time both:
+ *
+ *   1 pass   one two-unit per-attribute primitive, 14 words per vertex
+ *   2 passes what the driver does today -- two single-texture packed passes,
+ *            8 words per vertex each, so 16 for the pair, plus a second state
+ *            block and a second submission
+ *
+ * Both draw `quads` viewport-filling quads, so the covered-pixel count is
+ * identical and the difference is exactly what multitexture buys: half the
+ * vertices, half the draws, half the state -- against more words per vertex and
+ * whatever the 0x5408 two-unit mode does to a pair of Cougars that otherwise
+ * split the framebuffer by column.  That last part cannot be derived from either
+ * driver binary, which is why it has to be measured rather than argued.
+ *
+ * ⚠ THIS SWEEP IS THE PATHOLOGICAL CORNER, AND IT MISLEADS ON ITS OWN.  N
+ * viewport quads is 6N vertices, so 1..16 quads is 6..96 vertices covering
+ * 1.3..21 MPixel -- two screen-sized triangles per quad.  It reports the
+ * per-attribute stream at 1.3x the packed one at EVERY coverage, which reads
+ * like a per-pixel penalty and is not: `tess` holds the coverage at one screen
+ * and varies the tessellation, and the same penalty falls to 1.00x by 216
+ * vertices.  It is a pipeline stall that only two enormous triangles can expose,
+ * and it is fully amortised at any realistic triangle size.  Read `tess` before
+ * drawing a conclusion from `bench`.
+ */
+static double now_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* One viewport-filling quad as two triangles, at depth `z`. */
+static void fill_quad(float *v, unsigned stride, int two_unit, float z)
+{
+	static const float corner[6][2] = {
+		{ -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f },
+		{ -1.0f, -1.0f }, { 1.0f,  1.0f }, { -1.0f, 1.0f },
+	};
+	unsigned i;
+
+	for (i = 0; i < 6; i++) {
+		float *p = v + (size_t)i * stride;
+		float u = (corner[i][0] + 1.0f) * 0.5f;
+		float w = (corner[i][1] + 1.0f) * 0.5f;
+
+		if (two_unit) {
+			p[0] = u; p[1] = 0.5f;	/* unit 0 coordinate */
+			p[2] = w; p[3] = 0.5f;	/* unit 1 coordinate */
+			p[4] = 1.0f; p[5] = 1.0f; p[6] = 1.0f;
+			p[7] = corner[i][0]; p[8] = corner[i][1]; p[9] = z;
+		} else {
+			p[0] = u; p[1] = 0.5f;
+			p[2] = 1.0f; p[3] = 1.0f; p[4] = 1.0f;
+			p[5] = corner[i][0]; p[6] = corner[i][1]; p[7] = z;
+		}
+	}
+}
+
+/*
+ * `variant`: 0 = two passes, one unit each, packed (what the driver does today)
+ *            1 = one pass, two units, per-attribute (ABI 1.25)
+ *            2 = one pass, two units, PACKED four-float coordinate (ABI 1.24)
+ *
+ * Variant 2 exists to separate the two costs.  It has the two-unit fragment mode
+ * but the packed vertex stream, so if it is as slow as variant 1 the cost is the
+ * hardware's two-unit mode, and if it is as fast as variant 0 the cost is the
+ * per-attribute stream.  Its picture is wrong -- unit 1 gets no coordinate -- but
+ * it covers the same pixels, which is all a fill measurement needs.
+ */
+static int bench_pass(unsigned quads, int variant, double *out_ms)
+{
+	const struct wc3c_texture_state tex0 = {
+		.width = TEX_W, .height = TEX_H, .address = address0,
+		.enabled = 1,
+	};
+	const struct wc3c_texture_state tex1 = {
+		.width = TEX_W, .height = TEX_H, .address = address1,
+		.enabled = 1,
+	};
+	int two_unit = variant != 0;
+	unsigned stride = two_unit ? WC3C_ST2_FLOATS_PER_VERTEX :
+				     WC3C_ST_FLOATS_PER_VERTEX;
+	static float v[6 * 64 * WC3C_ST2_FLOATS_PER_VERTEX];
+	unsigned passes = two_unit ? 1u : 2u;
+	unsigned q, pass;
+	double t0;
+
+	if (quads > 64)
+		return -1;
+	for (q = 0; q < quads; q++)
+		fill_quad(v + (size_t)q * 6 * stride, stride, two_unit,
+			  0.5f - (float)q * 0.001f);
+
+	t0 = now_s();
+	for (pass = 0; pass < passes; pass++) {
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		if (wc3c_emit_state_block(&stream, W, H))
+			return -1;
+		if (two_unit)
+			wc3c_emit_texture_state_units(&stream, &tex0, &tex1,
+						      NULL, NULL);
+		else
+			wc3c_emit_texture_state_units(&stream,
+				pass ? &tex1 : &tex0,
+				(const struct wc3c_texture_state *)0,
+				NULL, NULL);
+		if (variant == 1)
+			wc3c_emit_triangles_attr(&stream, v, quads * 6, 0);
+		else if (variant == 2)
+			wc3c_emit_triangles_st2(&stream, v, quads * 6);
+		else
+			wc3c_emit_triangles_st(&stream, v, quads * 6);
+		wc3c_emit_flush_trailer(&stream);
+		if (stream.failed) {
+			fprintf(stderr, "stream build failed (%u words)\n",
+				stream.count);
+			return -1;
+		}
+		if (submit_draw())
+			return -1;
+	}
+	*out_ms = (now_s() - t0) * 1000.0;
+	return 0;
+}
+
+/*
+ * FIXED COVERAGE, VARYING VERTEX COUNT.
+ *
+ * The quad sweep above cannot tell a per-pixel penalty from a per-vertex one:
+ * doubling the quads doubles both, so both interpretations fit it exactly.  This
+ * covers the screen ONCE with a tess x tess grid of sub-quads, so the fragment
+ * count is constant at W*H while the vertex count is 6*tess*tess.  If the
+ * per-attribute penalty is flat across the sweep it is per pixel; if it grows
+ * with tess it is per vertex, and a real scene's thousands of triangles would
+ * make the stream unusable.
+ */
+static unsigned grid_quads(float *v, unsigned stride, int two_unit,
+			   unsigned tess)
+{
+	unsigned gx, gy, n = 0;
+
+	for (gy = 0; gy < tess; gy++)
+		for (gx = 0; gx < tess; gx++) {
+			float x0 = -1.0f + 2.0f * (float)gx / (float)tess;
+			float x1 = -1.0f + 2.0f * (float)(gx + 1) / (float)tess;
+			float y0 = -1.0f + 2.0f * (float)gy / (float)tess;
+			float y1 = -1.0f + 2.0f * (float)(gy + 1) / (float)tess;
+			const float c[6][2] = {
+				{ x0, y0 }, { x1, y0 }, { x1, y1 },
+				{ x0, y0 }, { x1, y1 }, { x0, y1 },
+			};
+			unsigned i;
+
+			for (i = 0; i < 6; i++, n++) {
+				float *p = v + (size_t)n * stride;
+				float u = (c[i][0] + 1.0f) * 0.5f;
+				float w = (c[i][1] + 1.0f) * 0.5f;
+
+				if (two_unit) {
+					p[0] = u; p[1] = 0.5f;
+					p[2] = w; p[3] = 0.5f;
+					p[4] = 1.0f; p[5] = 1.0f; p[6] = 1.0f;
+					p[7] = c[i][0]; p[8] = c[i][1];
+					p[9] = 0.5f;
+				} else {
+					p[0] = u; p[1] = 0.5f;
+					p[2] = 1.0f; p[3] = 1.0f; p[4] = 1.0f;
+					p[5] = c[i][0]; p[6] = c[i][1];
+					p[7] = 0.5f;
+				}
+			}
+		}
+	return n;
+}
+
+static int tess_pass(unsigned tess, int variant, double *out_ms)
+{
+	const struct wc3c_texture_state tex0 = {
+		.width = TEX_W, .height = TEX_H, .address = address0,
+		.enabled = 1,
+	};
+	const struct wc3c_texture_state tex1 = {
+		.width = TEX_W, .height = TEX_H, .address = address1,
+		.enabled = 1,
+	};
+	int two_unit = variant != 0;
+	unsigned stride = two_unit ? WC3C_ST2_FLOATS_PER_VERTEX :
+				     WC3C_ST_FLOATS_PER_VERTEX;
+	static float v[6 * 81 * WC3C_ST2_FLOATS_PER_VERTEX];
+	unsigned passes = two_unit ? 1u : 2u;
+	unsigned nverts, pass;
+	double t0;
+
+	if (tess * tess > 81)
+		return -1;
+	nverts = grid_quads(v, stride, two_unit, tess);
+
+	t0 = now_s();
+	for (pass = 0; pass < passes; pass++) {
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		if (wc3c_emit_state_block(&stream, W, H))
+			return -1;
+		if (two_unit)
+			wc3c_emit_texture_state_units(&stream, &tex0, &tex1,
+						      NULL, NULL);
+		else
+			wc3c_emit_texture_state_units(&stream,
+				pass ? &tex1 : &tex0,
+				(const struct wc3c_texture_state *)0,
+				NULL, NULL);
+		if (variant == 1)
+			wc3c_emit_triangles_attr(&stream, v, nverts, 0);
+		else if (variant == 2)
+			wc3c_emit_triangles_st2(&stream, v, nverts);
+		else
+			wc3c_emit_triangles_st(&stream, v, nverts);
+		wc3c_emit_flush_trailer(&stream);
+		if (stream.failed)
+			return -1;
+		if (submit_draw())
+			return -1;
+	}
+	*out_ms = (now_s() - t0) * 1000.0;
+	return 0;
+}
+
+static int run_tess(unsigned reps)
+{
+	double mpx = (double)W * H / 1e6;
+	unsigned tess, r;
+
+	printf("\n== fixed coverage (%.2f MPixel), varying tessellation ==\n",
+	       mpx);
+	printf("  tess  verts     2pass     attr    packed2u   attr/packed2u\n");
+	if (clear_color(0x00000000))
+		return 1;
+	for (tess = 1; tess <= 9; tess += tess < 3 ? 1 : 3) {
+		double best[3] = { 1e9, 1e9, 1e9 };
+		int variant;
+
+		for (variant = 0; variant < 3; variant++) {
+			double ms;
+
+			if (tess_pass(tess, variant, &ms))
+				return 1;	/* warm */
+			for (r = 0; r < reps; r++) {
+				if (tess_pass(tess, variant, &ms))
+					return 1;
+				if (ms < best[variant])
+					best[variant] = ms;
+			}
+		}
+		printf("  %4u  %5u  %8.3f %8.3f %8.3f      %6.3fx\n",
+		       tess, 6 * tess * tess, best[0], best[1], best[2],
+		       best[1] / best[2]);
+	}
+	check(1, "the tessellation sweep completed");
+	return 0;
+}
+
+static int run_bench(unsigned quads, unsigned reps)
+{
+	double one = 0.0, two = 0.0, pk = 0.0;
+	double best_one = 1e9, best_two = 1e9, best_pk = 1e9;
+	double mpx = (double)quads * W * H / 1e6;
+	unsigned r;
+
+	printf("\n== benchmark: %u viewport quad(s) = %.2f MPixel of covered "
+	       "fragments ==\n", quads, mpx);
+	if (clear_color(0x00000000))
+		return 1;
+	/* One untimed warm pass each: the first submission of a shape pays for
+	 * state the rest reuse, and a benchmark that includes it is measuring
+	 * the wrong thing. */
+	if (bench_pass(quads, 1, &one) || bench_pass(quads, 0, &two) ||
+	    bench_pass(quads, 2, &pk))
+		return 1;
+	for (r = 0; r < reps; r++) {
+		if (bench_pass(quads, 1, &one) || bench_pass(quads, 0, &two) ||
+		    bench_pass(quads, 2, &pk))
+			return 1;
+		if (one < best_one)
+			best_one = one;
+		if (two < best_two)
+			best_two = two;
+		if (pk < best_pk)
+			best_pk = pk;
+	}
+	printf("  1 pass,  two units, per-attribute : %8.3f ms  %7.1f MPixel/s\n",
+	       best_one, mpx / (best_one / 1000.0));
+	printf("  2 passes, one unit, packed        : %8.3f ms  %7.1f MPixel/s\n",
+	       best_two, mpx * 2.0 / (best_two / 1000.0));
+	printf("  1 pass,  two units, PACKED coords  : %8.3f ms  %7.1f MPixel/s"
+	       "  (wrong picture; isolates the mode)\n",
+	       best_pk, mpx / (best_pk / 1000.0));
+	printf("  ==> multitexture is %.2fx the wall time of two passes for the "
+	       "same image\n", best_one / best_two);
+	printf("  ==> per-attribute stream costs %.2fx the packed one at the same "
+	       "coverage\n", best_one / best_pk);
+	check(best_one > 0.0 && best_two > 0.0, "both variants completed");
+	return 0;
+}
+
 static unsigned quad_coord(unsigned span, int upper)
 {
 	float lo = (1.0f - QUAD) * 0.5f * (float)span;
@@ -880,6 +1192,15 @@ int main(int argc, char **argv)
 	 * at the bottom edge instead of the middle, so a set that arrives as
 	 * (s,t) still samples the same row of a texture that does not vary in t.
 	 */
+	if (which && !strncmp(which, "bench", 5)) {
+		unsigned quads = (unsigned)strtoul(which + 5, NULL, 10);
+
+		if (!quads)
+			quads = 4;
+		ret |= run_bench(quads, 5);
+	}
+	if (which && !strcmp(which, "tess"))
+		ret |= run_tess(3);
 	if (which && !strcmp(which, "q1t0")) {
 		coord_t0 = 0.0f;
 		coord_t1 = 1.0f;

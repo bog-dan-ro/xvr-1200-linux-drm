@@ -201,6 +201,11 @@ group_multitex() {
 	probe wc3dmultitex_split 120 ./probe/wc3dmultitex "$NODE" split
 	probe wc3dmultitex_swap  120 ./probe/wc3dmultitex "$NODE" swap
 	probe wc3dmultitex_attr  120 ./probe/wc3dmultitex "$NODE" attr
+	# The performance question multitexture exists to answer, and the sweep
+	# that answers it honestly: fixed coverage, varying tessellation.  The
+	# `bench` quad sweep alone reads as a 1.3x per-pixel penalty that is
+	# really a two-enormous-triangles pipeline stall.
+	probe wc3dmultitex_tess  300 ./probe/wc3dmultitex "$NODE" tess
 }
 
 group_fb() {
