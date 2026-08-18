@@ -63,11 +63,39 @@ exec >"$LOG" 2>&1
 echo "=== benchlock run $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "command: $*"
 echo
+# THIS BLADE BOOTS WITH `ignore_loglevel` AND A 9600-BAUD SERIAL CONSOLE.
+#
+# Together those mean every printk, at any level, is written out one character at
+# a time at 9600 baud -- roughly a millisecond per character, so an 80-column
+# line stalls the kernel for ~80 ms with interrupts disabled for much of it.  It
+# is not a small tax on a measurement, it is a different machine: with it on, the
+# swap-atomicity regression test wcswapmisr fails because the display-select FILL
+# misses its ~650 us blanking window, and it fails ONLY in the suite, which is
+# what makes it look like a code regression.
+#
+# This file already recorded `ignore_loglevel` and nobody read it.  So now it is
+# turned OFF and the fact is printed loudly.  The runtime knob does not survive a
+# reboot; the durable fix is removing `ignore_loglevel` from the boot cmdline.
+quiet_console() {
+	knob=/sys/module/printk/parameters/ignore_loglevel
+
+	[ -w "$knob" ] || return 0
+	[ "$(cat "$knob")" = "Y" ] || return 0
+	echo N > "$knob" 2>/dev/null || return 0
+	echo "!!! ignore_loglevel was ON -- every printk was going to the"
+	echo "!!! ${consdev:-serial} console.  Turned OFF for this run."
+	echo "!!! It is still on the BOOT CMDLINE, so it returns on reboot:"
+	echo "!!!   remove ignore_loglevel from the kernel command line."
+}
+
 echo "=== environment"
 uname -a
 echo "cmdline: $(cat /proc/cmdline)"
+consdev=$(grep -o 'console=ttyS[^ ]*' /proc/cmdline | head -1)
+quiet_console
 echo "ignore_loglevel: $(cat /sys/module/printk/parameters/ignore_loglevel)"
 echo "printk: $(cat /proc/sys/kernel/printk)"
+echo "serial console: ${consdev:-none}"
 echo "uptime: $(uptime)"
 echo "module: $(readelf -nW /root/wildcat/wildcat_kms.ko 2>/dev/null | \
 	grep -A1 'Build ID' | tr -d '\n' | sed 's/.*Build ID: //')"

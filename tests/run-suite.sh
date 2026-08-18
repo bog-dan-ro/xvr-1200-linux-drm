@@ -33,6 +33,32 @@ set -u
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 NODE=${NODE:-/dev/dri/card0}
 
+# QUIET THE SERIAL CONSOLE BEFORE TOUCHING THE HARDWARE.
+#
+# This blade boots with `ignore_loglevel` and `console=ttyS0,9600`.  Together
+# those write every printk, at any level, one character at a time at 9600 baud --
+# about a millisecond per character, so one 80-column line stalls the kernel for
+# ~80 ms.  That is not a tax on a test, it is a different machine.
+#
+# It cost real time once: wcswapmisr failed because the display-select FILL
+# missed its ~650 us blanking window, and it failed only inside the suite (where
+# earlier tests emit messages) and not standalone -- which looks exactly like a
+# code regression in the swap path.  With the console quiet the same build is
+# 20/20.
+#
+# The knob does not survive a reboot.  The durable fix is removing
+# `ignore_loglevel` from the boot command line.
+quiet_console() {
+	knob=/sys/module/printk/parameters/ignore_loglevel
+
+	[ -w "$knob" ] && [ "$(cat "$knob")" = "Y" ] || return 0
+	echo N > "$knob" 2>/dev/null || return 0
+	echo "NOTE: ignore_loglevel was ON; turned it OFF for this run."
+	echo "NOTE: it is on the boot cmdline, so it returns on reboot --"
+	echo "NOTE: remove ignore_loglevel from the kernel command line."
+}
+quiet_console
+
 # Regression tests that are currently broken.  Each needs a reason and the
 # commit the failure was last reproduced at, so it cannot become a dumping
 # ground.

@@ -20,6 +20,16 @@ set -e
 TAG=${1:-run}
 shift 2>/dev/null || true
 
+# See run-suite.sh: this blade boots with ignore_loglevel and a 9600-baud serial
+# console, which alone is enough to fail a timing-sensitive test and to depress
+# any number measured here.  Both halves of this script quiet it themselves, so
+# this is belt and braces for a reordering.
+if [ -w /sys/module/printk/parameters/ignore_loglevel ] &&
+   [ "$(cat /sys/module/printk/parameters/ignore_loglevel)" = "Y" ]; then
+	echo N > /sys/module/printk/parameters/ignore_loglevel
+	echo "### ignore_loglevel was ON -- turned OFF (still on the boot cmdline)"
+fi
+
 XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /root/wildcat/ddx-dri3open-stage/lib64/xorg/modules,/usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 
 x_down() { pkill -x Xorg 2>/dev/null || true; sleep 3; }
