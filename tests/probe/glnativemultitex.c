@@ -51,6 +51,37 @@
  *      it builds a configuration word of zeros -- a 1x1 declaration where every
  *      fragment samples texel (0,0).
  *
+ * `bench` MODE -- the timed half, and why it exists.
+ *
+ * Multitexture's cost on the Mesa path had only one instrument: Quake III, at
+ * five minutes a run plus a three-minute cold load, with the game's own frontend
+ * cost mixed into every number.  wc3dmultitex times the two-unit STREAM, but
+ * nothing timed the driver.  So this mode runs the same two-unit draw as a
+ * benchmark over a matrix of {1 unit, 2 units} x {cull off, cull on} and prints
+ * ms/frame, Mtri/s and MPixel/s for each, in seconds rather than minutes.
+ *
+ * Three things about it are deliberate:
+ *
+ *   COVERAGE IS FIXED.  The scene is an N x N grid of disjoint cells over the
+ *   viewport, so -t changes the triangle count and leaves the fill EXACTLY one
+ *   viewport.  wc3dmultitex's `bench` mode is the cautionary tale: N viewport
+ *   quads is only 6N vertices, so it never varies coverage and vertex count
+ *   independently and it reported a per-pixel penalty that was really a
+ *   pipeline stall.
+ *
+ *   EVERY TRIANGLE IS FRONT-FACING.  So glEnable(GL_CULL_FACE) culls nothing and
+ *   the cull-on and cull-off cells rasterise the SAME pixels.  The difference
+ *   between them is therefore the driver's code path, not the pixel count --
+ *   which is the whole point, because two units plus culling cannot take the
+ *   per-attribute stream's non-culling execution routine and falls back to the
+ *   draw module's CPU vertex pipeline.  That fallback is what costs Quake III
+ *   28.2 -> 23.0 fps, and this is where it can be measured without Quake III.
+ *
+ *   AN EMPTY FRAME CANNOT LOOK FAST.  Each configuration draws and CHECKS one
+ *   frame before it is timed, and a configuration whose centre pixel is still
+ *   the clear colour is reported as BROKEN with no rate at all.  A benchmark
+ *   that measures nothing is the easiest wrong number to publish.
+ *
  * Needs the same module configuration as glnativetexdraw: ucode=2
  * display_target=1 double_buffer=0 pbuffer_clear=0.
  *
@@ -59,6 +90,7 @@
  *      $(pkg-config --cflags --libs libdrm gbm egl gl)
  *   cd /root/mesa && meson devenv -C b-wildcat \
  *      env WILDCAT_NATIVE=2 /root/wildcat/probe/glnativemultitex
+ *   ... /root/wildcat/probe/glnativemultitex /dev/dri/card0 bench -t 32 -d 8
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -70,6 +102,7 @@
 #include <unistd.h>
 
 #include <sys/mman.h>
+#include <time.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -599,6 +632,303 @@ static int check_quad(const char *label, const int expect_r[4],
 	return 1;
 }
 
+/* ---- bench mode ---------------------------------------------------------- */
+
+/*
+ * The grid.  Cell (i,j) of an N x N subdivision of clip [-0.9, 0.9], four
+ * vertices and six indices, wound COUNTER-CLOCKWISE in the y-up clip space so
+ * every triangle is front-facing under GL's default glFrontFace(GL_CCW) and
+ * culling removes nothing (see the header).
+ *
+ * unit 0's coordinate follows x and unit 1's follows y, exactly as in the
+ * correctness frames, so a bench frame is also still separable by eye.
+ */
+#define GRID_MAX 120u
+
+static struct vertex *grid_v;
+static GLushort *grid_i;
+static unsigned grid_cells, grid_tris;
+
+static int build_grid(unsigned n)
+{
+	unsigned i, j, c = 0;
+
+	if (!n || n > GRID_MAX)
+		return 0;
+	grid_cells = n * n;
+	grid_tris = grid_cells * 2u;
+	grid_v = malloc(grid_cells * 4u * sizeof(*grid_v));
+	grid_i = malloc(grid_cells * 6u * sizeof(*grid_i));
+	if (!grid_v || !grid_i)
+		return 0;
+
+	for (j = 0; j < n; j++) {
+		for (i = 0; i < n; i++, c++) {
+			const float u0 = (float)i / (float)n;
+			const float u1 = (float)(i + 1) / (float)n;
+			const float v0 = (float)j / (float)n;
+			const float v1 = (float)(j + 1) / (float)n;
+			/* Clip x rises with i; clip y FALLS with j, so v0 is the
+			 * top edge -- which is what makes unit 1's coordinate run
+			 * down the screen. */
+			const float x0 = -0.9f + 1.8f * u0;
+			const float x1 = -0.9f + 1.8f * u1;
+			const float y0 =  0.9f - 1.8f * v0;
+			const float y1 =  0.9f - 1.8f * v1;
+			struct vertex *q = &grid_v[c * 4u];
+			GLushort *ix = &grid_i[c * 6u];
+			const GLushort base = (GLushort)(c * 4u);
+
+			/* 0 = top-left, 1 = bottom-left, 2 = bottom-right,
+			 * 3 = top-right. */
+			q[0] = (struct vertex){ x0, y0, 0.0f, u0, 0.0f, v0, 0.0f,
+					        255, 255, 255, 255 };
+			q[1] = (struct vertex){ x0, y1, 0.0f, u0, 0.0f, v1, 0.0f,
+					        255, 255, 255, 255 };
+			q[2] = (struct vertex){ x1, y1, 0.0f, u1, 0.0f, v1, 0.0f,
+					        255, 255, 255, 255 };
+			q[3] = (struct vertex){ x1, y0, 0.0f, u1, 0.0f, v0, 0.0f,
+					        255, 255, 255, 255 };
+			/* (0,1,2) and (0,2,3): counter-clockwise, so front. */
+			ix[0] = base; ix[1] = base + 1; ix[2] = base + 2;
+			ix[3] = base; ix[4] = base + 2; ix[5] = base + 3;
+		}
+	}
+	return 1;
+}
+
+/*
+ * One frame: `passes` sweeps of the whole grid, each sweep split into `draws`
+ * glDrawElements calls.  `draws` exists because the per-draw cost is where a
+ * fallback shows up -- Quake III submits about 125 draws a frame, and one giant
+ * draw would hide exactly the overhead being measured.
+ */
+static void draw_grid(unsigned draws, unsigned passes)
+{
+	unsigned pass, d;
+
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glVertexPointer(3, GL_FLOAT, sizeof(*grid_v), &grid_v[0].x);
+	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(*grid_v), &grid_v[0].r);
+	p_client_active_texture(GL_TEXTURE0);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(*grid_v), &grid_v[0].s0);
+	p_client_active_texture(GL_TEXTURE1);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(*grid_v), &grid_v[0].s1);
+	p_client_active_texture(GL_TEXTURE0);
+
+	for (pass = 0; pass < passes; pass++) {
+		for (d = 0; d < draws; d++) {
+			/* Split on triangle boundaries; the last chunk takes the
+			 * remainder so no triangle is dropped or drawn twice. */
+			unsigned first = (unsigned)((uint64_t)grid_tris * d / draws);
+			unsigned last = (unsigned)((uint64_t)grid_tris * (d + 1) / draws);
+
+			if (last <= first)
+				continue;
+			glDrawElements(GL_TRIANGLES, (GLsizei)((last - first) * 3),
+				       GL_UNSIGNED_SHORT,
+				       &grid_i[(size_t)first * 3u]);
+		}
+	}
+
+	p_client_active_texture(GL_TEXTURE1);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	p_client_active_texture(GL_TEXTURE0);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+static double now_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+struct bench_result {
+	int drew;			/* the pixel check passed */
+	double ms;			/* per frame */
+	double mtris;
+	double mpixels;
+	unsigned frames;
+};
+
+/* Did this configuration actually paint the middle of the grid? */
+static int frame_is_painted(void)
+{
+	struct sample s = { W / 2, H / 2, 0, 0, 0 };
+
+	if (!read_samples(&s, 1))
+		return 0;
+	return !(s.r == CLEAR8(CLEAR_R) && s.g == CLEAR8(CLEAR_G) &&
+		 s.b == CLEAR8(CLEAR_B));
+}
+
+static struct bench_result run_bench(unsigned units, int cull, unsigned draws,
+				     unsigned passes, double min_s,
+				     GLuint tex_r, GLuint tex_b)
+{
+	struct bench_result r = { 0, 0.0, 0.0, 0.0, 0 };
+	double t0, dt;
+
+	bind_unit(0, tex_r);
+	if (units > 1)
+		bind_unit(1, tex_b);
+	else
+		disable_unit(1);
+
+	/* One checked frame before any timing.  frame_begin() clears, so a
+	 * configuration that draws nothing leaves the clear colour behind and is
+	 * caught here instead of producing a very good ms/frame. */
+	frame_begin();
+	if (cull)
+		glEnable(GL_CULL_FACE);
+	draw_grid(draws, passes);
+	glFinish();
+	r.drew = glGetError() == GL_NO_ERROR && frame_is_painted();
+	if (!r.drew)
+		return r;
+
+	t0 = now_s();
+	do {
+		frame_begin();
+		if (cull)
+			glEnable(GL_CULL_FACE);
+		draw_grid(draws, passes);
+		glFinish();
+		r.frames++;
+		dt = now_s() - t0;
+	} while (dt < min_s);
+
+	r.ms = dt * 1e3 / r.frames;
+	r.mtris = (double)grid_tris * passes * r.frames / dt / 1e6;
+	/* The grid covers clip +-0.9 of the viewport, i.e. 0.9 of each axis. */
+	r.mpixels = 0.81 * (double)FBO_W * FBO_H * passes * r.frames / dt / 1e6;
+	return r;
+}
+
+static int bench_main(int argc, char **argv, GLuint tex_r, GLuint tex_b)
+{
+	/*
+	 * THE MATRIX, AND WHY THE LAST TWO CELLS EXIST.
+	 *
+	 * Comparing one unit against two over the same coverage is not comparing
+	 * the same PICTURE: single-texturing has to draw the surface twice --
+	 * texture, then lightmap -- which is exactly what Quake III does with
+	 * r_ext_multitexture 0.  So the cells that answer "is multitexture worth
+	 * it" are `1 unit x 2 passes` against `2 units x 1 pass`, and the
+	 * one-pass cells are there to explain the result rather than to be it.
+	 *
+	 * The two-pass cell is OPTIMISTIC for single-texturing: a real second
+	 * pass also enables blending to combine with the first, and this one does
+	 * not.  Say so with any number taken from here.
+	 */
+	static const struct { unsigned units; int cull; unsigned mul; }
+	cfg[] = {
+		{ 1u, 0, 1u }, { 2u, 0, 1u },
+		{ 1u, 1, 1u }, { 2u, 1, 1u },
+		{ 1u, 0, 2u }, { 1u, 1, 2u },
+	};
+	const unsigned ncfg = sizeof(cfg) / sizeof(cfg[0]);
+	unsigned tess = 24, draws = 8, passes = 1;
+	double min_s = 2.0;
+	struct bench_result res[6];
+	unsigned k;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "-t") && i + 1 < argc)
+			tess = (unsigned)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "-d") && i + 1 < argc)
+			draws = (unsigned)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "-p") && i + 1 < argc)
+			passes = (unsigned)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "-s") && i + 1 < argc)
+			min_s = strtod(argv[++i], NULL);
+		else {
+			fprintf(stderr,
+				"usage: glnativemultitex [node] bench "
+				"[-t tess] [-d draws] [-p passes] [-s secs]\n");
+			return 1;
+		}
+	}
+	if (!draws)
+		draws = 1;
+	if (!passes)
+		passes = 1;
+	if (!build_grid(tess)) {
+		fprintf(stderr, "tessellation must be 1..%u (index space is "
+			"GL_UNSIGNED_SHORT)\n", GRID_MAX);
+		return 1;
+	}
+
+	printf("\n== bench: %ux%u grid = %u triangles, %u draw(s)/pass, "
+	       "%u base pass(es), >=%.1fs per cell ==\n",
+	       tess, tess, grid_tris, draws, passes, min_s);
+	printf("   one base pass covers %.2f MPixel; every triangle is "
+	       "front-facing, so cull removes nothing\n",
+	       0.81 * (double)FBO_W * FBO_H / 1e6);
+
+	for (k = 0; k < ncfg; k++)
+		res[k] = run_bench(cfg[k].units, cfg[k].cull, draws,
+				   passes * cfg[k].mul, min_s, tex_r, tex_b);
+
+	printf("\n   units  passes  cull    ms/frame      Mtri/s   MPixel/s   "
+	       "frames\n");
+	for (k = 0; k < ncfg; k++) {
+		if (!res[k].drew) {
+			printf("   %5u  %6u  %s   BROKEN: the frame is still "
+			       "the clear colour, so there is no rate to "
+			       "report\n", cfg[k].units, passes * cfg[k].mul,
+			       cfg[k].cull ? "on " : "off");
+			failures++;
+			continue;
+		}
+		printf("   %5u  %6u  %s  %10.3f  %10.2f %10.1f   %6u\n",
+		       cfg[k].units, passes * cfg[k].mul,
+		       cfg[k].cull ? "on " : "off",
+		       res[k].ms, res[k].mtris, res[k].mpixels, res[k].frames);
+	}
+
+	/* res[]: 0 = 1u/1p off, 1 = 2u/1p off, 2 = 1u/1p on, 3 = 2u/1p on,
+	 *        4 = 1u/2p off, 5 = 1u/2p on. */
+	printf("\n   THE COMPARISON -- same picture, two units in one pass "
+	       "against one unit in two:\n");
+	if (res[4].drew && res[1].drew)
+		printf("     cull off: %8.3f -> %8.3f ms  = %.2fx  (%s)\n",
+		       res[4].ms, res[1].ms, res[1].ms / res[4].ms,
+		       res[1].ms < res[4].ms ? "multitexture WINS" :
+					       "multitexture LOSES");
+	if (res[5].drew && res[3].drew)
+		printf("     cull on : %8.3f -> %8.3f ms  = %.2fx  (%s)\n",
+		       res[5].ms, res[3].ms, res[3].ms / res[5].ms,
+		       res[3].ms < res[5].ms ? "multitexture WINS" :
+					       "multitexture LOSES");
+
+	printf("\n   what the one-pass cells explain:\n");
+	if (res[0].drew && res[1].drew)
+		printf("     two units cost %.2fx one unit over the SAME "
+		       "coverage (not the same picture)\n",
+		       res[1].ms / res[0].ms);
+	if (res[1].drew && res[3].drew)
+		printf("     two units, cull on/off %.2fx -- the hardware-T&L "
+		       "fallback, on identical pixels\n",
+		       res[3].ms / res[1].ms);
+	if (res[0].drew && res[2].drew)
+		printf("     one unit,  cull on/off %.2fx -- the control: one "
+		       "unit keeps hardware T&L either way\n",
+		       res[2].ms / res[0].ms);
+
+	free(grid_v);
+	free(grid_i);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	static const EGLint config_attribs[] = {
@@ -612,7 +942,11 @@ int main(int argc, char **argv)
 	static const int r_across[4] = { 0, 1, 0, 1 };
 	static const int b_down[4]   = { 0, 0, 1, 1 };
 	static const int b_bright[4] = { 1, 1, 1, 1 };
+	/* argv[1] is the node, argv[2] the mode.  With no mode the five
+	 * correctness frames run and nothing is timed, which is what
+	 * run-suite.sh calls; `bench` times the matrix instead. */
 	const char *path = argc > 1 ? argv[1] : "/dev/dri/card0";
+	const int bench = argc > 2 && !strcmp(argv[2], "bench");
 	struct gbm_device *gbm;
 	EGLDisplay display;
 	EGLConfig config;
@@ -676,6 +1010,21 @@ int main(int argc, char **argv)
 	fill_ramp(texels, 2);			/* varies B */
 	tex_b = make_texture(texels, GL_RGB);
 	tex_b_rgba = make_texture(texels, GL_RGBA);
+
+	if (bench) {
+		int rc = bench_main(argc - 3, argv + 3, tex_r, tex_b);
+
+		printf("\n== %s: %d failure(s) ==\n",
+		       (failures || rc) ? "FAIL" : "PASS", failures);
+		eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+			       EGL_NO_CONTEXT);
+		eglDestroyContext(display, context);
+		eglTerminate(display);
+		gbm_device_destroy(gbm);
+		undo_modeset();
+		close(fd);
+		return (failures || rc) ? 1 : 0;
+	}
 
 	/* == frame 1: two units, two coordinate sets == */
 	printf("\n== frame 1: unit 0 = R ramp on s0(x), unit 1 = B ramp on "
