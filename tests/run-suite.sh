@@ -295,6 +295,15 @@ group_mesa() {
 	# GL_MODULATE arms -- none of which any direct-DRM probe can reach,
 	# because the environment only exists as compiled fragment-program tokens.
 	mesa_run reg glnativemultitex 180 2 ./probe/glnativemultitex
+	# TEXTURE COORDINATE BOUNDARIES, gated from the day it passed (2026-08-19).
+	# It measures where the sampler stops returning texels and starts
+	# returning the border colour, in texel units, on both axes -- and it
+	# derives the pixel->coordinate map from the hardware's own CLAMP_TO_EDGE
+	# transitions, so it assumes nothing about the viewport.  That is what
+	# makes it a gate rather than a diagnostic: a half- or one-texel drift in
+	# any wrap mode fails it with a number, and it was what proved the
+	# border-colour boundary correct when texwrap said otherwise.
+	mesa_run reg glnativetexborder 120 2 ./probe/glnativetexborder
 	mesa_probe eglgbmtriangle     120 1 ./probe/eglgbmtriangle
 	# Promoted from probe to gate 2026-08-08: passes on hardware once run on
 	# the native path.  It is the only test of a real EGL window surface's
