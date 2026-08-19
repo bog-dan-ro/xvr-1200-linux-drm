@@ -1,0 +1,80 @@
+diff --git a/tests/gbm/gbm-multi-plane.c b/tests/gbm/gbm-multi-plane.c
+index 7ee823b42..d84dc92cc 100644
+--- a/tests/gbm/gbm-multi-plane.c
++++ b/tests/gbm/gbm-multi-plane.c
+@@ -25,7 +25,7 @@
+  * \brief Tests for libgbm.
+  */
+ 
+-#include "drm-uapi/drm_fourcc.h"
++#include <drm/drm_fourcc.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <gbm.h>
+diff --git a/tests/texturing/streaming-texture-leak.c b/tests/texturing/streaming-texture-leak.c
+index 117327a34..209ca9e2d 100644
+--- a/tests/texturing/streaming-texture-leak.c
++++ b/tests/texturing/streaming-texture-leak.c
+@@ -95,8 +95,20 @@ piglit_init(int argc, char **argv)
+ 	piglit_automatic = GL_TRUE;
+ 	piglit_ortho_projection(piglit_width, piglit_height, GL_FALSE);
+ 
+-	for (i = 0; i < TEX_SIZE * TEX_SIZE; i++)
+-		tex_buffer[i] = 0x0000ff00;
++	/*
++	 * WRITE THE TEXEL AS BYTES.  It is uploaded with GL_RGBA /
++	 * GL_UNSIGNED_BYTE, so the driver reads this buffer as the byte
++	 * sequence R,G,B,A.  Storing the host int 0x0000ff00 gives
++	 * 00 ff 00 00 -- the green that `expected` wants -- only on a
++	 * little-endian host.  On big-endian (sparc64) the same int is
++	 * 00 00 ff 00, i.e. BLUE, and the test failed against its own
++	 * expectation while the driver sampled exactly what it was given.
++	 */
++	for (i = 0; i < TEX_SIZE * TEX_SIZE; i++) {
++		unsigned char *t = (unsigned char *)&tex_buffer[i];
++
++		t[0] = 0x00; t[1] = 0xff; t[2] = 0x00; t[3] = 0x00;
++	}
+ 
+ 	glEnable(GL_TEXTURE_2D);
+ }
+diff --git a/tests/util/piglit-shader.c b/tests/util/piglit-shader.c
+index b03221053..5e95dd0c2 100644
+--- a/tests/util/piglit-shader.c
++++ b/tests/util/piglit-shader.c
+@@ -37,6 +37,27 @@ void piglit_get_glsl_version(bool *es, int* major, int* minor)
+ 
+ 	(void)c;
+ 	version_string = (const char*) glGetString(GL_SHADING_LANGUAGE_VERSION);
++	if (version_string == NULL) {
++		/*
++		 * GL_SHADING_LANGUAGE_VERSION is a GL 2.0 query, so a context
++		 * below 2.0 rejects it with GL_INVALID_ENUM and glGetString
++		 * returns NULL -- which is exactly what the spec requires.
++		 *
++		 * piglit_require_GLSL() still lets such a context through,
++		 * because Mesa advertises GL_ARB_shader_objects and
++		 * GL_ARB_shading_language_100 unconditionally (both are
++		 * dummy_true in extensions_table.h) even when no shader stage
++		 * extension is present.  Dereferencing NULL here turned that
++		 * into a segfault inside strncmp for every test that asked for
++		 * a GLSL version on a legacy driver; report "no GLSL" instead
++		 * and let the caller's version check skip the test.
++		 */
++		(void) glGetError();
++		es_local = false;
++		major_local = 0;
++		minor_local = 0;
++		goto out;
++	}
+ 	es_local = strncmp("OpenGL ES", version_string, 9) == 0;
+ 	if (es_local) {
+ 		c = sscanf(version_string,
+@@ -51,6 +72,7 @@ void piglit_get_glsl_version(bool *es, int* major, int* minor)
+ 	}
+ 	assert(c == 2);
+ 
++out:
+ 	/* Write outputs. */
+ 	if (es != NULL)
+ 		*es = es_local;
