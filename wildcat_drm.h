@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	27	/* ABI 1.27: two units with backface culling */
+#define DRM_WILDCAT_ABI_MINOR	28	/* ABI 1.28: DRAW reads the stream from the client mapping */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -394,7 +394,42 @@ struct drm_wildcat_submit {
 	__u32 clear_color;	/* CLEAR: canonical XRGB8888; else 0 */
 	__u64 entries;		/* DRAW: user ptr to drm_wildcat_cmd_entry[num_entries]; else 0 */
 	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
+	/* ABI 1.28.  Everything above is the 1.27 layout, unchanged. */
+	__u64 command_user_ptr;	/* DRAW: see below; 0 selects the legacy path */
 };
+
+/*
+ * ABI 1.28: where the kernel reads a DRAW's command stream from.
+ *
+ * `command_user_ptr` is the address, in the CALLING PROCESS, of the same words
+ * `command_handle`/`command_offset` name -- i.e. the client's own mapping of
+ * its command BO, at the offset it just packed.  The handle and offset are
+ * still required and still bound-checked against the BO; the pointer only says
+ * which of the two virtual addresses for those physical pages the kernel should
+ * read through.
+ *
+ * It exists because on sparc64 they are not equivalent.  The D-cache indexes on
+ * virtual bits above the page offset, so the client's mapping and the kernel's
+ * are different cache sets for one physical page, and reading through the
+ * kernel's returned a stale word often enough to refuse a well-formed draw.
+ * flush_dcache_page() does not fix it (sparc64 defers the flush on a folio
+ * whose mapping is not mapping_mapped(), which a GEM shmem folio's never is),
+ * and __flush_dcache_range() does but costs one store-ordering barrier per
+ * 32-byte line on a path Quake III takes ~213k times per demo.  Reading through
+ * the client's own address needs no flush at all: it is the very alias the
+ * client wrote through, so it cannot be stale.
+ *
+ * This is not a new trust surface.  copy_from_user() bounds-checks the address,
+ * the kernel validates the COPY it took, and the engine executes that same
+ * copy -- so a thread rewriting the buffer after validation still cannot change
+ * what the hardware runs.  That was already true of the previous path.
+ *
+ * A client built against 1.27 leaves this zero (the ioctl grew at the tail, so
+ * the 1.27 prefix is byte-identical and DRM zero-fills the rest).  Zero selects
+ * the old kernel-mapping read, which now carries the correct-but-slow flush.
+ * Set it whenever abi_minor >= 28; there is no reason not to.
+ */
+#define DRM_WILDCAT_SUBMIT_SIZE_1_27	48u
 
 /*
  * WAIT flags.  By default WAIT completes at the source-consumed point.  With
