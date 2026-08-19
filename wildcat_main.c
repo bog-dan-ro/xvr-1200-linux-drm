@@ -2363,8 +2363,13 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
+	/* An upload streams a large map as several segments; a readback lands it
+	 * in the bounce in one transfer.  wc_tex_transfer() enforces the same
+	 * split -- this is the early -EINVAL so a doomed request never allocates
+	 * the staging buffer. */
 	if (!a->data || a->data_size != expect ||
-	    expect > WC_TEX_MAX_TEXEL_BYTES)
+	    expect > (a->op == DRM_WILDCAT_TEX_UPLOAD ?
+		      WC_TEX_MAX_TEXEL_BYTES : WC_TEX_MAX_READBACK_BYTES))
 		return -EINVAL;
 	mutex_lock(&wc->dma_mutex);
 	al = wc_tex_find(wc, file, a->address);

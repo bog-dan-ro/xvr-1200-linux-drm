@@ -335,7 +335,7 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
  */
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
 			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
-			   u32 route_mask, u32 *out_words)
+			   u32 route_mask, u32 payload_words, u32 *out_words)
 {
 	struct wc_3d_emit_state emit = {
 		.dst = dst,
@@ -351,10 +351,35 @@ int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
 		return -E2BIG;
 	if (wc3d_build_tex_segment_open(&writer) ||
 	    wc3d_build_texture_upload(&writer, target, width, height, depth, address,
-				      load_mask, route_mask))
+				      load_mask, route_mask, payload_words))
 		return -EINVAL;
 	if (emit.index != writer.count ||
 	    writer.count != WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+/* One further texel segment for the same map; see the vendor split quoted in
+ * wc3d_build_texture_upload(). */
+int wc_3d_build_tex_upload_continue(__le32 *dst, u32 capacity_words,
+				    u32 payload_words, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (!capacity_words)
+		return -E2BIG;
+	if (wc3d_build_texture_upload_continue(&writer, payload_words))
+		return -EINVAL;
+	if (emit.index != writer.count || writer.count != 1)
 		return -EIO;
 	*out_words = writer.count;
 	return 0;

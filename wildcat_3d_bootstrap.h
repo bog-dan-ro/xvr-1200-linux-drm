@@ -1019,6 +1019,13 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
  *      one such word with dwControlAndTransferCount = 0x4000004).
  */
 #define WC3D_TEX_UPLOAD_HDR_WORDS	18u
+/*
+ * A PassThrough segment's word count lives in a 22-bit field and the envelope
+ * carries count-1, so one segment reaches 0x400000 words.  A map larger than
+ * that -- or, for this driver, larger than one bounce buffer -- is streamed as
+ * several segments; see wc3d_build_texture_upload_continue().
+ */
+#define WC3D_TEX_SEGMENT_MAX_WORDS	0x00400000u
 #define WC3D_TEX_READBACK_WORDS		17u
 #define WC3D_TEX_OPEN_WORDS		7u
 #define WC3D_TEX_CLOSE_WORDS		3u
@@ -1163,7 +1170,31 @@ static inline int wc3d_tex_target_valid(wc3d_u32 target, wc3d_u32 depth)
 
 /*
  * Upload command header, C3RestoreMap @0002699f restricted to n = 1.
- * The caller appends exactly width*height texel dwords immediately after.
+ * The caller appends exactly `payload_words` texel dwords immediately after.
+ *
+ * `payload_words` is the whole map when it fits in one segment and the FIRST
+ * instalment when it does not.  That split is the vendor's:
+ * C3RestoreMap@0002699f (/clean/rhel3_wildcat_kernel_driver) computes
+ *
+ *   words = (dwByteCount >> 2) + dwImmWordCount - 1;
+ *   if (words < 0x400000) { envelope = words | 0x400000; CGStartDma(); }
+ *   else {
+ *           dwByteCount   = (0x400000 - dwImmWordCount) * 4;
+ *           envelope      = (dwImmWordCount - 1) +
+ *                           (0x400000 - dwImmWordCount) | 0x400000;
+ *           CGStartDma();                      -- header + as much as fits
+ *           pHostBuffer  += dwByteCount;
+ *           dwImmWordCount = 1;                -- from here, just an envelope
+ *           for (left = size - dwByteCount; left; left -= dwByteCount) {
+ *                   dwByteCount = min(left, 0xfffffc);
+ *                   envelope    = (dwByteCount >> 2) | 0x400000;
+ *                   CGStartDma();
+ *                   pHostBuffer += dwByteCount;
+ *           }
+ *   }
+ *
+ * i.e. the texel stream continues across further bare segments with no second
+ * header: the map's configuration and address are established once.
  *
  * load_mask is the Cougar set the texels are broadcast to (3 for the mirrored
  * two-Cougar single-head case); route_mask is HScreen[head].dwSubsystemMask,
@@ -1174,22 +1205,23 @@ static inline int
 wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
 			  wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth,
 			  wc3d_u32 address,
-			  wc3d_u32 load_mask, wc3d_u32 route_mask)
+			  wc3d_u32 load_mask, wc3d_u32 route_mask,
+			  wc3d_u32 payload_words)
 {
 	wc3d_u32 start = writer->count;
 	wc3d_u64 payload64 = (wc3d_u64)width * height * depth;
-	wc3d_u32 payload;
 
 	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
 	    width > 2048u || height > 2048u ||
 	    !wc3d_tex_target_valid(target, depth) ||
-	    payload64 > 0x003fffffu - (WC3D_TEX_UPLOAD_HDR_WORDS - 1u) ||
+	    !payload_words || payload_words > payload64 ||
+	    payload_words > WC3D_TEX_SEGMENT_MAX_WORDS -
+			    WC3D_TEX_UPLOAD_HDR_WORDS ||
 	    !load_mask || load_mask > 0xffu ||
 	    !route_mask || route_mask > 0xffu)
 		return -1;
-	payload = (wc3d_u32)payload64;
 	if (wc3d_put(writer, 0x00400000u |
-			     (payload + WC3D_TEX_UPLOAD_HDR_WORDS - 1u)) ||
+			     (payload_words + WC3D_TEX_UPLOAD_HDR_WORDS - 1u)) ||
 	    wc3d_put(writer, 0x54ff00ff) ||
 	    wc3d_put(writer, 0x5c000000u | load_mask) ||
 	    wc3d_put(writer, 0x61080001) ||
@@ -1208,6 +1240,27 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
 	    wc3d_put(writer, height << 16) ||
 	    wc3d_put(writer, depth << 16) ||
 	    writer->count - start != WC3D_TEX_UPLOAD_HDR_WORDS)
+		return -1;
+	return 0;
+}
+
+/*
+ * The next instalment of a map whose texels did not fit in the header's own
+ * segment: one bare envelope word, followed by exactly `payload_words` texel
+ * dwords.  C3RestoreMap sets dwImmWordCount = 1 for these and writes the
+ * envelope as (dwByteCount >> 2) | 0x400000, so the count field again holds
+ * one less than the segment's total word count.
+ */
+static inline int
+wc3d_build_texture_upload_continue(struct wc3d_writer *writer,
+				   wc3d_u32 payload_words)
+{
+	wc3d_u32 start = writer->count;
+
+	if (!payload_words ||
+	    payload_words > WC3D_TEX_SEGMENT_MAX_WORDS - 1u ||
+	    wc3d_put(writer, 0x00400000u | payload_words) ||
+	    writer->count - start != 1u)
 		return -1;
 	return 0;
 }

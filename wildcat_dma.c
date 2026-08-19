@@ -1571,9 +1571,9 @@ out:
  */
 #define WC_TEX_CMD_OFFSET	0
 #define WC_TEX_READ_DATA_OFFSET	0x100
-/* Kept in step with the -E2BIG gate in wc_tex_transfer(); reported to
- * userspace as drm_wildcat_get_info.max_texture_bytes. */
-static_assert(WC_TEX_MAX_TEXEL_BYTES ==
+/* Kept in step with the -E2BIG gate in wc_tex_transfer() for the readback
+ * direction, which lands the whole map in the bounce in one go. */
+static_assert(WC_TEX_CHUNK_TEXEL_BYTES ==
 	      WC_DMABUF_SIZE - WC_TEX_READ_DATA_OFFSET - 0x200);
 
 /* Cougar set the texels are broadcast to.  In the bounded single-head case the
@@ -1587,47 +1587,82 @@ static u32 wc_tex_cougar_mask(struct wildcat_device *wc)
 	return (1u << wc->num_cougars) - 1u;
 }
 
+/*
+ * Upload one map, in as many PassThrough segments as the bounce buffer needs.
+ *
+ * The vendor's own split is quoted in wc3d_build_texture_upload(): the FIRST
+ * segment carries the command header plus as many texels as fit, and each
+ * further segment is one bare envelope word plus more texels, with no second
+ * header -- the map's configuration and address are established once and the
+ * engine keeps consuming texel words for it.  C3RestoreMap@0002699f splits at
+ * the 22-bit segment count field; we split at the bounce buffer, which is
+ * smaller, and the protocol is the same either way.
+ *
+ * A texture that fits in one chunk -- every texture any game here uses -- takes
+ * exactly the single-kick path this function has always taken.
+ */
 static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 				u32 width, u32 height, u32 depth,
 				u32 address, const void *texels)
 {
-	__le32 *cmd = wc->dmabuf;
-	u32 cmd_words, close_words, texel_bytes;
+	const u8 *src = texels;
+	u64 left = (u64)width * height * depth * 4;
+	bool first = true;
 	int ret;
 
-	texel_bytes = width * height * depth * 4;
-	ret = wc_3d_build_tex_upload(cmd,
-				     WC3D_TEX_OPEN_WORDS +
-				     WC3D_TEX_UPLOAD_HDR_WORDS,
-				     target, width, height, depth, address,
-				     wc_tex_cougar_mask(wc),
-				     wc_tex_cougar_mask(wc), &cmd_words);
-	if (ret)
-		return ret;
-	/*
-	 * The payload MUST start at the word after the upload header: that
-	 * envelope word is 0x00400000 | (w*h + 17), i.e. it describes one
-	 * contiguous block of header-plus-texels.  A gap would be parsed as
-	 * commands.  The segment close then follows the last texel.
-	 */
-	memcpy((u8 *)wc->dmabuf + cmd_words * sizeof(__le32), texels,
-	       texel_bytes);
-	ret = wc_3d_build_tex_close((__le32 *)((u8 *)wc->dmabuf +
-					       cmd_words * sizeof(__le32) +
-					       texel_bytes),
-				    WC3D_TEX_CLOSE_WORDS, &close_words);
-	if (ret)
-		return ret;
+	while (left) {
+		u32 cmd_words, close_words = 0;
+		u32 chunk = left > WC_TEX_CHUNK_TEXEL_BYTES ?
+			    WC_TEX_CHUNK_TEXEL_BYTES : (u32)left;
 
-	wc_dma_build_cb(wc->cb, wc->dmabuf_bus,
-			(cmd_words + close_words) * sizeof(__le32) +
-			texel_bytes,
-			WC_TBUS_FIFO, WC_CB_INT_EN, 0);
-	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
-					"texture upload timeout");
-	if (ret)
-		drm_err(&wc->drm, "tex upload: DMA failed (%d)\n", ret);
-	return ret;
+		if (first)
+			ret = wc_3d_build_tex_upload(wc->dmabuf,
+						     WC3D_TEX_OPEN_WORDS +
+						     WC3D_TEX_UPLOAD_HDR_WORDS,
+						     target, width, height,
+						     depth, address,
+						     wc_tex_cougar_mask(wc),
+						     wc_tex_cougar_mask(wc),
+						     chunk / sizeof(__le32),
+						     &cmd_words);
+		else
+			ret = wc_3d_build_tex_upload_continue(
+				wc->dmabuf, 1, chunk / sizeof(__le32),
+				&cmd_words);
+		if (ret)
+			return ret;
+		/*
+		 * The payload MUST start at the word after the envelope: that
+		 * word describes one contiguous block of header-plus-texels, so
+		 * a gap would be parsed as commands.  The segment close follows
+		 * the last texel of the LAST chunk only.
+		 */
+		memcpy((u8 *)wc->dmabuf + cmd_words * sizeof(__le32), src,
+		       chunk);
+		if (chunk == left) {
+			ret = wc_3d_build_tex_close(
+				(__le32 *)((u8 *)wc->dmabuf +
+					   cmd_words * sizeof(__le32) + chunk),
+				WC3D_TEX_CLOSE_WORDS, &close_words);
+			if (ret)
+				return ret;
+		}
+
+		wc_dma_build_cb(wc->cb, wc->dmabuf_bus,
+				(cmd_words + close_words) * sizeof(__le32) +
+				chunk,
+				WC_TBUS_FIFO, WC_CB_INT_EN, 0);
+		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+						"texture upload timeout");
+		if (ret) {
+			drm_err(&wc->drm, "tex upload: DMA failed (%d)\n", ret);
+			return ret;
+		}
+		src += chunk;
+		left -= chunk;
+		first = false;
+	}
+	return 0;
 }
 
 static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
@@ -1702,9 +1737,20 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		return -EIO;
 	if (wc->raw_dma_blocked)
 		return -EOPNOTSUPP;
-	if (texel_bytes > WC_TEX_MAX_TEXEL_BYTES ||
-	    WC_TEX_READ_DATA_OFFSET + texel_bytes + 0x200 > WC_DMABUF_SIZE)
+	/*
+	 * The two directions have different ceilings.  A readback lands the
+	 * whole map in the bounce in one device-to-host transfer, so it is
+	 * bounded by the bounce; an upload streams the map as several segments,
+	 * so it is bounded only by what the sampler can describe.
+	 */
+	if (upload) {
+		if (texel_bytes > WC_TEX_MAX_TEXEL_BYTES)
+			return -E2BIG;
+	} else if (texel_bytes > WC_TEX_MAX_READBACK_BYTES ||
+		   WC_TEX_READ_DATA_OFFSET + texel_bytes + 0x200 >
+		   WC_DMABUF_SIZE) {
 		return -E2BIG;
+	}
 
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->dma_stopping)) {

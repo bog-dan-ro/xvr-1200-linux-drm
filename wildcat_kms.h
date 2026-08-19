@@ -96,9 +96,22 @@
  */
 #define WC_DMABUF_SIZE	SZ_2M
 
-/* Largest texel payload a TEX_UPLOAD/READBACK can carry: the bounce minus
- * its 0x100 command header and the 0x200 close-block tail. */
-#define WC_TEX_MAX_TEXEL_BYTES	(WC_DMABUF_SIZE - 0x100 - 0x200)
+/* Largest texel payload ONE DMA kick can carry: the bounce minus its 0x100
+ * command header and the 0x200 close-block tail.  A TEX_READBACK is exactly
+ * this, because the device-to-host descriptor lands in the bounce in one go
+ * (C3SaveMap@000266db issues a single transfer of the whole map).  A TEX_UPLOAD
+ * streams a larger map as several segments instead -- see
+ * wc3d_build_texture_upload() for the vendor's split -- so its ceiling is the
+ * hardware's, below. */
+#define WC_TEX_CHUNK_TEXEL_BYTES	(WC_DMABUF_SIZE - 0x100 - 0x200)
+#define WC_TEX_MAX_READBACK_BYTES	WC_TEX_CHUNK_TEXEL_BYTES
+/*
+ * Largest texel payload a TEX_UPLOAD can carry, and what
+ * drm_wildcat_get_info.max_texture_bytes reports: the sampler's configuration
+ * word describes at most 2048 in each extent (wc3d_build_texture_upload), so
+ * 2048 x 2048 x 4 bytes is the whole of what can ever be sampled.
+ */
+#define WC_TEX_MAX_TEXEL_BYTES	(2048u * 2048u * 4u)
 /* Solaris jfb's framebuffer PM producer never submits arbitrary state-store
  * sizes.  The 8 KiB fbmem allocation quantum becomes 512 words after the
  * allocation is split over its four engine regions; larger transfers are
@@ -623,7 +636,9 @@ void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table);
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
 			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
-			   u32 route_mask, u32 *out_words);
+			   u32 route_mask, u32 payload_words, u32 *out_words);
+int wc_3d_build_tex_upload_continue(__le32 *dst, u32 capacity_words,
+				    u32 payload_words, u32 *out_words);
 int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 target,
 			     u32 width, u32 height, u32 depth, u32 address, u32 cougar,
 			     u32 *out_words);

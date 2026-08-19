@@ -40,6 +40,12 @@
  *                  images.  It additionally decodes every jfb-format address,
  *                  proves exact non-overlapping coverage of both 64 MiB banks,
  *                  and verifies unique upload/readback data from every slot.
+ *   mode "chunk" -- the ABI 1.28 multi-segment upload.  Ignores WxH.  Uploads a
+ *                  4 MiB map, which is more than one DMA bounce, between two
+ *                  small guard textures, and proves the upload is accepted, that
+ *                  both neighbours are byte-intact afterwards, and that the
+ *                  READBACK of the same map is still refused with EINVAL.  It
+ *                  cannot check the big map's contents -- see run_chunk.
  *   mode "multi" -- the ABI 1.15 multi-slot allocator.  Ignores WxH.  Holds
  *                  several textures of mixed sizes at once, proves their
  *                  address ranges do not overlap, and proves each one's texels
@@ -140,6 +146,15 @@ static void fill_volume_pattern(uint8_t *p, unsigned w, unsigned h,
 		}
 	}
 }
+
+/*
+ * Texels one DMA kick can carry: the driver's 2 MiB bounce buffer minus its
+ * 0x100 command header and 0x200 close-block tail (WC_TEX_CHUNK_TEXEL_BYTES in
+ * wildcat_kms.h).  Userspace is not told this number -- get_info reports the
+ * upload CEILING, not the chunk -- so it is duplicated here, and run_chunk
+ * cross-checks it against the reported ceiling rather than trusting it blindly.
+ */
+#define WC3DTEX_BOUNCE_CHUNK_BYTES	((2u << 20) - 0x100u - 0x200u)
 
 /* ---- ABI 1.15: several textures resident at once ------------------------- */
 
@@ -611,6 +626,226 @@ out:
 	return rc;
 }
 
+/* ---- ABI 1.28: an upload that does not fit one DMA bounce ---------------- */
+/*
+ * A map larger than the driver's DMA bounce buffer is uploaded as several
+ * PassThrough segments -- the vendor's own split, C3RestoreMap@0002699f -- with
+ * the command header and the map address sent once and each further segment
+ * carrying only an envelope word and more texels.
+ *
+ * WHAT THIS GATE CAN AND CANNOT PROVE.  It cannot check the big map's CONTENT,
+ * because verifying an upload here means reading it back and a map that needs
+ * chunking is by definition past the readback ceiling (the readback lands the
+ * whole map in the bounce in one device-to-host transfer, which is what
+ * C3SaveMap@000266db does too, so there is no vendor evidence for chunking that
+ * direction).  Content is covered end to end by piglit
+ * `spec@!opengl 1.1@streaming-texture-leak`, which samples a 1024x1024 texture
+ * and probes the result.
+ *
+ * What it does prove, and what nothing else here covers:
+ *
+ *   1. a multi-segment upload is ACCEPTED and completes -- no -E2BIG, no DMA
+ *      timeout, no wedged engine;
+ *   2. the neighbouring allocations on BOTH sides are byte-intact afterwards, so
+ *      the chunk arithmetic did not walk off either end of the map.  An
+ *      off-by-one in the per-chunk offset or count is exactly the bug that would
+ *      otherwise show up as someone else's texture quietly corrupted;
+ *   3. the readback of such a map is refused with EINVAL rather than silently
+ *      truncated, which is the documented asymmetry and would otherwise be an
+ *      undetected behaviour change.
+ *
+ * The guards are only meaningful if they really are adjacent to the big map, so
+ * their addresses are checked and the verdict says which side it actually
+ * covered rather than claiming both.
+ */
+static int run_chunk(int fd, const struct drm_wildcat_get_info *info,
+		     uint32_t chunk_bytes)
+{
+	/* 1024x1024 RGBA8 is 4 MiB: two segments against a 2 MiB bounce, and the
+	 * size piglit's streaming-texture-leak actually asks for. */
+	struct slot big = { .w = 1024, .h = 1024 };
+	struct slot guard[2] = { { .w = 64, .h = 64 }, { .w = 64, .h = 64 } };
+	const size_t guard_bytes = 64u * 64u * 4u;
+	uint8_t *back = NULL;
+	unsigned i, live_guard = 0, fails = 0, adjacent = 0;
+	int big_live = 0, rc = 1;
+	uint64_t big_bytes = (uint64_t)big.w * big.h * 4u;
+
+	printf("upload ceiling %llu bytes, one bounce chunk %u bytes\n",
+	       (unsigned long long)info->max_texture_bytes, chunk_bytes);
+	if (info->max_texture_bytes <= chunk_bytes) {
+		printf("SKIP: this kernel's upload ceiling is one chunk, so no\n"
+		       "      multi-segment upload is possible (pre-ABI 1.28)\n");
+		return 0;	/* the suite has no exit code for skip */
+	}
+	if (big_bytes <= chunk_bytes) {
+		fprintf(stderr,
+			"FAIL: %llu-byte map fits one %u-byte chunk, so this "
+			"gate would not exercise the split at all\n",
+			(unsigned long long)big_bytes, chunk_bytes);
+		return 1;
+	}
+	if (big_bytes > info->max_texture_bytes) {
+		fprintf(stderr,
+			"FAIL: %llu-byte map is above the reported ceiling %llu\n",
+			(unsigned long long)big_bytes,
+			(unsigned long long)info->max_texture_bytes);
+		return 1;
+	}
+
+	back = malloc(guard_bytes);
+	big.texels = malloc(big_bytes);
+	if (!back || !big.texels) {
+		fprintf(stderr, "out of memory\n");
+		goto out;
+	}
+	fill_pattern(big.texels, big.w, big.h);
+
+	/*
+	 * Order matters: guard, big, guard, so that on a coalesced pool the
+	 * best-fit allocator hands out increasing addresses and the big map ends
+	 * up BETWEEN the two guards.  Upload the guards first and read them back
+	 * last, so anything the big upload wrote outside its own map lands on a
+	 * pattern that is already there to be compared against.
+	 */
+	for (i = 0; i < 2; i++) {
+		guard[i].texels = malloc(guard_bytes);
+		if (!guard[i].texels) {
+			fprintf(stderr, "out of memory\n");
+			goto out;
+		}
+		fill_pattern_tagged(guard[i].texels, guard[i].w, guard[i].h,
+				    (uint8_t)(0x5au + i));
+		if (i == 1 && slot_alloc(fd, &big)) {
+			fprintf(stderr, "FAIL: ALLOC %ux%u: %s\n",
+				big.w, big.h, strerror(errno));
+			goto out;
+		}
+		if (i == 1)
+			big_live = 1;
+		if (slot_alloc(fd, &guard[i])) {
+			fprintf(stderr, "FAIL: ALLOC guard %u: %s\n", i,
+				strerror(errno));
+			goto out;
+		}
+		live_guard++;
+		if (slot_xfer(fd, &guard[i], DRM_WILDCAT_TEX_UPLOAD,
+			      guard[i].texels)) {
+			fprintf(stderr, "FAIL: UPLOAD guard %u: %s\n", i,
+				strerror(errno));
+			goto out;
+		}
+	}
+	printf("  guard 0 -> address %#010x, %u blocks\n",
+	       guard[0].address, guard[0].blocks);
+	printf("  big     -> address %#010x, %u blocks\n",
+	       big.address, big.blocks);
+	printf("  guard 1 -> address %#010x, %u blocks\n",
+	       guard[1].address, guard[1].blocks);
+	for (i = 0; i < 2; i++)
+		if (slots_overlap(&guard[i], &big)) {
+			fprintf(stderr,
+				"FAIL: guard %u overlaps the big map -- the "
+				"allocator, not the upload\n", i);
+			goto out;
+		}
+	if (guard[0].address + guard[0].blocks * 0x200u == big.address) {
+		printf("  guard 0 abuts the map's START (underrun is covered)\n");
+		adjacent++;
+	}
+	if (big.address + big.blocks * 0x200u == guard[1].address) {
+		printf("  guard 1 abuts the map's END (overrun is covered)\n");
+		adjacent++;
+	}
+
+	/* (1) the multi-segment upload itself */
+	if (slot_xfer(fd, &big, DRM_WILDCAT_TEX_UPLOAD, big.texels)) {
+		fprintf(stderr,
+			"FAIL: UPLOAD %ux%u (%llu bytes, %llu segments): %s\n",
+			big.w, big.h, (unsigned long long)big_bytes,
+			(unsigned long long)((big_bytes + chunk_bytes - 1) /
+					     chunk_bytes),
+			strerror(errno));
+		fails++;
+	} else {
+		printf("PASS: %llu-byte upload accepted in %llu segment(s)\n",
+		       (unsigned long long)big_bytes,
+		       (unsigned long long)((big_bytes + chunk_bytes - 1) /
+					    chunk_bytes));
+	}
+
+	/* (2) the neighbours are untouched */
+	for (i = 0; i < 2; i++) {
+		memset(back, 0, guard_bytes);
+		if (slot_xfer(fd, &guard[i], DRM_WILDCAT_TEX_READBACK, back)) {
+			fprintf(stderr, "FAIL: READBACK guard %u: %s\n", i,
+				strerror(errno));
+			fails++;
+			continue;
+		}
+		if (memcmp(back, guard[i].texels, guard_bytes)) {
+			size_t b;
+
+			for (b = 0; b < guard_bytes; b++)
+				if (back[b] != guard[i].texels[b])
+					break;
+			fprintf(stderr,
+				"FAIL: guard %u corrupted from byte %zu "
+				"(%02x, wanted %02x) -- the chunked upload wrote "
+				"outside its map\n",
+				i, b, back[b], guard[i].texels[b]);
+			fails++;
+		} else {
+			printf("PASS: guard %u intact after the chunked upload\n",
+			       i);
+		}
+	}
+	if (!adjacent)
+		printf("NOTE: neither guard ended up adjacent to the map, so "
+		       "this run did not actually cover an overrun\n");
+
+	/* (3) the readback of the same map is refused, not truncated */
+	{
+		uint8_t *sink = malloc(big_bytes);
+
+		if (!sink) {
+			fprintf(stderr, "out of memory\n");
+			goto out;
+		}
+		errno = 0;
+		if (!slot_xfer(fd, &big, DRM_WILDCAT_TEX_READBACK, sink)) {
+			fprintf(stderr,
+				"FAIL: READBACK of a %llu-byte map was ACCEPTED; "
+				"it cannot be, the bounce holds %u\n",
+				(unsigned long long)big_bytes, chunk_bytes);
+			fails++;
+		} else if (errno != EINVAL) {
+			fprintf(stderr,
+				"FAIL: READBACK refused with %s, wanted EINVAL\n",
+				strerror(errno));
+			fails++;
+		} else {
+			printf("PASS: READBACK of the same map refused (EINVAL), "
+			       "which is the documented asymmetry\n");
+		}
+		free(sink);
+	}
+
+	rc = fails ? 1 : 0;
+	if (!rc)
+		printf("PASS: multi-segment texture upload\n");
+out:
+	for (i = 0; i < live_guard; i++)
+		slot_free(fd, &guard[i]);
+	if (big_live)
+		slot_free(fd, &big);
+	for (i = 0; i < 2; i++)
+		free(guard[i].texels);
+	free(big.texels);
+	free(back);
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
 	const char *node = argc > 1 ? argv[1] : "/dev/dri/card0";
@@ -643,9 +878,10 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(mode, "rb") && strcmp(mode, "full") &&
 	    strcmp(mode, "multi") && strcmp(mode, "fill") &&
-	    strcmp(mode, "capacity")) {
+	    strcmp(mode, "capacity") && strcmp(mode, "chunk")) {
 		fprintf(stderr,
-			"mode must be \"rb\", \"full\", \"multi\", \"fill\" or \"capacity\"\n");
+			"mode must be \"rb\", \"full\", \"multi\", \"fill\", "
+			"\"capacity\" or \"chunk\"\n");
 		return 2;
 	}
 	if (volume && strcmp(mode, "rb") && strcmp(mode, "full")) {
@@ -676,6 +912,12 @@ int main(int argc, char **argv)
 
 	if (!strcmp(mode, "multi")) {
 		rc = run_multi(fd, &info);
+		goto out_fd;
+	}
+	/* "chunk" ignores WxH: the split is a property of the bounce buffer, so
+	 * the map size has to be chosen against it rather than by the caller. */
+	if (!strcmp(mode, "chunk")) {
+		rc = run_chunk(fd, &info, WC3DTEX_BOUNCE_CHUNK_BYTES);
 		goto out_fd;
 	}
 	/* "fill" uses WxH as the tile size to fill the whole pool with. */

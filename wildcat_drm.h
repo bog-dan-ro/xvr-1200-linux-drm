@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	28	/* ABI 1.28: DRAW passes its stream by pointer */
+#define DRM_WILDCAT_ABI_MINOR	29	/* ABI 1.29: TEX_UPLOAD streams a large map */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -101,6 +101,20 @@
  *
  * A client that wants to emit routine 0x22 must therefore require minor >= 27;
  * against 1.26 the submission is refused, not silently drawn uncalled.
+ *
+ * ABI 1.29 carries no new feature bit: TEX_UPLOAD's size ceiling moves from the
+ * driver's 2 MiB DMA bounce buffer to what the sampler can actually describe,
+ * 2048 x 2048 x 4 bytes, and get_info.max_texture_bytes reports it.  A map that
+ * does not fit one bounce is streamed as several PassThrough segments, which is
+ * the vendor's own split (C3RestoreMap@0002699f, quoted in
+ * wc3d_build_texture_upload); the header and address are sent once and further
+ * segments carry only an envelope word and more texels.  TEX_READBACK keeps the
+ * bounce-sized ceiling, because its device-to-host transfer lands the whole map
+ * at once (C3SaveMap@000266db does the same), so max_texture_bytes is now an
+ * upload limit only.
+ *
+ * A client needs no new check: it already sizes its uploads from
+ * max_texture_bytes.  On an older kernel it simply sees the smaller number.
  */
 
 /*

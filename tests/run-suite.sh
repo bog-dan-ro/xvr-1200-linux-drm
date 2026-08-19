@@ -137,6 +137,15 @@ group_drm() {
 	# ABI 1.15: several textures resident at once must not overwrite each
 	# other, the pool must refuse an overflow, and freeing must coalesce.
 	reg wc3dtex_multi 120 ./wc3dtex "$NODE" 32x32 multi
+	# ABI 1.28: a map larger than the DMA bounce is uploaded as several
+	# PassThrough segments.  This cannot check the big map's CONTENT -- a map
+	# that needs chunking is past the readback ceiling by definition -- so it
+	# checks the things that are checkable and that nothing else covers: that
+	# the upload is accepted at all, that the allocations on both sides of it
+	# are byte-intact afterwards (an off-by-one in the chunk offset or count
+	# corrupts a neighbour, silently), and that the readback of the same map is
+	# still refused.  Content is piglit's streaming-texture-leak.
+	reg wc3dtex_chunk 180 ./wc3dtex "$NODE" 32x32 chunk
 	# The whole pool has to be USABLE, not just accounted for: fill it, and
 	# read every texture back high-address-first so an ignored address bit
 	# shows up as a mismatch instead of a plausible read.  On the XVR-1200's
