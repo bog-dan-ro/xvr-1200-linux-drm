@@ -118,7 +118,12 @@ grep -a "wildcat_drops\|drops=\|draws=" "$LOG" | tail -20 || true
 #
 # A rejection does not invalidate the timing, but it does mean the frames were
 # not the frames the client asked for -- so say so loudly, next to the number.
-rejects=$(grep -ac "SUBMIT/DRAW failed" "$LOG" 2>/dev/null || echo 0)
+# NOT `$(grep -c ... || echo 0)`: on no match `grep -c` PRINTS "0" and THEN
+# exits 1, so the `|| echo 0` appends a second zero and rejects becomes "0\n0",
+# which is != "0" and fires the banner below on every clean run.  A gate that
+# cries wolf every time is worse than no gate; this one did until 2026-08-19.
+rejects=$(grep -ac "SUBMIT/DRAW failed" "$LOG" 2>/dev/null) || rejects=0
+case "$rejects" in '' | *[!0-9]*) rejects=0 ;; esac
 if [ "$rejects" != "0" ]; then
 	echo "### !!! THE KERNEL REFUSED AT LEAST ONE DRAW IN THIS RUN !!!"
 	echo "### the client reports its rejection once per process, so this is"

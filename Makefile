@@ -108,7 +108,7 @@ ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth wcrea
 # double buffering, and it must be run inside the Mesa devenv with
 # WILDCAT_NATIVE=1 (run-suite.sh does that).
 GL_TESTS        := eglgbmswap glnativeblend
-GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL
+GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL -lm
 TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h
 
@@ -157,7 +157,7 @@ PROBES ?= wc3dmultitex wc3dtexdraw
 # plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
 # two-unit path through the state tracker, its compiled fragment program and the
 # vbuf backend's recognizer, which no direct-DRM probe can reach.
-GL_PROBES ?= glnativemultitex
+GL_PROBES ?= glnativemultitex glnativetexborder
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES))) \

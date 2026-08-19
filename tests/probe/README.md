@@ -29,6 +29,21 @@ Run them by hand on the blade:
 | `wcapread.c` | module loaded | read-only aperture diagnostic: varies mapping protection, memcpy chunk size and BAR0 offset one at a time. Found that BAR0 read bandwidth depends on the *offset* (three quantised rates) while writes do not. `wcapread [reps [sec]]` or `wcapread sweep` |
 | `benchlock.sh` | — | not a probe: the mandatory wrapper for any timed run. Exclusive host-wide `flock`, refuses to start if a game/perf/test client is live, records the environment, and brackets the run with kernel-log snapshots |
 
+**Gated from here, in place:** `glnativetexborder.c` (2026-08-19), the same
+treatment `glnativemultitex.c` gets -- it stays in this directory but
+`run-suite.sh` runs it as a `reg` gate, because it passed on hardware the day it
+was written.  It measures where the sampler stops returning texels and starts
+returning the border colour, in texel units, on both axes, and it is worth
+reading for its method: each axis is swept twice over identical geometry, once
+with `CLAMP_TO_EDGE` and once with `CLAMP_TO_BORDER`, and the *control* sweep's
+interior texel transitions supply the window-pixel-to-coordinate map, so the
+verdict rests on no assumption about the viewport transform.  It had to: this
+FBO's attachment is the single 1280x1024 target, clip x +-1 covers 1280 pixels
+rather than the 1024-pixel viewport, and the first version of the probe silently
+measured a boundary that lay outside the framebuffer -- which reads exactly like
+the hardware bug it was hunting.  It also disproved one: `texwrap 1d bordercolor`
+was a 1D `wrap_t` bug in the driver, not a misplaced border region.
+
 **Promoted out of here:** `wc3dscene.c` -> `tests/wc3dscene.c` (2026-08-10). It
 is still primarily a benchmark -- it is what measured the fill rate (417.4
 MPixel/s, 104% of spec) and the triangle-rate ceiling -- but `-F N -C` is a real

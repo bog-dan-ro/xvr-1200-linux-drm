@@ -64,10 +64,16 @@ fi
 XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /root/wildcat/ddx-dri3open-stage/lib64/xorg/modules,/usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 
 x_down() { pkill -x Xorg 2>/dev/null || true; sleep 3; }
+# X IS STARTED WITH FDS 3-5 CLOSED ON PURPOSE.  benchlock.sh holds its host-wide
+# lock as an open descriptor and setsid inherits it, so an X server started
+# inside a benchlock run keeps that lock alive for as long as X lives -- and
+# every later benchmark is then refused, silently, with the lock held by a
+# process that has nothing to do with benchmarking.  Cost one debugging round
+# trip on 2026-08-19; `fuser -v /run/lock/wildcat-bench.lock` names the culprit.
 x_up() {
 	pgrep -x Xorg >/dev/null && return 0
 	# shellcheck disable=SC2086
-	setsid $XCMD >/dev/null 2>&1 &
+	setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- &
 	n=0
 	while ! pgrep -x Xorg >/dev/null; do
 		n=$((n + 1))
