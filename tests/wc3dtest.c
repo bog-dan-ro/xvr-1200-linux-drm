@@ -31,44 +31,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-/* --- UAPI (mirror of drm-wildcat/wildcat_drm.h) ---
- * GET_INFO requires size == sizeof(*info) exactly, so this mirror has to track
- * the header: max_texture_bytes replaced pad0 at ABI 1.13 (same size) and
- * tex_pool_bytes was appended at 1.15 (72 -> 80 bytes). */
-struct drm_wildcat_get_info {
-	uint32_t size, flags, abi_major, abi_minor;
-	uint32_t pci_device_id, pci_subsystem_vendor, pci_subsystem_device, num_cougars;
-	uint32_t firmware_mode, firmware_version, resident_group_a, resident_group_b;
-	uint32_t max_command_bytes, max_texture_bytes;
-	uint64_t features, vram_bytes, tex_pool_bytes;
-};
-#define DRM_WILDCAT_FEATURE_SUBMIT (1ULL << 2)
-#define DRM_WILDCAT_GET_INFO 0x00
-#define DRM_IOCTL_WILDCAT_GET_INFO DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_GET_INFO, struct drm_wildcat_get_info)
-
-#define DRM_WILDCAT_SUBMIT_DRAW  1
-#define DRM_WILDCAT_SUBMIT_CLEAR 2
-#define DRM_WILDCAT_SUBMIT_SWAP  3
-#define DRM_WILDCAT_SUBMIT_FINISH 4		/* ABI 1.3 fragment-pipeline drain */
-#define DRM_WILDCAT_WAIT_RENDER  (1u << 0)	/* ABI 1.3 render-finished fence */
-#define DRM_WILDCAT_CMD_STATE_TRANSFORM 1
-#define DRM_WILDCAT_CMD_STATE_VIEWPORT  2
-#define DRM_WILDCAT_CMD_STATE_CLIPCULL  3
-#define DRM_WILDCAT_CMD_STATE_RASTER    4	/* 0x1c40/0x1c41/0x1c81 family */
-#define DRM_WILDCAT_CMD_PRIM_TRIANGLES  5
-#define DRM_WILDCAT_CMD_FLUSH_TRAILER   6
-#define DRM_WILDCAT_CMD_STATE_VMODES    8	/* 0x1080xxxx family (vertex modes/state frame) */
-struct drm_wildcat_cmd_entry { uint32_t type, offset_words, words, flags; };
-struct drm_wildcat_submit {
-	uint32_t size, flags, op, command_handle, command_offset, command_words,
-		 num_entries, clear_color;
-	uint64_t entries, out_sequence;
-};
-struct drm_wildcat_wait { uint32_t size, flags; uint64_t sequence, timeout_ns; };
-#define DRM_WILDCAT_SUBMIT 0x02
-#define DRM_WILDCAT_WAIT   0x03
-#define DRM_IOCTL_WILDCAT_SUBMIT DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SUBMIT, struct drm_wildcat_submit)
-#define DRM_IOCTL_WILDCAT_WAIT   DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_WAIT, struct drm_wildcat_wait)
+#include "../wildcat_drm.h"
 
 static int fd;
 static volatile uint8_t *bar0;
@@ -295,20 +258,20 @@ static void build_triangle(uint32_t exec_fn, int order)
 }
 
 /* Create a dumb BO, write the LE command stream into it, return its handle. */
-static uint32_t upload_cmd(void)
-{
-	struct drm_mode_create_dumb creq = { .width = 1024, .height = 1, .bpp = 32 };
-	struct drm_mode_map_dumb mreq = { 0 };
-	uint32_t *p; unsigned i;
+/*
+ * ABI 1.28: the kernel copies the stream out of our own memory, so this is just
+ * a little-endian image of cmd[].  It used to be a dumb BO -- created, mapped,
+ * written, unmapped, passed by handle.
+ */
+static uint32_t cmd_le[4096];
 
-	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) { perror("cmd CREATE_DUMB"); return 0; }
-	mreq.handle = creq.handle;
-	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) { perror("cmd MAP_DUMB"); return 0; }
-	p = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mreq.offset);
-	if (p == MAP_FAILED) { perror("cmd mmap"); return 0; }
-	for (i = 0; i < ncmd; i++) p[i] = htole32(cmd[i]);	/* store LE */
-	munmap(p, creq.size);
-	return creq.handle;
+static const void *pack_cmd_le(void)
+{
+	unsigned i;
+
+	for (i = 0; i < ncmd; i++)
+		cmd_le[i] = htole32(cmd[i]);	/* store LE */
+	return cmd_le;
 }
 
 static void dump_stream(void)
@@ -368,7 +331,7 @@ int main(int argc, char **argv)
 	drmModeModeInfo mode;
 	struct drm_mode_create_dumb creq = { 0 };
 	struct drm_wildcat_get_info info = { .size = sizeof(info) };
-	uint32_t crtc_id, cmd_handle;
+	uint32_t crtc_id;
 	int i, bar_fd;
 	size_t map;
 	uint8_t r, g, b;
@@ -500,11 +463,11 @@ int main(int argc, char **argv)
 		printf("  config: exec_fn=0x%x vertex_order=%d\n", sweep_fn, sweep_order);
 		build_triangle(sweep_fn, sweep_order);
 		dump_stream();
-		cmd_handle = upload_cmd();
-		if (cmd_handle) {
+		{
 			struct drm_wildcat_submit s = { .size = sizeof(s),
-				.op = DRM_WILDCAT_SUBMIT_DRAW, .command_handle = cmd_handle,
-				.command_offset = 0, .command_words = ncmd,
+				.op = DRM_WILDCAT_SUBMIT_DRAW,
+				.commands = (uintptr_t)pack_cmd_le(),
+				.command_words = ncmd,
 				.num_entries = nent, .entries = (uintptr_t)ent };
 			/* The ABI 1.2 DRAW target is a private tiled pbuffer and may not
 			 * decode through either CPU aperture. These scans are observations,
@@ -626,8 +589,6 @@ int main(int argc, char **argv)
 					exit(2);
 				}
 			}
-			drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
-				 &(struct drm_mode_destroy_dumb){ .handle = cmd_handle });
 		}
 	} else {
 		printf("  skipped (FEATURE_SUBMIT not set)\n");
@@ -637,6 +598,8 @@ int main(int argc, char **argv)
 	printf("\n== negative validation (all must be rejected) ==\n");
 	{
 		struct drm_wildcat_submit s;
+		int ret;
+
 		s = (struct drm_wildcat_submit){ .size = 4, .op = DRM_WILDCAT_SUBMIT_CLEAR };
 		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject bad size");
 		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = DRM_WILDCAT_SUBMIT_CLEAR, .flags = 1 };
@@ -644,25 +607,41 @@ int main(int argc, char **argv)
 		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = 99 };
 		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject bad op");
 		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = DRM_WILDCAT_SUBMIT_CLEAR,
-			.command_handle = fb_handle };
-		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject handle set on CLEAR");
+			.commands = (uintptr_t)cmd_le };
+		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject commands set on CLEAR");
 		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = DRM_WILDCAT_SUBMIT_DRAW,
-			.command_handle = fb_handle, .command_words = 0xffffff, .num_entries = 1,
+			.commands = (uintptr_t)cmd_le, .command_words = 0xffffff, .num_entries = 1,
 			.entries = (uintptr_t)ent };
 		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject oversized command_words");
+		/*
+		 * ABI 1.28 replaced the command BO with a pointer, so the three
+		 * things that can be wrong with it are: absent, not word-aligned,
+		 * and not readable.  The last one must come back EFAULT from
+		 * copy_from_user rather than crashing the kernel, which is the
+		 * property that makes a user pointer safe to accept here.
+		 */
 		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = DRM_WILDCAT_SUBMIT_DRAW,
-			.command_handle = 0x0badf00d, .command_words = 8, .num_entries = 1,
+			.command_words = 8, .num_entries = 1, .entries = (uintptr_t)ent };
+		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject null commands pointer");
+		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = DRM_WILDCAT_SUBMIT_DRAW,
+			.commands = (uintptr_t)cmd_le + 1, .command_words = 8, .num_entries = 1,
 			.entries = (uintptr_t)ent };
-		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject invalid command handle");
+		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0, "reject misaligned commands pointer");
+		s = (struct drm_wildcat_submit){ .size = sizeof(s), .op = DRM_WILDCAT_SUBMIT_DRAW,
+			.commands = 0x1000, .command_words = 8, .num_entries = 1,
+			.entries = (uintptr_t)ent };
+		errno = 0;
+		ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s);
+		check(ret != 0 && errno == EFAULT, "reject unreadable commands pointer with EFAULT");
 		/* ABI 1.3 surface */
 		s = (struct drm_wildcat_submit){ .size = sizeof(s),
 			.op = DRM_WILDCAT_SUBMIT_FINISH, .clear_color = 1 };
 		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0,
 		      "reject clear_color set on FINISH");
 		s = (struct drm_wildcat_submit){ .size = sizeof(s),
-			.op = DRM_WILDCAT_SUBMIT_FINISH, .command_handle = fb_handle };
+			.op = DRM_WILDCAT_SUBMIT_FINISH, .commands = (uintptr_t)cmd_le };
 		check(drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &s) != 0,
-		      "reject handle set on FINISH");
+		      "reject commands set on FINISH");
 		{
 			struct drm_wildcat_wait w = { .size = sizeof(w),
 				.flags = ~DRM_WILDCAT_WAIT_RENDER, .sequence = 0 };

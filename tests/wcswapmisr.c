@@ -36,41 +36,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#define DRM_WILDCAT_SUBMIT_CLEAR	2
-#define DRM_WILDCAT_SUBMIT_SWAP		3
-#define DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER 5
-#define DRM_WILDCAT_DOUBLE_BUFFER_ENABLE (1u << 0)
-
-#define DRM_WILDCAT_WAIT_RENDER		(1u << 0)
-
-/* Mirrors struct drm_wildcat_submit exactly; keep in step with wildcat_drm.h. */
-struct drm_wildcat_submit {
-	__u32 size;
-	__u32 flags;
-	__u32 op;
-	__u32 command_handle;
-	__u32 command_offset;
-	__u32 command_words;
-	__u32 num_entries;
-	__u32 clear_color;
-	__u64 entries;
-	__u64 out_sequence;
-};
-
-struct drm_wildcat_wait {
-	__u32 size;
-	__u32 flags;
-	__u64 sequence;
-	__u64 timeout_ns;
-};
-
-#define DRM_IOCTL_WILDCAT_SUBMIT  DRM_IOWR(DRM_COMMAND_BASE + 0x02, \
-					   struct drm_wildcat_submit)
-#define DRM_IOCTL_WILDCAT_WAIT	  DRM_IOWR(DRM_COMMAND_BASE + 0x03, \
-					   struct drm_wildcat_wait)
-
-_Static_assert(sizeof(struct drm_wildcat_submit) == 48,
-	       "submit mirror drifted from wildcat_drm.h");
+#include "../wildcat_drm.h"
 
 static int fd;
 

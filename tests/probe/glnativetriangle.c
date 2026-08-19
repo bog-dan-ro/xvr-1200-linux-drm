@@ -75,7 +75,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#include "../wildcat_drm.h"
+#include "../../wildcat_drm.h"
 
 /* The geometry the kernel bootstrap oracle covers; see tests/wc3dtest.c.  This
  * is the scanout, which is also the kernel's render target. */

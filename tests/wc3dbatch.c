@@ -367,77 +367,39 @@ static int clear_color(uint32_t color)
 	return wait_sequence(clear.out_sequence, 0);
 }
 
-struct command_bo {
-	uint32_t handle;
-	uint64_t size;
-};
+/*
+ * The kernel copies the stream out of our own memory (ABI 1.28), so it only has
+ * to be contiguous and little-endian -- no GEM object and no mapping.  This used
+ * to create a dumb BO, map it, write the words, unmap it and pass the handle,
+ * which on a big-endian host was thirty lines to say htole32().
+ */
+static uint32_t command_le[COMMAND_WORDS];
 
-static struct command_bo upload_command(void)
+static const void *pack_command_le(void)
 {
-	struct drm_mode_create_dumb creq = {
-		.width = COMMAND_WORDS,
-		.height = 1,
-		.bpp = 32,
-	};
-	struct drm_mode_map_dumb mreq = { 0 };
-	struct command_bo bo = { 0 };
-	uint32_t *map;
 	unsigned i;
 
-	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
-		perror("command CREATE_DUMB");
-		return bo;
-	}
-	mreq.handle = creq.handle;
-	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) {
-		perror("command MAP_DUMB");
-		goto destroy;
-	}
-	map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED,
-		   fd, mreq.offset);
-	if (map == MAP_FAILED) {
-		perror("command mmap");
-		goto destroy;
-	}
 	for (i = 0; i < stream.count; i++)
-		map[i] = htole32(command[i]);
-	munmap(map, creq.size);
-	bo.handle = creq.handle;
-	bo.size = creq.size;
-	return bo;
-destroy:
-	drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
-		 &(struct drm_mode_destroy_dumb){ .handle = creq.handle });
-	return bo;
-}
-
-static void destroy_command(struct command_bo bo)
-{
-	if (bo.handle)
-		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
-			 &(struct drm_mode_destroy_dumb){ .handle = bo.handle });
+		command_le[i] = htole32(command[i]);
+	return command_le;
 }
 
 /* Submit the built stream.  Returns 0 accepted, -1 refused; errno is kept. */
 static int submit_draw(void)
 {
-	struct command_bo bo = upload_command();
 	struct drm_wildcat_submit submit = {
 		.size = sizeof(submit),
 		.op = DRM_WILDCAT_SUBMIT_DRAW,
 		.command_words = stream.count,
 		.num_entries = stream.entry_count,
 		.entries = (uintptr_t)entries,
+		.commands = (uintptr_t)pack_command_le(),
 	};
 	int ret, saved;
 
-	if (!bo.handle)
-		return -1;
-	submit.command_handle = bo.handle;
 	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
 	saved = errno;
 	if (ret) {
-		destroy_command(bo);
 		errno = saved;
 		return -1;
 	}
@@ -445,7 +407,6 @@ static int submit_draw(void)
 	if (!ret)
 		ret = finish_render(submit.out_sequence);
 	saved = errno;
-	destroy_command(bo);
 	errno = saved;
 	return ret;
 }

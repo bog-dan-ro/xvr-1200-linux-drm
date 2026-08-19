@@ -41,7 +41,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#include "../wildcat_drm.h"
+#include "../../wildcat_drm.h"
 
 #define W 1280
 #define H 1024

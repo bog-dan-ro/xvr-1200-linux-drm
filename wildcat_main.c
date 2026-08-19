@@ -52,8 +52,6 @@
 #include <linux/bitops.h>
 #include <linux/uaccess.h>
 #include <linux/seq_file.h>
-#include <linux/highmem.h>		/* page_address() */
-#include <asm/cacheflush.h>		/* sparc64 __flush_dcache_range() */
 #include <drm/drm_debugfs.h>
 #include <drm/drm_gem.h>
 
@@ -1628,31 +1626,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	return 0;
 }
 
-/*
- * Invalidate the D-cache lines backing [va, va+len) on every virtual alias.
- *
- * sparc64 only; `va` must be a LINEAR-map address (page_address()), because
- * __flush_dcache_range() converts it with __pa() before issuing the per-line
- * ASI_DCACHE_INVALIDATE.  Invalidating by physical address is what makes it
- * cover aliases other than the one passed in.  On any other architecture the
- * driver's two mappings of a page are cache-coherent and this is a no-op.
- */
-static inline void wc_dcache_invalidate_range(unsigned long va, size_t len)
-{
-#ifdef CONFIG_SPARC64
-	__flush_dcache_range(va, va + len);
-#else
-	(void)va;
-	(void)len;
-#endif
-}
-
 static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 			       struct drm_wildcat_submit *a, u64 *seq)
 {
 	struct drm_wildcat_cmd_entry *entries;
-	struct drm_gem_object *obj;
-	struct iosys_map map;
 	struct wc_cmd_validation validation = {};
 	u32 words = a->command_words, i;
 	u32 *cmd;
@@ -1660,11 +1637,11 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 
 	if (a->clear_color)
 		return -EINVAL;
-	if (!words || words > WC_SUBMIT_MAX_WORDS || (a->command_offset & 3))
+	if (!words || words > WC_SUBMIT_MAX_WORDS)
 		return -EINVAL;
-	if (a->command_user_ptr & 3)	/* the stream is 32-bit words */
+	if (!a->commands || (a->commands & 3))	/* the stream is 32-bit words */
 		return -EINVAL;
-	if (!a->command_handle || !a->entries ||
+	if (!a->entries ||
 	    !a->num_entries || a->num_entries > DRM_WILDCAT_SUBMIT_MAX_ENTRIES)
 		return -EINVAL;
 
@@ -1690,98 +1667,24 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		goto free_entries;
 	}
 
-	obj = drm_gem_object_lookup(file, a->command_handle);
-	if (!obj) {
-		ret = -ENOENT;
-		goto free_entries;
-	}
-	if ((u64)a->command_offset + (u64)words * 4 > obj->size) {
-		ret = -EINVAL;
-		goto put_obj;
-	}
 	cmd = kmalloc((size_t)words * 4, GFP_KERNEL);
 	if (!cmd) {
 		ret = -ENOMEM;
-		goto put_obj;
+		goto free_entries;
 	}
 
 	/*
-	 * READ THE STREAM THROUGH THE ALIAS THE CLIENT WROTE IT THROUGH.
-	 *
-	 * These shmem pages have two kernel-visible virtual addresses: the
-	 * client's mmap, and whatever drm_gem_vmap hands us.  sparc64's D-cache
-	 * indexes on virtual bits above the page offset (SHMLBA is 16 KiB here
-	 * against an 8 KiB page, so there are two colours), and shmem pages are
-	 * physically scattered, so the two aliases land in the same cache set
-	 * only by luck.  When they did not, we read a word the client never
-	 * wrote at that offset -- whatever the arena held on a previous trip
-	 * round the ring -- and refused a well-formed draw:
-	 *   DRAW rejected: entry 0/27 type 1 ... hdr 0x3f782b46
-	 * where the header should be 0x1d000010 and 0x3f782b46 is a vertex float
-	 * from an earlier submission.  Measured with piglit copypixels-draw-sync
-	 * at 4 failures in 40 runs.
-	 *
-	 * ABI 1.28 clients hand us the address in their own mapping, which is by
-	 * construction the alias that holds their writes, so no flush is needed
-	 * and the per-submission vmap goes away with it.  copy_from_user() may
-	 * fault, which is fine here -- the entry table above is already copied
-	 * the same way.
+	 * Read the stream from the client's own memory.  See the commentary on
+	 * struct drm_wildcat_submit: this used to arrive as a GEM handle read
+	 * through drm_gem_vmap, which on sparc64 is a second D-cache colour for
+	 * the same pages and intermittently returned a stale word.  The client's
+	 * address cannot be stale -- it is the alias whose stores we want -- and
+	 * this needs no cache maintenance at all.
 	 */
-	if (a->command_user_ptr) {
-		if (copy_from_user(cmd, u64_to_user_ptr(a->command_user_ptr),
-				   (size_t)words * 4)) {
-			ret = -EFAULT;
-			goto free_cmd;
-		}
-	} else {
-		/*
-		 * Legacy 1.27 path: read the kernel's alias, so the stale line
-		 * has to be invalidated first.
-		 *
-		 * It must be __flush_dcache_range() and not flush_dcache_page().
-		 * sparc64's flush_dcache_folio() only flushes when the folio's
-		 * mapping is mapping_mapped(); otherwise it sets PG_dcache_dirty
-		 * and defers to update_mmu_cache() on a USER pte fault, which
-		 * never runs for a kernel reader.  A GEM shmem folio's mapping
-		 * is the shmem inode and the client mmaps the DRM node, so that
-		 * inode is never mapped and the call did nothing at all -- it
-		 * was masking, not fixing (39 of 40 failures once the read moved
-		 * to the alias that was not accidentally warm).
-		 *
-		 * __flush_dcache_range() wants a linear-map address because it
-		 * converts to physical, and it invalidates BY PHYSICAL address,
-		 * so one call clears the line for every alias including the vmap
-		 * we then read.  It also issues one store-ordering barrier per
-		 * 32-byte line, which is why the fast path above exists: this is
-		 * correct but far too slow for a client submitting at Quake III
-		 * rates.  Only the pages this submission spans.
-		 */
-		struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
-
-		ret = drm_gem_vmap_unlocked(obj, &map);
-		if (ret)
-			goto free_cmd;
-
-		if (shmem->pages) {
-			size_t off = a->command_offset;
-			size_t left = (size_t)words * 4;
-
-			while (left) {
-				struct page *page =
-					shmem->pages[off >> PAGE_SHIFT];
-				size_t page_off = off & ~PAGE_MASK;
-				size_t n = min(left, PAGE_SIZE - page_off);
-				unsigned long va = (unsigned long)
-					page_address(page) + page_off;
-
-				wc_dcache_invalidate_range(va, n);
-				off += n;
-				left -= n;
-			}
-		}
-		memcpy(cmd, (const u8 *)map.vaddr + a->command_offset,
-		       (size_t)words * 4);
-		drm_gem_vunmap_unlocked(obj, &map);
+	if (copy_from_user(cmd, u64_to_user_ptr(a->commands),
+			   (size_t)words * 4)) {
+		ret = -EFAULT;
+		goto free_cmd;
 	}
 
 	for (i = 0; i < a->num_entries; i++) {
@@ -1832,8 +1735,6 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 
 free_cmd:
 	kfree(cmd);
-put_obj:
-	drm_gem_object_put(obj);
 free_entries:
 	kvfree(entries);
 	return ret;
@@ -1851,17 +1752,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	u64 seq = 0;
 	int ret;
 
-	/*
-	 * ABI 1.28 appended command_user_ptr AFTER out_sequence, so the 1.27
-	 * layout is a byte-identical prefix and DRM's ioctl glue zero-fills the
-	 * tail for a client that was built against 1.27 (drm_ioctl(): ksize is
-	 * the max of the two sizes, and the remainder is memset).  Accept both
-	 * sizes so the in-tree probes, which mirror the struct by hand, keep
-	 * working unmodified; they land on the legacy read path.
-	 */
-	BUILD_BUG_ON(offsetof(struct drm_wildcat_submit, command_user_ptr) !=
-		     DRM_WILDCAT_SUBMIT_SIZE_1_27);
-	if (a->size != sizeof(*a) && a->size != DRM_WILDCAT_SUBMIT_SIZE_1_27)
+	if (a->size != sizeof(*a))
 		return -EINVAL;
 	if (a->flags && a->op != DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER)
 		return -EINVAL;
@@ -1873,8 +1764,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		ret = wildcat_submit_draw(wc, file, a, &seq);
 		break;
 	case DRM_WILDCAT_SUBMIT_CLEAR:
-		if (a->command_handle || a->command_offset || a->command_words ||
-		    a->num_entries || a->entries || a->command_user_ptr)
+		if (a->commands || a->command_words ||
+		    a->num_entries || a->entries)
 			return -EINVAL;
 		if (READ_ONCE(wc->context3d.double_buffered))
 			ret = wc_3d_clear(wc, WC3D_CLEAR_COLOR,
@@ -1891,9 +1782,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 
 		if (a->flags & ~DRM_WILDCAT_DOUBLE_BUFFER_ENABLE)
 			return -EINVAL;
-		if (a->command_handle || a->command_offset || a->command_words ||
-		    a->num_entries || a->entries || a->clear_color ||
-		    a->command_user_ptr)
+		if (a->commands || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
 		/*
 		 * One owner at a time, exactly like the texture slot: two
@@ -1916,9 +1806,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		break;
 	}
 	case DRM_WILDCAT_SUBMIT_SWAP:
-		if (a->command_handle || a->command_offset || a->command_words ||
-		    a->num_entries || a->entries || a->clear_color ||
-		    a->command_user_ptr)
+		if (a->commands || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
 		if (READ_ONCE(wc->context3d.double_buffered)) {
 			ret = wc_3d_swap(wc, &seq);
@@ -1956,9 +1845,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		 * publish the render-finished point.  The returned sequence is what
 		 * WAIT | DRM_WILDCAT_WAIT_RENDER must be given.
 		 */
-		if (a->command_handle || a->command_offset || a->command_words ||
-		    a->num_entries || a->entries || a->clear_color ||
-		    a->command_user_ptr)
+		if (a->commands || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
 		ret = wc_3d_render_finish(wc, &seq);
 		break;

@@ -12,8 +12,29 @@
 #   1. X down  -> tests/run-suite.sh regression   (needs DRM master)
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
-#   4. X up    -> q3vogons.sh <tag>            Quake III
-#   5. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
+#   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
+#   5. X up    -> glwcscene                    the same scene through GL
+#   6. X up    -> q3vogons.sh <tag>            Quake III
+#   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
+#
+# WHY THE SCENE PROBES AND NOT JUST THE GAMES.  A game's fps moves for reasons
+# that have nothing to do with the change under test -- it drifts across a boot,
+# it is bounded by the app and the state tracker for most of its frame, and it
+# reports one number with no breakdown.  wc3dscene and glwcscene render a fixed
+# scene for a fixed wall time and report a MEDIAN of three reps with the spread,
+# plus where the time went (CPU build vs swap-copy vs SWAP), so a regression in
+# one stage is visible instead of averaged away.
+#
+# THE TWO ARE A MATCHED PAIR: the same scene, one straight down the ioctl and one
+# through Mesa.  That is what makes them useful -- the DIFFERENCE between them is
+# Mesa's overhead, so it localises a regression to the kernel/submission path or
+# to the driver above it.  The pair is only meaningful while both render exactly
+# the same thing, so the geometry is passed EXPLICITLY below rather than left to
+# each binary's defaults, which today happen to agree (4000 tris, size 0.05, 3
+# reps, >=10 s each) and would silently stop agreeing if either changed.
+# glwcscene needs -n to draw-and-glFinish without swapping, which is what
+# wc3dscene does.
+SCENE_ARGS="-t 4000 -s 0.05 -r 3 -T 10"
 #
 # Exits non-zero, and does NOT measure, if any gate fails.  GATE=0 skips the
 # gates for a pure A/B sweep of one unchanged build -- use it only when the
@@ -78,7 +99,32 @@ if [ "${GATE:-1}" = "1" ]; then
 	gate multitex /root/wildcat/tests/run-suite.sh multitex
 fi
 
+# wc3dscene needs DRM master, so it has to be measured while X is down.
+if [ "${SCENE:-1}" = "1" ]; then
+	x_down
+	echo
+	echo "### wc3dscene (X down, direct ioctl)"
+	# shellcheck disable=SC2086
+	/root/wildcat/wc3dscene $SCENE_ARGS > /tmp/gate_scene_$TAG.log 2>&1 || true
+	grep -aE "^  MEDIAN|^  rep " /tmp/gate_scene_$TAG.log ||
+		echo "### wc3dscene produced no result line -- see /tmp/gate_scene_$TAG.log"
+fi
+
 x_up
+
+if [ "${SCENE:-1}" = "1" ]; then
+	echo
+	echo "### glwcscene (X up, through GL)"
+	/root/wildcat/bench/benchlock.sh /tmp/gate_glscene_$TAG.log \
+		env -C /root/mesa meson devenv -C b-wildcat \
+		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/glwcscene -n $SCENE_ARGS \
+		>/dev/null 2>&1 || true
+	grep -aE "^  MEDIAN|^  rep " /tmp/gate_glscene_$TAG.log ||
+		echo "### glwcscene produced no result line -- see /tmp/gate_glscene_$TAG.log"
+fi
+
+echo
+echo "### Quake III"
 /root/wildcat/bench/q3vogons.sh "$TAG" "$@"
 
 # yquake2 second, and NOT exec'd, so its result is reached.  It modesets the

@@ -32,7 +32,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#include "../wildcat_drm.h"
+#include "../../wildcat_drm.h"
 
 static int fd;
 

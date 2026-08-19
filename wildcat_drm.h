@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	28	/* ABI 1.28: DRAW reads the stream from the client mapping */
+#define DRM_WILDCAT_ABI_MINOR	28	/* ABI 1.28: DRAW passes its stream by pointer */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -214,12 +214,14 @@ struct drm_wildcat_2d {
  * that private pbuffer is deliberately not claimed by ABI 1.2.
  *
  *  - DRAW submits typed ordinary geometry/state/primitive words and the exact
- *    7-word flush trailer in a file-owned GEM buffer object
- *    (`command_handle`). The kernel prepends its trusted first-use context,
+ *    7-word flush trailer from client memory (`commands`).  The kernel copies
+ *    them in, validates the copy, and prepends its trusted first-use context,
  *    clip, color-mode and tiled-target frames in coherent DMA memory. Client
  *    RC-select, BDU, SYSTEM and target words are rejected. No physical
- *    addresses, pointers, firmware locations or arbitrary FIFO words cross
- *    the boundary.
+ *    addresses, firmware locations or arbitrary FIFO words cross the boundary.
+ *    (Through 1.27 the words arrived in a file-owned GEM object instead; the
+ *    handle proved ownership of a buffer, which was never a property the
+ *    contents depended on.  See struct drm_wildcat_submit.)
  *  - CLEAR fills the whole current draw image with `clear_color` (canonical
  *    XRGB8888).  A single-buffer target uses the whitelisted 2D solid fill; a
  *    double-buffer target uses the vendor fragment-clear packet so the hidden
@@ -383,53 +385,49 @@ struct drm_wildcat_cmd_entry {
 	__u32 flags;		/* must be 0 */
 };
 
+/*
+ * A DRAW's command stream crosses as a plain user pointer, like everything else
+ * in this ioctl.
+ *
+ * The kernel copies `command_words` words from `commands`, validates the COPY,
+ * and hands that copy to wc_3d_submit(), which wraps it with a kernel-built
+ * prefix in a DMA ring slot -- so the engine reads the kernel's ring and never
+ * the client's memory.  Nothing needs the words to live in a GEM object, and
+ * they used to: the stream was passed as a BO handle plus an offset and read
+ * through drm_gem_vmap.  On sparc64 that was a second virtual address for the
+ * same physical pages, a different D-cache colour, and it intermittently
+ * returned a word the client never wrote there:
+ *
+ *   DRAW rejected: entry 0/27 type 1 ... hdr 0x3f782b46
+ *
+ * where the header should be 0x1d000010 and 0x3f782b46 was a vertex float from
+ * an earlier submission -- 4 refusals in 40 runs of piglit
+ * copypixels-draw-sync.  Reading the client's own address instead is coherent by
+ * construction, because it is the very alias whose stores we are trying to
+ * observe.  (Flushing was the other option and both forms of it are dead ends:
+ * flush_dcache_page() defers on a folio whose mapping is not mapping_mapped(),
+ * which a GEM shmem folio's never is, so it did nothing at all; and
+ * __flush_dcache_range() works but costs a stxa plus membar #Sync per 32-byte
+ * line, which timed every GL client out at Quake III submission rates.)
+ *
+ * This is not a weaker trust boundary than the BO was.  copy_from_user() bounds-
+ * checks the address, the validator checks the copy, and the engine executes
+ * that same copy, so a thread rewriting the buffer after validation cannot
+ * change what the hardware runs.  The BO handle never conferred more than that:
+ * it proved the client owned *a* buffer, which is not a property the stream's
+ * contents depend on.
+ */
 struct drm_wildcat_submit {
 	__u32 size;		/* = sizeof(struct drm_wildcat_submit) */
 	__u32 flags;		/* DOUBLE_BUFFER: DRM_WILDCAT_DOUBLE_BUFFER_*; else 0 */
 	__u32 op;		/* DRM_WILDCAT_SUBMIT_{DRAW,CLEAR,SWAP,FINISH,DOUBLE_BUFFER} */
-	__u32 command_handle;	/* DRAW: file-owned GEM BO with the LE command stream; else 0 */
-	__u32 command_offset;	/* DRAW: byte offset into the BO, 4-aligned; else 0 */
 	__u32 command_words;	/* DRAW: 32-bit word count, <= max_command_bytes/4; else 0 */
 	__u32 num_entries;	/* DRAW: <= DRM_WILDCAT_SUBMIT_MAX_ENTRIES; else 0 */
 	__u32 clear_color;	/* CLEAR: canonical XRGB8888; else 0 */
+	__u64 commands;		/* DRAW: user ptr to command_words LE words, 4-aligned; else 0 */
 	__u64 entries;		/* DRAW: user ptr to drm_wildcat_cmd_entry[num_entries]; else 0 */
 	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
-	/* ABI 1.28.  Everything above is the 1.27 layout, unchanged. */
-	__u64 command_user_ptr;	/* DRAW: see below; 0 selects the legacy path */
 };
-
-/*
- * ABI 1.28: where the kernel reads a DRAW's command stream from.
- *
- * `command_user_ptr` is the address, in the CALLING PROCESS, of the same words
- * `command_handle`/`command_offset` name -- i.e. the client's own mapping of
- * its command BO, at the offset it just packed.  The handle and offset are
- * still required and still bound-checked against the BO; the pointer only says
- * which of the two virtual addresses for those physical pages the kernel should
- * read through.
- *
- * It exists because on sparc64 they are not equivalent.  The D-cache indexes on
- * virtual bits above the page offset, so the client's mapping and the kernel's
- * are different cache sets for one physical page, and reading through the
- * kernel's returned a stale word often enough to refuse a well-formed draw.
- * flush_dcache_page() does not fix it (sparc64 defers the flush on a folio
- * whose mapping is not mapping_mapped(), which a GEM shmem folio's never is),
- * and __flush_dcache_range() does but costs one store-ordering barrier per
- * 32-byte line on a path Quake III takes ~213k times per demo.  Reading through
- * the client's own address needs no flush at all: it is the very alias the
- * client wrote through, so it cannot be stale.
- *
- * This is not a new trust surface.  copy_from_user() bounds-checks the address,
- * the kernel validates the COPY it took, and the engine executes that same
- * copy -- so a thread rewriting the buffer after validation still cannot change
- * what the hardware runs.  That was already true of the previous path.
- *
- * A client built against 1.27 leaves this zero (the ioctl grew at the tail, so
- * the 1.27 prefix is byte-identical and DRM zero-fills the rest).  Zero selects
- * the old kernel-mapping read, which now carries the correct-but-slow flush.
- * Set it whenever abi_minor >= 28; there is no reason not to.
- */
-#define DRM_WILDCAT_SUBMIT_SIZE_1_27	48u
 
 /*
  * WAIT flags.  By default WAIT completes at the source-consumed point.  With

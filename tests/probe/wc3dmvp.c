@@ -48,7 +48,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#include "../wildcat_drm.h"
+#include "../../wildcat_drm.h"
 
 static int fd;
 static unsigned W, H;
@@ -165,20 +165,22 @@ static void build_triangle(const float mvp[16])
 	end_entry();
 }
 
-static uint32_t upload_cmd(void)
-{
-	struct drm_mode_create_dumb creq = { .width = 1024, .height = 1, .bpp = 32 };
-	struct drm_mode_map_dumb mreq = { 0 };
-	uint32_t *p; unsigned i;
+/*
+ * The kernel copies the stream out of our own memory (ABI 1.28), so this is just
+ * a little-endian image of cmd[] -- no GEM object, no mapping.  It used to be a
+ * dumb BO that was created, mapped, written, unmapped and passed by handle; note
+ * that unmapping it before the ioctl was only ever safe because the kernel read
+ * its own mapping of those pages, which is exactly what went wrong on sparc64.
+ */
+static uint32_t cmd_le[4096];
 
-	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) return 0;
-	mreq.handle = creq.handle;
-	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) return 0;
-	p = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mreq.offset);
-	if (p == MAP_FAILED) return 0;
-	for (i = 0; i < ncmd; i++) p[i] = htole32(cmd[i]);
-	munmap(p, creq.size);
-	return creq.handle;
+static const void *pack_cmd_le(void)
+{
+	unsigned i;
+
+	for (i = 0; i < ncmd; i++)
+		cmd_le[i] = htole32(cmd[i]);
+	return cmd_le;
 }
 
 static int submit_wait(struct drm_wildcat_submit *s)
@@ -250,13 +252,10 @@ static int run_case(const char *label, const float mvp[16], uint32_t *buf)
 {
 	struct drm_wildcat_submit s = { .size = sizeof(s),
 		.op = DRM_WILDCAT_SUBMIT_DRAW };
-	uint32_t h;
 
 	if (clear_black()) { printf("  %-22s CLEAR failed\n", label); return -1; }
 	build_triangle(mvp);
-	h = upload_cmd();
-	if (!h) { printf("  %-22s command BO failed\n", label); return -1; }
-	s.command_handle = h;
+	s.commands = (uint64_t)(uintptr_t)pack_cmd_le();
 	s.command_words = ncmd;
 	s.num_entries = nent;
 	s.entries = (uint64_t)(uintptr_t)ent;

@@ -655,25 +655,39 @@ static double emit_prim(unsigned first, unsigned count, int hwtl,
 
 /* ---- submission ----------------------------------------------------------- */
 
-static uint32_t bo_handle;
 static uint32_t *bo_map;
-static uint64_t bo_size;
 static double swap_ns;
 
+/*
+ * Plain memory.  ABI 1.28 has the kernel copy the stream out of the client's own
+ * address space, so the arena no longer has to be a GEM object that it can map;
+ * this used to be CREATE_DUMB + MAP_DUMB + mmap for a buffer only we ever wrote.
+ * The swap loop below is unchanged, and both allocations are ordinary cached
+ * pages, so the timings stay comparable with earlier runs of this probe.
+ */
+/*
+ * PAGE-ALIGN IT.  The stores below only need 4-byte alignment, and plain
+ * malloc() (16-byte aligned) is CORRECT here -- but it is 15-19% slower, which
+ * this probe exists to notice.  Interleaved medians, 4000 tris, 3 reps:
+ *
+ *   malloc, 16-byte aligned   4.797 / 4.552 ms/frame   swap-copy 39.5 / 38.5%
+ *   posix_memalign, 8 KiB     4.300 / 4.066 ms/frame   swap-copy 29.3 / 29.7%
+ *   the old dumb-BO mmap      4.235 / 4.167 ms/frame   swap-copy 27.9 / 29.4%
+ *
+ * So the arena does not need to be a GEM object (ABI 1.28 copies it out of our
+ * memory wherever it lives) -- it needs to be page-aligned, which an mmap was
+ * for free and which is the whole reason the BO looked faster.  perf says the
+ * per-frame L1-D store misses, LLC misses and DTLB misses are IDENTICAL across
+ * the two malloc arms, so the cost is stall cycles on the store stream and not
+ * extra memory traffic; the exact microarchitectural cause is not proved here.
+ */
 static int make_bo(uint64_t words)
 {
-	struct drm_mode_create_dumb creq = { .width = (uint32_t)words,
-					     .height = 1, .bpp = 32 };
-	struct drm_mode_map_dumb mreq = { 0 };
+	void *p = NULL;
 
-	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) return -1;
-	mreq.handle = creq.handle;
-	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) return -1;
-	bo_map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-		      mreq.offset);
-	if (bo_map == MAP_FAILED) return -1;
-	bo_handle = creq.handle;
-	bo_size = creq.size;
+	if (posix_memalign(&p, 8192, words * sizeof(uint32_t)))
+		return -1;
+	bo_map = p;
 	return 0;
 }
 
@@ -709,7 +723,8 @@ static int wait_draw(uint64_t sequence)
 static int submit_draw(int refresh_bo, int wait, uint64_t *sequence)
 {
 	struct drm_wildcat_submit s = { .size = sizeof(s),
-		.op = DRM_WILDCAT_SUBMIT_DRAW, .command_handle = bo_handle,
+		.op = DRM_WILDCAT_SUBMIT_DRAW,
+		.commands = (uint64_t)(uintptr_t)bo_map,
 		.command_words = ncmd, .num_entries = nent,
 		.entries = (uint64_t)(uintptr_t)ent };
 	int r;

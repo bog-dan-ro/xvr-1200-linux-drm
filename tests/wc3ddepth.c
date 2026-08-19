@@ -322,55 +322,21 @@ static int build_depth_pair(float challenger_z,
 	return stream.failed;
 }
 
-struct command_bo {
-	uint32_t handle;
-	uint64_t size;
-};
+/*
+ * The kernel copies the stream out of our own memory (ABI 1.28), so it only has
+ * to be contiguous and little-endian -- no GEM object and no mapping.  This used
+ * to create a dumb BO, map it, write the words, unmap it and pass the handle,
+ * which on a big-endian host was thirty lines to say htole32().
+ */
+static uint32_t command_le[COMMAND_WORDS];
 
-static struct command_bo upload_command(void)
+static const void *pack_command_le(void)
 {
-	struct drm_mode_create_dumb creq = {
-		.width = COMMAND_WORDS,
-		.height = 1,
-		.bpp = 32,
-	};
-	struct drm_mode_map_dumb mreq = { 0 };
-	struct command_bo bo = { 0 };
-	uint32_t *map;
 	unsigned i;
 
-	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
-		perror("command CREATE_DUMB");
-		return bo;
-	}
-	mreq.handle = creq.handle;
-	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) {
-		perror("command MAP_DUMB");
-		goto destroy;
-	}
-	map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED,
-		   fd, mreq.offset);
-	if (map == MAP_FAILED) {
-		perror("command mmap");
-		goto destroy;
-	}
 	for (i = 0; i < stream.count; i++)
-		map[i] = htole32(command[i]);
-	munmap(map, creq.size);
-	bo.handle = creq.handle;
-	bo.size = creq.size;
-	return bo;
-destroy:
-	drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
-		 &(struct drm_mode_destroy_dumb){ .handle = creq.handle });
-	return bo;
-}
-
-static void destroy_command(struct command_bo bo)
-{
-	if (bo.handle)
-		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
-			 &(struct drm_mode_destroy_dumb){ .handle = bo.handle });
+		command_le[i] = htole32(command[i]);
+	return command_le;
 }
 
 static int wait_sequence(uint64_t sequence, uint32_t flags)
@@ -401,12 +367,12 @@ static int clear_buffers(uint32_t buffers, uint32_t color, uint32_t depth,
 	return wait_sequence(clear.out_sequence, 0);
 }
 
-static int submit_draw(struct command_bo bo, uint64_t *sequence)
+static int submit_draw(uint64_t *sequence)
 {
 	struct drm_wildcat_submit submit = {
 		.size = sizeof(submit),
 		.op = DRM_WILDCAT_SUBMIT_DRAW,
-		.command_handle = bo.handle,
+		.commands = (uintptr_t)pack_command_le(),
 		.command_words = stream.count,
 		.num_entries = stream.entry_count,
 		.entries = (uintptr_t)entries,
@@ -437,7 +403,6 @@ static int finish_draw(uint64_t draw_sequence)
 static int validator_negative(void)
 {
 	struct drm_wildcat_submit submit;
-	struct command_bo bo;
 	uint32_t offset = 0;
 	unsigned i;
 	int ret;
@@ -455,13 +420,10 @@ static int validator_negative(void)
 
 	/* Alpha-reference bit 0 is outside the depth-only 0x80070000 mask. */
 	command[offset + 6] |= 1;
-	bo = upload_command();
-	if (!bo.handle)
-		return 1;
 	submit = (struct drm_wildcat_submit) {
 		.size = sizeof(submit),
 		.op = DRM_WILDCAT_SUBMIT_DRAW,
-		.command_handle = bo.handle,
+		.commands = (uintptr_t)pack_command_le(),
 		.command_words = stream.count,
 		.num_entries = stream.entry_count,
 		.entries = (uintptr_t)entries,
@@ -478,11 +440,9 @@ static int validator_negative(void)
 		    finish_draw(submit.out_sequence)) {
 			fprintf(stderr,
 				"unexpectedly accepted negative DRAW did not drain: sync and REBOOT\n");
-			destroy_command(bo);
 			return 2;
 		}
 	}
-	destroy_command(bo);
 	printf("forbidden depth-state bit: ret=%d errno=%d (%s)\n",
 	       ret, saved_errno, strerror(saved_errno));
 	check(ret != 0 && saved_errno == EINVAL,
@@ -637,7 +597,6 @@ static int check_pixels(unsigned cycle)
 
 static int run_cycle(unsigned cycle)
 {
-	struct command_bo bo;
 	uint64_t clear_sequence = 0;
 	uint64_t draw_sequence = 0;
 	float z = cycle ? -0.5f : 0.5f;
@@ -667,11 +626,7 @@ static int run_cycle(unsigned cycle)
 	}
 	printf("stream=%u words/%u entries\n",
 	       stream.count, stream.entry_count);
-	bo = upload_command();
-	if (!bo.handle)
-		return 1;
-	ret = submit_draw(bo, &draw_sequence);
-	destroy_command(bo);
+	ret = submit_draw(&draw_sequence);
 	if (ret) {
 		int saved_errno = errno;
 
