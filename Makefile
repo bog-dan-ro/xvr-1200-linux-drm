@@ -109,7 +109,13 @@ ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wcauth wcrea
 # WILDCAT_NATIVE=1 (run-suite.sh does that).
 GL_TESTS        := eglgbmswap glnativeblend
 GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL -lm
-TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS)))
+# GLX benchmarks: full-screen double-buffered GL clients that report a frame
+# rate rather than pass/fail, so they are MEASURED by gaterun.sh (beside
+# glwcscene and Quake III) and are deliberately not in run-suite.sh's tiers.
+# Plain GLX + Xlib, so they need neither libdrm nor GBM.
+GLX_BENCHES     := matrix_square_rotating
+GLX_BENCH_LIBS  := -lGL -lX11 -lm
+TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS) $(GLX_BENCHES)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h
 
 test-host: oracle
@@ -127,6 +133,10 @@ test-deploy:
 		for t in $(GL_TESTS); do \
 			gcc -O2 -Wall -Wextra -I/usr/include/libdrm -o $$t tests/$$t.c \
 			    $(GL_TEST_LIBS) || exit 1; \
+		done && \
+		for t in $(GLX_BENCHES); do \
+			gcc -O2 -Wall -Wextra -std=c99 -o $$t tests/$$t.c \
+			    $(GLX_BENCH_LIBS) || exit 1; \
 		done && echo "test binaries rebuilt"'
 
 test-depth: test-deploy

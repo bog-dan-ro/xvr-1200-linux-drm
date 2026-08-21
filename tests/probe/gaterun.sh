@@ -149,6 +149,37 @@ if [ "${SCENE:-1}" = "1" ]; then
 		echo "### glwcscene produced no result line -- see /tmp/gate_glscene_$TAG.log"
 fi
 
+# matrix_square_rotating: a full-screen double-buffered GLX client, 16000
+# textured glyph quads a frame, 10 s of its own.  Measured rather than gated --
+# it reports a frame rate, not pass/fail.
+#
+# TWO HYGIENE RULES APPLY, and both have bitten before:
+#   - it must run inside the Mesa devenv or libGL resolves to the system Mesa and
+#     the whole thing measures softpipe (findings: GL_RENDERER: softpipe at
+#     247 ms/frame).  So the renderer line is asserted, not just printed.
+#   - vblank_mode=0, because the DDX invents a 60 Hz MSC and caps any client that
+#     does not turn it off itself; the benchmark asks for GLX_EXT_swap_control but
+#     must not be trusted to have got it
+#     (findings/profile/swap_throttles_2026-08-21.md).
+if [ "${MATRIX:-1}" = "1" ]; then
+	echo
+	echo "### matrix_square_rotating (X up, full-screen GLX, double-buffered)"
+	log=/tmp/gate_matrix_$TAG.log
+	/root/wildcat/bench/benchlock.sh "$log" \
+		env -C /root/mesa meson devenv -C b-wildcat \
+		env WILDCAT_NATIVE=1 DISPLAY=:1 vblank_mode=0 \
+		/root/wildcat/matrix_square_rotating \
+		>/dev/null 2>&1 || true
+	if ! grep -aq "GL_RENDERER.*Wildcat" "$log"; then
+		echo "### NOT MEASURED: renderer was not the Wildcat driver --"
+		echo "### $(grep -a 'GL_RENDERER' "$log" | head -1)"
+		echo "### see $log"
+	else
+		grep -aE "^Average FPS|^Total Frames|^Resolution|^Geometry" "$log" |
+			sed 's/^/  /'
+	fi
+fi
+
 echo
 echo "### Quake III"
 /root/wildcat/bench/q3vogons.sh "$TAG" "$@"
