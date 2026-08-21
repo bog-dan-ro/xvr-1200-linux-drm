@@ -2264,9 +2264,6 @@ out:
 	return ret;
 }
 
-#define WC_READBACK_MAX_WIDTH	2048u
-#define WC_READBACK_MAX_HEIGHT	32u
-
 /*
  * Return the live display target's depth words in top-first row order.
  *
@@ -2363,6 +2360,136 @@ int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 
 			for (column = 0; column < width; column++)
 				dst[column] = le32_to_cpu(src[column]);
+		}
+		done += rows;
+	}
+
+	return 0;
+}
+
+/*
+ * Return the live display target's colour pixels in top-first row order,
+ * using the vendor's ordered engine readback rather than a CPU aperture read.
+ *
+ * WHY THIS EXISTS.  The aperture read in wildcat_readback_ioctl() is a CPU
+ * load from BAR0 after wc_ring_drain().  A drained ring means the command was
+ * consumed, not that the rasterizer's pixel writes are visible to a PCI read,
+ * and four conformance tests behave exactly as if they were not
+ * (gl-1.0-read-cache-stress-test returns the PREVIOUS quad's colour for the
+ * fourth quad).  RHEL3 never reads colour pixels with the CPU: ICDReadPixels
+ * (kernel 0001e6e5) processes the client's queued command buffer and then
+ * issues a three-phase ordered DMA -- PassThrough open, a DB-read descriptor
+ * carrying the 17-word read frame, close -- so the ENGINE performs the read,
+ * in the same FIFO and therefore behind the draws.
+ *
+ * The command frame is the one already in this tree and already
+ * hardware-proven by readback_probe: wc3d_build_readback_rect_setup() with
+ * WC3D_READBACK_RENDER_COLOR.  That word is derived, not guessed --
+ * __CGSetupICDPixels (DRI 000f7cf6) maps GL_RGBA to bFormatIndex 8,
+ * __CGColorFormatUB[8] = 0x00f08000 (DRI 0022d560+0x20), and __TCReadPixels
+ * ORs in 0x41000002: 0x41f08002 exactly.
+ *
+ * BYTE ORDER.  The DMA delivers [R,G,B,A] ascending -- proved twice over: the
+ * DRI's post-read conversion table is deliberately NOT consulted for
+ * bTypeIndex 1 (GL_UNSIGNED_BYTE) in __TCReadPixelsRGBtoRGB, and
+ * wc_present_readback_locked() below already reassembles these bytes that way.
+ * le32_to_cpu() of [R,G,B,A] is the red-low permutation, so the same
+ * wc_xrgb_to_rlow() the aperture path uses produces canonical ARGB8888.
+ *
+ * ROW ORDER.  The packet addresses a GL lower-left rectangle and returns its
+ * rows bottom-first; the ioctl speaks top-first, so each bounded chunk is
+ * addressed from its lower edge and reversed on the way out -- identical to
+ * wc_depth_readback_locked() above.
+ *
+ * Caller holds dma_mutex and has drained the asynchronous ring.
+ */
+int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			     u32 width, u32 height, u32 *out)
+{
+	enum {
+		WC_COLOR_READBACK_SETUP_OFFSET = 0,
+		WC_COLOR_READBACK_PIXEL_OFFSET = 0x100,
+	};
+	__le32 *setup = (__le32 *)((u8 *)wc->dmabuf +
+				   WC_COLOR_READBACK_SETUP_OFFSET);
+	__le32 *pixel = (__le32 *)((u8 *)wc->dmabuf +
+				   WC_COLOR_READBACK_PIXEL_OFFSET);
+	__le32 *cb0 = wc->cb;
+	__le32 *cb1 = cb0 + WC_CB_WORDS;
+	__le32 *cb2 = cb1 + WC_CB_WORDS;
+	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
+	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
+	u32 done = 0;
+
+	if (!out || !wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (!wc->context3d.target.valid ||
+	    wc->context3d.target.explicit_base ||
+	    !width || !height || width > WC_READBACK_MAX_WIDTH ||
+	    x >= wc->context3d.target.width ||
+	    y >= wc->context3d.target.height ||
+	    width > wc->context3d.target.width - x ||
+	    height > wc->context3d.target.height - y)
+		return -EINVAL;
+
+	BUILD_BUG_ON(WC3D_READBACK_SETUP_WORDS * sizeof(__le32) >
+		     WC_COLOR_READBACK_PIXEL_OFFSET);
+	BUILD_BUG_ON(ALIGN(WC_COLOR_READBACK_PIXEL_OFFSET +
+			   WC_READBACK_MAX_WIDTH *
+			   WC_READBACK_MAX_HEIGHT * sizeof(__le32),
+			   0x100) +
+		     WC3D_READBACK_CLOSE_WORDS * sizeof(__le32) >
+		     WC_DMABUF_SIZE);
+	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
+
+	while (done < height) {
+		u32 rows = min(height - done, WC_READBACK_MAX_HEIGHT);
+		u32 pixel_words = width * rows;
+		u32 pixel_bytes = pixel_words * sizeof(__le32);
+		u32 close_offset = ALIGN(WC_COLOR_READBACK_PIXEL_OFFSET +
+					 pixel_bytes, 0x100);
+		__le32 *close = (__le32 *)((u8 *)wc->dmabuf + close_offset);
+		u32 gl_y, setup_words, close_words, row, column;
+		int ret;
+
+		/* y is top-origin; the builder consumes the lower GL edge. */
+		gl_y = wc->context3d.target.height - (y + done + rows);
+		ret = wc_3d_build_readback_locked(
+			wc, setup, WC3D_READBACK_SETUP_WORDS,
+			close, WC3D_READBACK_CLOSE_WORDS,
+			x, gl_y, width, rows, false,
+			&setup_words, &close_words);
+		if (ret)
+			return ret;
+
+		memset(pixel, 0xa5, pixel_bytes);
+		wc_dma_build_cb(cb0,
+				wc->dmabuf_bus + WC_COLOR_READBACK_SETUP_OFFSET,
+				setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
+				cb1_bus);
+		wc_dma_build_cb(cb1,
+				wc->dmabuf_bus + WC_COLOR_READBACK_PIXEL_OFFSET,
+				pixel_bytes, WC_TBUS_DB_READ, WC_CB_READ,
+				cb2_bus);
+		wc_dma_build_cb(cb2, wc->dmabuf_bus + close_offset,
+				close_words * sizeof(__le32), WC_TBUS_FIFO,
+				WC_CB_INT_EN, 0);
+
+		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+						"colour readback timeout");
+		if (ret)
+			return ret;
+		dma_rmb();
+
+		for (row = 0; row < rows; row++) {
+			const __le32 *src = pixel + (rows - 1 - row) * width;
+			u32 *dst = out + (done + row) * width;
+
+			for (column = 0; column < width; column++)
+				dst[column] =
+					wc_xrgb_to_rlow(le32_to_cpu(src[column]));
 		}
 		done += rows;
 	}

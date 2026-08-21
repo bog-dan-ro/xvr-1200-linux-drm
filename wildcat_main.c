@@ -139,6 +139,26 @@ MODULE_PARM_DESC(occlusion_probe, "1=reset and DMA-read depth visibility after e
  * one scanline while retaining N rows; mode 3 walks the full target in N-row
  * strips.  This is a bounded bring-up diagnostic, not a render-completion ABI.
  */
+/* readback_engine=1 (default): serve the colour half of
+ * DRM_IOCTL_WILDCAT_READBACK with the vendor's ordered engine readback (RHEL3
+ * ICDReadPixels: PassThrough open -> DB-read descriptor carrying the 17-word
+ * read frame -> close) instead of a CPU load from the BAR0 aperture.
+ *
+ * A drained ring means the command was CONSUMED, not that the rasterizer's
+ * pixel writes are visible to a PCI read, and three conformance tests behaved
+ * exactly as if they were not -- gl-1.0-read-cache-stress-test returned the
+ * previous quad's colour for the fourth quad.  The engine path is ordered
+ * behind the draws by construction and fixes all three, at no measurable cost
+ * (Quake III 30.2 fps against 30.1 with the aperture read; it barely reads
+ * pixels, and no gate moved).
+ *
+ * Set to 0 for the aperture read, which cannot wedge the engine because it
+ * issues no command stream at all.  That is the only thing it has going for it.
+ */
+int param_readback_engine = 1;
+module_param_named(readback_engine, param_readback_engine, int, 0644);
+MODULE_PARM_DESC(readback_engine, "1=colour readback through the vendor engine chain, ordered behind the draws (default), 0=CPU aperture read");
+
 int param_readback_probe;
 module_param_named(readback_probe, param_readback_probe, int, 0644);
 MODULE_PARM_DESC(readback_probe, "N=read an NxN square or N-row presentation strips (1..32, debug)");
@@ -2702,6 +2722,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	struct drm_wildcat_readback *a = data;
 	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
 	u32 stride, row_bytes, y, base;
+	bool engine;
 	u32 *row;
 	int ret = 0;
 
@@ -2738,7 +2759,10 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EIO;
 	}
 
-	row = kvmalloc(depth ? (size_t)row_bytes * a->height : row_bytes,
+	engine = !depth && READ_ONCE(param_readback_engine) &&
+		 a->width <= WC_READBACK_MAX_WIDTH;
+	row = kvmalloc((depth || engine) ?
+			 (size_t)row_bytes * a->height : row_bytes,
 			 GFP_KERNEL);
 	if (!row) {
 		mutex_unlock(&wc->dma_mutex);
@@ -2746,6 +2770,33 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	}
 	if (depth) {
 		ret = wc_depth_readback_locked(wc, a->x, a->y, a->width,
+					       a->height, row);
+		if (ret)
+			goto out;
+		for (y = 0; y < a->height; y++) {
+			if (copy_to_user(
+				u64_to_user_ptr(a->data + (u64)y * stride),
+				row + (size_t)y * a->width, row_bytes)) {
+				ret = -EFAULT;
+				break;
+			}
+		}
+		goto out;
+	}
+	/*
+	 * readback_engine=1: the vendor's ordered chain instead of the aperture.
+	 *
+	 * No image is selected here.  The read frame carries
+	 * context3d.target.color_mode, whose WC3D_COLOR_MODE_IMAGE1 bit already
+	 * tracks the current draw image -- it is set and cleared alongside
+	 * draw_image at every SWAP -- so the engine reads whichever IMAGE the 3D
+	 * target is drawing into, which is what GL_BACK means.  RHEL3 does the
+	 * same thing with the same word: ICDReadPixels (kernel 0001e6e5) passes
+	 * the client's dwTcFramebufferMode straight into imm word 4 of the read
+	 * frame.
+	 */
+	if (engine) {
+		ret = wc_color_readback_locked(wc, a->x, a->y, a->width,
 					       a->height, row);
 		if (ret)
 			goto out;

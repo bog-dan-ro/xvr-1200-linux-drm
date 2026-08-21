@@ -532,6 +532,7 @@ extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
+extern int param_readback_engine;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
 extern bool param_double_buffer;
@@ -630,7 +631,18 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				u32 x, u32 y, u32 width, u32 height,
 				bool depth,
 				u32 *setup_words, u32 *close_words);
+/*
+ * One bounded engine-readback chunk.  The width limit is the widest run the
+ * vendor descriptor is built for here; the height limit keeps the pixel buffer
+ * inside the synchronous coherent DMA page, so a taller rectangle is walked in
+ * strips (wc_depth_readback_locked / wc_color_readback_locked).
+ */
+#define WC_READBACK_MAX_WIDTH	2048u
+#define WC_READBACK_MAX_HEIGHT	32u
+
 int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			     u32 width, u32 height, u32 *out);
+int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table);
