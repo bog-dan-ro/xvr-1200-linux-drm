@@ -1,5 +1,31 @@
 // SPDX-License-Identifier: MIT
 /*
+ * REPURPOSED.  This began as an antialiased-line coverage instrument and turned
+ * into the reproducer for a different bug: on a full-screen single-buffered GLX
+ * window, neither the glClear nor any draw reaches the buffer glReadPixels
+ * reads, while the same geometry through a piglit -fbo framebuffer works.
+ *
+ * Run it and every arm prints zeros -- including the SANITY filled quad and the
+ * aliased line, neither of which can legitimately be zero -- while the
+ * whole-column scan shows the same static band at rows 379..386 in every arm,
+ * unchanged by any draw.  The readback is NOT the liar: the trace shows
+ * "read back 1x7 at 512,743", the correct top-origin translation of GL row 18
+ * of 768, and readback_engine=0 (the CPU aperture path) agrees with the engine
+ * path.  The driver reports success throughout: batches submitted, no drops, no
+ * DRAW rejection.
+ *
+ * gl-1.0-polygon-line-aa fails with exactly this signature, so it is probably
+ * one cause and two symptoms.  See
+ * findings/profile/line_aa_quality_2026-08-21.md section 6.
+ *
+ * The AA-line measurement it was written for lives in
+ * tests/piglit/wc-line-smooth-profile.c instead, hosted inside piglit because
+ * piglit already owns the FBO, the ortho projection and the visual the failing
+ * tests use.  The original question and the reasoning are kept below because
+ * they are still what this file draws.
+ *
+ * ---------------------------------------------------------------------------
+ *
  * What coverage does a GL_LINE_SMOOTH line actually produce on this hardware?
  *
  * line-smooth-coverage and line-smooth-stipple both fail by the same ratio --
