@@ -71,3 +71,30 @@ To build it on the blade, copy it into piglit and add one line:
 A fully covered row of 0.5 grey reads 127.  With the vendor-default line mode the
 profile is a single 127 on the centre row; with the xorg.conf `AALineQuality=1`
 value 0x8991 (module parameter `line_aa_quality=1`) it is 24/79/24 across three.
+
+## wc-flat-color-quad.c — the single-buffered readback bisect
+
+Not a conformance test, and deliberately not in `wildcat_gl13.py`.  It draws the
+same full-viewport blue quad ten times over a white clear, varying ONE piece of
+state per arm, and reports the centre pixel.  Two arms are controls: a clear-only
+arm (a white clear MUST read white) and a plainest-possible per-vertex-coloured
+quad.  The clear-only control is what collapsed a long chain of colour-path
+hypotheses into one fact -- see
+`findings/profile/single_buffered_readback_2026-08-21.md`.
+
+    WC_DB=0|1   single- or double-buffered visual  (this is the axis that matters)
+    WC_W/WC_H   framebuffer size, default piglit's 160x160
+
+Build it the same way as `wc-line-smooth-profile`:
+
+    cp wc-flat-color-quad.c /root/work/piglit/tests/general/
+    # in tests/general/CMakeLists.gl.txt, beside line-smooth-coverage:
+    piglit_add_executable (wc-flat-color-quad wc-flat-color-quad.c)
+    cd /root/work/piglit && cmake . && make wc-flat-color-quad
+
+    cd /root/mesa && meson devenv -C b-wildcat \
+        env WILDCAT_NATIVE=1 DISPLAY=:1 WC_DB=0 \
+        /root/work/piglit/bin/wc-flat-color-quad -auto
+
+Today every arm reads black with `WC_DB=0` and every arm is correct with
+`WC_DB=1`, at every size including full-screen.
