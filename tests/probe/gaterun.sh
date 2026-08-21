@@ -16,6 +16,7 @@
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
+#   8. X up    -> planet_asteroid_belt_bench   lit/display-list arm, unless PLANET=0
 #
 # WHY THE SCENE PROBES AND NOT JUST THE GAMES.  A game's fps moves for reasons
 # that have nothing to do with the change under test -- it drifts across a boot,
@@ -176,6 +177,38 @@ if [ "${MATRIX:-1}" = "1" ]; then
 		echo "### see $log"
 	else
 		grep -aE "^Average FPS|^Total Frames|^Resolution|^Geometry" "$log" |
+			sed 's/^/  /'
+	fi
+fi
+
+# planet_asteroid_belt_bench: the broad fixed-function arm -- lighting, display
+# lists, per-object modelview matrices, texturing, blending and a GL_POINTS star
+# field.  It is the only thing in the gate that exercises fixed-function
+# LIGHTING, and that is exactly what it is here to watch: lit geometry declines
+# hardware T&L with "the colour output is not affine" (a lighting computation is
+# not affine in a vertex attribute), so ~9900 of its ~11300 draws a run are on
+# the software vertex interpreter.  If hardware lighting is ever implemented,
+# this is the number that must move.
+#
+# Run with --no-fog DELIBERATELY.  With fog on, every draw diverts to softpipe
+# (fog=4207) and the run measures softpipe at 0.52 fps rather than this driver;
+# matrix_square_rotating is already the fog instrument, so this arm is pointed at
+# the hardware path instead. Same two hygiene rules as above.
+if [ "${PLANET:-1}" = "1" ]; then
+	echo
+	echo "### planet_asteroid_belt_bench (X up, --no-fog, lit + display lists)"
+	log=/tmp/gate_planet_$TAG.log
+	/root/wildcat/bench/benchlock.sh "$log" \
+		env -C /root/mesa meson devenv -C b-wildcat \
+		env WILDCAT_NATIVE=1 DISPLAY=:1 vblank_mode=0 \
+		/root/wildcat/planet_asteroid_belt_bench --no-fog \
+		>/dev/null 2>&1 || true
+	if ! grep -aq "GL_RENDERER.*Wildcat" "$log"; then
+		echo "### NOT MEASURED: renderer was not the Wildcat driver --"
+		echo "### $(grep -a 'GL_RENDERER' "$log" | head -1)"
+		echo "### see $log"
+	else
+		grep -aE "^Average FPS|^Total frames|^Resolution" "$log" |
 			sed 's/^/  /'
 	fi
 fi
