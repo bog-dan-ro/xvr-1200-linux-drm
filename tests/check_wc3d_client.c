@@ -1651,9 +1651,9 @@ int main(void)
 		check(entries[2].words == 13 &&
 		      words[start + 6] == 0x80000000 &&
 		      words[start + 8] == 0x61000040 &&
-		      words[start + 9] == 0x00008991,
-		      "smooth line pairs the Cougar smooth bit with proved quality "
-		      "mode 0x8991");
+		      words[start + 9] == 0x00000000,
+		      "smooth line pairs the Cougar smooth bit with the DDX default quality "
+		      "mode zero");
 
 		check(wc3c_emit_state_block_hw_primitive(
 			&stream, 1280, 1024, NULL, NULL, &raster) == 0,

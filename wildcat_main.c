@@ -155,6 +155,17 @@ MODULE_PARM_DESC(occlusion_probe, "1=reset and DMA-read depth visibility after e
  * Set to 0 for the aperture read, which cannot wedge the engine because it
  * issues no command stream at all.  That is the only thing it has going for it.
  */
+/* line_aa_quality=1 forces a GL_LINE_SMOOTH line's Tomcat quality word to the
+ * vendor's xorg.conf preference-1 value 0x8991.  The default 0 leaves whatever
+ * the client sent, which is the DDX default of zero -- the mode that puts an
+ * antialiased line's whole coverage on its centre row, and the one
+ * line-smooth-coverage and line-smooth-stipple require.  Both values are proved
+ * vendor states; this is the A/B, not a policy.
+ */
+int param_line_aa_quality;
+module_param_named(line_aa_quality, param_line_aa_quality, int, 0644);
+MODULE_PARM_DESC(line_aa_quality, "1=smooth lines use Tomcat line mode 0x8991 (default), 0=the DDX default of zero");
+
 int param_readback_engine = 1;
 module_param_named(readback_engine, param_readback_engine, int, 0644);
 MODULE_PARM_DESC(readback_engine, "1=colour readback through the vendor engine chain, ordered behind the draws (default), 0=CPU aperture read");
@@ -704,7 +715,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			      struct wc_cmd_validation *validation)
 {
 	u32 off = e->offset_words, n = e->words, hdr, top, i;
-	u32 alpha_depth, geometry_mode, blend_control, vertex_mode;
+	u32 alpha_depth, geometry_mode, blend_control, vertex_mode, quality;
 	u32 color_write_mask, framebuffer_mode;
 	u32 combine, rgb_operand, alpha_operand, configuration;
 	u32 begin, count, stride, exec_fn, depth_func, alpha_func;
@@ -1528,12 +1539,35 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		} else {
 			u32 mode = wc_cmd_word(cmd, off + 6);
 
+			quality = wc_cmd_word(cmd, off + 9);
 			if (wc_cmd_word(cmd, off + 5) != 0x61000030 ||
 			    wc_cmd_word(cmd, off + 7) > 0xffff ||
 			    wc_cmd_word(cmd, off + 8) != 0x61000040 ||
-			    wc_cmd_word(cmd, off + 9) !=
-			    ((mode & 0x80000000u) ? 0x00008991u : 0))
+			    /*
+			     * Both values are the vendor's own.  Zero is the
+			     * DDX default (WCPreInit@00018f23 initialises
+			     * SysConfig.AALineQuality to it) and 0x8991 is what
+			     * an xorg.conf AALineQuality option selects
+			     * (WCRendInitializeContext@0004ef2e), so a smooth
+			     * line may carry either.  An ordinary line carries
+			     * zero and nothing else.
+			     */
+			    (quality != 0 &&
+			     !((mode & 0x80000000u) && quality == 0x00008991u)))
 				return -EINVAL;
+			/*
+			 * line_aa_quality=1 forces the xorg.conf high-quality
+			 * mode onto a smooth line whatever the client sent.  It
+			 * exists to reproduce the comparison in
+			 * findings/profile/line_aa_quality_2026-08-21.md: the two
+			 * modes distribute one line's worth of coverage
+			 * differently -- 0.19/0.62/0.19 against 1.00 on the
+			 * centre row -- and neither takes a width.  A knob, not
+			 * a policy.
+			 */
+			if ((mode & 0x80000000u) &&
+			    READ_ONCE(param_line_aa_quality))
+				wc_cmd_set_word(cmd, off + 9, 0x00008991u);
 			if (mode & 0x40000000u) {
 				if ((mode & 0x40000f00u) != 0x40000f00u ||
 				    (mode & ~0xc01fefffu) ||

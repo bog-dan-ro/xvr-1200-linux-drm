@@ -44,3 +44,30 @@ of them were applied.
 3. rebuild, then take a FRESH baseline -- upstream adds and removes tests inside
    the groups the profile keeps, so pass/fail totals from before a rebase are
    not comparable with totals from after one
+
+## wc-line-smooth-profile.c — the AA-line coverage instrument
+
+Not a conformance test, and deliberately not in `wildcat_gl13.py`.  It prints the
+per-row coverage of one `GL_LINE_SMOOTH` line at several widths, then the same
+geometry split into segments, then an aliased control — which is what separated
+`line-smooth-coverage`'s failure into "our filter" versus "splitting loses
+coverage" (findings/profile/line_aa_quality_2026-08-21.md).
+
+It lives inside piglit because piglit already owns the FBO, the ortho projection
+and the visual the failing tests use.  An ad-hoc GLX probe drawing into a
+full-screen window measured something else entirely.
+
+To build it on the blade, copy it into piglit and add one line:
+
+    cp wc-line-smooth-profile.c /root/work/piglit/tests/general/
+    # in tests/general/CMakeLists.gl.txt, beside line-smooth-coverage:
+    piglit_add_executable (wc-line-smooth-profile wc-line-smooth-profile.c)
+    cd /root/work/piglit && cmake . && make wc-line-smooth-profile
+
+    cd /root/mesa && meson devenv -C b-wildcat \
+        env WILDCAT_NATIVE=1 DISPLAY=:1 \
+        /root/work/piglit/bin/wc-line-smooth-profile -auto -fbo
+
+A fully covered row of 0.5 grey reads 127.  With the vendor-default line mode the
+profile is a single 127 on the centre row; with the xorg.conf `AALineQuality=1`
+value 0x8991 (module parameter `line_aa_quality=1`) it is 24/79/24 across three.

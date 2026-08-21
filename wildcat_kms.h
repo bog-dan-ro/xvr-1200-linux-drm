@@ -533,6 +533,7 @@ extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
 extern int param_readback_engine;
+extern int param_line_aa_quality;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
 extern bool param_double_buffer;

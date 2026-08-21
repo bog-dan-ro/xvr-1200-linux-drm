@@ -63,7 +63,27 @@ fi
 
 XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /root/wildcat/ddx-dri3open-stage/lib64/xorg/modules,/usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 
-x_down() { pkill -x Xorg 2>/dev/null || true; sleep 3; }
+# WAIT FOR THE CONDITION, NOT AN INTERVAL.  This used to be "pkill; sleep 3",
+# and three seconds is not always enough for an X server that has been running
+# GL clients to exit and release DRM master.  When it is not, the regression
+# tier fails exactly the subtests that need master -- 21 of wc2dtest's 33,
+# 21 of wc2d_after_3d's, 2 of wc3dtest's -- and reads as a rendering regression
+# in whatever change is being gated.  Cost one gate cycle and a
+# misattribution on 2026-08-21; a fresh rmmod/insmod with X down gave 21/21.
+x_down() {
+	pkill -x Xorg 2>/dev/null || true
+	n=0
+	while pgrep -x Xorg >/dev/null 2>&1; do
+		n=$((n + 1))
+		if [ $n -gt 60 ]; then
+			echo "### Xorg did not exit after 30 s -- refusing to measure"
+			exit 1
+		fi
+		sleep 0.5
+	done
+	# The process is gone; give the DRM fd teardown a moment to complete.
+	sleep 2
+}
 # X IS STARTED WITH FDS 3-5 CLOSED ON PURPOSE.  benchlock.sh holds its host-wide
 # lock as an open descriptor and setsid inherits it, so an X server started
 # inside a benchlock run keeps that lock alive for as long as X lives -- and

@@ -1206,13 +1206,33 @@ static inline void wc3c_emit_primitive_raster_state(
 	 * WCRendInitializeContext@0004ef2e puts the persistent Tomcat line
 	 * mode between the line-stipple and polygon fields of 0x610460ff;
 	 * __TCResetRequestBuffer copies it on every vendor request.  Mask bit 6
-	 * is therefore the isolated 0x61000040 record.  The DDX default for
-	 * AALineQuality is zero and preference 1 is exactly 0x8991.  Select the
-	 * proved quality value only for GL line smoothing; regular lines retain
-	 * the vendor default.
+	 * is therefore the isolated 0x61000040 record.
+	 *
+	 * ZERO, always -- the vendor default.  WCPreInit@00018f23 initialises
+	 * SysConfig.AALineQuality to zero and WCRendInitializeContext selects
+	 * 0x8991 only when an xorg.conf AALineQuality option asked for it, so
+	 * zero is what an unconfigured RHEL3 machine ran.
+	 *
+	 * This driver sent 0x8991 for every smooth line between 2026-08-10 and
+	 * 2026-08-21, adopted because it made line-aa-width pass.  Measured
+	 * side by side with wc-line-smooth-profile, the two modes distribute an
+	 * antialiased line's coverage differently and neither takes a width:
+	 *
+	 *   0x8991   0.19 / 0.62 / 0.19 across three rows, total 1.0
+	 *   0        1.00 on the centre row, total 1.0
+	 *
+	 * GL wants the pixels under the line's rectangle covered, and the vendor
+	 * takes no width for a smooth line either (__C3ValidateRasterizationRegisters
+	 * at 00102f30 ORs the width into dwLineRasterMode only in the
+	 * bLineSmoothEnabled == 0 arm), so a width-3 smooth line is one pixel of
+	 * coverage on this hardware whichever mode is chosen.  Concentrating it
+	 * on the centre row is what line-smooth-coverage and line-smooth-stipple
+	 * ask for, and line-aa-width passes either way -- so the vendor default
+	 * costs nothing and is what we send.  param_line_aa_quality=1 in the
+	 * kernel forces 0x8991 back for a comparison.
 	 */
 	wc3c_put(s, 0x61000040);
-	wc3c_put(s, raster->line_smooth ? 0x00008991 : 0x00000000);
+	wc3c_put(s, 0x00000000);
 	wc3c_put(s, 0x00400002);
 	wc3c_put(s, 0x5a000001);
 	wc3c_put(s, 0x5b000001);
