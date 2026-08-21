@@ -333,7 +333,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_POINTS_LINES |
 				  DRM_WILDCAT_FEATURE_TEXTURE_TARGETS |
 				  DRM_WILDCAT_FEATURE_MULTITEXTURE |
-				  DRM_WILDCAT_FEATURE_MULTITEX_COORDS;
+				  DRM_WILDCAT_FEATURE_MULTITEX_COORDS |
+				  DRM_WILDCAT_FEATURE_FOG;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -469,6 +470,12 @@ struct wc_cmd_validation {
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
 	bool texcoord_seen;	/* ABI 1.24: the two-unit CMD_STATE_TEXCOORD block */
+	/*
+	 * ABI 1.31: the last STATE_FRAGMENT frame armed fog.  Read by the
+	 * PRIMITIVE checks, which always follow it -- NOT by VMODES, where the
+	 * texture block's earlier vertex modes make a running flag unusable.
+	 */
+	bool fog;
 	bool point_raster_seen;
 	bool line_raster_seen;
 	bool line_quality_seen;
@@ -728,6 +735,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool alpha_buffer = false;
 	bool scissor_leading = false;
 	bool needs_blend_color = false, blend_color_present = false;
+	bool fog = false, fog_ramp = false;
 	bool depth_test, alpha_test, depth_output, alpha_output;
 	bool texture, maps_valid;
 
@@ -815,7 +823,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (hdr != 0x1080b005 || n != 6)
 			return -EINVAL;
 		vertex_mode = wc_cmd_word(cmd, off + 5);
-		if ((vertex_mode & ~0x00078820u) != 0x20004300)
+		/*
+		 * ABI 1.31 adds bit 0x400000, set by __TC3ValidateFunctions iff
+		 * enableState.bFogEnabled.
+		 *
+		 * It is checked further down, against the armed expectation,
+		 * NOT against a running fog flag.  A flag cannot work here: the
+		 * client reconstructs this one vendor register from two
+		 * emitters, the texture block goes out FIRST and carries no fog
+		 * term, so any "must equal the current fog state" rule would
+		 * reject the texture block of every fogged draw.  Requiring an
+		 * exact armed expectation is both ordering-independent and
+		 * stricter -- it ties a fog vertex mode to the fragment frame
+		 * that validated the fog registers.
+		 */
+		if ((vertex_mode & ~0x00478820u) != 0x20004300)
 			return -EINVAL;
 		top = vertex_mode & 0x00070000;
 		if (top != 0 && top != 0x00060000 &&
@@ -831,6 +853,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			if (wc_cmd_word(cmd, off + i) != (vertex_mode | 2))
 				return -EINVAL;
 		if (validation->expected_vertex_mode &&
+		    validation->expected_vertex_mode != vertex_mode)
+			return -EINVAL;
+		/*
+		 * ABI 1.31.  Fog in the vertex mode is legal ONLY as part of a
+		 * mode a STATE_FRAGMENT frame armed, which is what proves the
+		 * fog registers were validated alongside it.  A stray fog bit
+		 * would tell the geometry engine to emit a fog component with
+		 * nothing programmed to consume it -- and this driver has not
+		 * proved that the bit leaves the vertex stride alone, so
+		 * wc_vertex_mode_stride must never see it unaccompanied.
+		 */
+		if ((vertex_mode & 0x00400000) &&
 		    validation->expected_vertex_mode != vertex_mode)
 			return -EINVAL;
 		validation->expected_vertex_mode = 0;
@@ -1338,6 +1372,46 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		i = 5;
 		/*
+		 * ABI 1.31 fog, FIRST in the vendor's producer order: the
+		 * 0x1000 dirty branch (fog colour) and then the 0x3e000 branch
+		 * (the ramp) both run before the 0x600000 scissor branch and the
+		 * 0x3c7 alpha/depth branch in
+		 * __CGValidateFragmentRegisters@00100c52.
+		 *
+		 * The colour is any packed RGB with a zero alpha byte, or the
+		 * colour-index form with bit 31 set; there is nothing to
+		 * range-check in either.  The RAMP is checked against its proved
+		 * invariant instead of waved through: a 10-bit level and a high
+		 * half that is exactly the delta to the next entry
+		 * (fog_call_chain_2026-08-21.md section 3).  Garbage here would
+		 * be interpolated straight into every fragment.
+		 */
+		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == 0x63000004) {
+			fog = true;
+			i += 2;
+		}
+		if (i + 33 <= n && wc_cmd_word(cmd, off + i) == 0x68000000) {
+			u32 k;
+
+			/* The ramp only means anything with fog armed, and the
+			 * vendor never emits one without the colour. */
+			if (!fog)
+				return -EINVAL;
+			for (k = 0; k < 32; k++) {
+				u32 w = wc_cmd_word(cmd, off + i + 1 + k);
+
+				if ((w & 0xffff) > 0x3ff)
+					return -EINVAL;
+				if (k < 31 &&
+				    (w >> 16) != (((w & 0xffff) -
+					(wc_cmd_word(cmd, off + i + 2 + k) &
+					 0xffff)) & 0xffff))
+					return -EINVAL;
+			}
+			fog_ramp = true;
+			i += 33;
+		}
+		/*
 		 * A leading scissor triple is the ABI 1.20 destination-alpha
 		 * producer order and appears in no other form, so it is what
 		 * tells the two scissor positions apart.
@@ -1431,7 +1505,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    hdr != 0x00400008u + (blend ? 2u : 0u) +
 			   (blend_color_present ? 2u : 0u) +
 			   (scissor ? 3u : 0u) +
-			   (destination_alpha ? 4u : 0u) ||
+			   (destination_alpha ? 4u : 0u) +
+			   (fog ? 2u : 0u) + (fog_ramp ? 33u : 0u) ||
 		    (scissor_leading && !destination_alpha) ||
 		    wc_cmd_word(cmd, off + i) != 0x61000001 ||
 		    wc_cmd_word(cmd, off + i + 2) != 0x00400002 ||
@@ -1439,13 +1514,27 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
 			return -EINVAL;
 		geometry_mode = wc_cmd_word(cmd, off + i + 1);
-		if ((geometry_mode & ~0x0e900000) !=
+		if ((geometry_mode & ~0x0e980000) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    (geometry_mode & 0x0c000000) !=
 		    (blend ? 0x0c000000 : 0) ||
 		    (geometry_mode & 0x00100000) !=
-		    (scissor ? 0x00100000u : 0))
+		    (scissor ? 0x00100000u : 0) ||
+		    /*
+		     * ABI 1.31: bit 19 is the fog enable, and it must agree with
+		     * the registers actually present in this frame.  Fog without
+		     * a colour would blend towards whatever the register held
+		     * last; a colour without the bit would be dead state.
+		     */
+		    (geometry_mode & 0x00080000) != (fog ? 0x00080000u : 0) ||
+		    /*
+		     * UNTEXTURED ONLY (FEATURE_FOG): the textured vertex output
+		     * function is unproved, so refuse the combination here
+		     * rather than emit a guess.
+		     */
+		    (fog && validation->texture_bound))
 			return -EINVAL;
+		validation->fog = fog;
 
 		depth_test = geometry_mode & 0x02000000;
 		alpha_test = geometry_mode & 0x00800000;
@@ -1465,6 +1554,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			0x20004300 |
 			(depth_output ? 0x00000800 : 0) |
 			(alpha_output ? 0x00008000 : 0) |
+			(fog ? 0x00400000u : 0) |
 			validation->texture_vertex_mode |
 			wc_cmd_unit1_mode_bit(validation));
 		break;
@@ -1686,7 +1776,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			} else if (validation->texture_vertex_mode == 0x00060000) {
 				if (exec_fn != 0x10 && exec_fn != 0x1b)
 					return -EINVAL;
-			} else if (exec_fn != 0x10 && exec_fn != 0x1a) {
+			} else if (exec_fn != 0x10 &&
+				   exec_fn != (validation->fog ? 0x1bu :
+							        0x1au)) {
+				/*
+				 * ABI 1.31.  Untextured: table[0] = table[4] =
+				 * 0x10 without culling, so fog does not move the
+				 * routine there; with culling table[8] = 0x1a
+				 * but table[0xc] = 0x1b, because the mask bit is
+				 * texture OR fog.
+				 */
 				return -EINVAL;
 			}
 			if (!count || count % 3 || count > 510)
@@ -1746,8 +1845,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		} else if (texcoords) {
 			return -EINVAL;
 		}
+		/*
+		 * ABI 1.31.  This check used to read 0x1b as "textured", which
+		 * was true only while fog did not exist: the vertex-state mask
+		 * bit that selects __TC3VertexFunctionTable[mask | 0x40] = 0x1b
+		 * is `(ef & 0x300) || bFogEnabled` -- texture OR FOG.  An
+		 * untextured fogged draw legitimately asks for 0x1b.
+		 */
 		if (validation->vertex_selector !=
-		    (texcoords >= 3 ? 0x21 : texcoords ? 0x1b : 0x1a))
+		    (texcoords >= 3 ? 0x21 :
+		     (texcoords || validation->fog) ? 0x1b : 0x1a))
 			return -EINVAL;
 		if (n != 3 + count * stride ||
 		    stride != validation->vertex_stride)

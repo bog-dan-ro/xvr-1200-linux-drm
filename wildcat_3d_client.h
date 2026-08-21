@@ -175,7 +175,11 @@
 #define WC3C_PRIM_RASTER_STATE_ENTRIES	1u
 #define WC3C_MAX_STATE_ENTRIES		(WC3C_STATE_ENTRIES + \
 					 WC3C_PRIM_RASTER_STATE_ENTRIES)
-#define WC3C_FRAGMENT_STATE_ENTRIES	2u
+/*
+ * ABI 1.31: the fragment frame, its vertex modes, the two geometry-side fog
+ * register pairs and the fog vertex output function and packed selector.
+ */
+#define WC3C_FRAGMENT_STATE_ENTRIES	6u
 /* Maximum, reached only by an off->on transition; see wc3c_emit_texture_state. */
 #define WC3C_TEXTURE_STATE_ENTRIES	9u
 /* Maximum, reached only by the armed form; see wc3c_emit_polygon_offset_state. */
@@ -198,11 +202,13 @@
  *   transform 17, viewport 19, primitive raster 13, default state 37,
  *   texture 66 (a 13-level mip bind: header + 13 addresses, which is 7 words
  *   more than the 6-address cube bind it replaced as the worst case),
- *   polygon offset 21, fragment 29 (blend + blend colour
- *   + scissor + destination alpha, plus its vertex modes) = 202
- * Entries: 1 + 1 + 1 + 13 + 9 + 4 + 2                    = 31
+ *   polygon offset 21, fragment 74 (blend + blend colour
+ *   + scissor + destination alpha, plus its vertex modes, plus ABI 1.31's
+ *   fog colour 2, 32-word ramp 33, two geometry register pairs 6 and the
+ *   fog output-function and selector packets 4)            = 247
+ * Entries: 1 + 1 + 1 + 13 + 9 + 4 + 6                    = 35
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	224u
+#define WC3C_MAX_STATE_BLOCK_WORDS	256u
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
 					 WC3C_POLYOFFSET_STATE_ENTRIES + \
@@ -262,6 +268,25 @@ struct wc3c_fragment_state {
 	int blend;
 	int destination_alpha;
 	int alpha_buffer;
+	/*
+	 * ABI 1.31 fog, UNTEXTURED ONLY -- the textured vertex output function is
+	 * unproved (see DRM_WILDCAT_FEATURE_FOG).  `fog_ramp_reload` asks for the
+	 * 32-word ramp to go out with this frame; the vendor sends it only when
+	 * the mode changes, and the register keeps its contents otherwise.
+	 * `fog_color` is already packed by wc3c_pack_fog_color().
+	 */
+	int fog;
+	int fog_ramp_reload;
+	uint32_t fog_mode;		/* WC3C_FOG_*, selects the ramp */
+	uint32_t fog_color;
+	/*
+	 * The 16.16 coordinate scale and bias the GEOMETRY producer sends.
+	 * Callers holding GL parameters get them from wc3c_fog_scale_bias();
+	 * a caller that already has them in normalised form (Mesa reads them
+	 * out of the lowered fragment program's constants) passes them
+	 * straight through, so there is one emitter path either way.
+	 */
+	float fog_scale, fog_bias;
 	/*
 	 * Texturing is not fragment state, but the geometry-mode and vertex-mode
 	 * registers are shared: every validator ORs its own target contribution
@@ -426,7 +451,14 @@ static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
 		fn[1] = 0xc6u;		/* back */
 }
 
-/* The execution function this cull/texture combination selects. */
+/*
+ * The execution function this cull/texture combination selects.
+ *
+ * `textured` is really vertex-state mask bit VALUE 4, which
+ * __TC3ValidateFunctions sets for `(ef & 0x300) || bFogEnabled` -- so a caller
+ * with fog enabled must pass true here even with no texture, or it selects the
+ * unfogged routine and the fog output never happens.
+ */
 static inline uint32_t wc3c_cull_exec_function(const struct wc3c_cull_state *c,
 					       int textured)
 {
@@ -1606,6 +1638,143 @@ wc3c_fragment_needs_depth(const struct wc3c_fragment_state *state)
 	       (state->depth_write || state->depth_func != 7);
 }
 
+
+/*
+ * ABI 1.31 fog.  Everything here is the vendor's, from
+ * findings/phase7_dri/fog_call_chain_2026-08-21.md.
+ *
+ * A ramp entry is `level | (level_n - level_{n+1}) << 16`: a 10-bit fog factor
+ * (0x3ff = 1.0) with the delta to the next entry in the high half, so the
+ * hardware interpolates 32 linear segments.  The invariant
+ * `slope[i] == level[i] - level[i+1]` holds for every i < 31 in all three
+ * tables below, which is what proves the packing rather than assuming it.
+ *
+ * The 32 entries sample the fog function uniformly across the ramp domain (the
+ * 1/32 step constant at 0022e188), and every mode's scale maps its domain onto
+ * [0, 65536] -- the fog coordinate is 16.16 fixed point.
+ */
+#define WC3C_FOG_LINEAR			0u
+#define WC3C_FOG_EXP			1u
+#define WC3C_FOG_EXP2			2u
+
+/*
+ * wc3c_fog_ramp_linear, transcribed from __CGFogTableLinear@0022e2a0 (128 bytes = 32 words).
+ * Exactly 1023 - 32i: the identity ramp for a coordinate already
+ * normalised by scale = 65536/(end-start).
+ */
+static const uint32_t wc3c_fog_ramp_linear[32] = {
+	0x002003ff, 0x002003df, 0x002003bf, 0x0020039f,
+	0x0020037f, 0x0020035f, 0x0020033f, 0x0020031f,
+	0x002002ff, 0x002002df, 0x002002bf, 0x0020029f,
+	0x0020027f, 0x0020025f, 0x0020023f, 0x0020021f,
+	0x002001ff, 0x002001df, 0x002001bf, 0x0020019f,
+	0x0020017f, 0x0020015f, 0x0020013f, 0x0020011f,
+	0x002000ff, 0x002000df, 0x002000bf, 0x0020009f,
+	0x0020007f, 0x0020005f, 0x0020003f, 0x001f001f,
+};
+
+/*
+ * wc3c_fog_ramp_exp, transcribed from __CGFogTableExp@0022e220 (128 bytes = 32 words).
+ * 1023 * e^(-6i/32) -- the domain is density*z in [0,6], which is
+ * where the 65536/6 = 10922.667 scale constant comes from.
+ */
+static const uint32_t wc3c_fog_ramp_exp[32] = {
+	0x00ae03ff, 0x00910351, 0x007902c0, 0x00630247,
+	0x005301e4, 0x00450191, 0x0038014c, 0x00300114,
+	0x002700e4, 0x002000bd, 0x001b009d, 0x00160082,
+	0x0013006c, 0x000f0059, 0x000d004a, 0x000a003d,
+	0x00090033, 0x0007002a, 0x00060023, 0x0005001d,
+	0x00040018, 0x00030014, 0x00030011, 0x0003000e,
+	0x0002000b, 0x00010009, 0x00020008, 0x00010006,
+	0x00010005, 0x00000004, 0x00010004, 0x00000003,
+};
+
+/*
+ * wc3c_fog_ramp_exp2, transcribed from __CGFogTableExp2@0022e1a0 (128 bytes = 32 words).
+ * 1023 * e^(-(2.5i/32)^2) -- the domain is density*z in [0,2.5],
+ * matching the 65536/2.5 = 26214.4 scale constant.
+ */
+static const uint32_t wc3c_fog_ramp_exp2[32] = {
+	0x000503ff, 0x001303fa, 0x001e03e7, 0x002803c9,
+	0x003203a1, 0x0039036f, 0x003f0336, 0x004202f7,
+	0x004402b5, 0x00450271, 0x0043022c, 0x004001e9,
+	0x003c01a9, 0x0037016d, 0x00330136, 0x002c0103,
+	0x002800d7, 0x002100af, 0x001d008e, 0x00180071,
+	0x00140059, 0x00100045, 0x000c0035, 0x000b0029,
+	0x0007001e, 0x00060017, 0x00050011, 0x0003000c,
+	0x00030009, 0x00020006, 0x00010004, 0x00010003,
+};
+
+static inline const uint32_t *wc3c_fog_ramp(uint32_t mode)
+{
+	switch (mode) {
+	case WC3C_FOG_LINEAR:	return wc3c_fog_ramp_linear;
+	case WC3C_FOG_EXP:	return wc3c_fog_ramp_exp;
+	case WC3C_FOG_EXP2:	return wc3c_fog_ramp_exp2;
+	default:		return (const uint32_t *)0;
+	}
+}
+
+/*
+ * The scale and bias __CGValidateFragmentRegisters computes, byte for byte.
+ * These are NOT emitted by the fragment producer -- the geometry producer
+ * __TC3ValidateFragment@00139894 sends them -- which is the whole reason the
+ * encoding looked absent while only the fragment side had been read.
+ *
+ * LINEAR:  scale = 65536/(end-start), clamped to <= 65536, and 65536 outright
+ *          when end == start; bias = -(scale * start).  The vendor's clamp
+ *          keeps the pre-clamp value for the bias only when it was accepted,
+ *          which is why `scale` is what multiplies `start` in both arms.
+ * EXP:     scale = 10922.667 * density (65536/6),   bias = 0.
+ * EXP2:    scale = 26214.4  * density (65536/2.5),  bias = 0.
+ */
+static inline int wc3c_fog_scale_bias(uint32_t mode, float start, float end,
+				      float density, float *scale, float *bias)
+{
+	float s;
+
+	switch (mode) {
+	case WC3C_FOG_LINEAR:
+		if (end == start) {
+			s = 65536.0f;
+		} else {
+			s = 65536.0f * (1.0f / (end - start));
+			if (!(s <= 65536.0f))
+				s = 65536.0f;
+		}
+		*scale = s;
+		*bias = -(s * start);
+		return 0;
+	case WC3C_FOG_EXP:
+		*scale = 10922.667f * density;
+		*bias = 0.0f;
+		return 0;
+	case WC3C_FOG_EXP2:
+		*scale = 26214.4f * density;
+		*bias = 0.0f;
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+/*
+ * The fog colour, packed by the same clamp-and-round the blend colour uses
+ * (__CGValidateFragmentRegisters at 00100c8d..00100d9a): red low, and the alpha
+ * byte forced to zero by the producer's closing `& 0xffffff`.  Passing alpha 0
+ * here makes that structural rather than a masking step.
+ */
+static inline uint32_t wc3c_pack_fog_color(const float rgb[3])
+{
+	float rgba[4];
+
+	rgba[0] = rgb[0];
+	rgba[1] = rgb[1];
+	rgba[2] = rgb[2];
+	rgba[3] = 0.0f;
+	return wc3c_pack_blend_color(rgba);
+}
+
 /*
  * Exact combined RHEL3 __CGValidateFragmentRegisters transaction followed by
  * the dependent __TC3ValidateFunctions vertex modes.
@@ -1631,6 +1800,13 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (!state || state->depth_func > 7 || state->alpha_func > 7 ||
 	    state->alpha_ref > 255 || state->blend_func > WC3C_BLEND_MAX ||
 	    state->texture_units > 2u ||
+	    /*
+	     * Fog is UNTEXTURED ONLY and the kernel refuses the combination too,
+	     * so catch it here rather than build a stream that cannot pass.
+	     */
+	    (state->fog && (state->texture || state->texture_units ||
+			    !wc3c_fog_ramp(state->fog_mode))) ||
+	    (state->fog_ramp_reload && !state->fog) ||
 	    /* Two units are 2D-only: the vertex mode's target term is idempotent
 	     * only for equal targets, and wc_vertex_mode_stride returns 0 -- an
 	     * outright refusal -- for 0x20 with any other target. */
@@ -1729,6 +1905,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 					     state->texture_units ?
 						state->texture_units :
 						(state->texture ? 1u : 0u));
+	if (state->fog) {
+		/*
+		 * Both registers are shared, and both producers OR their own
+		 * term into them: geometry-mode bit 19 is the fragment fog
+		 * enable, vertex-mode bit 0x400000 is what
+		 * __TC3ValidateFunctions sets from the same bFogEnabled.
+		 */
+		geometry_mode |= 0x00080000u;
+		vertex_mode |= 0x00400000u;
+	}
 
 	/*
 	 * The frame's low header bits are the payload word count: 8 for the
@@ -1739,11 +1925,34 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x00400008u + (state->blend ? 2u : 0u) +
 		    (blend_constant ? 2u : 0u) +
 		    (state->scissor ? 3u : 0u) +
-		    (state->destination_alpha ? 4u : 0u));
+		    (state->destination_alpha ? 4u : 0u) +
+		    (state->fog ? 2u : 0u) +
+		    (state->fog_ramp_reload ? 33u : 0u));
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
 	wc3c_put(s, wc3c_route_word(state->texture_units));
+	/*
+	 * Fog leads, because the producer's 0x1000 (colour) and 0x3e000 (ramp)
+	 * dirty branches both run before its 0x600000 scissor branch and its
+	 * 0x3c7 alpha/depth branch.
+	 */
+	if (state->fog) {
+		wc3c_put(s, 0x63000004);
+		wc3c_put(s, state->fog_color);
+	}
+	if (state->fog_ramp_reload) {
+		const uint32_t *ramp = wc3c_fog_ramp(state->fog_mode);
+		uint32_t i;
+
+		if (!ramp) {
+			s->failed = 1;
+			return;
+		}
+		wc3c_put(s, 0x68000000);
+		for (i = 0; i < 32; i++)
+			wc3c_put(s, ramp[i]);
+	}
 	/* The enhanced form follows __CGValidateFragmentRegisters' producer order. */
 	if (state->destination_alpha && state->scissor) {
 		wc3c_put(s, 0x63000018);
@@ -1796,6 +2005,54 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, vertex_mode | 2);
 	wc3c_put(s, vertex_mode | 2);
 	wc3c_put(s, vertex_mode);
+	wc3c_end(s);
+	if (!state->fog)
+		return;
+
+	/*
+	 * The geometry-side producer, __TC3ValidateFragment@00139894.  This is
+	 * what actually feeds the ramp: the fragment registers above carry the
+	 * colour and the curve, but the coordinate is computed in the geometry
+	 * engine from eye distance using this scale and bias.
+	 *
+	 * Word order is the state frame's, not a guess -- the vendor emits
+	 * `flFogScale` then `(&flFogScale)[1]`, and WCTC3StateFrame lays out
+	 * flFogScale, flFogDerivedBias, flFogOffset, flFogBias at slots 53..56.
+	 *
+	 * GL_FOG_OFFSET_SGIX is not exposed, so the offset is zero and the
+	 * derived bias collapses to the bias -- exactly the vendor's disabled
+	 * arm (`flFogOffset = 0; flFogDerivedBias = flFogBias`).
+	 */
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* fog scale + derived bias */
+	wc3c_put(s, 0x1c41a002);
+	wc3c_put_f(s, state->fog_scale);
+	wc3c_put_f(s, state->fog_bias);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* fog offset + bias */
+	wc3c_put(s, 0x1c41b002);
+	wc3c_put_f(s, 0.0f);
+	wc3c_put_f(s, state->fog_bias);
+	wc3c_end(s);
+
+	/*
+	 * __TC3ValidateFunctions' fog arms, and they have to come after the
+	 * default state block and any texture block, both of which emit the
+	 * unfogged 0xbc/0x1a every draw -- which is also what disarms fog for
+	 * free on the next unfogged draw, with nothing to emit here.
+	 *
+	 * 0xbd is the untextured fog vertex output function.  0x1b is
+	 * __TC3VertexFunctionTable[0x44]: selector bit value 4 is "texture OR
+	 * fog", so fog asks for the selector a textured draw already uses.
+	 */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
+	wc3c_put(s, 0x1c016801);
+	wc3c_put(s, 0x000000bd);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
+	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, 0x0000001b);
 	wc3c_end(s);
 }
 

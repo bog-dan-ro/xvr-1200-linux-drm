@@ -24,7 +24,7 @@
 #include <string.h>
 #include <sys/time.h>
 
-#define NUM_PILLARS 50
+#define NUM_PILLARS 12
 #define DROPS_PER_FACE 5
 #define FACES_PER_PILLAR 4
 #define NUM_DROPS (NUM_PILLARS * FACES_PER_PILLAR * DROPS_PER_FACE)

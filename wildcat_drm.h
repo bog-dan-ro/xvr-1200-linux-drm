@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	30	/* ABI 1.30: constant-colour blend factors */
+#define DRM_WILDCAT_ABI_MINOR	31	/* ABI 1.31: hardware fog */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -73,6 +73,28 @@
  * coordinate set to them.
  */
 #define DRM_WILDCAT_FEATURE_MULTITEX_COORDS	(1ULL << 17)
+/*
+ * ABI 1.31.  Hardware fog for UNTEXTURED triangles.
+ *
+ * Fog has two producers in the vendor driver, which is why it looked
+ * unimplementable while only one had been read.  The fragment validator
+ * __CGValidateFragmentRegisters@00100c52 emits the colour {0x63000004, packed}
+ * and, when the mode changes, a 32-entry ramp {0x68000000, 32 words}, and sets
+ * geometry-mode bit 0x00080000.  The scale and bias it computes are emitted by
+ * the GEOMETRY validator __TC3ValidateFragment@00139894 as
+ * {0x1c41a002, scale, derivedBias} and {0x1c41b002, offset, bias} -- those two
+ * already pass CMD_STATE_RASTER unchanged, so they need no new class.
+ *
+ * A ramp entry is `level | (level_n - level_{n+1}) << 16` with a 10-bit level
+ * (0x3ff = fog factor 1.0), proven three ways in
+ * findings/phase7_dri/fog_call_chain_2026-08-21.md section 3.
+ *
+ * UNTEXTURED ONLY, deliberately.  The vendor's vertex output function is 0xbd
+ * for fog without texture, but the textured+fog choice between 0xbd and 0xbf
+ * depends on a lighting-selector term this driver has not proved, so a fogged
+ * textured draw stays on the CPU rather than guess it.
+ */
+#define DRM_WILDCAT_FEATURE_FOG		(1ULL << 18)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
