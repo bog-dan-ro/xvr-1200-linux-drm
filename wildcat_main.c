@@ -553,14 +553,25 @@ static void wc_cmd_require_vertex_mode(struct wc_cmd_validation *validation,
 
 static bool wc_blend_selector_valid(u32 selector)
 {
-	return selector <= 9 || selector == 14;
+	return selector <= 13 || selector == 14;
 }
 
-static bool wc_blend_control_valid(u32 control)
+/* Selectors 10..13 are CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR,
+ * CONSTANT_ALPHA and ONE_MINUS_CONSTANT_ALPHA (__CGBlendFactorTable@0022deec).
+ * They read the blend colour register, so a control word using any of them is
+ * only meaningful next to a 0x63000800 pair. */
+static bool wc_blend_selector_is_constant(u32 selector)
+{
+	return selector >= 10 && selector <= 13;
+}
+
+static bool wc_blend_control_valid(u32 control, bool *needs_blend_color)
 {
 	u32 equation = control & 0xffff0000;
 	u32 i;
 
+	*needs_blend_color = false;
+	/* MIN and MAX force every factor field to ONE, so they read nothing. */
 	if (control == 0x30301111 || control == 0x40401111)
 		return true;
 	if (equation != 0x00000000 &&
@@ -568,9 +579,14 @@ static bool wc_blend_control_valid(u32 control)
 	    equation != 0x20200000)
 		return false;
 
-	for (i = 0; i < 4; i++)
-		if (!wc_blend_selector_valid((control >> (i * 4)) & 0xf))
+	for (i = 0; i < 4; i++) {
+		u32 selector = (control >> (i * 4)) & 0xf;
+
+		if (!wc_blend_selector_valid(selector))
 			return false;
+		if (wc_blend_selector_is_constant(selector))
+			*needs_blend_color = true;
+	}
 	return true;
 }
 
@@ -697,7 +713,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 map_count = 0, tail = 0, texcoords = 0;
 	u32 addr_header = 0, addr_words = 0, mode_word = 0, last_level = 0;
 	u32 texture_units = 0, unit1 = 0;
-	bool blend, scissor, destination_alpha, alpha_buffer;
+	bool blend = false, scissor = false, destination_alpha = false;
+	bool alpha_buffer = false;
+	bool scissor_leading = false;
+	bool needs_blend_color = false, blend_color_present = false;
 	bool depth_test, alpha_test, depth_output, alpha_output;
 	bool texture, maps_valid;
 
@@ -1282,60 +1301,81 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * validated, this copied command word is replaced with the kernel-owned
 		 * target mode plus that alpha/no-alpha bit.
 		 */
-		destination_alpha = n == 16 || n == 18 || n == 19 || n == 21;
-		if (!destination_alpha &&
-		    n != 12 && n != 14 && n != 15 && n != 17)
-			return -EINVAL;
-		if (destination_alpha) {
-			blend = n == 18 || n == 21;
-			scissor = n == 19 || n == 21;
-			if (!READ_ONCE(param_alpha_buffer))
-				return -EINVAL;
-		} else {
-			blend = n == 14 || n == 17;
-			scissor = n == 15 || n == 17;
-		}
-		if (hdr != 0x00400008u + (blend ? 2u : 0u) +
-			   (scissor ? 3u : 0u) +
-			   (destination_alpha ? 4u : 0u) ||
+		/*
+		 * ABI 1.29 parses this frame by its REGISTER WORDS rather than by
+		 * its length.  Every earlier revision keyed the optional pieces
+		 * off n, which worked only while the sizes stayed distinct -- and
+		 * the blend colour pair breaks that outright: base+blend+colour
+		 * is 16 words, which was destination-alpha's size, and
+		 * base+blend+colour+scissor is 19, which was destination-alpha
+		 * plus scissor.  Reading the register the client actually wrote
+		 * is not a weaker check either: the header word count, the
+		 * geometry mode's feature bits and the exact frame length are all
+		 * still cross-checked against what was found, below.
+		 *
+		 * The order is the vendor's, __CGValidateFragmentRegisters:
+		 * scissor (destination-alpha form only), alpha/depth 0x63000080,
+		 * blend 0x63000400 (00101569), blend colour 0x63000800
+		 * (001016be), scissor (legacy position), write mask 0x63008000
+		 * (00101831) plus the framebuffer mode.
+		 */
+		if (n < 12 ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation))
 			return -EINVAL;
 		i = 5;
-		if (destination_alpha && scissor) {
-			u32 lo, hi;
+		/*
+		 * A leading scissor triple is the ABI 1.20 destination-alpha
+		 * producer order and appears in no other form, so it is what
+		 * tells the two scissor positions apart.
+		 */
+		scissor_leading = i + 3 <= n &&
+				  wc_cmd_word(cmd, off + i) == 0x63000018;
+		if (scissor_leading) {
+			u32 lo = wc_cmd_word(cmd, off + i + 1);
+			u32 hi = wc_cmd_word(cmd, off + i + 2);
 
-			if (wc_cmd_word(cmd, off + i) != 0x63000018)
-				return -EINVAL;
-			lo = wc_cmd_word(cmd, off + i + 1);
-			hi = wc_cmd_word(cmd, off + i + 2);
 			if (!wc_scissor_words_valid(target, lo, hi))
 				return -EINVAL;
+			scissor = true;
 			i += 3;
 		}
-		if (wc_cmd_word(cmd, off + i) != 0x63000080)
+		if (i + 2 > n || wc_cmd_word(cmd, off + i) != 0x63000080)
 			return -EINVAL;
 		alpha_depth = wc_cmd_word(cmd, off + i + 1);
 		if (alpha_depth & ~0x800707ff)
 			return -EINVAL;
 		i += 2;
-		if (blend) {
-			if (wc_cmd_word(cmd, off + i) != 0x63000400)
-				return -EINVAL;
+		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == 0x63000400) {
+			blend = true;
 			blend_control = wc_cmd_word(cmd, off + i + 1);
-			if (!wc_blend_control_valid(blend_control))
+			if (!wc_blend_control_valid(blend_control,
+						    &needs_blend_color))
 				return -EINVAL;
 			i += 2;
 		}
-		if (!destination_alpha && scissor) {
-			u32 lo, hi;
+		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == 0x63000800) {
+			/*
+			 * Any 32-bit value is a legal packed RGBA8 blend colour,
+			 * so there is nothing to range-check here.  What IS
+			 * checked is that it is present exactly when a factor
+			 * selector reads it: an unused blend colour would be
+			 * harmless but is not something the producer emits, and
+			 * a missing one would leave the hardware blending
+			 * against whatever the register held last.
+			 */
+			blend_color_present = true;
+			i += 2;
+		}
+		if (needs_blend_color != blend_color_present)
+			return -EINVAL;
+		if (!scissor_leading && i + 3 <= n &&
+		    wc_cmd_word(cmd, off + i) == 0x63000018) {
+			u32 lo = wc_cmd_word(cmd, off + i + 1);
+			u32 hi = wc_cmd_word(cmd, off + i + 2);
 
-			if (wc_cmd_word(cmd, off + i) != 0x63000018)
-				return -EINVAL;
-			lo = wc_cmd_word(cmd, off + i + 1);
-			hi = wc_cmd_word(cmd, off + i + 2);
 			/*
 			 * Both words are INCLUSIVE device-space corners with y
 			 * in the high half.  An inverted rectangle, or one
@@ -1344,10 +1384,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			if (!wc_scissor_words_valid(target, lo, hi))
 				return -EINVAL;
+			scissor = true;
 			i += 3;
 		}
-		if (destination_alpha) {
-			if (wc_cmd_word(cmd, off + i) != 0x63008000)
+		if (i + 4 <= n && wc_cmd_word(cmd, off + i) == 0x63008000) {
+			destination_alpha = true;
+			if (!READ_ONCE(param_alpha_buffer))
 				return -EINVAL;
 			color_write_mask = wc_cmd_word(cmd, off + i + 1);
 			if (!wc_rgba_byte_mask_valid(color_write_mask) ||
@@ -1367,7 +1409,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 framebuffer_mode);
 			i += 4;
 		}
-		if (wc_cmd_word(cmd, off + i) != 0x61000001 ||
+		/*
+		 * Close the frame EXACTLY.  This is what replaces the old length
+		 * whitelist: the tail must start here, the header's payload count
+		 * must equal the pieces that were found, and there must be no
+		 * word left over.  A frame carrying an optional register the
+		 * parser skipped, or one word of padding, fails here.
+		 */
+		if (i + 5 != n ||
+		    hdr != 0x00400008u + (blend ? 2u : 0u) +
+			   (blend_color_present ? 2u : 0u) +
+			   (scissor ? 3u : 0u) +
+			   (destination_alpha ? 4u : 0u) ||
+		    (scissor_leading && !destination_alpha) ||
+		    wc_cmd_word(cmd, off + i) != 0x61000001 ||
 		    wc_cmd_word(cmd, off + i + 2) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + i + 3) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)

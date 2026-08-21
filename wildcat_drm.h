@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	29	/* ABI 1.29: TEX_UPLOAD streams a large map */
+#define DRM_WILDCAT_ABI_MINOR	30	/* ABI 1.30: constant-colour blend factors */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1

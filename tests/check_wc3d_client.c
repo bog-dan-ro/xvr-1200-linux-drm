@@ -515,22 +515,62 @@ int main(void)
 		check(ok, "all eight AVP glBlendFunc pairs pack exactly");
 	}
 
+	/*
+	 * ABI 1.29 constant colour/alpha.  The four selectors are exposed and
+	 * bring the blend colour register with them; anything above them is not.
+	 */
+	{
+		static const float half_grey[4] = { 0.25f, 0.0f, 1.0f, 0.75f };
+		struct wc3c_fragment_state fragment = {
+			.depth_func = 7,
+			.alpha_func = 7,
+			.blend_func = WC3C_BLEND_ADD,
+			.src_rgb = WC3C_BLEND_ONE,
+			.dst_rgb = WC3C_BLEND_CONSTANT_COLOR,
+			.src_alpha = WC3C_BLEND_ONE,
+			.dst_alpha = WC3C_BLEND_INV_CONSTANT_ALPHA,
+			.blend = 1,
+		};
+		uint32_t start;
+
+		/* gl-1.0-blend-func's own blend colour: 0.25, 0, 1, 0.75 */
+		check(wc3c_pack_blend_color(half_grey) == 0xbfff0040,
+		      "the blend colour packs red-low with UNORM8 rounding");
+
+		fragment.blend_color = wc3c_pack_blend_color(half_grey);
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "constant-blend base builds");
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(!stream.failed, "a constant blend factor is accepted");
+		check(words[start] == 0x0040000c,
+		      "the payload count grows by the blend colour pair");
+		check(words[start + 7] == 0x63000400 &&
+		      words[start + 8] == 0x0000da11,
+		      "the control word carries selectors 10 and 13");
+		check(words[start + 9] == 0x63000800 &&
+		      words[start + 10] == 0xbfff0040,
+		      "the blend colour follows the control word");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "unexposed-blend base builds");
+		fragment.dst_rgb = 15;	/* SRC1 needs dual-source colour */
+		fragment.dst_alpha = WC3C_BLEND_ZERO;
+		wc3c_emit_fragment_state(&stream, &fragment);
+		check(stream.failed, "reject a still-unexposed blend factor");
+	}
+
 	{
 		struct wc3c_fragment_state invalid = {
 			.depth_func = 7,
 			.alpha_func = 7,
 			.blend_func = WC3C_BLEND_ADD,
-			.src_rgb = 10,	/* constant colour is not exposed yet */
+			.src_rgb = WC3C_BLEND_ONE,
 			.dst_rgb = WC3C_BLEND_ZERO,
 			.src_alpha = WC3C_BLEND_ONE,
 			.dst_alpha = WC3C_BLEND_ZERO,
 			.blend = 1,
 		};
-
-		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
-		      "invalid-blend base builds");
-		wc3c_emit_fragment_state(&stream, &invalid);
-		check(stream.failed, "reject an unexposed constant blend factor");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "invalid-alpha base builds");

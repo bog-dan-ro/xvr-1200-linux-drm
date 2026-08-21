@@ -144,6 +144,20 @@
 #define WC3C_BLEND_INV_SRC_ALPHA	7u
 #define WC3C_BLEND_DST_ALPHA		8u
 #define WC3C_BLEND_INV_DST_ALPHA	9u
+/*
+ * Constant colour and alpha, table entries 10..13.  The whole selector table is
+ * __CGBlendFactorTable@0022deec in the RHEL3 DRI, indexed by GL enum:
+ * (factor - 0x300) for GL_SRC_COLOR..GL_SRC_ALPHA_SATURATE, then
+ * (factor - 0x8001) + 9 for the four constant ones, with ZERO and ONE at the
+ * end.  Read out, it is
+ *   2 3 6 7 8 9 4 5 14 | 10 11 12 13 | 0 1
+ * which matches every WC3C_BLEND_* value above and leaves exactly this gap.
+ * Using any of these four also requires the blend colour register (below).
+ */
+#define WC3C_BLEND_CONSTANT_COLOR	10u
+#define WC3C_BLEND_INV_CONSTANT_COLOR	11u
+#define WC3C_BLEND_CONSTANT_ALPHA	12u
+#define WC3C_BLEND_INV_CONSTANT_ALPHA	13u
 #define WC3C_BLEND_SRC_ALPHA_SATURATE	14u
 
 /* These deliberately match PIPE_BLEND_* and the vendor equation switch. */
@@ -182,8 +196,10 @@
  *
  * Words, summed from the emitters below at their largest form:
  *   transform 17, viewport 19, primitive raster 13, default state 37,
- *   texture 59 (cube bind), polygon offset 21, fragment 27 (blend + scissor
- *   + destination alpha, plus its vertex modes)          = 193
+ *   texture 66 (a 13-level mip bind: header + 13 addresses, which is 7 words
+ *   more than the 6-address cube bind it replaced as the worst case),
+ *   polygon offset 21, fragment 29 (blend + blend colour
+ *   + scissor + destination alpha, plus its vertex modes) = 202
  * Entries: 1 + 1 + 1 + 13 + 9 + 4 + 2                    = 31
  */
 #define WC3C_MAX_STATE_BLOCK_WORDS	224u
@@ -226,6 +242,12 @@ struct wc3c_fragment_state {
 	uint32_t dst_rgb;
 	uint32_t src_alpha;
 	uint32_t dst_alpha;
+	/*
+	 * Blend colour, already packed by wc3c_pack_blend_color().  Emitted only
+	 * when one of the four constant selectors is in use, which keeps the
+	 * stream byte-identical for every blend that does not read it.
+	 */
+	uint32_t blend_color;
 	/*
 	 * ABI 1.20 destination-alpha form.  `color_write_mask` is the vendor's
 	 * byte-lane mask (R in bits 7:0 through A in bits 31:24).  When
@@ -549,6 +571,11 @@ static inline int wc3c_polygon_offset_armed(
  * DRM_WILDCAT_TEX_ALLOC.  The kernel validates every address and extent against
  * its own live allocations before the frame is allowed onto the ring.
  */
+/* Level slots the address header can name: bit 3 is slot 0, so 29 fit.  Capped
+ * at 13, which covers a 4096-wide base level -- past what this hardware can
+ * hold anyway. */
+#define WC3C_TEX_MAX_LEVELS		13u
+
 struct wc3c_texture_state {
 	uint32_t width;
 	uint32_t height;
@@ -580,6 +607,23 @@ struct wc3c_texture_state {
 	uint32_t border_color;
 	uint32_t env_mode;
 	uint32_t base_format;
+	/*
+	 * The mip chain.  `levels` counts resident levels starting at level 0, so
+	 * 0 and 1 both mean "base level only" and the pre-mipmap behaviour is the
+	 * zero-initialised one.  `level_address[0]` is unused -- level 0's address
+	 * is `address`, which every existing caller already sets -- and entry i
+	 * carries level i for i >= 1.
+	 *
+	 * `min_lod`/`max_lod` are GL_TEXTURE_MIN_LOD/MAX_LOD already offset by the
+	 * base level, the sum __CGValidateTexture forms before converting.  Equal
+	 * values mean "no clamp" only because wc3c_tex_lod_clamp writes the open
+	 * word for an inverted pair; an explicit fully-open request is
+	 * min_lod = -31, max_lod = 31.
+	 */
+	uint32_t levels;
+	uint32_t level_address[WC3C_TEX_MAX_LEVELS];
+	float min_lod;
+	float max_lod;
 };
 
 /*
@@ -601,6 +645,61 @@ struct wc3c_texture_state {
  */
 #define WC3C_TEXFILTER_NEAREST		0u
 #define WC3C_TEXFILTER_LINEAR		1u
+/*
+ * The four mipmap min-filters, in the vendor table's own order.  These indices
+ * ARE __CGTextureMinFilterTable's, so the table below is a transcription rather
+ * than a mapping of our own invention: GL's NEAREST_MIPMAP_NEAREST..
+ * LINEAR_MIPMAP_LINEAR are 0x2700..0x2703, and __CGValidateTexture selects
+ * table[2 + (minFilter & 3)] for them.
+ */
+#define WC3C_TEXFILTER_NEAREST_MIPMAP_NEAREST	2u
+#define WC3C_TEXFILTER_LINEAR_MIPMAP_NEAREST	3u
+#define WC3C_TEXFILTER_NEAREST_MIPMAP_LINEAR	4u
+#define WC3C_TEXFILTER_LINEAR_MIPMAP_LINEAR	5u
+#define WC3C_TEXFILTER_LAST			5u
+
+/* dwTargetModeWord bits [10:8] for the min filter, [11] for the mag filter,
+ * read from 0x22df20 / 0x22df38 (see the filter note above). */
+static inline uint32_t wc3c_tex_min_filter_bits(uint32_t code)
+{
+	static const uint32_t table[6] = {
+		0u, 0x100u, 0x400u, 0x500u, 0x600u, 0x700u,
+	};
+
+	return code <= WC3C_TEXFILTER_LAST ? table[code] : 0u;
+}
+
+/*
+ * The LOD clamp register, exactly as __CGValidateTexture builds it.
+ *
+ * Each half is a signed 16-bit fixed-point LOD with 10 fractional bits,
+ * saturating at +/-31.0: the constants at 0x0022c890 are 0.5 (the round-to-
+ * nearest term), 31.0 and -31.0 (the limits) and 1024.0 (the scale), so 0x7c00
+ * is +31.0 and 0x8400 is -31.0.  The maximum goes in the high half, the minimum
+ * in the low half, and an inverted pair is written as the fully-open
+ * 0x7c008400 -- which is also the value this driver emitted unconditionally
+ * before mipmapping existed.
+ */
+#define WC3C_TEX_LOD_OPEN		0x7c008400u
+
+static inline uint32_t wc3c_tex_lod_fixed(float lod)
+{
+	if (lod < -31.0f)
+		return 0xffff8400u;		/* sign-extended -31.0 */
+	if (lod > 31.0f)
+		return 0x7c00u;
+	return (uint32_t)(int32_t)(lod * 1024.0f + (lod < 0.0f ? -0.5f : 0.5f));
+}
+
+static inline uint32_t wc3c_tex_lod_clamp(float min_lod, float max_lod)
+{
+	uint32_t lo = wc3c_tex_lod_fixed(min_lod);
+	uint32_t hi = wc3c_tex_lod_fixed(max_lod);
+
+	if ((int32_t)(int16_t)(uint16_t)hi < (int32_t)(int16_t)(uint16_t)lo)
+		return WC3C_TEX_LOD_OPEN;
+	return (hi << 16) | (lo & 0xffffu);
+}
 
 /*
  * Wrap codes are __CGTextureWrapTable[wrap & 0xf] verbatim (read from 0x22ca80):
@@ -1409,8 +1508,41 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 
 static inline int wc3c_blend_factor_valid(uint32_t factor)
 {
-	return factor <= WC3C_BLEND_INV_DST_ALPHA ||
+	return factor <= WC3C_BLEND_INV_CONSTANT_ALPHA ||
 	       factor == WC3C_BLEND_SRC_ALPHA_SATURATE;
+}
+
+/* Does this selector read the blend colour register? */
+static inline int wc3c_blend_factor_is_constant(uint32_t factor)
+{
+	return factor >= WC3C_BLEND_CONSTANT_COLOR &&
+	       factor <= WC3C_BLEND_INV_CONSTANT_ALPHA;
+}
+
+/*
+ * Pack a GL blend colour the way __CGValidateFragmentRegisters does at
+ * 001015e0..001016be: each channel clamped to [0,1], rounded to UNORM8 with
+ * round(c * 255.0 + 0.5), and placed RED LOW --
+ * alpha<<24 | blue<<16 | green<<8 | red.  A channel at or above 1.0 keeps 0xff
+ * and one at or below 0.0 keeps 0, without going through the arithmetic.
+ */
+static inline uint32_t wc3c_pack_blend_color(const float rgba[4])
+{
+	uint32_t out = 0;
+	unsigned i;
+
+	for (i = 0; i < 4; i++) {
+		uint32_t byte;
+
+		if (!(rgba[i] > 0.0f))		/* also catches NaN */
+			byte = 0;
+		else if (rgba[i] >= 1.0f)
+			byte = 0xff;
+		else
+			byte = (uint32_t)(rgba[i] * 255.0f + 0.5f);
+		out |= byte << (i * 8);
+	}
+	return out;
 }
 
 /*
@@ -1474,6 +1606,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	int alpha_effective;
 	int alpha_output;
 	int depth_output;
+	int blend_constant = 0;
 
 	if (!state || state->depth_func > 7 || state->alpha_func > 7 ||
 	    state->alpha_ref > 255 || state->blend_func > WC3C_BLEND_MAX ||
@@ -1522,7 +1655,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 					 state->src_alpha << 4 |
 					 state->dst_rgb << 8 |
 					 state->dst_alpha << 12;
+			blend_constant =
+				wc3c_blend_factor_is_constant(state->src_rgb) ||
+				wc3c_blend_factor_is_constant(state->dst_rgb) ||
+				wc3c_blend_factor_is_constant(state->src_alpha) ||
+				wc3c_blend_factor_is_constant(state->dst_alpha);
 		}
+		/*
+		 * MIN and MAX force every factor field to ONE, so they never read
+		 * the blend colour however the caller filled the selectors in.
+		 */
 	}
 
 	alpha_effective = state->alpha_test && state->alpha_func != 7;
@@ -1575,6 +1717,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_FRAGMENT);
 	wc3c_put(s, 0x00400008u + (state->blend ? 2u : 0u) +
+		    (blend_constant ? 2u : 0u) +
 		    (state->scissor ? 3u : 0u) +
 		    (state->destination_alpha ? 4u : 0u));
 	wc3c_put(s, 0x5b000002);
@@ -1592,6 +1735,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (state->blend) {
 		wc3c_put(s, 0x63000400);
 		wc3c_put(s, blend_control);
+	}
+	/*
+	 * The blend colour sits between the blend control and the write mask, in
+	 * both register order and the vendor's code order:
+	 * __CGValidateFragmentRegisters writes 0x63000400 at 00101569,
+	 * 0x63000800 at 001016be and 0x63008000 at 00101831.
+	 */
+	if (blend_constant) {
+		wc3c_put(s, 0x63000800);
+		wc3c_put(s, state->blend_color);
 	}
 	/*
 	 * Bank 0x63 registers 3 and 4, in ascending register order, exactly as
@@ -1731,8 +1884,17 @@ wc3c_emit_texture_state_units(
 		s->failed = 1;
 		return;
 	}
-	if (tex->min_filter > WC3C_TEXFILTER_LINEAR ||
+	if (tex->min_filter > WC3C_TEXFILTER_LAST ||
 	    tex->mag_filter > WC3C_TEXFILTER_LINEAR ||
+	    tex->levels > WC3C_TEX_MAX_LEVELS ||
+	    /*
+	     * A mip chain is only meaningful on a target whose slots are levels.
+	     * Cube maps spend their slots on the six faces (see the [face][level]
+	     * note in findings/profile/mipmap_lod_re_2026-08-19.md), so refuse the
+	     * combination outright rather than emit a header whose bits mean two
+	     * different things at once.
+	     */
+	    (tex->levels > 1u && tex->target == WC3C_TEX_TARGET_CUBE) ||
 	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
@@ -1760,6 +1922,27 @@ wc3c_emit_texture_state_units(
 				return;
 			}
 		}
+		/*
+		 * No level PAST the count may carry an address -- a stale one left
+		 * in the array would otherwise be bound silently.
+		 *
+		 * Deliberately not the converse: presence cannot be inferred from
+		 * a non-zero address, because **0 is a legitimate texture
+		 * address**.  It is the first allocation the pool hands out, and
+		 * level 0 routinely gets it.  Requiring `level_address[i] != 0`
+		 * for every named level therefore rejected any chain whose level
+		 * landed at the bottom of the pool.  The count is authoritative;
+		 * wildcat_cs_bind_texture_levels fills every entry below it and
+		 * zeroes the rest, so the tail check below is the only one that
+		 * can catch a real inconsistency.
+		 */
+		for (i = tex->levels > 1u ? tex->levels : 1u;
+		     i < WC3C_TEX_MAX_LEVELS; i++) {
+			if (tex->level_address[i]) {
+				s->failed = 1;
+				return;
+			}
+		}
 	} else if (tex->width || tex->height || tex->depth || tex->address ||
 		   tex->cube_address[0] || tex->cube_address[1] ||
 		   tex->cube_address[2] || tex->cube_address[3] ||
@@ -1768,11 +1951,22 @@ wc3c_emit_texture_state_units(
 		return;
 	}
 
-	/* Filters live in dwTargetModeWord bits [11:8]; every target base has
-	 * them clear, which is NEAREST/NEAREST. */
+	/*
+	 * Filters live in dwTargetModeWord bits [11:8]; every target base has them
+	 * clear, which is NEAREST/NEAREST.  Bits [7:4] are the TOP level and [3:0]
+	 * the base level, from __CGValidateTexture:
+	 *
+	 *   dwTargetModeWord = (word & 0xfffff000) | base | last << 4
+	 *                    | minFilterBits | magFilterBits;
+	 *
+	 * The base level is always 0 here -- GL_TEXTURE_BASE_LEVEL is not exposed,
+	 * and a non-zero base would also have to be added to each log2 extent in
+	 * the configuration word, which wc3c_tex_configuration does not do.
+	 */
 	target_mode = wc3c_tex_target_mode(tex->target) |
-		      (tex->min_filter == WC3C_TEXFILTER_LINEAR ? 0x100u : 0u) |
-		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u);
+		      wc3c_tex_min_filter_bits(tex->min_filter) |
+		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
+		      ((tex->levels > 1u ? tex->levels - 1u : 0u) << 4);
 	if (!wc3c_tex_env_words_unit(tex->env_mode, tex->base_format, 0, &combine,
 				     &rgb_operand, &alpha_operand)) {
 		s->failed = 1;
@@ -1829,8 +2023,20 @@ wc3c_emit_texture_state_units(
 
 	wc3c_begin(s, WC3C_CMD_STATE_TEXTURE);
 	if (enabled) {
+		/*
+		 * The entry header carries its own length: the low bits are the
+		 * word count minus four, which is what the five transcribed
+		 * constants all are (10->0x06, 20->0x10, 31->0x1b, 36->0x20,
+		 * 41->0x25).  A mip chain lengthens the entry by one word per
+		 * extra level, so the count has to be computed rather than
+		 * chosen from a table -- emitting the 31-word constant for a
+		 * 38-word entry is exactly how this first failed, and the
+		 * kernel rejected the whole submission for it.
+		 */
 		wc3c_put(s, tex1 ? 0x00400025u :
-			 map_count == 6 ? 0x00400020u : 0x0040001bu);
+			 0x00400000u | (26u + (map_count == 6 ? 6u :
+					       (tex->levels > 1u ?
+						tex->levels : 1u))));
 		wc3c_put(s, 0x5b000002);
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
@@ -1889,14 +2095,44 @@ wc3c_emit_texture_state_units(
 						   tex->wrap_t,
 						   tex->target == WC3C_TEX_TARGET_3D ?
 							tex->wrap_r : 0));
-		wc3c_put(s, 0x7c008400);		/* LOD clamp: default [-1000,1000] saturates */
+		/* LOD clamp.  A single-level texture wants it fully open, which
+		 * is the word this driver always used to send. */
+		wc3c_put(s, tex->levels > 1u ?
+			 wc3c_tex_lod_clamp(tex->min_lod, tex->max_lod) :
+			 WC3C_TEX_LOD_OPEN);
 		wc3c_put(s, 0x00000000);		/* colour key (the vendor leaves this stale) */
 		wc3c_put(s, 0x00000000);		/* misc control: SGIS colour mask */
 		wc3c_put(s, tex->border_color);		/* packed RGBA8 border colour */
-		wc3c_put(s, map_count == 6 ? 0x62888888u : 0x62000008u);
-		wc3c_put(s, tex->address);
-		for (i = 0; i + 1 < map_count; i++)
-			wc3c_put(s, tex->cube_address[i]);
+		/*
+		 * The address header names one slot per bound map, bit 3 being
+		 * slot 0 (C3FillTextureFrame: `*hdr |= 8 << lod` per required
+		 * level, then one address word per set bit, ascending).
+		 *
+		 *   single level      0x62000008          slot 0
+		 *   N levels          0x62000000 | sum(8 << lod)
+		 *   cube, 6 faces     0x62888888          slots 0,4,8,12,16,20
+		 *
+		 * The cube constant is a Solaris capture and is left exactly as
+		 * captured; its four-slot spacing is what reserves level room per
+		 * face, which is why levels and cube maps are refused together
+		 * above rather than being merged into one loop here.
+		 */
+		if (map_count == 6) {
+			wc3c_put(s, 0x62888888u);
+			wc3c_put(s, tex->address);
+			for (i = 0; i + 1 < map_count; i++)
+				wc3c_put(s, tex->cube_address[i]);
+		} else {
+			uint32_t levels = tex->levels > 1u ? tex->levels : 1u;
+			uint32_t header = 0x62000000u;
+
+			for (i = 0; i < levels; i++)
+				header |= 8u << i;
+			wc3c_put(s, header);
+			wc3c_put(s, tex->address);
+			for (i = 1; i < levels; i++)
+				wc3c_put(s, tex->level_address[i]);
+		}
 		if (tex1) {
 			wc3c_put(s, 0x5c000002);		/* unit 1 == Cougar 1 */
 			wc3c_put(s, 0x62380007);
