@@ -624,6 +624,43 @@ static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
  * no undescribed word can smuggle an opcode. Each range's leading word must
  * match its class; state packets carry their payload word count in bits[15:0]
  * (proven framing rule, findings/phase7_dri/gl_post_2d_packet_words_ghidra). */
+/*
+ * Level `level`'s extent of a base extent: halve, never below one.  GL's rule,
+ * and the one the mip-chain validation below holds each level's allocation to.
+ */
+static u32 wc_mip_extent(u32 base, u32 level)
+{
+	u32 v = base >> level;
+
+	return v ? v : 1u;
+}
+
+/* Slots the address header can name; bit 3 is slot 0, so 29 are reachable.  The
+ * client caps chains at 13 (WC3C_TEX_MAX_LEVELS), which covers a 4096 base. */
+#define WC_TEX_MAX_LEVELS 13u
+
+/*
+ * The sampler's LOD-clamp register: max in the high half, min in the low half,
+ * each a signed 16-bit fixed-point LOD with 10 fractional bits saturating at
+ * +/-31.0 (__CGValidateTexture@001005f8, constants at 0x0022c890).
+ *
+ * Only the ordering is checked, not a bound against the number of bound levels.
+ * That is deliberate: the reference driver emits the fully-open 0x7c008400 for
+ * single-level textures as a matter of course, so "the maximum must name a bound
+ * level" is not a rule it follows, and inventing it here would refuse streams
+ * the vendor produces.  The register cannot point the engine at memory in any
+ * case -- the addresses above are what this function exists to police.
+ */
+static bool wc_tex_lod_clamp_valid(u32 word)
+{
+	s16 max_lod = (s16)(word >> 16);
+	s16 min_lod = (s16)(word & 0xffffu);
+
+	if (word == 0x7c008400u)		/* the open pair */
+		return true;
+	return max_lod >= min_lod;
+}
+
 static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			      u32 *cmd, u32 words,
 			      const struct wc3d_target *target,
@@ -638,6 +675,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 tex_width = 0, tex_height = 0, tex_depth = 0;
 	u32 texture_target = 0, texture_vertex_mode = 0;
 	u32 map_count = 0, tail = 0, texcoords = 0;
+	u32 addr_header = 0, addr_words = 0, mode_word = 0, last_level = 0;
 	u32 texture_units = 0, unit1 = 0;
 	bool blend, scissor, destination_alpha, alpha_buffer;
 	bool depth_test, alpha_test, depth_output, alpha_output;
@@ -764,19 +802,36 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * the same explicit teardown as depth and blend because the vendor
 		 * clears bit 17 (& 0xfffdffff) when no unit is active.
 		 */
-		if (n != 31 && n != 36 && n != 41 && n != 20 && n != 10)
+		/*
+		 * A 2D target may also carry a MIP CHAIN -- consecutive level
+		 * slots from 0, one address per level -- so the enabled length is
+		 * 30 + addresses and no longer a three-value whitelist.  13 levels
+		 * is the client's cap (WC3C_TEX_MAX_LEVELS), hence 43.
+		 */
+		if (n != 10 && n != 20 && (n < 31 || n > 43))
 			return -EINVAL;
-		texture = n == 31 || n == 36 || n == 41;
-		unit1 = n == 41;		/* ABI 1.24: both units */
+		texture = n >= 31;
+		/*
+		 * Two units and an 11-level chain are both 41 words.  The word
+		 * that opens unit 1's sampler group is the discriminator: a chain
+		 * carries a texture address at that offset instead, and
+		 * 0x5c000002 is far outside anything the allocator can return.
+		 */
+		unit1 = n == 41 &&
+			wc_cmd_word(cmd, off + 25) == 0x5c000002;
 		/*
 		 * 20 words is the enabled->disabled teardown: both 0x6d records
 		 * re-sent zeroed, which is what actually stops the unit sampling
 		 * (findings p3_sampler_state_and_mesa section 4b).
 		 */
-		if (hdr != (n == 41 ? 0x00400025 :
-			    n == 36 ? 0x00400020 :
-			    n == 31 ? 0x0040001b :
-			    n == 20 ? 0x00400010 : 0x00400006) ||
+		/*
+		 * The header's low bits are the entry's own word count minus
+		 * four.  That is not a new rule: it is what all five transcribed
+		 * constants were (10->0x06, 20->0x10, 31->0x1b, 36->0x20,
+		 * 41->0x25), written as the arithmetic they encode so a chain of
+		 * any length is covered by the same check.
+		 */
+		if (hdr != (0x00400000u | (n - 4u)) ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
@@ -805,11 +860,25 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		}
 		if (texture) {
 			/*
-			 * Target mode bases are the exact RHEL3 values.  Only the
-			 * NEAREST/LINEAR filter bits may vary; mip filters remain
-			 * excluded because this ABI binds one selected level.
+			 * Target mode bases are the exact RHEL3 values.  Bits
+			 * [11:8] are the filters and [7:4] the TOP LEVEL, both
+			 * variable, so both come out of the comparison and are
+			 * checked on their own terms; bits [3:0] are the BASE
+			 * level, which stays in `top` because this ABI only ever
+			 * binds base level 0 and the case values have it clear.
+			 *
+			 *   dwTargetModeWord = base | last << 4 | minFilter | magFilter
+			 *   (__CGValidateTexture@001005f8)
+			 *
+			 * Note the cube base: 0x10001050 already carries last = 5
+			 * in bits [7:4], which is exactly the level count that
+			 * function assigns a cube map -- its six faces occupy six
+			 * level slots.  That is why the nibble is compared against
+			 * the address count below rather than required to be zero.
 			 */
-			top = wc_cmd_word(cmd, off + 17) & ~0x900u;
+			mode_word = wc_cmd_word(cmd, off + 17);
+			last_level = (mode_word >> 4) & 0xfu;
+			top = mode_word & ~0xff0u;
 			switch (top) {
 			case 0x20001000:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
@@ -821,7 +890,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				texture_vertex_mode = 0x00070000;
 				map_count = 1;
 				break;
-			case 0x10001050:
+			case 0x10001000:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
 				texture_vertex_mode = 0x00030000;
 				map_count = 6;
@@ -830,9 +899,60 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			}
 			/* Two units are 2D-only: see wc_vertex_mode_stride. */
-			if (unit1 ? (map_count != 1 ||
-				     texture_vertex_mode != 0x00060000) :
-			    n != 30 + map_count)
+			if (unit1 && (map_count != 1 ||
+				      texture_vertex_mode != 0x00060000))
+				return -EINVAL;
+
+			/*
+			 * How many address words follow, read from the header
+			 * rather than assumed.
+			 *
+			 * The header names one slot per bound map and slot n is
+			 * bit `8 << n` (C3FillTextureFrame@00026220 sets
+			 * `*hdr |= 8 << lod` for every required level and appends
+			 * one address per set bit, ascending).  A 2D texture may
+			 * therefore name a MIP CHAIN here: consecutive slots from
+			 * 0, one address per level.
+			 *
+			 * Cube maps keep their captured constant: their six faces
+			 * sit four slots apart, so the run is not contiguous and
+			 * the addresses are six equal extents rather than a
+			 * halving chain.
+			 *
+			 * A chain is refused alongside a second unit.  Unit 1
+			 * appends its own ten-word group after unit 0's addresses,
+			 * so both would move `tail`, and no reference stream
+			 * combines them -- there is nothing to validate against.
+			 */
+			addr_header = 0;
+			if (n >= 31)
+				addr_header = wc_cmd_word(cmd, off + 23);
+			if (map_count == 6) {
+				addr_words = 6;
+			} else {
+				u32 slots;
+
+				if ((addr_header & 0xff000000u) != 0x62000000u ||
+				    (addr_header & 0x7u))
+					return -EINVAL;
+				slots = addr_header & 0x00fffff8u;
+				addr_words = hweight32(slots);
+				if (!addr_words ||
+				    addr_words > WC_TEX_MAX_LEVELS ||
+				    slots != (((1u << addr_words) - 1u) << 3) ||
+				    (unit1 && addr_words != 1))
+					return -EINVAL;
+			}
+			if (!unit1 && n != 30 + addr_words)
+				return -EINVAL;
+			/*
+			 * The top-level nibble has to agree with the number of
+			 * addresses actually supplied, or the sampler would be
+			 * told about levels the header never bound.  Cube maps
+			 * carry 5 for their six faces; everything else counts
+			 * levels from zero.
+			 */
+			if (last_level != (map_count == 6 ? 5u : addr_words - 1u))
 				return -EINVAL;
 
 			/*
@@ -842,7 +962,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			maps_valid = true;
 			mutex_lock(&wc->dma_mutex);
-			for (i = 0; i < map_count; i++) {
+			for (i = 0; i < addr_words; i++) {
 				const struct wc_tex_alloc *al =
 					wc_tex_find(wc, file,
 						    wc_cmd_word(cmd, off + 24 + i));
@@ -855,9 +975,24 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					tex_width = al->width;
 					tex_height = al->height;
 					tex_depth = al->depth;
-				} else if (al->width != tex_width ||
-					   al->height != tex_height ||
+				} else if (map_count == 6) {
+					/* Six cube faces: equal and square. */
+					if (al->width != tex_width ||
+					    al->height != tex_height ||
+					    al->depth != tex_depth) {
+						maps_valid = false;
+						break;
+					}
+				} else if (al->width != wc_mip_extent(tex_width, i) ||
+					   al->height != wc_mip_extent(tex_height, i) ||
 					   al->depth != tex_depth) {
+					/*
+					 * A mip level is exactly half its
+					 * predecessor, floored at one.  Checking
+					 * it is what stops a chain from naming
+					 * unrelated allocations and having the
+					 * sampler read them as levels.
+					 */
 					maps_valid = false;
 					break;
 				}
@@ -941,7 +1076,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * unit 0's level-0 address, so the shared tail moves from
 			 * 24 + map_count (= 25 for 2D) to 35.
 			 */
-			tail = unit1 ? 35 : 24 + map_count;
+			tail = unit1 ? 35 : 24 + addr_words;
 			/*
 			 * The sampler group's route word.  One unit broadcasts to
 			 * both Cougars; two units route each unit's six registers
@@ -954,11 +1089,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			if (wc_cmd_word(cmd, off + 15) !=
 				    (unit1 ? 0x5c000001 : 0x5c000003) ||
 			    wc_cmd_word(cmd, off + 16) != 0x62380007 ||
-			    wc_cmd_word(cmd, off + 19) != 0x7c008400 ||
+			    !wc_tex_lod_clamp_valid(wc_cmd_word(cmd, off + 19)) ||
 			    wc_cmd_word(cmd, off + 20) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 21) != 0x00000000 ||
-			    wc_cmd_word(cmd, off + 23) !=
-				    (map_count == 6 ? 0x62888888 : 0x62000008) ||
+			    (map_count == 6 && addr_header != 0x62888888) ||
 			    wc_cmd_word(cmd, off + tail) != 0x5c0000ff ||
 			    wc_cmd_word(cmd, off + tail + 1) != 0x61000001)
 				return -EINVAL;
