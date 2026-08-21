@@ -2,11 +2,18 @@
 /*
  * Matrix Data Monoliths - OpenGL 1.3 GPU Benchmark (fixed)
  *
- * 50 square pillars x 4 faces x 5 streams x 16 glyphs = exactly 16,000
- * textured character quads per frame. Each pillar therefore carries 320 glyphs
- * instead of 120, while the lower pillar count opens up the scene visually.
- * The glyph atlas is generated in memory,
- * so there are no external font/texture dependencies.
+ * NUM_PILLARS square pillars x 4 faces x 5 streams x 16 glyphs textured
+ * character quads per frame -- 320 glyphs per pillar, so 12 pillars is 3,840
+ * quads. The glyph atlas is generated in memory, so there are no external
+ * font/texture dependencies.
+ *
+ * The animation advances by a FIXED timestep per frame, not by wall-clock dt.
+ * That is deliberate and it matters for A/B runs: with a wall-clock dt the old
+ * code clamped to 0.1 s, so a driver running at 1.4 fps advanced the camera
+ * seven times less per frame than one at 11 fps and the two runs rendered
+ * DIFFERENT scenes. Frame N is now identical in every run, whatever the frame
+ * rate, which is the only way an fps comparison between two drivers means
+ * anything.
  *
  * Build:
  *   cc -g -O2 -Wall -Wextra -std=c99 -o matrix_square_rotating matrix_square_rotating.c -lGL -lX11 -lm
@@ -191,11 +198,16 @@ static void init_matrix(void)
     }
 }
 
-static void update_matrix(float dt)
+/*
+ * One frame's worth of animation, fixed. Wall clock is used to MEASURE, never
+ * to drive: see the file comment.
+ */
+#define ANIM_TIMESTEP (1.0f / 60.0f)
+
+static void update_matrix(void)
 {
     int i, j;
-
-    if (dt > 0.1f) dt = 0.1f;
+    const float dt = ANIM_TIMESTEP;
 
     /*
      * Keep animation time close to zero. Using Unix epoch time cast to float
@@ -337,8 +349,36 @@ static void print_gl_error(const char *where)
         fprintf(stderr, "OpenGL error 0x%04x at %s\n", (unsigned)e, where);
 }
 
-int main(void)
+/*
+ * Usage: matrix_square_rotating [-f FRAMES] [-t SECONDS]
+ *
+ * -f renders exactly FRAMES frames and reports how long they took.  That is the
+ * mode to use for an A/B between two drivers or two driver settings: combined
+ * with the fixed animation timestep it makes both runs render the IDENTICAL
+ * sequence of images, so the only thing that differs is the time taken.  A
+ * duration-limited run cannot do that -- the faster driver gets further through
+ * the animation, so the two runs are not drawing the same thing.
+ *
+ * -t (the default, 10 s) is the wall-clock mode: convenient, and fine for a
+ * single number, but do not compare two -t runs frame for frame.
+ */
+int main(int argc, char **argv)
 {
+    unsigned long target_frames = 0;
+    double duration = BENCHMARK_DURATION;
+    int a;
+
+    for (a = 1; a < argc; a++) {
+        if (!strcmp(argv[a], "-f") && a + 1 < argc)
+            target_frames = strtoul(argv[++a], NULL, 10);
+        else if (!strcmp(argv[a], "-t") && a + 1 < argc)
+            duration = atof(argv[++a]);
+        else {
+            fprintf(stderr, "usage: %s [-f FRAMES] [-t SECONDS]\n", argv[0]);
+            return 2;
+        }
+    }
+
     static int attribs[] = {
         GLX_RGBA,
         GLX_DOUBLEBUFFER,
@@ -355,7 +395,7 @@ int main(void)
     XEvent xev;
     const char *renderer;
     const char *version;
-    double bench_start, start_time, last_time, current_time;
+    double bench_start, start_time, current_time;
     int frames = 0;
     unsigned long total_frames = 0;
 
@@ -413,7 +453,11 @@ int main(void)
     printf("Resolution : %ux%u\n", W, H);
     printf("Geometry   : %d pillars | %d logical glyph quads/frame\n",
            NUM_PILLARS, NUM_DROPS * CHARS_PER_DROP);
-    printf("Running benchmark for %.0f seconds...\n\n", BENCHMARK_DURATION);
+    if (target_frames)
+        printf("Running benchmark for %lu frames (fixed timestep: both runs "
+               "draw the same images)...\n\n", target_frames);
+    else
+        printf("Running benchmark for %.0f seconds...\n\n", duration);
 
     /* Establish all important fixed-function state explicitly. */
     glDisable(GL_LIGHTING);
@@ -454,7 +498,6 @@ int main(void)
 
     bench_start = get_time();
     start_time = bench_start;
-    last_time = bench_start;
 
     while (running) {
         while (XPending(dpy)) {
@@ -476,13 +519,14 @@ int main(void)
         }
 
         current_time = get_time();
-        if (current_time - bench_start >= BENCHMARK_DURATION)
+        if (target_frames) {
+            if (total_frames >= target_frames)
+                break;
+        } else if (current_time - bench_start >= duration) {
             break;
-
-        {
-            float dt = (float)(current_time - last_time);
-            update_matrix(dt);
         }
+
+        update_matrix();
 
         draw_matrix();
         glXSwapBuffers(dpy, win);
@@ -496,11 +540,18 @@ int main(void)
             start_time = current_time;
         }
 
-        last_time = current_time;
     }
 
     {
-        double total_elapsed = get_time() - bench_start;
+        double total_elapsed;
+
+        /*
+         * glXSwapBuffers is asynchronous, so without this the average counts
+         * frames the GPU has not finished and reports a rate the hardware never
+         * achieved. Drain first, then stop the clock.
+         */
+        glFinish();
+        total_elapsed = get_time() - bench_start;
         printf("\n========================================\n");
         printf("Benchmark complete!\n");
         printf("Total Elapsed Time: %.2f seconds\n", total_elapsed);
