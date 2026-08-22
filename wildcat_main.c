@@ -476,6 +476,12 @@ struct wc_cmd_validation {
 	 * texture block's earlier vertex modes make a running flag unusable.
 	 */
 	bool fog;
+	/*
+	 * ABI 1.32: a STATE_MODELVIEW entry was seen in this stream.  Paired
+	 * against `fog` at PRIMITIVE time, not where either is set: the matrix
+	 * comes first in the frame and fog is armed later.
+	 */
+	bool modelview;
 	bool point_raster_seen;
 	bool line_raster_seen;
 	bool line_quality_seen;
@@ -757,10 +763,43 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		return -EINVAL;
 	hdr = le32_to_cpu(*(const __le32 *)&cmd[off]);
 
+	/*
+	 * ABI 1.32.  A fogged primitive needs the modelview, because without it
+	 * the engine derives the fog coordinate from a transformed z instead of
+	 * eye space -- the draw fogs, and comes out merely wrong rather than
+	 * rejected.  Checked for every primitive class, once, here.
+	 *
+	 * One-directional on purpose.  Both are STICKY engine state, but on
+	 * different periods: fog is armed per fragment frame and the matrix is
+	 * loaded per state block, so a submission that mixes a fogged draw with
+	 * an unfogged one legitimately carries a matrix that the later,
+	 * unfogged primitive does not use.  Requiring equality instead rejected
+	 * exactly that stream -- `DRAW rejected: entry 57/64 type 5 hdr
+	 * 0x6201433a` on a mixed matrix_square_rotating submission -- and a
+	 * stale matrix nothing reads is not a correctness problem.
+	 */
+	if ((e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_POINTS ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_LINES ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR) &&
+	    validation->fog && !validation->modelview)
+		return -EINVAL;
+
 	switch (e->type) {
 	case DRM_WILDCAT_CMD_STATE_TRANSFORM:		/* combined MVP */
 		if (hdr != 0x1d000010 || n != 17)
 			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_MODELVIEW:		/* eye-space fog matrix */
+		if (hdr != 0x1d022010 || n != 17)
+			return -EINVAL;
+		/*
+		 * Repeats are allowed: one submission can carry several state
+		 * blocks, and each fogged one loads its own matrix.  Which is in
+		 * force is the last one before the primitive, in stream order,
+		 * exactly as for every other piece of sticky engine state.
+		 */
+		validation->modelview = true;
 		break;
 	case DRM_WILDCAT_CMD_STATE_VIEWPORT:
 		if (hdr != 0x10808006 ||
@@ -1856,6 +1895,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    (texcoords >= 3 ? 0x21 :
 		     (texcoords || validation->fog) ? 0x1b : 0x1a))
 			return -EINVAL;
+
 		if (n != 3 + count * stride ||
 		    stride != validation->vertex_stride)
 			return -EINVAL;

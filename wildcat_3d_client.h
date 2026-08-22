@@ -46,6 +46,7 @@
 #define WC3C_CMD_PRIM_POINTS		16u
 #define WC3C_CMD_PRIM_LINES		17u
 #define WC3C_CMD_STATE_TEXCOORD		18u
+#define WC3C_CMD_STATE_MODELVIEW	20u
 #define WC3C_CMD_PRIM_TRIANGLES_ATTR	19u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
@@ -176,10 +177,27 @@
 #define WC3C_MAX_STATE_ENTRIES		(WC3C_STATE_ENTRIES + \
 					 WC3C_PRIM_RASTER_STATE_ENTRIES)
 /*
+ * ABI 1.32's modelview: one entry, and only a fogged frame carries it.
+ *
+ * Deliberately NOT part of WC3C_STATE_ENTRIES or WC3C_MAX_STATE_ENTRIES: both
+ * of those are EXACT lengths that check_wc3d_client.c asserts an emitted stream
+ * against, and this is an upper bound on something optional.  It belongs only in
+ * the two budgets that are upper bounds themselves.
+ */
+#define WC3C_MODELVIEW_STATE_ENTRIES	1u
+/*
  * ABI 1.31: the fragment frame, its vertex modes, the two geometry-side fog
  * register pairs and the fog vertex output function and packed selector.
  */
 #define WC3C_FRAGMENT_STATE_ENTRIES	6u
+/*
+ * The EXACT count with fog off: the fragment frame and its vertex modes, which
+ * is every stream this driver emitted before ABI 1.31.  The constant above
+ * became an upper bound when fog was added, so a test asserting an emitted
+ * length has to use this one -- check_wc3d_client.c compares the proved AVP
+ * fragment state against it.
+ */
+#define WC3C_FRAGMENT_STATE_ENTRIES_BASE 2u
 /* Maximum, reached only by an off->on transition; see wc3c_emit_texture_state. */
 #define WC3C_TEXTURE_STATE_ENTRIES	9u
 /* Maximum, reached only by the armed form; see wc3c_emit_polygon_offset_state. */
@@ -187,6 +205,7 @@
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \
+					 WC3C_MODELVIEW_STATE_ENTRIES - \
 					 WC3C_FRAGMENT_STATE_ENTRIES - \
 					 WC3C_TEXTURE_STATE_ENTRIES - \
 					 WC3C_TRAILER_ENTRIES)
@@ -199,17 +218,19 @@
  * overflow half way through and having to unwind.
  *
  * Words, summed from the emitters below at their largest form:
- *   transform 17, viewport 19, primitive raster 13, default state 37,
+ *   transform 17, ABI 1.32 modelview 17, viewport 19, primitive raster 13,
+ *   default state 37,
  *   texture 66 (a 13-level mip bind: header + 13 addresses, which is 7 words
  *   more than the 6-address cube bind it replaced as the worst case),
  *   polygon offset 21, fragment 74 (blend + blend colour
  *   + scissor + destination alpha, plus its vertex modes, plus ABI 1.31's
  *   fog colour 2, 32-word ramp 33, two geometry register pairs 6 and the
- *   fog output-function and selector packets 4)            = 247
- * Entries: 1 + 1 + 1 + 13 + 9 + 4 + 6                    = 35
+ *   fog output-function and selector packets 4)            = 264
+ * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 6    = 36
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	256u
+#define WC3C_MAX_STATE_BLOCK_WORDS	272u
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
+					 WC3C_MODELVIEW_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
 					 WC3C_POLYOFFSET_STATE_ENTRIES + \
 					 WC3C_FRAGMENT_STATE_ENTRIES)
@@ -1173,6 +1194,30 @@ static inline void wc3c_emit_transform(struct wc3c_stream *s, const float *m)
 
 	wc3c_begin(s, WC3C_CMD_STATE_TRANSFORM);
 	wc3c_put(s, 0x1d000010);
+	for (i = 0; i < 16; i++)
+		wc3c_put_f(s, m[i]);
+	wc3c_end(s);
+}
+
+/*
+ * The MODELVIEW alone, which fog needs (ABI 1.32).
+ *
+ * __TC3ValidateModelView@0013a628 emits the combined MVP and then, iff
+ * (pGC->enableState).bFogEnabled, a second matrix from pGC->pModelViewMatrix --
+ * transposed into the state frame exactly as the MVP is, so `m` is in the same
+ * ROW-MAJOR-for-a-column-vector stream order wc3c_emit_transform documents.
+ *
+ * The engine derives the fog coordinate in EYE space, i.e. from
+ * `|row 2 of this matrix . vertex|`, so this is not redundant with the MVP: the
+ * product cannot be taken apart, and a fogged stream without this matrix fogs
+ * against a transformed z.  See findings/phase7_dri/handoff_fog_2026-08-22.md.
+ */
+static inline void wc3c_emit_modelview(struct wc3c_stream *s, const float *m)
+{
+	unsigned i;
+
+	wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
+	wc3c_put(s, 0x1d022010);
 	for (i = 0; i < 16; i++)
 		wc3c_put_f(s, m[i]);
 	wc3c_end(s);
@@ -3190,9 +3235,10 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
  * Split out of wc3c_build_draw so one state block can be shared by several
  * primitive packets in a single submission; the word sequence is unchanged.
  */
-static inline int wc3c_append_state_block_hw_primitive_live(
+static inline int wc3c_append_state_block_hw_primitive_live_mv(
 	struct wc3c_stream *s, uint32_t width, uint32_t height,
-	const float *mvp, const struct wc3c_cull_state *cull,
+	const float *mvp, const float *modelview,
+	const struct wc3c_cull_state *cull,
 	const struct wc3c_primitive_raster_state *raster,
 	uint32_t live_texture_bits)
 {
@@ -3203,10 +3249,28 @@ static inline int wc3c_append_state_block_hw_primitive_live(
 		wc3c_emit_transform(s, mvp);
 	else
 		wc3c_emit_transform_identity(s);
+	/*
+	 * Immediately after the MVP, which is where __TC3ValidateModelView puts
+	 * it: the two matrices are written by one producer, in that order.  Only
+	 * a fogged frame carries it, and the kernel enforces the pairing.
+	 */
+	if (modelview)
+		wc3c_emit_modelview(s, modelview);
 	wc3c_emit_viewport(s, width, height);
 	wc3c_emit_primitive_raster_state(s, raster);
 	wc3c_emit_default_state_cull_live(s, cull, raster, live_texture_bits);
 	return s->failed ? -1 : 0;
+}
+
+/* The form without a modelview, i.e. without fog. */
+static inline int wc3c_append_state_block_hw_primitive_live(
+	struct wc3c_stream *s, uint32_t width, uint32_t height,
+	const float *mvp, const struct wc3c_cull_state *cull,
+	const struct wc3c_primitive_raster_state *raster,
+	uint32_t live_texture_bits)
+{
+	return wc3c_append_state_block_hw_primitive_live_mv(
+		s, width, height, mvp, NULL, cull, raster, live_texture_bits);
 }
 
 /* Append form for a stream with nothing bound yet. */

@@ -168,9 +168,15 @@ PROBES ?= wc3dmultitex wc3dtexdraw
 # two-unit path through the state tracker, its compiled fragment program and the
 # vbuf backend's recognizer, which no direct-DRM probe can reach.
 GL_PROBES ?= glnativemultitex glnativetexborder
+# Probes that are GLX clients on the scanout, so they link X11 rather than
+# EGL/GBM.  glwcfog is the hardware-fog gate: piglit's fog tests run in a small
+# window or an FBO and therefore never reach the native path at all, so this is
+# the only thing that can say whether fog puts the right pixels on the screen.
+# Needs X UP, unlike the EGL probes above.
+GLX_PROBES ?= glwcfog
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
-	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES))) \
+	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
 		$(BLADE):/root/wildcat/tests/probe/
 	scp $(SSH_OPTS) tests/run-suite.sh $(BLADE):/root/wildcat/tests/
 	scp $(SSH_OPTS) $(TEST_HDRS) $(BLADE):/root/wildcat/
@@ -186,7 +192,12 @@ probe-deploy:
 			    -I/usr/include/libdrm -o $$p $$p.c \
 			    $(GL_TEST_LIBS) || exit 1; \
 			cp $$p /root/wildcat/probe/$$p; \
-		done && echo "probes rebuilt: $(PROBES) $(GL_PROBES)"'
+		done && \
+		for p in $(GLX_PROBES); do \
+			gcc -O2 -Wall -Wextra -std=c99 -o $$p $$p.c \
+			    $(GLX_BENCH_LIBS) || exit 1; \
+			cp $$p /root/wildcat/probe/$$p; \
+		done && echo "probes rebuilt: $(PROBES) $(GL_PROBES) $(GLX_PROBES)"'
 
 # Ship the gate/benchmark HARNESS scripts (tests/probe/*.sh).
 #

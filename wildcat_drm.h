@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	31	/* ABI 1.31: hardware fog */
+#define DRM_WILDCAT_ABI_MINOR	32	/* ABI 1.32: the eye-space fog modelview */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -395,6 +395,28 @@ struct drm_wildcat_2d {
  * blocks, which is the point.
  */
 #define DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR	19
+/*
+ * ABI 1.32: the modelview matrix on its own, {0x1d022010, 16 floats}.
+ *
+ * __TC3ValidateModelView@0013a628 emits the combined MVP as
+ * {0x1d000010, 16 floats} -- CMD_STATE_TRANSFORM above -- and then, if and only
+ * if (pGC->enableState).bFogEnabled, a SECOND matrix taken from
+ * pGC->pModelViewMatrix rather than from the product.  Nothing else in that
+ * function is conditional on fog.
+ *
+ * So the geometry engine derives the fog coordinate in EYE space and needs the
+ * modelview separately to get there.  A stream that carries fog without this
+ * matrix gets a fog coordinate computed from a transformed z: it fogs, and it
+ * fogs wrong (findings/phase7_dri/handoff_fog_2026-08-22.md).
+ *
+ * The requirement is enforced at PRIMITIVE time rather than here, because the
+ * matrix comes FIRST in the vendor's frame order and STATE_FRAGMENT -- the entry
+ * that arms fog -- has not been seen yet when this one is validated.  It is
+ * one-directional: a fogged primitive must have a matrix, but a matrix with no
+ * fog is only stale state that nothing reads, and a submission mixing fogged and
+ * unfogged draws produces exactly that.
+ */
+#define DRM_WILDCAT_CMD_STATE_MODELVIEW	20	/* 0x1d022010 + 16 words */
 
 /*
  * Typed entries one DRAW may carry.

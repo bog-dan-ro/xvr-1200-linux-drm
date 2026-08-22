@@ -368,7 +368,7 @@ int main(void)
 				      sizeof(proved_fragment_avp) /
 				      sizeof(proved_fragment_avp[0]) &&
 		      stream.entry_count ==
-			      entry_start + WC3C_FRAGMENT_STATE_ENTRIES,
+			      entry_start + WC3C_FRAGMENT_STATE_ENTRIES_BASE,
 		      "AVP fragment state has 20 words and two entries");
 		ok = 1;
 		for (i = 0; i < sizeof(proved_fragment_avp) /
