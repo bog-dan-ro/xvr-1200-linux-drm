@@ -8,6 +8,7 @@ or nearly lost once:
 | file | what it is |
 |---|---|
 | `wildcat_gl13.py` | the curated GL 1.0-1.3 profile -- the conformance criterion. Copy it to `<piglit>/tests/wildcat_gl13.py`; it is *untracked* there, so a `git clean -xdf` in that tree deletes it |
+| `wc-polygon-stipple.c` | the polygon-stipple pattern test (ABI 1.33). Not in the profile -- see below |
 | `piglit-local.diff` | local fixes to piglit's own sources, see below. Re-apply after any rebase of the piglit tree |
 | `piglitrun.sh` | the on-blade runner (`piglitrun.sh <profile> <result-name>`) |
 | `piglit_triage.py` | groups a result set's failures by cause |
@@ -71,6 +72,44 @@ To build it on the blade, copy it into piglit and add one line:
 A fully covered row of 0.5 grey reads 127.  With the vendor-default line mode the
 profile is a single 127 on the centre row; with the xorg.conf `AALineQuality=1`
 value 0x8991 (module parameter `line_aa_quality=1`) it is 24/79/24 across three.
+
+## wc-polygon-stipple.c — the stipple pattern test, and the FBO that caught a bug
+
+Not in `wildcat_gl13.py`, for the same reason as the two below: adding a test to
+the profile makes every earlier pass/fail count incomparable.
+
+It exists because the profile's ONLY polygon-stipple coverage is
+`spec@!opengl 1.0@gl-1.0-no-op-paths`, and that test sets all-ones and all-zeros
+— two masks that are identical under every row order, bit order and anchor. It
+cannot fail if the mask is mapped wrongly, and ABI 1.33 put a mask on the wire.
+
+This one draws a real asymmetric 32x32 pattern over four tiles and checks GL's
+window-coordinate rule, with all-ones/all-zeros as controls. Crucially it
+**reports the map** — it lights one GL row and one GL column at a time and says
+which came back — so a wrong mapping is named rather than merely detected.
+
+⚠ **It earned its place on its first run.** ABI 1.33's row transform passed every
+check `tests/probe/glwcstipple` could make and was still wrong: that probe
+measures the scanout, the scanout is 1024x768, and **768 is a multiple of 32**,
+which hides the difference between the real rule and two wrong ones. This test's
+default drawable is **80x80** — not a multiple of 32, and under `-fbo` also
+un-flipped — and it came back `GL row r lights row (r+16)`, where 16 is
+`(768-80) mod 32`. See `findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md`
+section 4.
+
+Build it on the blade the same way as the two below:
+
+    cp wc-polygon-stipple.c /root/work/piglit/tests/general/
+    # in tests/general/CMakeLists.gl.txt:
+    piglit_add_executable (wc-polygon-stipple wc-polygon-stipple.c)
+    cd /root/work/piglit && cmake . && make wc-polygon-stipple
+
+    cd /root/mesa && meson devenv -C b-wildcat \
+        env WILDCAT_NATIVE=1 DISPLAY=:1 WILDCAT_PSTIPPLE=1 \
+        /root/work/piglit/bin/wc-polygon-stipple -auto -fbo
+
+Run it BOTH ways: `WILDCAT_PSTIPPLE=0` is the reference arm and must also pass —
+that is what says the test is right rather than the driver being self-consistent.
 
 ## wc-flat-color-quad.c — the single-buffered readback bisect
 

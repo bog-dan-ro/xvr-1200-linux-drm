@@ -137,6 +137,7 @@ enum piglit_result
 piglit_display(void)
 {
 	static unsigned char blk[REGION * REGION];
+	static const int probe_index[] = { 0, 1, 5, 17, 31 };
 	GLuint rows[TILE], pattern[TILE];
 	bool pass = true;
 	int i, r, c, shown;
@@ -167,6 +168,51 @@ piglit_display(void)
 			printf("all-zeros mask painted pixel %d\n", i);
 			pass = false;
 			break;
+		}
+	}
+
+	/*
+	 * The row and column MAPS, before the pattern check, so a wrong map is
+	 * named rather than merely detected.  Light one GL row (then one GL
+	 * column) at a time and say which one came back.  This is what caught
+	 * ABI 1.33's first FBO bug: the pattern check alone said "wrong", the
+	 * map says "shifted by 16 rows", which is a derivation.
+	 */
+	printf("drawing to %dx%d\n", piglit_width, piglit_height);
+	for (i = 0; i < (int)(sizeof(probe_index) / sizeof(probe_index[0])); i++) {
+		const int y = probe_index[i];
+		uint32_t got = 0;
+
+		memset(rows, 0, sizeof(rows));
+		rows[y] = 0xffffffffu;
+		set_stipple(rows);
+		draw_quad();
+		read_region(blk);
+		for (r = 0; r < TILE; r++)
+			if (blk[r * REGION + TILE / 2])
+				got |= 1u << r;
+		if (got != (1u << y)) {
+			printf("GL row %2d lights rows 0x%08x (want 0x%08x)\n",
+			       y, got, 1u << y);
+			pass = false;
+		}
+	}
+	for (i = 0; i < (int)(sizeof(probe_index) / sizeof(probe_index[0])); i++) {
+		const int x = probe_index[i];
+		uint32_t got = 0;
+
+		for (r = 0; r < TILE; r++)
+			rows[r] = 1u << x;
+		set_stipple(rows);
+		draw_quad();
+		read_region(blk);
+		for (c = 0; c < TILE; c++)
+			if (blk[(TILE / 2) * REGION + c])
+				got |= 1u << c;
+		if (got != (1u << x)) {
+			printf("GL col %2d lights cols 0x%08x (want 0x%08x)\n",
+			       x, got, 1u << x);
+			pass = false;
 		}
 	}
 
