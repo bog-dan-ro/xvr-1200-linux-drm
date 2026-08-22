@@ -24,6 +24,10 @@
 #include <linux/delay.h>
 #include <linux/types.h>
 
+/* The Cougar register map and the bank-load formula (WC_CG_LOAD & friends).
+ * Kernel-side users reach it through wildcat_kms.h, which includes this file. */
+#include "wildcat_cougar_regs.h"
+
 /* ---- Display-engine registers (offsets within the register BAR = fn0 BAR1) */
 #define WC_JFB_ENGINE	0x6000	/* Cougar/JFB 2D command FIFO (PIO) */
 #define WC_STATUS	0x8044
@@ -299,11 +303,11 @@ static inline void wc_2d_machine_state_jfb(void __iomem *regs)
 	writel(0x00400011, reg);
 	writel(0x54ff03ff, reg);		/* HScreen[0].dwColorRouting */
 	writel(0x5c0000ff, reg);		/* HScreen[0].dwClipRouting */
-	writel(0x61000001, reg); writel(0, reg);
-	writel(0x6301c280, reg);
+	writel(WC_CG_LOAD(0x61, CG_GCR), reg); writel(0, reg);
+	writel(WC_CG_2D_FRAGMENT_GROUP_STEN, reg);
 	writel(0, reg); writel(0, reg); writel(0x00330000, reg);
 	writel(0xffffffff, reg); writel(0, reg);
-	writel(0x64000303, reg);
+	writel(WC_CG_2D_WINDOW_GROUP, reg);
 	writel(0, reg); writel(0, reg); writel(0x00030000, reg);
 	writel(0x02000104, reg);		/* normal IMAGE0 colour mode */
 	writel(0x6dff0001, reg); writel(0, reg);
@@ -338,9 +342,11 @@ static inline void wc_rop_jfb(void __iomem *regs, int sx, int sy,
 
 	writel(0x00400016, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
 	writel(spr, reg); writel(splr, reg);
-	writel(0x61000001, reg); writel(0, reg); writel(0x6301c080, reg);
+	writel(WC_CG_LOAD(0x61, CG_GCR), reg); writel(0, reg);
+	writel(WC_CG_2D_FRAGMENT_GROUP, reg);
 	writel(0x80000000, reg); writel(rop, reg); writel(planemask, reg);
-	writel(0, reg); writel(0x64000303, reg); writel(WC_COORDS(0, 0), reg);
+	writel(0, reg);
+	writel(WC_CG_2D_WINDOW_GROUP, reg); writel(WC_COORDS(0, 0), reg);
 	writel(0, reg); writel(0x00030000, reg); writel(0x2200010d, reg);
 	writel(0x33f01000 | dir, reg); writel(WC_COORDS(dx, dy), reg);
 	writel(WC_COORDS(w, h), reg); writel(WC_COORDS(sx, sy), reg);
@@ -365,9 +371,12 @@ static inline void wc_fill_jfb(void __iomem *regs, int x, int y, int w, int h,
 
 	writel(0x0040000f, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
 	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);	/* spr / splr */
-	writel(0x61080000, reg); writel(colour, reg);		/* foreground */
-	writel(0x63004000, reg); writel(rop, reg);		/* ROP */
-	writel(0x63008000, reg); writel(planemask, reg);	/* planemask */
+	writel(WC_CG_LOAD(0x61, CG_PCI_FG_COLOR), reg);
+	writel(colour, reg);					/* foreground */
+	writel(WC_CG_LOAD(0x63, CG_DLCTRL), reg);
+	writel(rop, reg);					/* ROP */
+	writel(WC_CG_LOAD(0x63, CG_IMGWRTMASK), reg);
+	writel(planemask, reg);					/* planemask */
 	writel(0x11000000, reg);				/* Rectangle2D */
 	writel(WC_COORDS(x, y), reg);				/* dest origin */
 	writel(WC_COORDS(w, h), reg);				/* extent */
@@ -408,8 +417,10 @@ static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
 
 	writel(0x0040000e, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
 	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);	/* spr / splr */
-	writel(0x63004000, reg); writel(WC_ROP_COPY, reg);	/* ROP = copy */
-	writel(0x63008000, reg); writel(0xffffffff, reg);	/* planemask */
+	writel(WC_CG_LOAD(0x63, CG_DLCTRL), reg);
+	writel(WC_ROP_COPY, reg);				/* ROP = copy */
+	writel(WC_CG_LOAD(0x63, CG_IMGWRTMASK), reg);
+	writel(0xffffffff, reg);				/* planemask */
 	writel(0x33f01000 | dir, reg);				/* copy primitive */
 	writel(WC_COORDS(dx, dy), reg);				/* dest */
 	writel(WC_COORDS(w, h), reg);				/* extent */
@@ -424,12 +435,22 @@ static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
  * "checkerboard"). After it, scanout reads IMAGE0 ONLY, single-sample,
  * CPU-linear — no dual-buffer mirroring at 32bpp. HW-PROVEN 2026-07-10.
  *
- * Packet = RHEL3 DDX WCClearFrameBuffer payload (frag-system reg9 := 0x98
- * fast-clear mode, full-screen Rectangle2D, reg9 := 0x02000104 normal-mode
- * restore) wrapped in the proven M3/Solaris SPR/SPLR routing framing.
+ * Packet = RHEL3 DDX WCClearFrameBuffer payload (CG_PLSCTRL := 0x98 fast-clear
+ * mode, full-screen Rectangle2D, CG_PLSCTRL := 0x02000104 normal-mode restore)
+ * wrapped in the proven M3/Solaris SPR/SPLR routing framing.
  * Caller must wc_rop_wait() before and after, like wc_rop_jfb().
  * ⚠ Only send with GSR at a known-good routing (boot value WC_GSR_BOOT);
- * a mis-routed FIFO write is a fatal machine check, not an error return. */
+ * a mis-routed FIFO write is a fatal machine check, not an error return.
+ *
+ * `w << 16` is a TILE PITCH, not a "clear width" (the description this driver
+ * and findings/registers.md both used to carry).  The bank-0x64 pair loads
+ * CG_PLSCTRL then CG_ACCUMBUFBASE, and the second operand is the Solaris base
+ * encoding pixelPB = (pitchTiles32 << 16) | (offPc >> 14) with a zero offset
+ * (solaris9_3d_clean_re_packet_trace.tsv:30) — `w` is 0x20 for 1280x1024 on two
+ * Cougars, i.e. 32 tiles of 32 pixels.  So this is a pixel-buffer base+pitch,
+ * exactly what the register map says CG_ACCUMBUFBASE takes, and the bit-10
+ * "anomaly" of unused_cougar_registers_2026-08-21.md was our own mislabel:
+ * the map stands (00_COMMON.md section 3.3). */
 static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
 				 int ncougars)
 {
@@ -439,11 +460,14 @@ static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
 
 	writel(0x00400011, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
 	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);
-	writel(0x61081000, reg); writel(0, reg); writel(0, reg);
-	writel(0x64000600, reg); writel(0x00000098, reg); writel(w << 16, reg);
+	writel(WC_CG_LOAD(0x61, CG_DEPTH) | WC_CG_LOAD(0x61, CG_PCI_FG_COLOR), reg);
+	writel(0, reg); writel(0, reg);
+	writel(WC_CG_LOAD_RANGE(0x64, CG_PLSCTRL, CG_ACCUMBUFBASE), reg);
+	writel(0x00000098, reg);	/* CG_PLSCTRL: fast-clear mode */
+	writel(w << 16, reg);		/* CG_ACCUMBUFBASE: tile pitch, offset 0 */
 	writel(0x11000000, reg); writel(0, reg);
 	writel(((u32)vdisplay << 16) | (w * ncougars * 64), reg);
-	writel(0x64000200, reg); writel(0x02000104, reg);
+	writel(WC_CG_LOAD(0x64, CG_PLSCTRL), reg); writel(0x02000104, reg);
 	writel(0x5a000001, reg); writel(0x5b000001, reg);
 }
 

@@ -30,6 +30,10 @@
 #include <stdint.h>
 #include <string.h>		/* memcpy, for the vertex payload */
 
+/* The Cougar register map and the bank-load formula (WC_CG_LOAD & friends).
+ * Same dependency rule as this file: no Mesa, no kernel. */
+#include "wildcat_cougar_regs.h"
+
 /* Mirrors the DRM_WILDCAT_CMD_* classes without depending on the UAPI header. */
 #define WC3C_CMD_STATE_TRANSFORM	1u
 #define WC3C_CMD_STATE_VIEWPORT		2u
@@ -1245,7 +1249,7 @@ static inline void wc3c_emit_primitive_raster_state(
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
 		wc3c_put(s, 0x54ff00ff);
-		wc3c_put(s, 0x61000008);
+		wc3c_put(s, WC_CG_LOAD(0x61, CG_PTCTRL));
 		wc3c_put(s, mode);
 		wc3c_put(s, 0x00400002);
 		wc3c_put(s, 0x5a000001);
@@ -1276,7 +1280,7 @@ static inline void wc3c_emit_primitive_raster_state(
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
 	wc3c_put(s, 0x54ff00ff);
-	wc3c_put(s, 0x61000030);
+	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_LNCTRL, CG_LNSTPAT));
 	wc3c_put(s, mode);
 	wc3c_put(s, raster->line_stipple_pattern & 0xffffu);
 	/*
@@ -1308,7 +1312,7 @@ static inline void wc3c_emit_primitive_raster_state(
 	 * costs nothing and is what we send.  param_line_aa_quality=1 in the
 	 * kernel forces 0x8991 back for a comparison.
 	 */
-	wc3c_put(s, 0x61000040);
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_LNSMTHFILTER));
 	wc3c_put(s, 0x00000000);
 	wc3c_put(s, 0x00400002);
 	wc3c_put(s, 0x5a000001);
@@ -1383,12 +1387,12 @@ static inline void wc3c_emit_viewport(struct wc3c_stream *s,
 	wc3c_put(s, 0x0040000b);
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x61000006);
+	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF));
 	wc3c_put(s, 0xfffffc00);
 	wc3c_put(s, 0xfffffc00);
-	wc3c_put(s, 0x64000001);
+	wc3c_put(s, WC_CG_LOAD(0x64, CG_WNDORG));
 	wc3c_put(s, (height - 1) << 16);
-	wc3c_put(s, 0x61000001);
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 	wc3c_put(s, 0x80201000);
 	wc3c_put(s, 0x5a000001);
 	wc3c_put(s, 0x5b000001);
@@ -1584,9 +1588,9 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
 	wc3c_put(s, 0x54ff00ff);
-	wc3c_put(s, 0x63000080);
+	wc3c_put(s, WC_CG_LOAD(0x63, CG_ADTSTCTRL));
 	wc3c_put(s, alpha_depth);
-	wc3c_put(s, 0x61000001);
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 	wc3c_put(s, geometry_mode);
 	wc3c_put(s, 0x00400002);
 	wc3c_put(s, 0x5a000001);
@@ -1983,7 +1987,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * 0x3c7 alpha/depth branch.
 	 */
 	if (state->fog) {
-		wc3c_put(s, 0x63000004);
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_FOGCTRL));
 		wc3c_put(s, state->fog_color);
 	}
 	if (state->fog_ramp_reload) {
@@ -2000,14 +2004,14 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	}
 	/* The enhanced form follows __CGValidateFragmentRegisters' producer order. */
 	if (state->destination_alpha && state->scissor) {
-		wc3c_put(s, 0x63000018);
+		wc3c_put(s, WC_CG_LOAD_RANGE(0x63, CG_SCISSORLOW, CG_SCISSORHIGH));
 		wc3c_put(s, state->scissor_min);
 		wc3c_put(s, state->scissor_max);
 	}
-	wc3c_put(s, 0x63000080);
+	wc3c_put(s, WC_CG_LOAD(0x63, CG_ADTSTCTRL));
 	wc3c_put(s, alpha_depth);
 	if (state->blend) {
-		wc3c_put(s, 0x63000400);
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_BLNDCTRL));
 		wc3c_put(s, blend_control);
 	}
 	/*
@@ -2017,7 +2021,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * 0x63000800 at 001016be and 0x63008000 at 00101831.
 	 */
 	if (blend_constant) {
-		wc3c_put(s, 0x63000800);
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_BLNDCNSTCLR));
 		wc3c_put(s, state->blend_color);
 	}
 	/*
@@ -2025,18 +2029,18 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * __CGValidateFragmentRegisters emits them.
 	 */
 	if (!state->destination_alpha && state->scissor) {
-		wc3c_put(s, 0x63000018);
+		wc3c_put(s, WC_CG_LOAD_RANGE(0x63, CG_SCISSORLOW, CG_SCISSORHIGH));
 		wc3c_put(s, state->scissor_min);
 		wc3c_put(s, state->scissor_max);
 	}
 	if (state->destination_alpha) {
-		wc3c_put(s, 0x63008000);
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_IMGWRTMASK));
 		wc3c_put(s, state->color_write_mask);
-		wc3c_put(s, 0x64000200);
+		wc3c_put(s, WC_CG_LOAD(0x64, CG_PLSCTRL));
 		/* The kernel replaces this abstract bit with target->color_mode | bit. */
 		wc3c_put(s, state->alpha_buffer ? 0 : 0x80000000u);
 	}
-	wc3c_put(s, 0x61000001);
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 	wc3c_put(s, geometry_mode);
 	wc3c_put(s, 0x00400002);
 	wc3c_put(s, 0x5a000001);
@@ -2408,7 +2412,7 @@ wc3c_emit_texture_state_units(
 		 * whichever image its unit names.
 		 */
 		wc3c_put(s, tex1 ? 0x5c000001u : 0x5c000003u);
-		wc3c_put(s, 0x62380007);		/* 6 sampler registers */
+		wc3c_put(s, WC_CG_TEX_SAMPLER_GROUP);		/* 6 sampler registers */
 		wc3c_put(s, target_mode);		/* target + min/mag filter */
 		/* configuration: log2 extents + format + wrap.  See
 		 * wc3c_tex_configuration -- zero here means a 1x1 texture. */
@@ -2428,7 +2432,9 @@ wc3c_emit_texture_state_units(
 		/*
 		 * The address header names one slot per bound map, bit 3 being
 		 * slot 0 (C3FillTextureFrame: `*hdr |= 8 << lod` per required
-		 * level, then one address word per set bit, ascending).
+		 * level, then one address word per set bit, ascending) -- bank
+		 * 0x62 bit 3 is CG_TXTMAP0BASEADD, so `8 << lod` is exactly
+		 * WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD + lod).
 		 *
 		 *   single level      0x62000008          slot 0
 		 *   N levels          0x62000000 | sum(8 << lod)
@@ -2440,16 +2446,17 @@ wc3c_emit_texture_state_units(
 		 * above rather than being merged into one loop here.
 		 */
 		if (map_count == 6) {
-			wc3c_put(s, 0x62888888u);
+			wc3c_put(s, WC_CG_TEX_CUBE_ADDR_HEADER);
 			wc3c_put(s, tex->address);
 			for (i = 0; i + 1 < map_count; i++)
 				wc3c_put(s, tex->cube_address[i]);
 		} else {
 			uint32_t levels = tex->levels > 1u ? tex->levels : 1u;
-			uint32_t header = 0x62000000u;
+			uint32_t header = WC_CG_OPCODE(0x62);
 
 			for (i = 0; i < levels; i++)
-				header |= 8u << i;
+				header |= WC_CG_LOAD(0x62,
+						     CG_TXTMAP0BASEADD + i);
 			wc3c_put(s, header);
 			wc3c_put(s, tex->address);
 			for (i = 1; i < levels; i++)
@@ -2457,7 +2464,7 @@ wc3c_emit_texture_state_units(
 		}
 		if (tex1) {
 			wc3c_put(s, 0x5c000002);		/* unit 1 == Cougar 1 */
-			wc3c_put(s, 0x62380007);
+			wc3c_put(s, WC_CG_TEX_SAMPLER_GROUP);
 			wc3c_put(s, target_mode1);
 			wc3c_put(s, wc3c_tex_configuration(tex1->width,
 							   tex1->height, 1u,
@@ -2467,11 +2474,11 @@ wc3c_emit_texture_state_units(
 			wc3c_put(s, 0x00000000);
 			wc3c_put(s, 0x00000000);
 			wc3c_put(s, tex1->border_color);
-			wc3c_put(s, 0x62000008);
+			wc3c_put(s, WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD));
 			wc3c_put(s, tex1->address);
 		}
 		wc3c_put(s, 0x5c0000ff);
-		wc3c_put(s, 0x61000001);
+		wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 		wc3c_put(s, geometry_mode);
 	} else if (tex->prev_enabled) {
 		/*
@@ -2506,7 +2513,7 @@ wc3c_emit_texture_state_units(
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x61000001);
+		wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 		wc3c_put(s, geometry_mode);
 	} else {
 		/*
@@ -2519,7 +2526,7 @@ wc3c_emit_texture_state_units(
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
 		wc3c_put(s, 0x54ff00ff);
-		wc3c_put(s, 0x61000001);
+		wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 		wc3c_put(s, geometry_mode);
 	}
 
@@ -2764,7 +2771,7 @@ static inline void wc3c_emit_polygon_offset_state_units(
 		wc3c_put(s, 0x5a000000);
 		wc3c_put(s, 0x53000000);
 		wc3c_put(s, wc3c_route_word(units));
-		wc3c_put(s, 0x61000080);
+		wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00400002);
 		wc3c_put(s, 0x5a000001);
@@ -2779,9 +2786,9 @@ static inline void wc3c_emit_polygon_offset_state_units(
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
 	wc3c_put(s, wc3c_route_word(units));
-	wc3c_put(s, 0x61000080);
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
 	wc3c_put(s, 0x00800000);
-	wc3c_put(s, 0x61006000);
+	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e));
 	wc3c_put_f(s, po->factor);
 	wc3c_put(s, (uint32_t)(int32_t)((double)po->units * 256.0));
 	wc3c_put(s, 0x00400002);
@@ -3220,7 +3227,7 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
 	wc3c_put(s, 0x00400006);
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x63800000);
+	wc3c_put(s, WC_CG_LOAD(0x63, 0x20c7));
 	wc3c_put(s, 0x00000000);
 	wc3c_put(s, 0x5a000001);
 	wc3c_put(s, 0x5b000001);

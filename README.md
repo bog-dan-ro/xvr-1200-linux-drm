@@ -16,6 +16,7 @@ The module is split by concern; `wildcat_kms.h` ties the units together.
 |---|---|
 | `wildcat_kms.h`     | shared internal header: `struct wildcat_device`, module-param & data externs, cross-file prototypes, the common include set. |
 | `wildcat_regs.h`    | RE'd hardware register offsets, ROP/2D-engine helpers, CLUT/layout helpers (also used by the tools). |
+| `wildcat_cougar_regs.h` | the Cougar register map (`CG_*`, verbatim from the vendor kernel's own `/proc` dump), the four command-stream bank windows and the `WC_CG_LOAD()` word formula, with ~45 build-time assertions pinning every bank word this tree emits. Included by `wildcat_regs.h` for the kernel and by `wildcat_3d_client.h` for userspace, and vendored into Mesa. |
 | `wildcat_drm.h`     | userspace ABI (UAPI): `DRM_IOCTL_WILDCAT_GET_INFO` (read-only discovery) + `DRM_IOCTL_WILDCAT_2D` (hardware solid FILL / overlap-safe COPY on the active scanout; DRM_MASTER, whitelisted kernel-built packets, no raw FIFO words). |
 | `wildcat_main.c`    | PCI probe/remove/shutdown, `drm_driver`, fops, the GET_INFO ioctl, module parameters, module glue. |
 | `wildcat_modeset.c` | video PLL, GSR/CMC programming, the full hardware mode-set (`wc_modeset`, ported from Solaris 9 jfb). |
@@ -47,6 +48,7 @@ module build):
 | `wcreg.c`          | `gcc -o wcreg wcreg.c` | BAR1 register peek/poke/dump via sysfs `resource` mmap (LE↔BE swab). |
 | `wcconfig.c`       | `gcc -o wcconfig wcconfig.c` | `fbconfig -prconf`-style report (FRU/config; mmaps BARs + `/dev/mem`, root). |
 | `fbgrad.py`        | — (python3) | `/dev/fb0` gradient painter. |
+| `regaudit.py`      | — (python3, dev host) | `make regaudit`: decode every Cougar bank-load word in `drm-wildcat/` and the Mesa driver through `wildcat_cougar_regs.h`, and classify each register DRIVEN-GL / DRIVEN-2D / BOOTSTRAP-ONLY / VALIDATOR-ONLY / TEST-ONLY / NEVER. Answers "what silicon do we still never touch?" without grepping hex. `--sites` dumps one line per decoded site, which is how a refactor proves it changed no command word. |
 
 ## Building the driver
 

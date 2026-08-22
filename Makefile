@@ -29,8 +29,10 @@ HOSTCC        ?= cc
 HOSTCFLAGS    ?= -O2 -std=gnu11 -Wall -Wextra -Werror
 ORACLE_BIN    := tests/wc3d_bootstrap_dump
 CLIENT_ORACLE := tests/check_wc3d_client
-# The Mesa Gallium driver carries a byte-identical copy of the client emitter.
+# The Mesa Gallium driver carries byte-identical copies of the client emitter
+# and of the Cougar register map it includes.
 MESA_CLIENT   := ../mesa/src/gallium/drivers/wildcat/wildcat_3d_client.h
+MESA_COUGAR   := ../mesa/src/gallium/drivers/wildcat/wildcat_cougar_regs.h
 
 all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) modules
@@ -42,7 +44,8 @@ clean:
 $(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
-$(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h
+$(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h \
+		 wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
 # The kernel-prefix oracle, the client-emitter oracle, and a check that Mesa's
@@ -56,6 +59,30 @@ oracle: $(ORACLE_BIN) $(CLIENT_ORACLE)
 	else \
 		echo "SKIP: $(MESA_CLIENT) is absent"; \
 	fi
+	@if [ -f $(MESA_COUGAR) ]; then \
+		cmp wildcat_cougar_regs.h $(MESA_COUGAR) && \
+		echo "PASS: Mesa's vendored Cougar register map matches"; \
+	else \
+		echo "SKIP: $(MESA_COUGAR) is absent"; \
+	fi
+	$(MAKE) regaudit-check
+
+# Which Cougar registers does anything in this tree actually drive?
+#
+# regaudit.py parses wildcat_cougar_regs.h for the map and the bank formula, then
+# decodes every bank-load word in drm-wildcat/ and the Mesa driver -- raw
+# literals and WC_CG_LOAD() expressions alike -- and classifies each register
+# DRIVEN-GL / DRIVEN-2D / BOOTSTRAP-ONLY / VALIDATOR-ONLY / TEST-ONLY / NEVER.
+# `make regaudit` prints the whole report; regaudit-check is the gate form: it
+# fails if a word in the 0x61-0x64 range does not decode, which is what catches
+# a mistyped register name or a bank/offset pair that fell outside its window.
+regaudit:
+	python3 tests/regaudit.py
+
+regaudit-check:
+	@python3 tests/regaudit.py > /dev/null && 		echo "PASS: every Cougar bank word in the tree decodes"
+
+.PHONY: regaudit regaudit-check
 
 # Gate the command streams the Mesa Gallium driver emits.  DUMP is the output of
 #   WILDCAT_NATIVE=1 WILDCAT_NO_SUBMIT=1 WILDCAT_DUMP_STREAM=1 \
@@ -116,7 +143,8 @@ GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL -lm
 GLX_BENCHES     := matrix_square_rotating planet_asteroid_belt_bench
 GLX_BENCH_LIBS  := -lGL -lX11 -lm
 TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS) $(GLX_BENCHES)))
-TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h
+TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h \
+		   wildcat_cougar_regs.h
 
 test-host: oracle
 

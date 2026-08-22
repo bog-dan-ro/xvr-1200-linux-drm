@@ -593,14 +593,14 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
 	b[i++] = cpu_to_le32(0x5a000000);
 	b[i++] = cpu_to_le32(0x54ff0303);	/* spr */
 	b[i++] = cpu_to_le32(0x5c0000ff);	/* splr */
-	b[i++] = cpu_to_le32(0x61000001);
+	b[i++] = cpu_to_le32(WC_CG_LOAD(0x61, CG_GCR));
 	b[i++] = 0;
-	b[i++] = cpu_to_le32(0x6301c080);
+	b[i++] = cpu_to_le32(WC_CG_2D_FRAGMENT_GROUP);
 	b[i++] = cpu_to_le32(0x80000000);
 	b[i++] = cpu_to_le32(WC_ROP_SET);
 	b[i++] = cpu_to_le32(planemask);
 	b[i++] = 0;
-	b[i++] = cpu_to_le32(0x64000303);
+	b[i++] = cpu_to_le32(WC_CG_2D_WINDOW_GROUP);
 	b[i++] = cpu_to_le32(WC_COORDS(0, 0));
 	b[i++] = 0;
 	b[i++] = cpu_to_le32(0x00030000);
@@ -651,7 +651,7 @@ static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h)
 	b[i++] = cpu_to_le32(0x00400006);
 	b[i++] = cpu_to_le32(0x5b000002);
 	b[i++] = cpu_to_le32(0x5a000000);
-	b[i++] = cpu_to_le32(0x63004000);
+	b[i++] = cpu_to_le32(WC_CG_LOAD(0x63, CG_DLCTRL));
 	b[i++] = cpu_to_le32(WC_ROP_COPY);
 	b[i++] = cpu_to_le32(0x5a000001);
 	b[i++] = cpu_to_le32(0x5b000001);
@@ -659,7 +659,7 @@ static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h)
 	b[i++] = cpu_to_le32(0x00400006);
 	b[i++] = cpu_to_le32(0x5b000002);
 	b[i++] = cpu_to_le32(0x5a000000);
-	b[i++] = cpu_to_le32(0x63008000);
+	b[i++] = cpu_to_le32(WC_CG_LOAD(0x63, CG_IMGWRTMASK));
 	b[i++] = cpu_to_le32(0xffffffff);
 	b[i++] = cpu_to_le32(0x5a000001);
 	b[i++] = cpu_to_le32(0x5b000001);

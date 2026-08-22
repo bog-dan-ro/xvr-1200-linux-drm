@@ -439,7 +439,7 @@ static const u32 wc_flush_trailer[] = {
 	0x00400006,
 	0x5b000002,
 	0x5a000000,
-	0x63800000,
+	WC_CG_LOAD(0x63, 0x20c7),
 	0x00000000,
 	0x5a000001,
 	0x5b000001,
@@ -449,12 +449,12 @@ static const u32 wc_sol9_viewport_companion[] = {
 	0x0040000b,
 	0x5b000002,
 	0x5a000000,
-	0x61000006,
+	WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF),
 	0xfffffc00,
 	0xfffffc00,
-	0x64000001,
+	WC_CG_LOAD(0x64, CG_WNDORG),
 	0x00000000,	/* target-dependent window extent */
-	0x61000001,
+	WC_CG_LOAD(0x61, CG_GCR),
 	0x80201000,
 	0x5a000001,
 	0x5b000001,
@@ -978,7 +978,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				    (w == 5 ? 0x6d00000f :
 				     w == 10 ? 0x6d01000f : 0u))
 					return -EINVAL;
-			if (wc_cmd_word(cmd, off + 15) != 0x61000001)
+			if (wc_cmd_word(cmd, off + 15) != WC_CG_LOAD(0x61, CG_GCR))
 				return -EINVAL;
 		}
 		if (texture) {
@@ -1055,7 +1055,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			} else {
 				u32 slots;
 
-				if ((addr_header & 0xff000000u) != 0x62000000u ||
+				if ((addr_header & WC_CG_OPCODE_MASK) !=
+					WC_CG_OPCODE(0x62) ||
 				    (addr_header & 0x7u))
 					return -EINVAL;
 				slots = addr_header & 0x00fffff8u;
@@ -1211,26 +1212,26 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			if (wc_cmd_word(cmd, off + 15) !=
 				    (unit1 ? 0x5c000001 : 0x5c000003) ||
-			    wc_cmd_word(cmd, off + 16) != 0x62380007 ||
+			    wc_cmd_word(cmd, off + 16) != WC_CG_TEX_SAMPLER_GROUP ||
 			    !wc_tex_lod_clamp_valid(wc_cmd_word(cmd, off + 19)) ||
 			    wc_cmd_word(cmd, off + 20) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 21) != 0x00000000 ||
-			    (map_count == 6 && addr_header != 0x62888888) ||
+			    (map_count == 6 && addr_header != WC_CG_TEX_CUBE_ADDR_HEADER) ||
 			    wc_cmd_word(cmd, off + tail) != 0x5c0000ff ||
-			    wc_cmd_word(cmd, off + tail + 1) != 0x61000001)
+			    wc_cmd_word(cmd, off + tail + 1) != WC_CG_LOAD(0x61, CG_GCR))
 				return -EINVAL;
 			if (unit1) {
 				const struct wc_tex_alloc *al;
 				u32 w1, h1, cfg1;
 
 				if (wc_cmd_word(cmd, off + 25) != 0x5c000002 ||
-				    wc_cmd_word(cmd, off + 26) != 0x62380007 ||
+				    wc_cmd_word(cmd, off + 26) != WC_CG_TEX_SAMPLER_GROUP ||
 				    (wc_cmd_word(cmd, off + 27) & ~0x900u) !=
 					    0x20001000 ||
 				    wc_cmd_word(cmd, off + 29) != 0x7c008400 ||
 				    wc_cmd_word(cmd, off + 30) != 0x00000000 ||
 				    wc_cmd_word(cmd, off + 31) != 0x00000000 ||
-				    wc_cmd_word(cmd, off + 33) != 0x62000008)
+				    wc_cmd_word(cmd, off + 33) != WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD))
 					return -EINVAL;
 				mutex_lock(&wc->dma_mutex);
 				al = wc_tex_find(wc, file,
@@ -1254,7 +1255,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		} else if (n == 20) {
 			geometry_mode = wc_cmd_word(cmd, off + 16);
 		} else {
-			if (wc_cmd_word(cmd, off + 5) != 0x61000001)
+			if (wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_GCR))
 				return -EINVAL;
 			geometry_mode = wc_cmd_word(cmd, off + 6);
 		}
@@ -1341,9 +1342,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
-		    wc_cmd_word(cmd, off + 5) != 0x63000080 ||
+		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x63, CG_ADTSTCTRL) ||
 		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
-		    wc_cmd_word(cmd, off + 7) != 0x61000001 ||
+		    wc_cmd_word(cmd, off + 7) != WC_CG_LOAD(0x61, CG_GCR) ||
 		    (wc_cmd_word(cmd, off + 8) & ~0x02000000u) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    wc_cmd_word(cmd, off + 9) != 0x00400002 ||
@@ -1425,7 +1426,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * (fog_call_chain_2026-08-21.md section 3).  Garbage here would
 		 * be interpolated straight into every fragment.
 		 */
-		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == 0x63000004) {
+		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_FOGCTRL)) {
 			fog = true;
 			i += 2;
 		}
@@ -1456,7 +1457,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * tells the two scissor positions apart.
 		 */
 		scissor_leading = i + 3 <= n &&
-				  wc_cmd_word(cmd, off + i) == 0x63000018;
+				  wc_cmd_word(cmd, off + i) == WC_CG_LOAD_RANGE(0x63, CG_SCISSORLOW, CG_SCISSORHIGH);
 		if (scissor_leading) {
 			u32 lo = wc_cmd_word(cmd, off + i + 1);
 			u32 hi = wc_cmd_word(cmd, off + i + 2);
@@ -1466,13 +1467,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			scissor = true;
 			i += 3;
 		}
-		if (i + 2 > n || wc_cmd_word(cmd, off + i) != 0x63000080)
+		if (i + 2 > n || wc_cmd_word(cmd, off + i) != WC_CG_LOAD(0x63, CG_ADTSTCTRL))
 			return -EINVAL;
 		alpha_depth = wc_cmd_word(cmd, off + i + 1);
 		if (alpha_depth & ~0x800707ff)
 			return -EINVAL;
 		i += 2;
-		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == 0x63000400) {
+		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_BLNDCTRL)) {
 			blend = true;
 			blend_control = wc_cmd_word(cmd, off + i + 1);
 			if (!wc_blend_control_valid(blend_control,
@@ -1480,7 +1481,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			i += 2;
 		}
-		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == 0x63000800) {
+		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_BLNDCNSTCLR)) {
 			/*
 			 * Any 32-bit value is a legal packed RGBA8 blend colour,
 			 * so there is nothing to range-check here.  What IS
@@ -1496,7 +1497,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (needs_blend_color != blend_color_present)
 			return -EINVAL;
 		if (!scissor_leading && i + 3 <= n &&
-		    wc_cmd_word(cmd, off + i) == 0x63000018) {
+		    wc_cmd_word(cmd, off + i) == WC_CG_LOAD_RANGE(0x63, CG_SCISSORLOW, CG_SCISSORHIGH)) {
 			u32 lo = wc_cmd_word(cmd, off + i + 1);
 			u32 hi = wc_cmd_word(cmd, off + i + 2);
 
@@ -1511,13 +1512,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			scissor = true;
 			i += 3;
 		}
-		if (i + 4 <= n && wc_cmd_word(cmd, off + i) == 0x63008000) {
+		if (i + 4 <= n && wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_IMGWRTMASK)) {
 			destination_alpha = true;
 			if (!READ_ONCE(param_alpha_buffer))
 				return -EINVAL;
 			color_write_mask = wc_cmd_word(cmd, off + i + 1);
 			if (!wc_rgba_byte_mask_valid(color_write_mask) ||
-			    wc_cmd_word(cmd, off + i + 2) != 0x64000200)
+			    wc_cmd_word(cmd, off + i + 2) != WC_CG_LOAD(0x64, CG_PLSCTRL))
 				return -EINVAL;
 			framebuffer_mode = wc_cmd_word(cmd, off + i + 3);
 			if (framebuffer_mode != 0 &&
@@ -1547,7 +1548,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			   (destination_alpha ? 4u : 0u) +
 			   (fog ? 2u : 0u) + (fog_ramp ? 33u : 0u) ||
 		    (scissor_leading && !destination_alpha) ||
-		    wc_cmd_word(cmd, off + i) != 0x61000001 ||
+		    wc_cmd_word(cmd, off + i) != WC_CG_LOAD(0x61, CG_GCR) ||
 		    wc_cmd_word(cmd, off + i + 2) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + i + 3) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
@@ -1618,7 +1619,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
-		    wc_cmd_word(cmd, off + 5) != 0x61000080 ||
+		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_PLYGNCTRL) ||
 		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
@@ -1626,7 +1627,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		top = wc_cmd_word(cmd, off + 6);
 		if (top != 0 && top != 0x00800000)
 			return -EINVAL;
-		if (n == 13 && wc_cmd_word(cmd, off + 7) != 0x61006000)
+		if (n == 13 && wc_cmd_word(cmd, off + 7) != WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_PRIM_RASTER:
@@ -1660,7 +1661,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
 			return -EINVAL;
 		if (n == 10) {
-			if (wc_cmd_word(cmd, off + 5) != 0x61000008 ||
+			if (wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_PTCTRL) ||
 			    wc_cmd_word(cmd, off + 6) > 0xff)
 				return -EINVAL;
 			validation->point_raster_mode = wc_cmd_word(cmd, off + 6);
@@ -1669,9 +1670,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			u32 mode = wc_cmd_word(cmd, off + 6);
 
 			quality = wc_cmd_word(cmd, off + 9);
-			if (wc_cmd_word(cmd, off + 5) != 0x61000030 ||
+			if (wc_cmd_word(cmd, off + 5) != WC_CG_LOAD_RANGE(0x61, CG_LNCTRL, CG_LNSTPAT) ||
 			    wc_cmd_word(cmd, off + 7) > 0xffff ||
-			    wc_cmd_word(cmd, off + 8) != 0x61000040 ||
+			    wc_cmd_word(cmd, off + 8) != WC_CG_LOAD(0x61, CG_LNSMTHFILTER) ||
 			    /*
 			     * Both values are the vendor's own.  Zero is the
 			     * DDX default (WCPreInit@00018f23 initialises
