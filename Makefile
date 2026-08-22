@@ -33,6 +33,13 @@ CLIENT_ORACLE := tests/check_wc3d_client
 # and of the Cougar register map it includes.
 MESA_CLIENT   := ../mesa/src/gallium/drivers/wildcat/wildcat_3d_client.h
 MESA_COUGAR   := ../mesa/src/gallium/drivers/wildcat/wildcat_cougar_regs.h
+# wildcat_drm.h is vendored TWICE in the Mesa tree: the driver's own copy and
+# the one everything actually #includes, "drm-uapi/wildcat_drm.h".  Nothing
+# checked either, and the second has already sat an ABI revision behind the
+# kernel for exactly that reason -- 00_COMMON.md section 7 names it.  Both are
+# cmp'd below now.
+MESA_UAPI     := ../mesa/include/drm-uapi/wildcat_drm.h
+MESA_DRM      := ../mesa/src/gallium/drivers/wildcat/wildcat_drm.h
 
 all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) modules
@@ -48,8 +55,9 @@ $(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h \
 		 wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
-# The kernel-prefix oracle, the client-emitter oracle, and a check that Mesa's
-# vendored copy of the client emitter has not drifted.
+# The kernel-prefix oracle, the client-emitter oracle, and a check that none of
+# Mesa's FOUR vendored copies -- the client emitter, the Cougar register map and
+# the two copies of the ABI header -- has drifted.
 oracle: $(ORACLE_BIN) $(CLIENT_ORACLE)
 	python3 tests/check_wc3d_bootstrap.py ./$(ORACLE_BIN)
 	./$(CLIENT_ORACLE)
@@ -64,6 +72,18 @@ oracle: $(ORACLE_BIN) $(CLIENT_ORACLE)
 		echo "PASS: Mesa's vendored Cougar register map matches"; \
 	else \
 		echo "SKIP: $(MESA_COUGAR) is absent"; \
+	fi
+	@if [ -f $(MESA_UAPI) ]; then \
+		cmp wildcat_drm.h $(MESA_UAPI) && \
+		echo "PASS: Mesa's drm-uapi/wildcat_drm.h matches"; \
+	else \
+		echo "SKIP: $(MESA_UAPI) is absent"; \
+	fi
+	@if [ -f $(MESA_DRM) ]; then \
+		cmp wildcat_drm.h $(MESA_DRM) && \
+		echo "PASS: Mesa's driver copy of wildcat_drm.h matches"; \
+	else \
+		echo "SKIP: $(MESA_DRM) is absent"; \
 	fi
 	$(MAKE) regaudit-check
 
