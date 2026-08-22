@@ -1117,7 +1117,9 @@ int main(void)
 		      words[start + 24] == 0x100 && words[start + 25] == 0x200 &&
 		      words[start + 26] == 0x300 && words[start + 27] == 0x400 &&
 		      words[start + 28] == 0x500 && words[start + 29] == 0x600,
-		      "cube bind carries map range 0..5 and six faces in order");
+		      "cube bind carries the four-slot face header and six "
+		      "faces in order (0,4,8,12,16,20 -- NOT the vendors' "
+		      "consecutive 0..5; see enablement/D2_cubemap_face_slots.md)");
 		check(words[vmode] == 0x1080b005 &&
 		      words[vmode + 5] == 0x20034300,
 		      "cube vertex modes carry the 0x30000 target field");

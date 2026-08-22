@@ -2440,10 +2440,15 @@ wc3c_emit_texture_state_units(
 		 *   N levels          0x62000000 | sum(8 << lod)
 		 *   cube, 6 faces     0x62888888          slots 0,4,8,12,16,20
 		 *
-		 * The cube constant is a Solaris capture and is left exactly as
-		 * captured; its four-slot spacing is what reserves level room per
-		 * face, which is why levels and cube maps are refused together
-		 * above rather than being merged into one loop here.
+		 * ⚠ The cube constant is NOT a Solaris capture, despite what this
+		 * comment used to say.  The trace behind it is our own
+		 * WILDCAT_DUMP_STREAM output, and no Solaris GL driver builds the
+		 * word at all; both vendors put the six faces at consecutive map
+		 * slots 0..5 (RHEL3 0x620001f8, Solaris 0x622001ff).  So the
+		 * four-slot spacing -- and the "reserves level room per face"
+		 * story for it -- has no vendor evidence.  Unchanged here because
+		 * changing it is a behaviour change with its own hardware gate:
+		 * findings/phase8_go_wild/enablement/D2_cubemap_face_slots.md.
 		 */
 		if (map_count == 6) {
 			wc3c_put(s, WC_CG_TEX_CUBE_ADDR_HEADER);

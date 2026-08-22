@@ -216,8 +216,19 @@ enum wc_cougar_reg {
 	 * microcode consumes it and the Cougar bank decoder never sees it. */
 
 	/* bank 0x62 LoadTextureRegisters, 0x2098-0x20af */
-	CG_TXTCFG		= 0x2098,
-	CG_TXTBDRCLR		= 0x2099,
+	CG_TXTCFG		= 0x2098,	/* target mode + filters */
+	/*
+	 * ⚠ MISLABELLED BY THE NAME TABLE -- do not use this name for a border
+	 * colour.  0x2099 takes the packed size/format/wrap word (the vendors'
+	 * own dwTextureAddressMode / dwAddressMode); the GL border colour is at
+	 * 0x20ad.  Proved from three producers in two independent vendor code
+	 * bases -- see WC_CG_TEX_SAMPLER_GROUP below.  The verbatim name is kept
+	 * because it is what both dump functions print, and both are wrong here:
+	 * they are ONE source, not two.  They share the 0x208b copy-paste bug
+	 * (dump bug 2): WCDumpRegs@0x1f0d9 in the DDX reads byte 0x822c twice,
+	 * exactly as WCReadProcCougarReg reads word 0x208b twice.
+	 */
+	CG_TXTBDRCLR		= 0x2099,	/* NOT the border colour */
 	CG_TXTLODCLMP		= 0x209a,
 	CG_TXTMAP0BASEADD	= 0x209b,
 	CG_TXTMAP1BASEADD	= 0x209c,
@@ -235,7 +246,14 @@ enum wc_cougar_reg {
 	CG_TXTMAP13BASEADD	= 0x20a8,
 	CG_TXTMAP14BASEADD	= 0x20a9,
 	CG_TXTMAP15BASEADD	= 0x20aa,
-	/* 0x20ab-0x20ad: holes, unnamed */
+	/*
+	 * 0x20ab-0x20ad: holes -- neither dump names them, so they stay numeric.
+	 * Their FUNCTION is proved by producer (see WC_CG_TEX_SAMPLER_GROUP):
+	 *   0x20ab = texture colour key
+	 *   0x20ac = misc control (the SGIS texture colour mask)
+	 *   0x20ad = the GL border colour, packed RGBA8
+	 * A proved function is not a vendor name; do not invent CG_* spellings.
+	 */
 	CG_TXTSETUPPTR		= 0x20ae,
 	CG_TXTSETUPCTRL		= 0x20af,
 
@@ -392,27 +410,58 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
 
 /*
  * The six-register sampler group every texture record loads.  Bits 0-2 and
- * 19-21 of bank 0x62.  Payloads ascending therefore land as
- *   CG_TXTCFG <- target mode + filters, CG_TXTBDRCLR <- the packed
- *   configuration word, CG_TXTLODCLMP <- the LOD clamp, then
- *   0x20ab/0x20ac/0x20ad <- colour key, misc control, border colour.
- * The LOD clamp landing on CG_TXTLODCLMP fits; the border colour landing on an
- * unnamed hole while the *configuration* lands on CG_TXTBDRCLR does not.  One
- * of the two is mislabelled and NEITHER is proved, so nothing here claims which
- * — the offsets are mechanical, the names are the dump's.
+ * 19-21 of bank 0x62, so payloads ascending land as
+ *
+ *   0x2098 <- target mode + min/mag filter + LOD base
+ *   0x2099 <- the packed size/format/wrap word
+ *   0x209a <- the LOD clamp                        (CG_TXTLODCLMP, confirmed)
+ *   0x20ab <- colour key
+ *   0x20ac <- misc control (the SGIS texture colour mask)
+ *   0x20ad <- the GL border colour, packed RGBA8
+ *
+ * RESOLVED 2026-08-22, and the answer is that the name table is wrong at 0x2099
+ * -- see the CG_TXTBDRCLR entry in the enum above.  Three producers, from two
+ * independent vendor code bases, all agree:
+ *
+ *   1. RHEL3 kernel C3FillTextureFrame@0x00026220 emits exactly this word, then
+ *      ICDTextureLoad fields in wire order setupControl(+60), configuration(+48),
+ *      lodClamp(+56), colorKey(+64), miscControl(+68), borderColor(+52) --
+ *      deliberately NOT struct order, so the offsets pin the mapping.  The DRI
+ *      fills +48 from dwTextureAddressMode (log2 extents | wrap S/T/R/Q |
+ *      hardware format | hasBorder<<31, built in __CGValidateTexture@0x001005f8)
+ *      and +52 from dwTextureBorderColor (aBorderColor[0..3] each scaled by 255
+ *      and packed into bytes 0/8/16/24 -- glTexParameterfv of
+ *      GL_TEXTURE_BORDER_COLOR).  An extents word cannot be a colour, and a
+ *      packed RGBA8 cannot be an extents word.
+ *   2. Solaris ogl_ifb_bind_texture_obj@0x001378c4 emits `0x6227ffff` (bits 0-18
+ *      and 21; 20 payloads = 3 sampler + 16 map bases + 1) with dwAddressMode as
+ *      the SECOND payload and dwBorderColor as the TWENTIETH -- bit 21.
+ *   3. The same function's cube arm emits `0x622001ff` (bits 0-8 and 21; 10
+ *      payloads) with dwBorderColor again LAST -- bit 21.
+ *
+ * Two drivers, three masks, one answer: bit 1 = 0x2099 is the size/format/wrap
+ * register, and bit 21 = 0x20ad is the border colour.
  */
 #define WC_CG_TEX_SAMPLER_GROUP \
 	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTLODCLMP) | \
 	 WC_CG_LOAD_RANGE(0x62, 0x20ab, 0x20ad))
 
 /*
- * The cube-map address header, captured verbatim from Solaris.  Bits
- * 3,7,11,15,19,23 of bank 0x62 — through the map that is CG_TXTMAP0/4/8/12
- * BASEADD, the unnamed 0x20ab, and CG_TXTSETUPCTRL.  The vendor's own reading
- * is "six faces at map slots 0,4,8,12,16,20", which would instead make 0x20ab
- * and 0x20af map slots 16 and 20.  The two readings disagree about what
- * 0x20ab-0x20af are and neither is proved, so this is ONE captured constant
- * rather than an OR of names that would pick a side.
+ * The six-face cube address header.  Bits 3,7,11,15,19,23 of bank 0x62 -- which,
+ * through the map, is CG_TXTMAP0/4/8/12BASEADD and then the COLOUR KEY (0x20ab)
+ * and CG_TXTSETUPCTRL (0x20af).  Two of the six face addresses therefore do not
+ * land on map base registers at all.
+ *
+ * ⚠ SUSPECTED WRONG, and it is NOT a Solaris capture -- that attribution (here
+ * and in findings/profile/mipmap_lod_re_2026-08-19.md) is a misreading.  The
+ * trace it came from is our OWN driver's WILDCAT_DUMP_STREAM output, and a scan
+ * of all three Solaris GL drivers finds no `sethi` that builds this word.  Both
+ * vendors put the six faces at CONSECUTIVE map slots 0..5:
+ *   RHEL3   __CGValidateTexture cube arm -> frame mask 0x3f -> 0x620001f8
+ *   Solaris ogl_ifb_bind_texture_obj cube arm -> 0x622001ff
+ * Left BYTE-IDENTICAL for now on purpose: changing it is a behaviour change and
+ * belongs to its own brief with its own hardware gate, not to the register-map
+ * batch.  See findings/phase8_go_wild/enablement/D2_cubemap_face_slots.md.
  */
 #define WC_CG_TEX_CUBE_ADDR_HEADER \
 	(WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD) | \
