@@ -127,6 +127,14 @@ group_drm() {
 	reg wcvblank     30  ./wcvblank
 	reg wc2dtest     120 ./wc2dtest
 	reg wc3dtest     120 ./wc3dtest
+	# ABI 1.33: the polygon stipple, at the layer the two GL tests cannot
+	# isolate.  glwcstipple and piglit's wc-polygon-stipple both check GL's
+	# rule, which is the hardware's rule composed with st/mesa's row
+	# inversion and the framebuffer's placement in the target -- three
+	# transforms, one verdict.  This pins the bottom one on its own, reading
+	# BAR0 directly, and it is the only cover for the kernel's
+	# CMD_STATE_POLYSTIPPLE validator arm.
+	reg wc3dstipple  120 ./wc3dstipple
 	# A fragment clear used to leave shared raster state selected for 3D,
 	# turning the otherwise-green 2D result from 33/0 into 11/22.
 	reg wc2d_after_3d 120 ./wc2dtest
