@@ -47,6 +47,54 @@
 #define WC_STATUS_PAUSE_PEND	0x10000000	/* paused-DMA pending (w1c) */
 #define WC_STATUS_KEEP		0x007f000b	/* bits preserved on write */
 
+/* ---- Cougar request-processor status / diagnostic ports -------------------
+ * WC_STATUS (byte 0x8044) IS the Cougar's CG_CSR, word 0x2011: the vendor
+ * kernel driver's own /proc dump prints it as "Cougar:%ld CSR:  0x%08lx" and
+ * decodes bit 0x4 = idle (our WC_STATUS_DONE, "Cougar:%ld is not idle"),
+ * 0x100 = "Cougar:%ld has a request error", and 0x10 = request data present --
+ * which it then peeks out of word 0x2013, up to ten words, re-reading CG_CSR
+ * between each. Word 0x2012 is printed as "Cougar:%ld Last Valid Header".
+ * All three from WCReadProcStatus@0x27362 in the RHEL3 wildcat_driver.o
+ * (findings/registers.md "Status/diagnostic registers & bit decodes";
+ * findings/phase2_register_map_from_wcdumpregs.md names 0x2012
+ * __CG_REG_LAST_VALID_REQUEST_HEADER).  BAR1 byte offset == word index * 4.
+ *
+ * NOTE the vendor re-routes the GSR to ONE cougar (0x101 << i | 0x10f0000)
+ * before reading these, and restores the entry value afterwards; a read taken
+ * under a multi-cougar routing is not attributable to a single cougar. */
+#define WC_CG_LAST_VALID_HDR	0x8048	/* 0x2012 last header the Cougar took */
+#define WC_CG_REQ_FIFO		0x804c	/* 0x2013 request-FIFO port -- a read POPS */
+#define WC_CSR_REQ_DATA		0x00000010	/* request data present (0x804c) */
+#define WC_CSR_REQ_ERR		0x00000100	/* request error */
+
+/* Scanout-position readbacks.  Both are named in the vendor's own register dump
+ * (WCDumpRegs / WCReadProcCougarReg -- __CG_REG_FRAME_LINE and
+ * __CG_REG_MULTIVIEW_DRAW_STATISTICS), which is what makes them safe to read;
+ * see findings/phase2_register_map_from_wcdumpregs.md.
+ *
+ * 0x2059 is READ-ONLY: nothing in nine vendor binaries writes it.  Its layout is
+ * decoded from the kernel's CGFrameTracking@0x3bcda arithmetic, calibrated by
+ * CGBeginFrameTracking@0x22196 which fills nFrameLC from dwCachedVBlankEndP5
+ * (total lines per frame) and nVerticalBlankLC from dwCachedVBlankWidthP5 --
+ * so the units are SCANLINES.  findings/phase8_go_wild/R1_name_only_registers_2026-08-22.md
+ * section 3.  Bits [31:21] are unproven.
+ *
+ * WARNING: do NOT copy CGFrameTracking's routing.  It reads 0x2059 under GSR
+ * 0x010f01ff, which is FATAL on the XVR-1200 -- that routing makes the 0x6000
+ * FIFO bounce host writes into a Cheetah deferred bus-error panic (see
+ * WC_GSR_BOOT above).  CGGetFrameUsage@0x220c0 uses the safe per-head form
+ * (0x101 << head*bitsPerHead) | 0x10f0000 instead.
+ *
+ * 0x2014 CG_FRMLN is name-only: no producer or consumer has been found in any
+ * binary, so "frame/line counter" is the dump's name and nothing more.  It is
+ * surfaced beside 0x2059 purely so the two can be compared on hardware, which
+ * is the reconciliation R1 section 12 left open.  V1 owns any writing of it. */
+#define WC_CG_FRAME_LINE	0x8050	/* 0x2014 CG_FRMLN -- name only, read */
+#define WC_CG_DRAW_STAT		0x8164	/* 0x2059 CG_MVDRAWSTAT, read-only */
+#define WC_DRAWSTAT_LINE	0x0000ffff	/* scan line within the frame */
+#define WC_DRAWSTAT_FRAME	0x000f0000	/* frame counter since tracking began */
+#define WC_DRAWSTAT_MISSED	0x00100000	/* sticky missed/overflow flag */
+
 /* ---- Mode-set registers (phase5 modeset RE) ------------------------------
  * Sources: /solaris9/jfb jfb_load_sync_regs@0x120d04, jfb_video_layout,
  * jfb_multiview_init, DetermineConfiguration3 (all decompiled + the computed

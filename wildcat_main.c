@@ -3251,9 +3251,266 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 	return 0;
 }
 
+/*
+ * Engine instrumentation, read-only: /sys/kernel/debug/dri/0/wildcat_engine
+ *
+ * CG_CSR and LAST_VALID_HEADER are the two registers that make a wedged FIFO
+ * name the command word that wedged it.  Every FIFO wedge this project has
+ * chased -- the naked 0x61 register load under geometry microcode, the
+ * swap_vblank wedge -- cost a bisect and a power cycle to attribute, because
+ * nothing reported WHICH header the Cougar had last accepted.  This does.
+ *
+ * The default read touches no register: CG_CSR (== WC_STATUS, word 0x2011) and
+ * LAST_VALID_HEADER (word 0x2012) are plain reads under whatever routing is
+ * already programmed.  The two things that are NOT read-only are both off by
+ * default and say so in their MODULE_PARM_DESC:
+ *
+ *   reqfifo_peek  -- a read of word 0x2013 POPS the request FIFO.  That is how
+ *                    the vendor's WCReadProcStatus@0x27362 sees what the engine
+ *                    is choking ON rather than only that it choked, but it
+ *                    consumes the evidence and any data behind it.
+ *   cougar_probe  -- the per-Cougar walk WRITES CG_GSR.  GSR selects the
+ *                    scanout composition (two distinct stable MISR classes were
+ *                    measured for 0x010f0103 vs 0x010f0202,
+ *                    findings/phase5_display/phase5_truecolor_re.md), so the
+ *                    walk is visible on screen for its duration.  Use it when
+ *                    the engine is already wedged and a power cycle is coming.
+ *
+ * Both are worth having anyway: when the machine is already lost, a destructive
+ * read is free, and the alternative is another bisect.
+ */
+static int param_reqfifo_peek;
+module_param_named(reqfifo_peek, param_reqfifo_peek, int, 0644);
+MODULE_PARM_DESC(reqfifo_peek,
+		 "wildcat_engine: 1=peek up to ten words out of the Cougar request FIFO when CG_CSR says data is present. NOT read-only -- the read POPS the FIFO. 0=report the bit only (default)");
+
+static int param_cougar_probe;
+module_param_named(cougar_probe, param_cougar_probe, int, 0644);
+MODULE_PARM_DESC(cougar_probe,
+		 "wildcat_engine: 1=re-route CG_GSR to each Cougar in turn and read its status, as WCReadProcStatus does. NOT read-only -- it writes the routing register and changes scanout composition while it runs. 0=read under the running routing (default)");
+
+/*
+ * Cougar command-opcode names, for decoding LAST_VALID_HEADER.  Straight out of
+ * the Solaris jfbdaemon validator process_cougar@0x16ed8, transcribed in
+ * findings/phase3_command_stream/phase3_opcode_table.tsv.  An opcode not listed
+ * there has no name in any binary we have read, and stays numeric.
+ */
+static const char *wc_cougar_opcode_name(u8 op)
+{
+	switch (op) {
+	case 0x11: return "Rectangle2D";
+	case 0x12: return "Rectangle2DFastFill";
+	case 0x13: return "Bitmap";
+	case 0x14: return "Line";
+	case 0x15: return "Point";
+	case 0x16: return "Triangle";
+	case 0x21: return "Image";
+	case 0x22: return "ImageFromTexture";
+	case 0x23: return "ImageFromHostCpu";
+	case 0x24: return "ImageToHostCpu";
+	case 0x25: return "ImageScale";
+	case 0x26: return "Copy";
+	case 0x31: return "RasterizeTriangle";
+	case 0x32: return "RasterizeLine";
+	case 0x33: return "RasterizePoint";
+	case 0x40: return "PacketHeader";
+	case 0x41: return "ReadColorImage";
+	case 0x42: return "WriteColorImage";
+	case 0x43: return "ReadDepthImage";
+	case 0x44: return "ReadStencilImage";
+	case 0x51: return "Noop";
+	case 0x52: return "Interlock";
+	case 0x53: return "Wait";
+	case 0x54: return "SetPipelineRouting";
+	case 0x55: return "WriteTextureMemory";
+	case 0x56: return "ReadTextureMemory";
+	case 0x57: return "GenerateTextureMipmap";
+	case 0x58: return "WriteGraphicsMemory";
+	case 0x59: return "ReadGraphicsMemory";
+	case 0x5a: return "PassThrough";
+	case 0x5b: return "PassToken";
+	case 0x5c: return "SetPipeLineLoadRouting";
+	case 0x61: return "LoadRasterizationRegisters";
+	case 0x62: return "LoadTextureRegisters";
+	case 0x63: return "LoadFragmentRegisters";
+	case 0x64: return "LoadFragmentSystemRegisters";
+	case 0x65: return "LoadPipelineColorTable";
+	case 0x66: return "LoadColorMatrix";
+	case 0x67: return "LoadPolygonStipple";
+	case 0x68: return "LoadFogTable";
+	case 0x6a: return "LoadJitterOffsetTable";
+	case 0x6d: return "LoadTexStageRegisters";
+	case 0x6e: return "LoadFastClearGradientRegs";
+	}
+	return NULL;
+}
+
+#define WC_DBG_PAD	"                  "
+
+/*
+ * Decode one command header word the way the stream is framed: opcode in the
+ * top byte, and for the four register-bank loads a bitmask in the low 24 bits
+ * whose bit N selects the Nth register of that bank's 24-register window
+ * (word count = popcount(mask) + 1, payload in ascending register order).  The
+ * bank bases are the derived map of the command-stream register windows; the
+ * register indices are printed numerically because most of the window has no
+ * name in any binary we have read.
+ */
+static void wc_decode_cmd_header(struct seq_file *m, u32 hdr)
+{
+	u8 op = hdr >> 24;
+	const char *name = wc_cougar_opcode_name(op);
+	u32 base;
+	int i;
+
+	seq_printf(m, WC_DBG_PAD "opcode 0x%02x %s\n", op,
+		   name ? name : "(unnamed in every binary we have read)");
+
+	switch (op) {
+	case 0x40:
+		seq_printf(m, WC_DBG_PAD "packet header, %u body word(s)\n",
+			   hdr & 0xffffff);
+		return;
+	case 0x51:
+		seq_printf(m, WC_DBG_PAD "%u word(s)\n", (hdr & 0xff) + 1);
+		return;
+	case 0x61: base = 0x2080; break;
+	case 0x62: base = 0x2098; break;
+	case 0x63: base = 0x20b0; break;
+	case 0x64: base = 0x20c8; break;
+	case 0x6d:
+		seq_printf(m, WC_DBG_PAD "%u word(s), stage mask 0x%04x\n",
+			   hweight32(hdr & 0xffff) + 1, hdr & 0xffff);
+		return;
+	case 0x6e:
+		seq_printf(m, WC_DBG_PAD "%u word(s), mask 0x%06x\n",
+			   hweight32(hdr & 0xffffff) + 1, hdr & 0xffffff);
+		return;
+	default:
+		return;
+	}
+
+	seq_printf(m, WC_DBG_PAD "%u word(s), reg",
+		   hweight32(hdr & 0xffffff) + 1);
+	for (i = 0; i < 24; i++)
+		if (hdr & BIT(i))
+			seq_printf(m, " 0x%04x", base + i);
+	if (!(hdr & 0xffffff))
+		seq_puts(m, " (none -- empty mask)");
+	seq_puts(m, "\n");
+}
+
+/*
+ * One Cougar's request-processor state.  Reads only; the request-FIFO peek is
+ * separate because it pops.  Follows WCReadProcStatus's own reporting: the
+ * error bit first, then idle, then the FIFO.
+ */
+static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
+{
+	u32 csr = readl(wc->regs + WC_STATUS);
+	u32 hdr = readl(wc->regs + WC_CG_LAST_VALID_HDR);
+	u32 drawstat;
+	int i;
+
+	seq_printf(m, "cg_csr            0x%08x  %s, %s, %s\n", csr,
+		   (csr & WC_STATUS_DONE) ? "idle" : "NOT IDLE",
+		   (csr & WC_CSR_REQ_ERR) ? "REQUEST ERROR" : "no request error",
+		   (csr & WC_CSR_REQ_DATA) ? "request data present" :
+					     "no request data");
+	seq_printf(m, WC_DBG_PAD "vrt %s%s, paused-dma %s\n",
+		   (csr & WC_STATUS_VRT_EN) ? "enabled" : "disabled",
+		   (csr & WC_STATUS_VRT_PEND) ? " PENDING" : "",
+		   (csr & WC_STATUS_PAUSE_PEND) ? "PENDING" : "idle");
+	seq_printf(m, "last_valid_header 0x%08x\n", hdr);
+	if (hdr)
+		wc_decode_cmd_header(m, hdr);
+	else
+		seq_puts(m, WC_DBG_PAD "reads zero -- no header recorded\n");
+
+	/*
+	 * Scanout position, from R1's decode of CGFrameTracking.  Two candidate
+	 * sources are printed side by side on purpose: 0x2059's layout is
+	 * derived from the vendor's own arithmetic, while 0x2014 CG_FRMLN is a
+	 * name in a register dump and nothing more.  Comparing them across a
+	 * frame on real hardware is the reconciliation R1 could not do on paper
+	 * (R1 section 12), and it is what a DRM get_scanout_position would need.
+	 */
+	drawstat = readl(wc->regs + WC_CG_DRAW_STAT);
+	seq_printf(m, "drawstat          0x%08x  line %u, frame %u%s\n", drawstat,
+		   drawstat & WC_DRAWSTAT_LINE,
+		   (drawstat & WC_DRAWSTAT_FRAME) >> 16,
+		   (drawstat & WC_DRAWSTAT_MISSED) ? ", MISSED" : "");
+	seq_printf(m, "frame_line        0x%08x  (CG_FRMLN -- name only, undecoded)\n",
+		   readl(wc->regs + WC_CG_FRAME_LINE));
+
+	if (!(csr & WC_CSR_REQ_DATA)) {
+		seq_puts(m, "reqfifo           empty (CG_CSR bit 0x10 clear)\n");
+		return;
+	}
+	if (!param_reqfifo_peek) {
+		seq_puts(m, "reqfifo           DATA PRESENT, not read -- a read of word 0x2013\n"
+			 WC_DBG_PAD "pops the FIFO.  wildcat_kms.reqfifo_peek=1 drains up\n"
+			 WC_DBG_PAD "to ten words, as WCReadProcStatus does\n");
+		return;
+	}
+	/* The vendor peeks only when the Cougar is also not idle; say so rather
+	 * than silently declining, since the knob was set deliberately. */
+	if (csr & WC_STATUS_DONE)
+		seq_puts(m, "reqfifo           (idle with data present -- the vendor does not peek here)\n");
+	seq_puts(m, "reqfifo           peek, each read POPS one word:\n");
+	for (i = 0; i < 10; i++) {
+		u32 w = readl(wc->regs + WC_CG_REQ_FIFO);
+
+		seq_printf(m, WC_DBG_PAD "[%d] 0x%08x\n", i, w);
+		if (!(readl(wc->regs + WC_STATUS) & WC_CSR_REQ_DATA))
+			break;
+	}
+}
+
+static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	u32 gsr = readl(wc->regs + WC_CG_GSR);
+	unsigned int i;
+
+	seq_printf(m, "gsr               0x%08x  cougar mask 0x%02x, [15:8] 0x%02x (%u cougar(s))\n",
+		   gsr, gsr & 0xff, (gsr >> 8) & 0xff, wc->num_cougars);
+	if (wc->num_cougars > 1 && !param_cougar_probe)
+		seq_puts(m, WC_DBG_PAD "read under the running routing, NOT attributed to one\n"
+			 WC_DBG_PAD "cougar; wildcat_kms.cougar_probe=1 walks them (writes GSR)\n");
+	wc_dump_cougar_status(m, wc);
+
+	if (!param_cougar_probe)
+		return 0;
+
+	/*
+	 * dma_mutex is the single producer lock across geometry, scanout and 2D;
+	 * a FIFO write under a routing the producer did not choose is a fatal
+	 * bus error on this board, so the walk must exclude it.  trylock, not
+	 * lock: the case this instrument exists for is a producer wedged holding
+	 * that mutex, and blocking there would lose the un-routed read above.
+	 */
+	if (!mutex_trylock(&wc->dma_mutex)) {
+		seq_puts(m, "\ncougar_probe      skipped: the engine producer lock is held\n");
+		return 0;
+	}
+	for (i = 0; i < wc->num_cougars; i++) {
+		u32 route = (0x101u << i) | 0x10f0000;
+
+		wc_write_gsr(wc, route);
+		seq_printf(m, "\ncougar %u          routing 0x%08x\n", i, route);
+		wc_dump_cougar_status(m, wc);
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	mutex_unlock(&wc->dma_mutex);
+	return 0;
+}
+
 static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_state", wildcat_debugfs_state, 0 },
 	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
+	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
 };
 
 /* Primary-plane scanout formats (used only here, at pipe init). */
