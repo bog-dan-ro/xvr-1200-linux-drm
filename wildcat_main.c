@@ -334,7 +334,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXTURE_TARGETS |
 				  DRM_WILDCAT_FEATURE_MULTITEXTURE |
 				  DRM_WILDCAT_FEATURE_MULTITEX_COORDS |
-				  DRM_WILDCAT_FEATURE_FOG;
+				  DRM_WILDCAT_FEATURE_FOG |
+				  DRM_WILDCAT_FEATURE_POLY_STIPPLE;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -1628,6 +1629,50 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (top != 0 && top != 0x00800000)
 			return -EINVAL;
 		if (n == 13 && wc_cmd_word(cmd, off + 7) != WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e))
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_POLYSTIPPLE:
+		/*
+		 * ABI 1.33.  The polygon stipple, framed exactly like
+		 * STATE_POLYOFFSET above because it is the same producer and the
+		 * same register: __C3ValidateRasterizationRegisters@001032c4
+		 * composes register 7 and emits {0x61000080, mode}, then
+		 * {0x67000000, 32 words} when the mask is live.  43 words with a
+		 * mask, 10 without.
+		 *
+		 * The mode word is restricted to the two fields this ABI drives:
+		 * the stipple field 0x400ffc00 (bit 30 enable, 5-bit X and Y
+		 * index masks, both 31) and polygon offset's armed bit, which
+		 * shares the register and must survive a stipple write.  The
+		 * live form must carry the stipple field and the disable form
+		 * must not -- a frame that carries a mask the enable bit does
+		 * not arm is dead state, and one that arms the unit with no mask
+		 * would stipple through whatever the port held last.
+		 *
+		 * The 32 mask words are unconstrained: any pattern is a legal
+		 * pattern, including the all-ones the bootstrap ships.
+		 */
+		if (n != 43 && n != 10)
+			return -EINVAL;
+		if (hdr != (n == 43 ? 0x00400027 : 0x00400006) ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
+		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_PLYGNCTRL) ||
+		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+			return -EINVAL;
+		top = wc_cmd_word(cmd, off + 6);
+		if ((top & ~0x00800000u) !=
+		    (n == 43 ? (WC_CG_PLYGNCTRL_STIPPLE_ENABLE |
+				WC_CG_PLYGNCTRL_STIPPLE_XMASK(32) |
+				WC_CG_PLYGNCTRL_STIPPLE_YMASK(32)) : 0u))
+			return -EINVAL;
+		if (n == 43 &&
+		    wc_cmd_word(cmd, off + 7) !=
+		    (WC_CG_OP_LOAD_POLYGON_STIPPLE << 24))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_PRIM_RASTER:

@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	32	/* ABI 1.32: the eye-space fog modelview */
+#define DRM_WILDCAT_ABI_MINOR	33	/* ABI 1.33: hardware polygon stipple */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -95,6 +95,32 @@
  * textured draw stays on the CPU rather than guess it.
  */
 #define DRM_WILDCAT_FEATURE_FOG		(1ULL << 18)
+/*
+ * ABI 1.33.  Hardware polygon stipple -- CMD_STATE_POLYSTIPPLE below.
+ *
+ * The 32x32 mask travels in the fixed-length bulk opcode 0x67
+ * LoadPolygonStipple (header + 32 words) into CG_PLGNSTPINDX/DATA, and the
+ * Cougar polygon raster-mode register CG_PLYGNCTRL (7) carries the enable and
+ * the two index masks.  Both vendor drivers copy the mask into the frame
+ * VERBATIM -- __CGValidateRasterizationRegisters@000fe83c and
+ * __C3ValidateRasterizationRegisters@001035d3 on RHEL3, and
+ * ogl_ifb_eval_polygon_stipple@001352f0 in Solaris 9's oglSUNWjfb.so.7 -- so
+ * the wire word is fully pinned by what each of them stores:
+ *
+ *   bit b of word r = the mask pixel at x = b, row r; bit 0 is the LEFTMOST
+ *   pixel of the row.  A set bit DRAWS the fragment.
+ *
+ * The two hosts are opposite-endian and agree, which is what proves the word is
+ * a value and not a byte string: RHEL3 stores the client bitmap bit-reversed
+ * per byte (__glUnpackImage@0009055c runs every byte of a GL_BITMAP through
+ * __glMsbToLsbTable@00227ce0 unless UNPACK_LSB_FIRST is set) and copies the
+ * result out little-endian; Solaris keeps the bitmap MSB-first and reverses the
+ * whole 32-bit word on the way out (ogl_ifb_reverse_bits@0016e868, table at
+ * 002b46dc).  Both land on x = bit index.
+ *
+ * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
+ */
+#define DRM_WILDCAT_FEATURE_POLY_STIPPLE	(1ULL << 19)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -417,6 +443,34 @@ struct drm_wildcat_2d {
  * unfogged draws produces exactly that.
  */
 #define DRM_WILDCAT_CMD_STATE_MODELVIEW	20	/* 0x1d022010 + 16 words */
+/*
+ * ABI 1.33: the polygon stipple -- the Cougar polygon raster-mode register and
+ * the 32-word mask, in one PassThrough-bracketed frame.
+ *
+ * The producer is __C3ValidateRasterizationRegisters@001032c4: it composes
+ * register 7 from the polygon state and emits {0x61000080, mode}, then, when
+ * the stipple is live, {0x67000000, 32 words}.  Both records travel inside the
+ * dynamically sized envelope __C3ValidateSystem builds, which is why this class
+ * is framed like CMD_STATE_POLYOFFSET rather than being a bare pair.
+ *
+ * mode's stipple field is 0x400ffc00: bit 30 enables the unit, bits [14:10] are
+ * the X index mask and bits [19:15] the Y index mask, both `size - 1`.  That
+ * split is read off the DDX, which drives the SAME register for X's 8x8
+ * monochrome pattern fill and writes 0x40039c00 -- masks of 7 and 7
+ * (wcSetPolygonStippling@00017fc3) -- while GL writes 31 and 31.  The DDX also
+ * pins bits [4:0] / [9:5] as the X / Y pattern phase
+ * (WCSubsequentMono8x8PatternFillRect@0001612a ORs `paty << 5 | patx`); GL
+ * leaves both zero and so does this class.
+ *
+ * The geometry side needs the same word: __TC3ValidateRasterization@00138ccf
+ * emits {0x1c41c002, 0, dwPolygonRasterMode} whenever the derived
+ * "stipple live" flag changes, and that record travels as an ordinary
+ * CMD_STATE_RASTER entry.
+ *
+ * 43 words with a mask, 10 without (the disable form, which must be sent on the
+ * live -> dead transition because register 7 persists across submissions).
+ */
+#define DRM_WILDCAT_CMD_STATE_POLYSTIPPLE	21
 
 /*
  * Typed entries one DRAW may carry.

@@ -52,6 +52,7 @@
 #define WC3C_CMD_STATE_TEXCOORD		18u
 #define WC3C_CMD_STATE_MODELVIEW	20u
 #define WC3C_CMD_PRIM_TRIANGLES_ATTR	19u
+#define WC3C_CMD_STATE_POLYSTIPPLE	21u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -206,6 +207,11 @@
 #define WC3C_TEXTURE_STATE_ENTRIES	9u
 /* Maximum, reached only by the armed form; see wc3c_emit_polygon_offset_state. */
 #define WC3C_POLYOFFSET_STATE_ENTRIES	4u
+/*
+ * ABI 1.33: the Cougar stipple frame and the geometry-side polygon-mode pair.
+ * Both forms -- live and the disable transition -- emit exactly these two.
+ */
+#define WC3C_POLYSTIPPLE_STATE_ENTRIES	2u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \
@@ -226,17 +232,19 @@
  *   default state 37,
  *   texture 66 (a 13-level mip bind: header + 13 addresses, which is 7 words
  *   more than the 6-address cube bind it replaced as the worst case),
- *   polygon offset 21, fragment 74 (blend + blend colour
+ *   polygon offset 21, polygon stipple 46 (the 43-word Cougar frame and the
+ *   3-word geometry polygon-mode pair), fragment 74 (blend + blend colour
  *   + scissor + destination alpha, plus its vertex modes, plus ABI 1.31's
  *   fog colour 2, 32-word ramp 33, two geometry register pairs 6 and the
- *   fog output-function and selector packets 4)            = 264
- * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 6    = 36
+ *   fog output-function and selector packets 4)            = 310
+ * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 6 = 38
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	272u
+#define WC3C_MAX_STATE_BLOCK_WORDS	320u
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
 					 WC3C_MODELVIEW_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
 					 WC3C_POLYOFFSET_STATE_ENTRIES + \
+					 WC3C_POLYSTIPPLE_STATE_ENTRIES + \
 					 WC3C_FRAGMENT_STATE_ENTRIES)
 #define WC3C_TRAILER_WORDS		7u
 
@@ -612,6 +620,79 @@ static inline int wc3c_polygon_offset_armed(
 	const struct wc3c_polygon_offset_state *po)
 {
 	return po->fill_enabled && (po->factor != 0.0f || po->units != 0.0f);
+}
+
+/*
+ * ABI 1.33: the polygon stipple.
+ *
+ * `mask` is already in WIRE form -- bit b of word r is the pixel at x = b of
+ * pattern row r, and a set bit draws.  The caller does the conversion from
+ * whatever its own API hands it, because only the caller knows the row order
+ * and the bit order of its source; wc3c_polygon_stipple_wire_word below does
+ * the bit half for a caller whose rows are MSB-first, which is what both GL's
+ * unpacked bitmap and Gallium's pipe_poly_stipple are.
+ *
+ * `prev_enabled` tracks the persistent Cougar register, exactly like
+ * wc3c_polygon_offset_state::prev_armed: register 7 survives a submission, so
+ * the live -> dead transition has to be sent.
+ */
+struct wc3c_polygon_stipple_state {
+	int enabled;
+	int prev_enabled;
+	uint32_t mask[32];
+};
+
+/*
+ * One row of an MSB-first 32-bit stipple row (bit 31 = x 0) turned into the
+ * wire word (bit 0 = x 0).  This is exactly ogl_ifb_reverse_bits@0016e868 in
+ * Solaris 9's oglSUNWjfb.so.7, which reverses the bits of each of the four
+ * bytes through a table and reassembles them least-significant byte first --
+ * a full 32-bit reversal -- and it is also what RHEL3 arrives at by the other
+ * route, bit-reversing each byte on unpack (__glUnpackImage@0009055c) and
+ * reading the little-endian word back.
+ */
+static inline uint32_t wc3c_polygon_stipple_wire_word(uint32_t msb_first_row)
+{
+	uint32_t v = msb_first_row;
+
+	v = ((v & 0x55555555u) << 1) | ((v >> 1) & 0x55555555u);
+	v = ((v & 0x33333333u) << 2) | ((v >> 2) & 0x33333333u);
+	v = ((v & 0x0f0f0f0fu) << 4) | ((v >> 4) & 0x0f0f0f0fu);
+	v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+	return (v << 16) | (v >> 16);
+}
+
+/*
+ * An all-ones mask draws every fragment, so it is not a stipple at all.  Both
+ * vendor validators test all 32 words against 0xffffffff and take the disabled
+ * arm when they match, which is why the kernel's bootstrap frame ships 32 words
+ * of 0xffffffff as its "no stipple" default.
+ */
+static inline int wc3c_polygon_stipple_live(
+	const struct wc3c_polygon_stipple_state *stip)
+{
+	unsigned i;
+
+	if (!stip || !stip->enabled)
+		return 0;
+	for (i = 0; i < 32; i++)
+		if (stip->mask[i] != 0xffffffffu)
+			return 1;
+	return 0;
+}
+
+/*
+ * The Cougar polygon raster-mode register (7, CG_PLYGNCTRL), composed the way
+ * __C3ValidateRasterizationRegisters@001032c4 composes it: the stipple field
+ * and the polygon-offset armed bit are two fields of ONE word, and every write
+ * carries both.  Polygon smoothing (0x90000000) is the vendor's third field and
+ * this driver never asks for it.
+ */
+static inline uint32_t wc3c_polygon_raster_mode(int stipple_live,
+						int offset_armed)
+{
+	return (stipple_live ? 0x400ffc00u : 0u) |
+	       (offset_armed ? 0x00800000u : 0u);
 }
 
 /* Zero remains the historical 2D target so old zero-initialised state is safe. */
@@ -2834,6 +2915,74 @@ static inline void wc3c_emit_polygon_offset_state(
 {
 	wc3c_emit_polygon_offset_state_raster(s, po, textured,
 		(const struct wc3c_primitive_raster_state *)0);
+}
+
+/*
+ * ABI 1.33: the polygon stipple, the exact
+ * __C3ValidateRasterizationRegisters@001032c4 / __TC3ValidateRasterization@00138ccf
+ * production (findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md):
+ *
+ *   {0x61000080, mode}            Cougar register 7; the stipple field is
+ *                                 0x400ffc00 -- bit 30 enable, bits [14:10] and
+ *                                 [19:15] the X and Y index masks, both 31.
+ *   {0x67000000, 32 words}        the mask, copied verbatim, only when live.
+ *   {0x1c41c002, 0, mode}         the geometry side's copy of the same word,
+ *                                 emitted whenever the derived flag changes.
+ *
+ * ORDERING: this must come AFTER wc3c_emit_polygon_offset_state_units, because
+ * both write register 7 and that one composes only its own field.  Emitting
+ * offset first and stipple second leaves the composed word in the register --
+ * `po` is read here for exactly that reason.  With the stipple dead and never
+ * live the block emits nothing at all, so every stream this driver produced
+ * before ABI 1.33 is byte-identical.
+ *
+ * The Cougar records travel PassThrough-bracketed with routing, like every
+ * other Cougar block: under geometry microcode a naked 0x61/0x67 load is
+ * parsed by Tomcat as its own command and stalls the FIFO.
+ */
+static inline void wc3c_emit_polygon_stipple_state_units(
+	struct wc3c_stream *s, const struct wc3c_polygon_stipple_state *stip,
+	const struct wc3c_polygon_offset_state *po, uint32_t units)
+{
+	int live = wc3c_polygon_stipple_live(stip);
+	int armed = po ? wc3c_polygon_offset_armed(po) : 0;
+	uint32_t mode = wc3c_polygon_raster_mode(live, armed);
+	unsigned i;
+
+	if (!live && !(stip && stip->prev_enabled))
+		return;
+
+	wc3c_begin(s, WC3C_CMD_STATE_POLYSTIPPLE);
+	wc3c_put(s, live ? 0x00400027u : 0x00400006u);
+	wc3c_put(s, 0x5b000002);
+	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, 0x53000000);
+	wc3c_put(s, wc3c_route_word(units));
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
+	wc3c_put(s, mode);
+	if (live) {
+		wc3c_put(s, WC_CG_OP_LOAD_POLYGON_STIPPLE << 24);
+		for (i = 0; i < 32; i++)
+			wc3c_put(s, stip->mask[i]);
+	}
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* polygon mode */
+	wc3c_put(s, 0x1c41c002);
+	wc3c_put(s, 0x00000000);
+	wc3c_put(s, mode);
+	wc3c_end(s);
+}
+
+/* One unit or none. */
+static inline void wc3c_emit_polygon_stipple_state(
+	struct wc3c_stream *s, const struct wc3c_polygon_stipple_state *stip,
+	const struct wc3c_polygon_offset_state *po)
+{
+	wc3c_emit_polygon_stipple_state_units(s, stip, po, 0u);
 }
 
 /*

@@ -1361,6 +1361,100 @@ int main(void)
 	}
 
 	/*
+	 * Polygon stipple, ABI 1.33.  Word-exact against the
+	 * __C3ValidateRasterizationRegisters@001032c4 /
+	 * __TC3ValidateRasterization@00138ccf production; see
+	 * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
+	 */
+	{
+		struct wc3c_polygon_stipple_state stip;
+		struct wc3c_polygon_offset_state po = {
+			.fill_enabled = 1,
+			.factor = 0.0f,
+			.units = -0.09375f,
+		};
+		uint32_t start;
+		unsigned i;
+		int ok;
+
+		memset(&stip, 0, sizeof(stip));
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "polygon-stipple base builds");
+
+		/* Never enabled: nothing at all, so every pre-1.33 stream is
+		 * byte-identical. */
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, NULL);
+		check(!stream.failed && stream.count == start,
+		      "a stipple that was never live emits nothing");
+
+		/* All-ones is not a stipple: both vendor validators compare the
+		 * 32 words against 0xffffffff and take the disabled arm. */
+		stip.enabled = 1;
+		for (i = 0; i < 32; i++)
+			stip.mask[i] = 0xffffffffu;
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, NULL);
+		check(!stream.failed && stream.count == start,
+		      "an all-ones mask is not a stipple");
+
+		/* Live: the composed register, the bulk opcode and 32 words. */
+		for (i = 0; i < 32; i++)
+			stip.mask[i] = (i & 1u) ? 0xaaaaaaaau : 0x55555555u;
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, NULL);
+		ok = !stream.failed && stream.count == start + 43 + 3 &&
+		     words[start] == 0x00400027 &&
+		     words[start + 1] == 0x5b000002 &&
+		     words[start + 2] == 0x5a000000 &&
+		     words[start + 3] == 0x53000000 &&
+		     words[start + 4] == 0x54ff00ff &&
+		     words[start + 5] == 0x61000080 &&
+		     words[start + 6] == 0x400ffc00 &&
+		     words[start + 7] == 0x67000000 &&
+		     words[start + 40] == 0x00400002 &&
+		     words[start + 41] == 0x5a000001 &&
+		     words[start + 42] == 0x5b000001 &&
+		     words[start + 43] == 0x1c41c002 &&
+		     words[start + 44] == 0x00000000 &&
+		     words[start + 45] == 0x400ffc00;
+		for (i = 0; ok && i < 32; i++)
+			if (words[start + 8 + i] != stip.mask[i])
+				ok = 0;
+		check(ok, "a live stipple sends 0x400ffc00, the 0x67 frame and "
+		      "the geometry polygon-mode pair");
+
+		/* Register 7 is shared with polygon offset, so the stipple write
+		 * has to carry the armed bit or it would disarm the offset. */
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, &po);
+		check(!stream.failed && words[start + 6] == 0x408ffc00 &&
+		      words[start + 45] == 0x408ffc00,
+		      "a live stipple composes polygon offset's armed bit");
+
+		/* The live -> dead transition, with the offset still armed. */
+		stip.enabled = 0;
+		stip.prev_enabled = 1;
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, &po);
+		check(!stream.failed && stream.count == start + 10 + 3 &&
+		      words[start] == 0x00400006 &&
+		      words[start + 5] == 0x61000080 &&
+		      words[start + 6] == 0x00800000 &&
+		      words[start + 7] == 0x00400002 &&
+		      words[start + 10] == 0x1c41c002 &&
+		      words[start + 12] == 0x00800000,
+		      "the disable transition clears only the stipple field");
+
+		/* The wire word: bit b is x = b, from an MSB-first row. */
+		check(wc3c_polygon_stipple_wire_word(0x80000000u) == 0x00000001u &&
+		      wc3c_polygon_stipple_wire_word(0x00000001u) == 0x80000000u &&
+		      wc3c_polygon_stipple_wire_word(0xff000000u) == 0x000000ffu &&
+		      wc3c_polygon_stipple_wire_word(0x12345678u) == 0x1e6a2c48u,
+		      "the stipple wire word reverses all 32 bits");
+	}
+
+	/*
 	 * Sampler selectors.  Filter codes from __CGValidateTexture@001007e0 and
 	 * __CGTextureMag/MinFilterTable; wrap codes from __CGTextureWrapTable
 	 * (GL_CLAMP->1, GL_REPEAT->0, GL_CLAMP_TO_EDGE->2) placed at shifts 16/19;

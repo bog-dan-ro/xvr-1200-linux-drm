@@ -200,8 +200,11 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # EGL/GBM.  glwcfog is the hardware-fog gate: piglit's fog tests run in a small
 # window or an FBO and therefore never reach the native path at all, so this is
 # the only thing that can say whether fog puts the right pixels on the screen.
+# glwcstipple is the same for the hardware polygon stipple (ABI 1.33): the mask
+# format is pinned by two vendor binaries, but which hardware pixel row 0 lands
+# on is not in either of them, so it is measured.
 # Needs X UP, unlike the EGL probes above.
-GLX_PROBES ?= glwcfog
+GLX_PROBES ?= glwcfog glwcstipple
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

@@ -394,6 +394,19 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
 #define WC_CG_LEN_FOG_TABLE			0x21u
 #define WC_CG_LEN_JITTER_OFFSET_TABLE		0x81u
 
+/*
+ * The stipple field of CG_PLYGNCTRL (0x2087), split by the DDX's own use of the
+ * SAME register for X's 8x8 monochrome pattern fill: bit 30 enables the unit,
+ * bits [14:10] are the X index mask and bits [19:15] the Y index mask, both
+ * `size - 1`.  Bits [4:0] / [9:5] are the X / Y pattern phase
+ * (WCSubsequentMono8x8PatternFillRect@0001612a ORs `paty << 5 | patx`, both
+ * taken from XAA's negated pattern origin); GL leaves them zero.
+ * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
+ */
+#define WC_CG_PLYGNCTRL_STIPPLE_ENABLE		0x40000000u
+#define WC_CG_PLYGNCTRL_STIPPLE_XMASK(n)	(((n) - 1u) << 10)
+#define WC_CG_PLYGNCTRL_STIPPLE_YMASK(n)	(((n) - 1u) << 15)
+
 /* CG_JTRSHFLTBLINDX/DATA (0x20ee/0x20ef) has NO known opcode: 0x69, 0x6b and
  * 0x6c are all absent from process_cougar's table.  An honest gap — either the
  * port is MMIO-only or there is an opcode we have not seen. */
@@ -523,6 +536,22 @@ static_assert(WC_CG_LOAD(0x61, CG_PLYGNCTRL) == 0x61000080u,
 	      "0x61000080 = polygon raster mode (CG_PLYGNCTRL)");
 static_assert(WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e) == 0x61006000u,
 	      "0x61006000 = polygon-offset factor + units");
+/*
+ * The two independently observed stipple words, decoded through one field
+ * split.  GL's 32x32 is what __C3ValidateRasterizationRegisters@001032c4 ORs
+ * into register 7; the DDX's 8x8 is wcSetPolygonStippling@00017fc3's constant.
+ * The masks are the only difference between them, which is the evidence.
+ */
+static_assert((WC_CG_PLYGNCTRL_STIPPLE_ENABLE |
+	       WC_CG_PLYGNCTRL_STIPPLE_XMASK(32) |
+	       WC_CG_PLYGNCTRL_STIPPLE_YMASK(32)) == 0x400ffc00u,
+	      "0x400ffc00 = the GL 32x32 polygon stipple field of 0x61000080");
+static_assert((WC_CG_PLYGNCTRL_STIPPLE_ENABLE |
+	       WC_CG_PLYGNCTRL_STIPPLE_XMASK(8) |
+	       WC_CG_PLYGNCTRL_STIPPLE_YMASK(8)) == 0x40039c00u,
+	      "0x40039c00 = the DDX 8x8 mono-pattern field of 0x61000080");
+static_assert((WC_CG_OP_LOAD_POLYGON_STIPPLE << 24) == 0x67000000u,
+	      "0x67000000 = LoadPolygonStipple, header + 32 mask words");
 static_assert(WC_CG_LOAD(0x61, CG_PCI_FG_COLOR) == 0x61080000u,
 	      "0x61080000 = 2D foreground colour (0x2093)");
 static_assert((WC_CG_LOAD(0x61, CG_DEPTH) |
