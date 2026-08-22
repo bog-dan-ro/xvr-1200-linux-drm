@@ -188,7 +188,32 @@ probe-deploy:
 			cp $$p /root/wildcat/probe/$$p; \
 		done && echo "probes rebuilt: $(PROBES) $(GL_PROBES)"'
 
-.PHONY: test test-host test-deploy test-drm test-fb test-depth probe-deploy
+# Ship the gate/benchmark HARNESS scripts (tests/probe/*.sh).
+#
+# This target exists because nothing shipped them.  probe-deploy copies the *.c
+# probes and run-suite.sh; the .sh harness -- gaterun.sh and everything it calls
+# -- was hand-copied, so the blade's copy silently rotted.  On 2026-08-22 the
+# blade was running a gaterun.sh with SEVEN arms while the repo's had NINE: the
+# matrix_square_rotating (fog instrument) and planet_asteroid_belt_bench (lit /
+# display-list) arms that 00_COMMON.md section 5 makes mandatory had been
+# missing from every gate run since they were added, and the gate still exited 0
+# and printed numbers.  A gate that silently covers less than it claims is worse
+# than no gate.  Same failure mode the mesa-stream-gate comment above describes.
+#
+# Two destinations on purpose: gaterun.sh is invoked as /root/wildcat/probe/
+# gaterun.sh, but it calls its helpers by absolute /root/wildcat/bench/ paths
+# (benchlock.sh, q3vogons.sh, q2baseline.sh).  Everything goes to both, from the
+# one source of truth in the repo, so the two copies cannot drift apart.
+GATE_SCRIPTS := $(wildcard tests/probe/*.sh)
+gate-deploy:
+	@test -n "$(GATE_SCRIPTS)" || { echo "no tests/probe/*.sh found"; exit 2; }
+	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/probe /root/wildcat/bench'
+	scp $(SSH_OPTS) $(GATE_SCRIPTS) $(BLADE):/root/wildcat/probe/
+	scp $(SSH_OPTS) $(GATE_SCRIPTS) $(BLADE):/root/wildcat/bench/
+	ssh $(SSH_OPTS) $(BLADE) 'chmod +x /root/wildcat/probe/*.sh /root/wildcat/bench/*.sh && \
+		echo "gate harness deployed: $(notdir $(GATE_SCRIPTS))"'
+
+.PHONY: test test-host test-deploy test-drm test-fb test-depth probe-deploy gate-deploy
 
 # Cross-build and copy the module to the blade (does NOT load it).
 deploy: all
