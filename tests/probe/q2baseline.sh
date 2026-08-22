@@ -34,12 +34,18 @@ H=${Q2H:-720}
 DEMO=${Q2DEMO:-demo1.dm2}
 STATE=/sys/kernel/debug/dri/0/wildcat_state
 LOG=/tmp/q2_$TAG.log
+# The helper scripts live BESIDE this one, because `make gate-deploy` ships
+# tests/probe/*.sh as a set.  This used to call /root/q2run1.sh, /root/q2kill.sh
+# and "$HERE"/q2count.sh by absolute path -- so the copies gate-deploy installed
+# were never the copies that ran, and two of the three had no source of truth in
+# the repo at all.  Same rot the Makefile's gate-deploy comment describes.
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 echo "### q2baseline tag=$TAG  ${W}x${H}  demo=$DEMO  WCENV='$EXTRA'"
 echo "### Q2DIR=$Q2DIR"
 
 # 1. no client may be alive before we start
-/root/q2count.sh
+"$HERE"/q2count.sh
 if [ "$(pgrep -x quake2 | wc -l)" != "0" ]; then
 	echo "REFUSED: a client is already running"; exit 1
 fi
@@ -65,28 +71,48 @@ rm -f "$LOG"
 # anything that must be true before the level loads has to precede it.
 Q2W="$W" Q2H="$H" \
 	Q2ARGS="$Q2PRE +set timedemo 1 +demomap $DEMO" WCENV="$EXTRA" \
-	setsid /root/q2run1.sh >"$LOG" 2>&1 </dev/null &
+	setsid "$HERE"/q2run1.sh >"$LOG" 2>&1 </dev/null &
 #
-# HARD CAP: never let a client sit on the screen longer than Q2CAP seconds.
-# A run that renders nothing still burns the blade and blocks the lock, and a
-# client left alive is the hazard the hygiene rules exist for.  When the cap
-# fires the result is INVALID by construction and says so.
-# 80 s, not 180: yquake2 does not always reach the demo.  It can come up and sit
-# in the MENU -- and a menu that renders forever looks exactly like a demo that
-# is running slowly, so a long cap turns "it never started" into three lost
-# minutes and an invalid result.  demo1 renders in ~48 s but the level load in
-# front of it is not free, and 60 s cut a legitimate run short; 80 is the whole
-# thing plus headroom and no more.
-CAP=${Q2CAP:-80}
-n=0
-sleep 5
+# HARD CAP: never let a client sit on the screen longer than Q2CAP seconds of
+# life.  A run that renders nothing still burns the blade and blocks the lock,
+# and a client left alive is the hazard the hygiene rules exist for.
+#
+# 35 s.  The demo completes in ~25 s and the poll now sees the result line within
+# a second of it finishing, so 35 is the whole run plus headroom.
+#
+# It was 80 s, sized for a harness that could not detect the end of the demo at
+# all: with the client block-buffered the poll never matched, so EVERY run ran to
+# the cap and the cap had to cover the worst case blind.  Now that the detection
+# works (see RESULT_RE below) the cap only bounds the case where the demo never
+# starts or never finishes -- which is the case it should have been sized for.
+# Keep it tight: yquake2 can come up and sit in the MENU, and a menu that renders
+# forever looks exactly like a demo running slowly, so a long cap turns "it never
+# started" into lost minutes and an invalid result.
+CAP=${Q2CAP:-35}
+# The line Com_Printf emits at the end of a timedemo, cl_network.c:307:
+#     "%i frames, %3.1f seconds: %3.1f fps\n\n"
+# The pattern below has always matched that format.  What used to defeat it was
+# BUFFERING, not the pattern: the client's stdout is this redirected file, so the
+# line sat in a 4 KB stdio buffer and never reached the disk while the process
+# lived.  q2run1.sh now runs the client line-buffered, so this poll sees the line
+# within a second of the demo ending.  Do not "fix" the pattern.
+RESULT_RE="frames,.*seconds:.*fps"
+# n counts seconds since the client was launched, INCLUDING the settle below, so
+# Q2CAP is the client's whole permitted lifetime rather than that plus five.
+SETTLE=5
+n=$SETTLE
+sleep $SETTLE
+capped=0
 while pgrep -x quake2 >/dev/null; do
-	if grep -aq "frames,.*seconds:.*fps" "$LOG"; then
+	if grep -aq "$RESULT_RE" "$LOG"; then
 		break
 	fi
 	n=$((n + 2))
 	if [ $n -ge $CAP ]; then
-		echo "### CAP: killing the client after ${n}s -- RESULT INVALID"
+		echo "### CAP: stopping the client after ${n}s -- it never reported a"
+		echo "### timedemo result while running.  If a result appears below"
+		echo "### anyway, live detection is broken and the number is still real."
+		capped=1
 		break
 	fi
 	sleep 2
@@ -99,14 +125,37 @@ cat $STATE 2>/dev/null || echo "(no debugfs state)"
 # 6. what the run said
 echo "### renderer (must be 'native draw submission', not softpipe)"
 grep -a "GL_RENDERER\|native draw submission\|softpipe" "$LOG" | head -4
-echo "### timedemo result"
-grep -a "frames,.*seconds:.*fps" "$LOG" || echo "NO TIMEDEMO LINE -- the run did not complete"
+live_result=0
+if grep -aq "$RESULT_RE" "$LOG"; then
+	live_result=1
+	echo "### timedemo result"
+	grep -a "$RESULT_RE" "$LOG"
+fi
 
-# 7. stop anything left over
-/root/q2kill.sh >/dev/null 2>&1 || true
+# 7. stop the client -- SIGTERM first, so stdio flushes at exit
+"$HERE"/q2kill.sh || true
+
+# 7a. RE-READ after the stop, but only if the live poll came up empty.  A
+# graceful exit flushes whatever the client still held, so this is what turns a
+# capped run into a reported number instead of a silently discarded one.  If the
+# result only shows up HERE, the harness -- not the game -- is what failed, and
+# it says so rather than letting a real measurement be read as a broken arm.
+if [ "$live_result" = 0 ]; then
+	if grep -aq "$RESULT_RE" "$LOG"; then
+		echo "### timedemo result (only visible AFTER the stop)"
+		grep -a "$RESULT_RE" "$LOG"
+		echo "### ⚠ HARNESS BUG, not a game failure: the demo completed but the"
+		echo "### poll never saw the result line while the client was alive, so"
+		echo "### the counter interval above is NOT bounded by the demo and the"
+		echo "### fps is the only trustworthy figure here.  Check that q2run1.sh"
+		echo "### still runs the client under stdbuf -oL."
+	else
+		echo "NO TIMEDEMO LINE -- the run did not complete"
+	fi
+fi
 echo "### wildcat_drops"
 grep -a "wildcat_drops\|drops=\|draws=" "$LOG" | tail -20 || true
-/root/q2count.sh
+"$HERE"/q2count.sh
 # 8. DID THE KERNEL REFUSE ANY DRAW?
 #
 # Nothing used to look, and that is how a validator rejection hid for weeks: a

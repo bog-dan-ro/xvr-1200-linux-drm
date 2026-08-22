@@ -5,6 +5,21 @@
 # Q2W/Q2H pick the resolution (must match the X screen, or the framebuffer is
 # not the scanout and double buffering is silently skipped -- see
 # wildcat_vbuf_fb_is_scanout).  Q2ARGS appends anything else (e.g. a timedemo).
+#
+# LINE-BUFFERED ON PURPOSE (stdbuf -oL -eL).  Com_Printf goes to stdout, and the
+# caller redirects stdout to a FILE, so libc picks full 4 KB buffering: the
+# timedemo result line -- about forty bytes -- then sits in the client's buffer
+# indefinitely.  q2baseline.sh polls the log for exactly that line to know the
+# demo finished, so with block buffering it can never see it, caps out, and
+# SIGKILLs the client, which discards the buffer and the number with it.  That
+# is the whole of the "yquake2 arm is broken" story: the demo ran fine every
+# time.  A truncated last line in an old log (a GL_EXTENSIONS token spliced into
+# the next message) is the fingerprint.
+#
+# stdbuf APPENDS libstdbuf.so to LD_PRELOAD rather than replacing it, so our
+# libGL preload below survives -- verified on the blade:
+#   LD_PRELOAD=x stdbuf -oL sh -c 'echo $LD_PRELOAD'
+#     -> x:/usr/libexec/coreutils/libstdbuf.so
 n=$(pgrep -x quake2 | wc -l)
 if [ "$n" != "0" ]; then echo "REFUSED: $n client(s) already running"; exit 1; fi
 : "${Q2W:=1280}"
@@ -12,4 +27,4 @@ if [ "$n" != "0" ]; then echo "REFUSED: $n client(s) already running"; exit 1; f
 : "${Q2ARGS:=}"
 cd /root/mesa
 exec env DISPLAY=:1 meson devenv -C b-wildcat env WILDCAT_NATIVE=1 SDL_VIDEODRIVER=x11 YQ2_ALLOW_ROOT=1 LD_PRELOAD=/root/mesa/b-wildcat/src/glx/libGL.so.1 $WCENV \
-  sh -c "cd /root/games/yquake2/build/release && exec ./quake2 +set vid_renderer gl1 +set s_initsound 0 +set r_mode -1 +set r_customwidth $Q2W +set r_customheight $Q2H +set vid_fullscreen 1 $Q2ARGS"
+  sh -c "cd /root/games/yquake2/build/release && exec stdbuf -oL -eL ./quake2 +set vid_renderer gl1 +set s_initsound 0 +set r_mode -1 +set r_customwidth $Q2W +set r_customheight $Q2H +set vid_fullscreen 1 $Q2ARGS"
