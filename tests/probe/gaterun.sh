@@ -13,6 +13,8 @@
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
+#   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop
+#                                              hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
@@ -102,6 +104,12 @@ x_up() {
 		sleep 1
 	done
 	sleep 4
+	# The X-up half of this run is well over the screen saver's 600 s default,
+	# and a blanked CRTC does not fail loudly: the driver prints `scanout 0x0`
+	# and `no CRTC is scanning out` while GL_RENDERER keeps saying "native draw
+	# submission", so a pixel gate can report PASS while measuring softpipe.
+	# That happened on 2026-08-22.  Turn it off every time X comes up.
+	DISPLAY=:1 xset s off s noblank >/dev/null 2>&1 || true
 }
 
 gate() {
@@ -138,6 +146,42 @@ if [ "${SCENE:-1}" = "1" ]; then
 fi
 
 x_up
+
+# ---------------------------------------------------------------------------
+# PIXEL GATES, X up.  These are pass/fail, not measurements, and they belong
+# here rather than in a "run these by hand" list: no piglit test can reach them.
+# The native draw path installs only for a full-screen client on the scanout,
+# so piglit's fog, stipple, logic-op and stencil tests all run entirely on
+# softpipe -- they would pass identically with the hardware unit broken.  Each
+# probe refuses to report unless GL_RENDERER says the native path is installed.
+#
+# They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
+# session that adds a feature remembers, the session that regresses it does not.
+# glwcstencil is deliberately NOT here.  Hardware stencil ships DEFAULT OFF
+# (its zs-shadow ownership is unfinished -- see wildcat_stencil_enabled()), and a
+# gate on a disabled feature either always passes, which gates nothing, or always
+# fails, which blocks everyone.  Run it by hand with WILDCAT_STENCIL=1 while
+# finishing that work, and add it here on the commit that turns stencil on.
+for probe in glwcfog glwcstipple glwclogicop; do
+	if [ ! -x /root/wildcat/probe/$probe ]; then
+		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
+		echo "###   (make probe-deploy)"
+		continue
+	fi
+	echo
+	echo "### $probe (X up, hardware pixels)"
+	log=/tmp/gate_${probe}_$TAG.log
+	env -C /root/mesa meson devenv -C b-wildcat \
+		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
+		>"$log" 2>&1 || true
+	if grep -aq "^== PASS" "$log"; then
+		grep -aE "^== PASS" "$log"
+	else
+		echo "### GATE FAILED: $probe -- see $log"
+		grep -aE "^  \[FAIL\]|^== FAIL|native draw path" "$log" | head -20
+		exit 1
+	fi
+done
 
 if [ "${SCENE:-1}" = "1" ]; then
 	echo
