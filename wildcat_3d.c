@@ -172,6 +172,7 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 capacity_words, u32 buffers,
 			     u32 clear_color, u32 clear_depth,
 			     u32 color_write_mask, bool alpha_buffer,
+			     u32 stencil_word,
 			     u32 *out_words, bool *out_first_use)
 {
 	struct wc_3d_emit_state emit = {
@@ -205,7 +206,7 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 	if (wc3d_build_preamble(&writer, target, first_use) ||
 	    wc3d_build_fragment_clear_masked(&writer, target, buffers,
 					     clear_color, clear_depth,
-					     color_write_mask) ||
+					     color_write_mask, stencil_word) ||
 	    wc3d_build_preamble(&writer, target, false))
 		return -E2BIG;
 	if (emit.index != writer.count)
@@ -264,15 +265,17 @@ int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
 
 /*
  * Build the two command sides of the vendor rectangle readback.  The DMA
- * layer inserts the width*height*4-byte descriptor between them.  `depth`
- * selects the exact raw-depth render command; false preserves the RGBA path.
- * Caller holds dma_mutex, keeping the target generation stable.
+ * layer inserts the width*height*4-byte descriptor between them.
+ * `render_command` is one of WC3D_READBACK_RENDER_{COLOR,DEPTH,STENCIL} --
+ * one word, selected by the buffer, and the only thing that differs between
+ * the three reads.  Caller holds dma_mutex, keeping the target generation
+ * stable.
  */
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
-				bool depth,
+				u32 render_command,
 				u32 *setup_words, u32 *close_words)
 {
 	struct wc_3d_emit_state setup_emit = {
@@ -306,11 +309,9 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 	if (setup_capacity < WC3D_READBACK_SETUP_WORDS ||
 	    close_capacity < WC3D_READBACK_CLOSE_WORDS)
 		return -E2BIG;
-	if ((depth ?
-	     wc3d_build_depth_readback_rect_setup(&setup_writer, target, x, y,
-						    width, height) :
-	     wc3d_build_readback_rect_setup(&setup_writer, target, x, y,
-					      width, height)) ||
+	if (wc3d_build_readback_rect_setup_render(&setup_writer, target, x, y,
+						  width, height,
+						  render_command) ||
 	    wc3d_build_readback_close(&close_writer))
 		return -EIO;
 	if (setup_emit.index != setup_writer.count ||

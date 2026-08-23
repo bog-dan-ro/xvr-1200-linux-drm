@@ -335,7 +335,9 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_MULTITEXTURE |
 				  DRM_WILDCAT_FEATURE_MULTITEX_COORDS |
 				  DRM_WILDCAT_FEATURE_FOG |
-				  DRM_WILDCAT_FEATURE_POLY_STIPPLE;
+				  DRM_WILDCAT_FEATURE_POLY_STIPPLE |
+				  DRM_WILDCAT_FEATURE_LOGICOP |
+				  DRM_WILDCAT_FEATURE_STENCIL;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -629,6 +631,41 @@ static bool wc_rgba_byte_mask_valid(u32 mask)
 }
 
 /*
+ * CG_STENCTRL, ABI 1.34.  The field map is
+ * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 3:
+ *
+ *	 7:0	reference		15:8	value / compare mask
+ *	18:16	fail			21:19	zfail			24:22	zpass
+ *	27:25	compare function	28/29/30 wrap for fail/zfail/zpass
+ *	31	never written by any producer in either vendor binary
+ *
+ * Only six of the eight code points per operation field exist -- KEEP 0, ZERO 1,
+ * REPLACE 2, INCR 3, DECR 4, INVERT 5 -- and a wrap bit is meaningful only over
+ * INCR or DECR, because that is how the vendor forms INCR_WRAP and DECR_WRAP
+ * (code 3/4 plus the bit).  6 and 7 are unreachable from the vendor's producer,
+ * so what the hardware does with them is unknown and they are refused rather
+ * than passed through.
+ */
+static bool wc_stencil_control_valid(u32 control)
+{
+	static const u8 shift[3] = { 16, 19, 22 };
+	static const u32 wrap[3] = { 0x10000000, 0x20000000, 0x40000000 };
+	u32 i;
+
+	if (control & 0x80000000)
+		return false;
+	for (i = 0; i < 3; i++) {
+		u32 code = (control >> shift[i]) & 7;
+
+		if (code > 5)
+			return false;
+		if ((control & wrap[i]) && code != 3 && code != 4)
+			return false;
+	}
+	return true;
+}
+
+/*
  * Exact per-unit triples emitted by RHEL3 __C3ValidateTexturing for the two
  * environments this ABI exposes, across all six legacy GL base formats.
  *
@@ -743,6 +780,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool scissor_leading = false;
 	bool needs_blend_color = false, blend_color_present = false;
 	bool fog = false, fog_ramp = false;
+	bool stencil = false, logicop_present = false;
+	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
 	bool texture, maps_valid;
 
@@ -1401,9 +1440,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 *
 		 * The order is the vendor's, __CGValidateFragmentRegisters:
 		 * scissor (destination-alpha form only), alpha/depth 0x63000080,
-		 * blend 0x63000400 (00101569), blend colour 0x63000800
-		 * (001016be), scissor (legacy position), write mask 0x63008000
+		 * ABI 1.34's stencil control 0x63000100 + write mask 0x63000200
+		 * (001013b7, 0010141e), blend 0x63000400 (00101569), blend
+		 * colour 0x63000800 (001016be), ABI 1.34's logic op 0x63004000
+		 * (00101786), scissor (legacy position), write mask 0x63008000
 		 * (00101831) plus the framebuffer mode.
+		 *
+		 * Every one of those but the legacy scissor slot is in ascending
+		 * register order, which is not a coincidence: the vendor's arms
+		 * run in register order and the legacy slot is the ABI-1.12
+		 * position that ABI 1.20 moved to the front of the frame.
 		 */
 		if (n < 12 ||
 		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
@@ -1474,6 +1520,36 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (alpha_depth & ~0x800707ff)
 			return -EINVAL;
 		i += 2;
+		/*
+		 * ABI 1.34 stencil, in the vendor's own position: the 0x05800000
+		 * arm runs between the alpha/depth arm and the blend arm, which
+		 * is also ascending register order.  Both registers travel
+		 * together -- CG_STENCTRL selects the test and the operations,
+		 * CG_STEN the write-enable mask -- because a control word with no
+		 * mask would leave the planes protected by whatever the last
+		 * clear set, and a mask with no control word would run the
+		 * previous frame's comparison.
+		 */
+		if (i + 4 <= n &&
+		    wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_STENCTRL)) {
+			stencil_control = wc_cmd_word(cmd, off + i + 1);
+			if (!wc_stencil_control_valid(stencil_control) ||
+			    wc_cmd_word(cmd, off + i + 2) !=
+				    WC_CG_LOAD(0x63, CG_STEN))
+				return -EINVAL;
+			/*
+			 * A DRAW may set only the write-enable mask, bits 15:8.
+			 * Bits 7:0 are the clear/fill VALUE and belong to the
+			 * clear producer alone (CGClear@00011d6a); letting a
+			 * draw write them would leave a value latched for the
+			 * next clear that omitted one.  The vendor's fragment
+			 * arm sets nothing else either.
+			 */
+			if (wc_cmd_word(cmd, off + i + 3) & ~0x0000ff00u)
+				return -EINVAL;
+			stencil = true;
+			i += 4;
+		}
 		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_BLNDCTRL)) {
 			blend = true;
 			blend_control = wc_cmd_word(cmd, off + i + 1);
@@ -1496,6 +1572,42 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			i += 2;
 		}
 		if (needs_blend_color != blend_color_present)
+			return -EINVAL;
+		/*
+		 * ABI 1.34 logic op.  0x20be follows the blend colour's 0x20bb,
+		 * matching both the vendor's code order and ascending register
+		 * order, and sits before the out-of-order legacy scissor slot.
+		 *
+		 * The word must be one ROP code duplicated into bits 19:16 and
+		 * 23:20 -- that is all the producer ever writes, and the low byte
+		 * it preserves belongs to the clear path's "packed colour" flag
+		 * (see DRM_WILDCAT_FEATURE_LOGICOP).  All 16 codes are legal;
+		 * COPY (3) in both fields is the disabled value, which is why a
+		 * frame turning logic op off is indistinguishable from one that
+		 * never had it -- and correctly so, since they render alike.
+		 */
+		if (i + 2 <= n &&
+		    wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_DLCTRL)) {
+			u32 code;
+
+			logicop_control = wc_cmd_word(cmd, off + i + 1);
+			if (logicop_control & ~0x00ff0000u)
+				return -EINVAL;
+			code = (logicop_control >> 16) & 0xf;
+			if (logicop_control != (code << 16 | code << 20))
+				return -EINVAL;
+			logicop_present = true;
+			i += 2;
+		}
+		/*
+		 * Logic op and blending are mutually exclusive.  The vendor's
+		 * blend arm is `if (!blend || logicop) geometry &= 0xf3ffffff`,
+		 * so it emits no blend word at all while logic op is on, and GL
+		 * requires the same precedence.  A frame carrying both is a
+		 * combination no producer makes and whose hardware behaviour is
+		 * therefore unproved: refuse it rather than let the engine pick.
+		 */
+		if (blend && logicop_present && logicop_control != WC_ROP_COPY)
 			return -EINVAL;
 		if (!scissor_leading && i + 3 <= n &&
 		    wc_cmd_word(cmd, off + i) == WC_CG_LOAD_RANGE(0x63, CG_SCISSORLOW, CG_SCISSORHIGH)) {
@@ -1547,7 +1659,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			   (blend_color_present ? 2u : 0u) +
 			   (scissor ? 3u : 0u) +
 			   (destination_alpha ? 4u : 0u) +
-			   (fog ? 2u : 0u) + (fog_ramp ? 33u : 0u) ||
+			   (fog ? 2u : 0u) + (fog_ramp ? 33u : 0u) +
+			   (stencil ? 4u : 0u) +
+			   (logicop_present ? 2u : 0u) ||
 		    (scissor_leading && !destination_alpha) ||
 		    wc_cmd_word(cmd, off + i) != WC_CG_LOAD(0x61, CG_GCR) ||
 		    wc_cmd_word(cmd, off + i + 2) != 0x00400002 ||
@@ -1555,12 +1669,26 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
 			return -EINVAL;
 		geometry_mode = wc_cmd_word(cmd, off + i + 1);
-		if ((geometry_mode & ~0x0e980000) !=
+		/*
+		 * ABI 1.34 opens bit 24 (0x01000000), the stencil-test enable.
+		 * Bit 28, GL_DITHER, stays CLOSED: its vendor producer is dead
+		 * code (bClearRequestFlag4 has one writer, a store of 0), so the
+		 * bit is unproven and a client must not be able to set it.
+		 */
+		if ((geometry_mode & ~0x0f980000) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    (geometry_mode & 0x0c000000) !=
 		    (blend ? 0x0c000000 : 0) ||
 		    (geometry_mode & 0x00100000) !=
 		    (scissor ? 0x00100000u : 0) ||
+		    /*
+		     * The enable and the registers must agree in both
+		     * directions: the bit without them runs the previous frame's
+		     * comparison against the previous frame's mask, and them
+		     * without the bit is dead words.
+		     */
+		    (geometry_mode & 0x01000000) !=
+		    (stencil ? 0x01000000u : 0) ||
 		    /*
 		     * ABI 1.31: bit 19 is the fog enable, and it must agree with
 		     * the registers actually present in this frame.  Fog without
@@ -2207,7 +2335,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			ret = wc_3d_clear(wc, WC3D_CLEAR_COLOR,
 					  wc_xrgb_to_rlow(0xff000000 |
 							 a->clear_color), 0,
-					  0xffffffff, false, &seq);
+					  0xffffffff, false, 0, &seq);
 		else
 			ret = wc_2d_op(wc, false, 0, 0,
 				       wc->width, wc->height, 0, 0,
@@ -2315,18 +2443,28 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_clear *a = data;
-	u32 valid = DRM_WILDCAT_CLEAR_COLOR | DRM_WILDCAT_CLEAR_DEPTH;
+	u32 valid = DRM_WILDCAT_CLEAR_COLOR | DRM_WILDCAT_CLEAR_DEPTH |
+		    DRM_WILDCAT_CLEAR_STENCIL;
 	u32 valid_flags = DRM_WILDCAT_CLEAR_COLOR_MASK_VALID |
 			  DRM_WILDCAT_CLEAR_ALPHA_BUFFER;
 	u32 color = 0;
 	u32 color_mask = 0;
 	u32 depth = 0;
+	u32 stencil_word = 0;
 	bool alpha_buffer = false;
 	u64 seq = 0;
 	int ret;
 
 	(void)file;
-	if (a->size != sizeof(*a) || (a->flags & ~valid_flags) ||
+	/*
+	 * ABI 1.34 grew the struct by two words.  A pre-1.34 caller passes the
+	 * old size and DRM zero-fills the tail, so its `stencil`/`stencil_mask`
+	 * read as 0 and the checks below hold with no special case beyond
+	 * accepting the size.
+	 */
+	if ((a->size != sizeof(*a) &&
+	     a->size != DRM_WILDCAT_CLEAR_SIZE_ABI_1_33) ||
+	    (a->flags & ~valid_flags) ||
 	    !a->buffers || (a->buffers & ~valid))
 		return -EINVAL;
 	if ((a->flags || a->color_mask) && !READ_ONCE(param_alpha_buffer))
@@ -2338,6 +2476,21 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	if (!(a->buffers & DRM_WILDCAT_CLEAR_DEPTH) && a->depth)
 		return -EINVAL;
+	/*
+	 * The stencil planes are 8 bits (the modeset allocates one byte per
+	 * pixel at CG_STENBUFBASE), and CG_STEN holds the value in bits 7:0 and
+	 * the write-enable mask in 15:8.  A zero mask writes nothing, which is
+	 * a clear request that does not clear -- refuse it rather than issue a
+	 * DMA that cannot have an effect.
+	 */
+	if (a->buffers & DRM_WILDCAT_CLEAR_STENCIL) {
+		if (a->stencil > 0xff || a->stencil_mask > 0xff ||
+		    !a->stencil_mask)
+			return -EINVAL;
+		stencil_word = a->stencil | (a->stencil_mask << 8);
+	} else if (a->stencil || a->stencil_mask) {
+		return -EINVAL;
+	}
 	if (!wc->truecolor || !wc->width || !wc->height)
 		return -EOPNOTSUPP;
 
@@ -2358,7 +2511,7 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 	if (a->buffers & DRM_WILDCAT_CLEAR_DEPTH)
 		depth = wc_depth_unorm_to_native(a->depth);
 	ret = wc_3d_clear(wc, a->buffers, color, depth, color_mask,
-			  alpha_buffer, &seq);
+			  alpha_buffer, stencil_word, &seq);
 	if (ret)
 		return ret;
 	a->out_sequence = seq;
@@ -3003,6 +3156,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_readback *a = data;
 	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
+	bool stencil = a->flags & DRM_WILDCAT_READBACK_STENCIL;
 	u32 stride, row_bytes, y, base;
 	bool engine;
 	u32 *row;
@@ -3010,11 +3164,15 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	(void)file;
 	if (a->size != sizeof(*a) ||
-	    (a->flags & ~DRM_WILDCAT_READBACK_DEPTH) || a->pad0)
+	    (a->flags & ~(DRM_WILDCAT_READBACK_DEPTH |
+			  DRM_WILDCAT_READBACK_STENCIL)) || a->pad0)
+		return -EINVAL;
+	/* Two buffers, two reads.  The render command selects exactly one. */
+	if (depth && stencil)
 		return -EINVAL;
 	if (!a->width || !a->height)
 		return -EINVAL;
-	if (!depth && (!wc->truecolor || !wc->fb))
+	if (!depth && !stencil && (!wc->truecolor || !wc->fb))
 		return -EOPNOTSUPP;
 
 	stride = a->stride ? a->stride : a->width * 4;
@@ -3041,18 +3199,21 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EIO;
 	}
 
-	engine = !depth && READ_ONCE(param_readback_engine) &&
+	engine = !depth && !stencil && READ_ONCE(param_readback_engine) &&
 		 a->width <= WC_READBACK_MAX_WIDTH;
-	row = kvmalloc((depth || engine) ?
+	row = kvmalloc((depth || stencil || engine) ?
 			 (size_t)row_bytes * a->height : row_bytes,
 			 GFP_KERNEL);
 	if (!row) {
 		mutex_unlock(&wc->dma_mutex);
 		return -ENOMEM;
 	}
-	if (depth) {
-		ret = wc_depth_readback_locked(wc, a->x, a->y, a->width,
-					       a->height, row);
+	if (depth || stencil) {
+		ret = depth ?
+			wc_depth_readback_locked(wc, a->x, a->y, a->width,
+						 a->height, row) :
+			wc_stencil_readback_locked(wc, a->x, a->y, a->width,
+						   a->height, row);
 		if (ret)
 			goto out;
 		for (y = 0; y < a->height; y++) {

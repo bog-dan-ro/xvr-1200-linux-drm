@@ -304,6 +304,7 @@ def pbuffer_clear_words(
     clear_depth: bool = False,
     color: bool = True,
     clear_depth_value: int = 0xFFFFFF00,
+    stencil_word: int = 0x00000000,
 ) -> list[int]:
     clear_mode = 0x02000004 if display else 0x02000084
     if display and image1:
@@ -320,7 +321,9 @@ def pbuffer_clear_words(
         clear_color if color else 0x00000000,
         0x6300C280,
         0x80000000 if clear_depth else 0x00000000,
-        0x00000000,
+        # CG_STEN: ABI 1.34 puts (value | mask << 8) here.  Zero is the
+        # vendor's no-stencil arm, which write-protects the planes.
+        stencil_word,
         0x00330000,
         color_write_mask if color else 0x00000000,
         0x64000303,
@@ -416,6 +419,7 @@ def readback_words(
     *,
     display: bool = False,
     depth: bool = False,
+    stencil: bool = False,
 ) -> list[int]:
     if (
         width < 1
@@ -451,7 +455,12 @@ def readback_words(
         0x51000000,
         0x51000000,
         0x51000000,
-        0x43001002 if depth else 0x41F08002,
+        # 0x4B......02: B selects the buffer.  1 colour, 3 depth, 4 stencil,
+        # read out of __TCReadPixels@0013cf4c -- depth and stencil differ only
+        # in that nibble.
+        0x44001002
+        if stencil
+        else (0x43001002 if depth else 0x41F08002),
         source,
         (height << 16) | width,
         0x51000000,
@@ -658,6 +667,13 @@ def main() -> int:
     expected_display_depth_readback_16 = readback_words(
         display_target, 632, 504, 16, 16, display=True, depth=True
     )
+    # ABI 1.34.  Value 0x5a through a 0xff write-enable mask is CG_STEN 0xff5a.
+    expected_display_stencil_clear = pbuffer_clear_words(
+        display_target, display=True, clear_depth=True, stencil_word=0xFF5A
+    )
+    expected_display_stencil_readback_16 = readback_words(
+        display_target, 0, 0, 16, 16, display=True, stencil=True
+    )
     synthetic_segment = bytes(
         (index * 37 + 11) & 0xFF for index in range(0xC00)
     )
@@ -764,6 +780,14 @@ def main() -> int:
         display_depth_only_metadata_raw,
     ) = run_dump(executable, "display-depth-only")
     (
+        actual_display_stencil_clear,
+        display_stencil_clear_metadata_raw,
+    ) = run_dump(executable, "display-stencil-clear")
+    (
+        actual_display_stencil_readback_16,
+        display_stencil_readback_16_metadata_raw,
+    ) = run_dump(executable, "display-stencil-readback-16x16")
+    (
         actual_display_clear_image1,
         display_clear_image1_metadata_raw,
     ) = run_dump(executable, "display-clear-image1")
@@ -821,6 +845,16 @@ def main() -> int:
         "display-target depth readback 16x16",
         actual_display_depth_readback_16,
         expected_display_depth_readback_16,
+    )
+    compare(
+        "display-target stencil clear",
+        actual_display_stencil_clear,
+        expected_display_stencil_clear,
+    )
+    compare(
+        "display-target stencil readback 16x16",
+        actual_display_stencil_readback_16,
+        expected_display_stencil_readback_16,
     )
     compare(
         "display-target first-use", actual_display_first, expected_display_first

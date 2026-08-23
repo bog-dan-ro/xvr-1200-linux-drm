@@ -1280,7 +1280,7 @@ out:
  */
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 		u32 clear_depth, u32 color_write_mask, bool alpha_buffer,
-		u64 *out_seq)
+		u32 stencil_word, u64 *out_seq)
 {
 	unsigned long flags;
 	u32 command_words;
@@ -1296,7 +1296,9 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 	if (wc->raw_dma_blocked ||
 	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
 		return -EOPNOTSUPP;
-	if (!buffers || (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)))
+	if (!buffers ||
+	    (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH |
+			 WC3D_CLEAR_STENCIL)))
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
@@ -1322,7 +1324,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 	ret = wc_3d_build_clear_locked(
 		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
 		buffers, clear_color, clear_depth, color_write_mask, alpha_buffer,
-		&command_words, &first_use);
+		stencil_word, &command_words, &first_use);
 	if (ret)
 		goto out;
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
@@ -1346,10 +1348,10 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 	 * long is ~140 ms of synchronous output INSIDE the ioctl.  See the SWAP
 	 * line in wc_3d_swap() for the measurement. */
 	drm_dbg(&wc->drm,
-		"CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x mask %08x depth %08x alpha %u%s\n",
+		"CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x mask %08x depth %08x stencil %04x alpha %u%s\n",
 		(unsigned long long)seq, buffers, wc->context3d.draw_image,
-		clear_color, color_write_mask, clear_depth, alpha_buffer,
-		first_use ? " (context bootstrap)" : "");
+		clear_color, color_write_mask, clear_depth, stencil_word,
+		alpha_buffer, first_use ? " (context bootstrap)" : "");
 	ret = 0;
 out:
 	mutex_unlock(&wc->dma_mutex);
@@ -2274,8 +2276,9 @@ out:
  *
  * Caller holds dma_mutex and has drained the asynchronous ring.
  */
-int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
-			     u32 width, u32 height, u32 *out)
+static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+				 u32 width, u32 height, u32 render_command,
+				 u32 *out)
 {
 	enum {
 		WC_DEPTH_READBACK_SETUP_OFFSET = 0,
@@ -2330,7 +2333,7 @@ int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 		ret = wc_3d_build_readback_locked(
 			wc, setup, WC3D_READBACK_SETUP_WORDS,
 			close, WC3D_READBACK_CLOSE_WORDS,
-			x, gl_y, width, rows, true,
+			x, gl_y, width, rows, render_command,
 			&setup_words, &close_words);
 		if (ret)
 			return ret;
@@ -2349,7 +2352,7 @@ int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 				WC_CB_INT_EN, 0);
 
 		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
-						 "depth readback timeout");
+						 "depth/stencil readback timeout");
 		if (ret)
 			return ret;
 		dma_rmb();
@@ -2365,6 +2368,36 @@ int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 	}
 
 	return 0;
+}
+
+int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			     u32 width, u32 height, u32 *out)
+{
+	return wc_zs_readback_locked(wc, x, y, width, height,
+				     WC3D_READBACK_RENDER_DEPTH, out);
+}
+
+/*
+ * The stencil planes, ABI 1.34.  Byte for byte the depth read with one word
+ * changed: __TCReadPixels@0013cf4c composes the read render command as
+ * 0x4B......02 with B selecting the buffer, and its four-byte-per-pixel forms
+ * are 0x43001002 for depth and 0x44001002 for stencil.  Everything else about
+ * the operation -- the setup frame, the device-to-host DB descriptor, the close
+ * frame, the bottom-up row flip -- is identical, which is why this is a
+ * one-line wrapper and not a second implementation.
+ *
+ * Returns one native-endian u32 per sample holding the 8-bit stencil value.
+ *
+ * WHY IT MATTERS: without it, a software draw that consumes stencil after
+ * native stencil writes reads a stale shadow with no way to refresh it, and
+ * hardware stencil could only ever be half-correct.  This is the sync point
+ * Mesa's zs ownership tracking needs.
+ */
+int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			       u32 width, u32 height, u32 *out)
+{
+	return wc_zs_readback_locked(wc, x, y, width, height,
+				     WC3D_READBACK_RENDER_STENCIL, out);
 }
 
 /*
@@ -2459,7 +2492,7 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 		ret = wc_3d_build_readback_locked(
 			wc, setup, WC3D_READBACK_SETUP_WORDS,
 			close, WC3D_READBACK_CLOSE_WORDS,
-			x, gl_y, width, rows, false,
+			x, gl_y, width, rows, WC3D_READBACK_RENDER_COLOR,
 			&setup_words, &close_words);
 		if (ret)
 			return ret;
@@ -2607,7 +2640,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 	ret = wc_3d_build_readback_locked(
 		wc, setup, WC3D_READBACK_SETUP_WORDS,
 		close, WC3D_READBACK_CLOSE_WORDS,
-		x, y, width, height, false,
+		x, y, width, height, WC3D_READBACK_RENDER_COLOR,
 		&setup_words, &close_words);
 	if (ret) {
 		drm_err(&wc->drm,

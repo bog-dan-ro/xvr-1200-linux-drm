@@ -62,6 +62,7 @@ typedef uint64_t wc3d_u64;
 #define WC3D_ROUTE_BOTH			0x54c00303u
 #define WC3D_CLEAR_COLOR		0x1u
 #define WC3D_CLEAR_DEPTH		0x2u
+#define WC3D_CLEAR_STENCIL		0x4u
 
 /*
  * Colour-mode control words.  Bit 7 (0x80) is the explicit DRAW pixel-buffer
@@ -714,13 +715,25 @@ wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
 				 const struct wc3d_target *target,
 				 wc3d_u32 buffers, wc3d_u32 clear_color,
 				 wc3d_u32 clear_depth,
-				 wc3d_u32 color_write_mask)
+				 wc3d_u32 color_write_mask,
+				 wc3d_u32 stencil_word)
 {
 	wc3d_u32 start = writer->count;
 
 	if (!target->valid || target->num_cougars != 2 ||
 	    !target->width || !target->height ||
-	    !buffers || (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)) ||
+	    !buffers ||
+	    (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH |
+			 WC3D_CLEAR_STENCIL)) ||
+	    /*
+	     * ABI 1.34.  CG_STEN is `(value & 0xff) | (mask << 8)`, so the word
+	     * carries the whole request; a stencil clear whose mask is zero
+	     * writes nothing and a non-stencil clear must leave it at the
+	     * vendor's plane-protecting zero.  Anything above bit 15 is a field
+	     * no producer in either binary writes.
+	     */
+	    (stencil_word & ~0x0000ffffu) ||
+	    !!(buffers & WC3D_CLEAR_STENCIL) != !!(stencil_word & 0xff00u) ||
 	    target->width > 0xffff || target->height > 0xffff ||
 	    wc3d_put(writer, 0x00400017) ||
 	    wc3d_put(writer, 0x5b000002) ||
@@ -736,7 +749,14 @@ wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x6300c280) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
 		      0x80000000 : 0x00000000) ||
-	    wc3d_put(writer, 0x00000000) ||
+	    /*
+	     * CG_STEN.  This slot was a hardcoded zero until ABI 1.34, which is
+	     * exactly ICDClear@00010dd4's no-stencil arm (`dwStencilWriteMask =
+	     * 0`, planes protected).  CGClear@00011d6a / CGClearPbuffer@00012291
+	     * put `(byte)dwClearStencil | dwStencilWriteMask` here, so the value
+	     * is going where it always belonged.
+	     */
+	    wc3d_put(writer, stencil_word) ||
 	    wc3d_put(writer, 0x00330000) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
 		      color_write_mask : 0x00000000) ||
@@ -762,7 +782,8 @@ wc3d_build_fragment_clear(struct wc3d_writer *writer,
 			  wc3d_u32 clear_depth)
 {
 	return wc3d_build_fragment_clear_masked(writer, target, buffers,
-					   clear_color, clear_depth, 0xffffffff);
+					   clear_color, clear_depth, 0xffffffff,
+					   0);
 }
 
 static inline int
@@ -876,9 +897,25 @@ wc3d_build_swap(struct wc3d_writer *writer, wc3d_u32 buffer,
 	return 0;
 }
 
-/* Exact render commands selected by __TCReadPixels for the bounded cases. */
+/*
+ * Exact render commands selected by __TCReadPixels@0013cf4c for the bounded
+ * cases.  The word is 0x4B......02 where B selects the BUFFER and the middle
+ * field the host element width, read straight out of that function's arms:
+ *
+ *	colour   0x41000002 | __CGColorFormatUB[fmt]  (B=1; RGB/UBYTE = 0x41708002)
+ *	depth    0x43001002                           (B=3, 4 bytes/pixel)
+ *	stencil  0x44001002                           (B=4, 4 bytes/pixel)
+ *
+ * Depth's and stencil's four-byte forms differ ONLY in the buffer nibble, and
+ * the depth one is already proven on silicon here, which is what makes the
+ * stencil command a transcription rather than a guess.  (The vendor also has
+ * 1- and 2-byte stencil forms, 0x4400a002 and 0x44007002; we do not use them,
+ * and its own row stride is wrong for both -- see
+ * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 7.)
+ */
 #define WC3D_READBACK_RENDER_COLOR	0x41f08002u
 #define WC3D_READBACK_RENDER_DEPTH	0x43001002u
+#define WC3D_READBACK_RENDER_STENCIL	0x44001002u
 
 /*
  * Exact RHEL3 ICDReadPixels command side for a four-byte pixel rectangle.
@@ -906,7 +943,8 @@ wc3d_build_readback_rect_setup_render(struct wc3d_writer *writer,
 	    x >= target->width || y >= target->height ||
 	    width > target->width - x || height > target->height - y ||
 	    (render_command != WC3D_READBACK_RENDER_COLOR &&
-	     render_command != WC3D_READBACK_RENDER_DEPTH))
+	     render_command != WC3D_READBACK_RENDER_DEPTH &&
+	     render_command != WC3D_READBACK_RENDER_STENCIL))
 		return -1;
 	/*
 	 * ICDReadPixels uses the ordinary display route, mode and an implicit
@@ -977,6 +1015,17 @@ wc3d_build_depth_readback_rect_setup(struct wc3d_writer *writer,
 	return wc3d_build_readback_rect_setup_render(
 		writer, target, x, y, width, height,
 		WC3D_READBACK_RENDER_DEPTH);
+}
+
+static inline int
+wc3d_build_stencil_readback_rect_setup(struct wc3d_writer *writer,
+				       const struct wc3d_target *target,
+				       wc3d_u32 x, wc3d_u32 y,
+				       wc3d_u32 width, wc3d_u32 height)
+{
+	return wc3d_build_readback_rect_setup_render(
+		writer, target, x, y, width, height,
+		WC3D_READBACK_RENDER_STENCIL);
 }
 
 static inline int

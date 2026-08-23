@@ -1865,6 +1865,204 @@ int main(void)
 		      "the textured cull begin word is 0x76c13403");
 	}
 
+	/* ---- ABI 1.34: colour logic operations and the stencil test ------ */
+	{
+		/*
+		 * The GL enum's low nibble IS the hardware code, for all 16.
+		 * This is the whole logic-op mapping, so assert it as a table
+		 * rather than trust the arithmetic: GL_CLEAR..GL_SET at
+		 * 0x1500..0x150f against the X11 GX order.
+		 */
+		static const uint32_t gx[16] = {
+			WC3C_ROP_CLEAR, WC3C_ROP_AND, WC3C_ROP_AND_REVERSE,
+			WC3C_ROP_COPY, WC3C_ROP_AND_INVERTED, WC3C_ROP_NOOP,
+			WC3C_ROP_XOR, WC3C_ROP_OR, WC3C_ROP_NOR,
+			WC3C_ROP_EQUIV, WC3C_ROP_INVERT, WC3C_ROP_OR_REVERSE,
+			WC3C_ROP_COPY_INVERTED, WC3C_ROP_OR_INVERTED,
+			WC3C_ROP_NAND, WC3C_ROP_SET,
+		};
+		struct wc3c_fragment_state frag;
+		uint32_t start, entry_start, i;
+
+		ok = 1;
+		for (i = 0; i < 16; i++)
+			if (wc3c_logicop_from_gl(0x1500u + i) != gx[i] ||
+			    gx[i] != i)
+				ok = 0;
+		check(ok, "all 16 GL logic ops map to their GX code = enum & 0xf");
+		check(wc3c_logicop_from_gl(0x14ffu) == 0x10u &&
+		      wc3c_logicop_from_gl(0x1510u) == 0x10u,
+		      "an out-of-range logic-op enum is refused, not wrapped");
+		check(wc3c_logicop_control(0, WC3C_ROP_XOR) == 0x00330000u &&
+		      wc3c_logicop_control(1, WC3C_ROP_COPY) == 0x00330000u,
+		      "logic op off, and GL_COPY on, are both 0x00330000");
+		check(wc3c_logicop_control(1, WC3C_ROP_XOR) == 0x00660000u &&
+		      wc3c_logicop_control(1, WC3C_ROP_SET) == 0x00ff0000u,
+		      "an enabled ROP is duplicated into bits 19:16 and 23:20");
+
+		/*
+		 * The bootstrap capture is the cross-check on the stencil field
+		 * widths: 0x0e00ff00 must be exactly the OpenGL default state.
+		 */
+		check(wc3c_stencil_control(7, 0, 0xff, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP) == 0x0e00ff00u,
+		      "the GL default stencil state is the bootstrap's 0x0e00ff00");
+		check(wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_ZERO,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP) == 0x00010000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_INVERT,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP) == 0x00050000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_INCR_WRAP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP) == 0x10030000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_DECR_WRAP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP) == 0x10040000u,
+		      "the four observed FAIL contributions match the vendor");
+		check(wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_ZERO,
+					   WC3C_STENCIL_KEEP) == 0x00080000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_INVERT,
+					   WC3C_STENCIL_KEEP) == 0x00280000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_INCR_WRAP,
+					   WC3C_STENCIL_KEEP) == 0x20180000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_DECR_WRAP,
+					   WC3C_STENCIL_KEEP) == 0x20200000u,
+		      "the four observed ZFAIL contributions match the vendor");
+		check(wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_ZERO) == 0x00400000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_INVERT) == 0x01400000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_INCR_WRAP) == 0x40c00000u &&
+		      wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_DECR_WRAP) == 0x41000000u,
+		      "the four observed ZPASS contributions match the vendor");
+		check(wc3c_stencil_control(0, 0, 0, WC3C_STENCIL_REPLACE,
+					   WC3C_STENCIL_INCR,
+					   WC3C_STENCIL_DECR) == 0x011a0000u,
+		      "REPLACE/INCR/DECR are the generic ((enum & 3) + 1) codes");
+		check(wc3c_stencil_control(5, 0xa5, 0x3c, WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP,
+					   WC3C_STENCIL_KEEP) == 0x0a003ca5u,
+		      "reference is bits 7:0, the value mask 15:8 and the "
+		      "compare function 27:25");
+		check(!wc3c_stencil_op_valid(6) && !wc3c_stencil_op_valid(7) &&
+		      !wc3c_stencil_op_valid(WC3C_STENCIL_WRAP) &&
+		      !wc3c_stencil_op_valid(WC3C_STENCIL_INVERT |
+					     WC3C_STENCIL_WRAP),
+		      "codes 6/7 and a wrap bit over anything but INCR/DECR are "
+		      "refused");
+		check(wc3c_stencil_write_word(0xff) == 0x0000ff00u &&
+		      wc3c_stencil_write_word(0) == 0 &&
+		      wc3c_stencil_clear_word(0x5a, 0xff) == 0x0000ff5au,
+		      "CG_STEN puts the mask in 15:8 and only a clear sets 7:0");
+
+		/*
+		 * The emitted frame.  ABI 1.34 adds no ENTRY -- its three
+		 * register pairs live inside the existing fragment frame -- so
+		 * the entry count must be unchanged while the words grow.
+		 */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "ABI 1.34 fragment base builds");
+		memset(&frag, 0, sizeof(frag));
+		frag.depth_func = 7;
+		frag.alpha_func = 7;
+		frag.blend_func = WC3C_BLEND_ADD;
+		frag.src_rgb = frag.src_alpha = WC3C_BLEND_ONE;
+		frag.dst_rgb = frag.dst_alpha = WC3C_BLEND_ZERO;
+		frag.logicop = 1;
+		frag.logicop_rop = WC3C_ROP_XOR;
+		frag.stencil = 1;
+		frag.stencil_func = 2;			/* GL_EQUAL */
+		frag.stencil_ref = 0x12;
+		frag.stencil_value_mask = 0xff;
+		frag.stencil_write_mask = 0xff;
+		frag.stencil_fail = WC3C_STENCIL_KEEP;
+		frag.stencil_zfail = WC3C_STENCIL_KEEP;
+		frag.stencil_zpass = WC3C_STENCIL_REPLACE;
+		start = stream.count;
+		entry_start = stream.entry_count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed &&
+		      stream.entry_count ==
+			      entry_start + WC3C_FRAGMENT_STATE_ENTRIES_BASE,
+		      "logic op + stencil add no entry, only words");
+		check(words[start] == 0x0040000eu,
+		      "the header counts 8 + 4 stencil + 2 logic op payload words");
+		check(words[start + 5] == WC_CG_LOAD(0x63, CG_ADTSTCTRL) &&
+		      words[start + 7] == WC_CG_LOAD(0x63, CG_STENCTRL) &&
+		      words[start + 8] ==
+			      wc3c_stencil_control(2, 0x12, 0xff,
+						   WC3C_STENCIL_KEEP,
+						   WC3C_STENCIL_KEEP,
+						   WC3C_STENCIL_REPLACE) &&
+		      words[start + 9] == WC_CG_LOAD(0x63, CG_STEN) &&
+		      words[start + 10] == 0x0000ff00u &&
+		      words[start + 11] == WC_CG_LOAD(0x63, CG_DLCTRL) &&
+		      words[start + 12] == 0x00660000u,
+		      "stencil follows alpha/depth and logic op follows it, in "
+		      "ascending register order");
+		check(words[start + 13] == WC_CG_LOAD(0x61, CG_GCR) &&
+		      (words[start + 14] & 0x01000000u) == 0x01000000u &&
+		      !(words[start + 14] & 0x10000000u),
+		      "geometry mode sets the stencil bit 24 and never dither "
+		      "bit 28");
+		check(!wc3c_fragment_needs_alpha(&frag),
+		      "logic op alone does not ask for alpha vertices");
+
+		/* The transition frame: logic op off, but still emitted once. */
+		frag.logicop = 0;
+		frag.prev_logicop = 1;
+		frag.stencil = 0;
+		frag.stencil_func = frag.stencil_ref = 0;
+		frag.stencil_value_mask = frag.stencil_write_mask = 0;
+		frag.stencil_zpass = 0;
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed && words[start] == 0x0040000au &&
+		      words[start + 7] == WC_CG_LOAD(0x63, CG_DLCTRL) &&
+		      words[start + 8] == 0x00330000u &&
+		      !(words[start + 10] & 0x01000000u),
+		      "the disable transition still sends CG_DLCTRL, as COPY");
+
+		frag.prev_logicop = 0;
+		start = stream.count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(!stream.failed && words[start] == 0x00400008u,
+		      "once neither is set the frame is the pre-1.34 length again");
+
+		/* Refusals. */
+		frag.logicop = 1;
+		frag.logicop_rop = WC3C_ROP_XOR;
+		frag.blend = 1;
+		stream.failed = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(stream.failed,
+		      "logic op with blending is refused, not silently ordered");
+		frag.blend = 0;
+		frag.stencil = 0;
+		frag.stencil_ref = 1;
+		stream.failed = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(stream.failed, "stencil state with the test off is refused");
+		frag.stencil_ref = 0;
+		frag.stencil = 1;
+		frag.stencil_zpass = 6;
+		stream.failed = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(stream.failed, "an unreachable stencil op code is refused");
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

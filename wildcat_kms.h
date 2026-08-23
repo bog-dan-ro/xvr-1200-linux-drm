@@ -597,7 +597,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 			u32 clear_depth, u32 color_write_mask,
-			bool alpha_buffer, u64 *out_seq);
+			bool alpha_buffer, u32 stencil_word, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
@@ -621,6 +621,7 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 capacity_words, u32 buffers,
 			     u32 clear_color, u32 clear_depth,
 			     u32 color_write_mask, bool alpha_buffer,
+			     u32 stencil_word,
 			     u32 *out_words, bool *out_first_use);
 int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
@@ -630,7 +631,7 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
-				bool depth,
+				u32 render_command,
 				u32 *setup_words, u32 *close_words);
 /*
  * One bounded engine-readback chunk.  The width limit is the widest run the
@@ -643,6 +644,8 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 
 int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
+int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
+			       u32 width, u32 height, u32 *out);
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,

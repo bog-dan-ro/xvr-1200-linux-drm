@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	33	/* ABI 1.33: hardware polygon stipple */
+#define DRM_WILDCAT_ABI_MINOR	34	/* ABI 1.34: logic op, stencil */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -121,6 +121,72 @@
  * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
  */
 #define DRM_WILDCAT_FEATURE_POLY_STIPPLE	(1ULL << 19)
+/*
+ * Colour logic operations (ABI 1.34).
+ *
+ * CG_DLCTRL (0x20be, packet 0x63004000) carries two 4-bit ternary-ROP selectors
+ * at bits 19:16 and 23:20, and __CGValidateFragmentRegisters@00100c52 writes the
+ * SAME code to both.  The code is `dwLogicOp & 0xf`, and that is the X11 GX ROP
+ * code: GL numbers GL_CLEAR..GL_SET as 0x1500..0x150f precisely so the low
+ * nibble is GXclear(0)..GXset(0xf), which is why all 16 GL logic operations map
+ * with no table.  Disabled is 0x00330000 -- GXcopy in both fields, and the value
+ * our bootstrap, our 2D machine-state restore and the vendor's own clear packet
+ * all already write.
+ *
+ * Nothing else lives in the word on a draw.  dwTcStateWord64 (+0x13788) has
+ * exactly three references in the whole DRI -- initialised to 0, the byte read,
+ * the store -- so the emitted word is exactly sel<<16 | sel<<20.  Bit 0 is the
+ * kernel clear producer's "packed colour" flag and is always 0 here.
+ *
+ * BLENDING AND LOGIC OP ARE MUTUALLY EXCLUSIVE, which is both what GL requires
+ * and what the vendor does: its blend arm is
+ * `if (!bBlendEnabled || bColorLogicOpEnabled) dwTcGeometryMode &= 0xf3ffffff`,
+ * emitting no blend word at all.  The validator refuses the combination.
+ *
+ * GL_DITHER is deliberately NOT part of this.  It is geometry-mode bit 28, not a
+ * CG_DLCTRL field, and its gate drawFramebufferState.bClearRequestFlag4 has
+ * exactly one writer in the vendor binary -- a store of 0 -- so the arm that
+ * would set bit 28 is dead code and the bit is unproven.  On an RGBA8 target not
+ * dithering is conformant GL anyway.
+ *
+ * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 1 and 2.
+ */
+#define DRM_WILDCAT_FEATURE_LOGICOP	(1ULL << 20)
+/*
+ * The stencil test, its write mask, its clear and its readback (ABI 1.34).
+ *
+ * CG_STENCTRL (0x20b8, packet 0x63000100), composed by the same producer:
+ *
+ *	 7:0	reference
+ *	15:8	value / compare mask
+ *	18:16	fail op		21:19  zfail op		24:22  zpass op
+ *	27:25	compare function (GL 0x200..0x207 -> 0..7, as depth)
+ *	28/29/30 wrap bit for fail / zfail / zpass
+ *	31	never written by anything; we send 0
+ *
+ * op codes KEEP 0, ZERO 1, REPLACE 2, INCR 3, DECR 4, INVERT 5, and
+ * INCR_WRAP / DECR_WRAP are 3 / 4 plus that stage's wrap bit.  Geometry-mode bit
+ * 24 is the enable; there is no vertex-mode term.  Our own bootstrap capture
+ * 0x0e00ff00 decodes through this map as exactly the GL default state, which is
+ * the cross-check that the field widths are right.
+ *
+ * CG_STEN (0x20b9, packet 0x63000200) is TWO fields, proved by the kernel's
+ * CGClear@00011d6a / CGClearPbuffer@00012291 (`(byte)dwClearStencil |
+ * dwStencilWriteMask`) and ICDClear@00010dd4 (`(byte)mask << 8`):
+ *
+ *	15:8	write-enable mask
+ *	 7:0	clear / fill value
+ *
+ * so a DRAW sends the mask alone and only a CLEAR sets the low byte.  That is
+ * also why a colour-or-depth clear write-PROTECTS the stencil planes.
+ *
+ * ONE FACE ONLY.  This is GL 1.3 state: one comparison, one reference, one mask,
+ * one op triple.  The hardware has one control register and the vendor has one
+ * state tuple, so two-sided stencil is not expressible and must not be faked.
+ *
+ * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 3, 4, 6 and 7.
+ */
+#define DRM_WILDCAT_FEATURE_STENCIL	(1ULL << 21)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -585,20 +651,43 @@ struct drm_wildcat_wait {
  * mode; without it the top byte is forced writable and opaque, matching an X8
  * drawable whose destination alpha is always one.
  */
+/*
+ * ABI 1.34 adds STENCIL, and with it two words at the end of the struct.
+ *
+ * The vendor's own clear packet already carries the register: the 0x6300c280
+ * group's second payload word is CG_STEN, and CGClear@00011d6a /
+ * CGClearPbuffer@00012291 fill it with
+ * `(byte)dwClearStencil | (dwStencilWriteMask << 8)` -- value in bits 7:0,
+ * write-enable mask in 15:8.  We were already emitting that word as a hardcoded
+ * zero, which is exactly ICDClear's no-stencil arm, so this is the value going
+ * where it always belonged rather than a new packet.
+ *
+ * A pre-1.34 caller passes the smaller `size` and DRM zero-fills the tail, so
+ * the two new words read as 0 and the STENCIL bit is absent.  Both sizes are
+ * accepted; see wildcat_clear_ioctl.
+ */
 #define DRM_WILDCAT_CLEAR_COLOR		(1u << 0)
 #define DRM_WILDCAT_CLEAR_DEPTH		(1u << 1)
+#define DRM_WILDCAT_CLEAR_STENCIL	(1u << 2)
 #define DRM_WILDCAT_CLEAR_COLOR_MASK_VALID	(1u << 0)
 #define DRM_WILDCAT_CLEAR_ALPHA_BUFFER		(1u << 1)
 
 struct drm_wildcat_clear {
 	__u32 size;		/* = sizeof(struct drm_wildcat_clear) */
 	__u32 flags;		/* DRM_WILDCAT_CLEAR_* flags above */
-	__u32 buffers;		/* DRM_WILDCAT_CLEAR_{COLOR,DEPTH} */
+	__u32 buffers;		/* DRM_WILDCAT_CLEAR_{COLOR,DEPTH,STENCIL} */
 	__u32 color;		/* COLOR: canonical XRGB/ARGB8888; else 0 */
 	__u32 depth;		/* DEPTH: UNORM32; else 0 */
 	__u32 color_mask;	/* valid flag: canonical AARRGGBB byte mask */
 	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
+	/* ABI 1.34, STENCIL only; both must be zero without the bit. */
+	__u32 stencil;		/* clear value, 0..255 */
+	__u32 stencil_mask;	/* write-enable mask, 0..255 */
 };
+
+/* The pre-1.34 struct, still accepted verbatim. */
+#define DRM_WILDCAT_CLEAR_SIZE_ABI_1_33 \
+	((__u32)__builtin_offsetof(struct drm_wildcat_clear, stencil))
 
 #define DRM_WILDCAT_CLEAR	0x04
 #define DRM_IOCTL_WILDCAT_CLEAR \
@@ -726,8 +815,24 @@ struct drm_wildcat_fb_transfer {
  * XRGB8888, or ARGB8888 when destination alpha was stored.  DEPTH returns one
  * native-endian __u32 per sample: the raw 24-significant-bit hardware depth
  * word (the proved maximum is 0xffffff00).
+ *
+ * ABI 1.34 adds STENCIL, which returns one native-endian __u32 per sample
+ * holding the 8-bit stencil value.  It is the SAME operation as DEPTH with one
+ * word changed: __TCReadPixels@0013cf4c composes the read render command as
+ * 0x4B......02 where B selects the buffer, and its four-byte-per-pixel forms are
+ * 0x43001002 for GL_DEPTH_COMPONENT and 0x44001002 for GL_STENCIL_INDEX --
+ * identical but for that nibble.  Since the depth command is already proven on
+ * silicon here (ABI 1.22), the stencil one is a transcription rather than a
+ * guess.  findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 7.
+ *
+ * This is what makes hardware stencil correct rather than half-correct: without
+ * it, a software draw consuming stencil after native stencil writes would read a
+ * stale shadow with no way to refresh it.
+ *
+ * DEPTH and STENCIL are separate reads; the flags are mutually exclusive.
  */
 #define DRM_WILDCAT_READBACK_DEPTH	(1u << 0)
+#define DRM_WILDCAT_READBACK_STENCIL	(1u << 1)
 
 struct drm_wildcat_readback {
 	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */

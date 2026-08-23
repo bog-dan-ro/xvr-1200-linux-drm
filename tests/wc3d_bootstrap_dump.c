@@ -87,6 +87,8 @@ int main(int argc, char **argv)
 		DUMP_DISPLAY_MASKED_CLEAR,
 		DUMP_DISPLAY_DEPTH_CLEAR,
 		DUMP_DISPLAY_DEPTH_ONLY,
+		DUMP_DISPLAY_STENCIL_CLEAR,
+		DUMP_DISPLAY_STENCIL_READBACK_16X16,
 		DUMP_DISPLAY_CLEAR_IMAGE1,
 		DUMP_DISPLAY_FIRST_CLEAR_IMAGE1,
 		DUMP_DISPLAY_DEPTH_READBACK_16X16,
@@ -164,6 +166,10 @@ int main(int argc, char **argv)
 			mode = DUMP_DISPLAY_DEPTH_CLEAR;
 		else if (!strcmp(argv[1], "display-depth-only"))
 			mode = DUMP_DISPLAY_DEPTH_ONLY;
+		else if (!strcmp(argv[1], "display-stencil-clear"))
+			mode = DUMP_DISPLAY_STENCIL_CLEAR;
+		else if (!strcmp(argv[1], "display-stencil-readback-16x16"))
+			mode = DUMP_DISPLAY_STENCIL_READBACK_16X16;
 		else if (!strcmp(argv[1], "display-clear-image1"))
 			mode = DUMP_DISPLAY_CLEAR_IMAGE1;
 		else if (!strcmp(argv[1], "display-first-clear-image1"))
@@ -191,6 +197,8 @@ int main(int argc, char **argv)
 			     mode == DUMP_DISPLAY_MASKED_CLEAR ||
 			     mode == DUMP_DISPLAY_DEPTH_CLEAR ||
 			     mode == DUMP_DISPLAY_DEPTH_ONLY ||
+			     mode == DUMP_DISPLAY_STENCIL_CLEAR ||
+			     mode == DUMP_DISPLAY_STENCIL_READBACK_16X16 ||
 			     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
 			     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
 			     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16))
@@ -230,7 +238,7 @@ int main(int argc, char **argv)
 	} else if (mode == DUMP_DISPLAY_MASKED_CLEAR) {
 		if (wc3d_build_fragment_clear_masked(
 			    &writer, &target, WC3D_CLEAR_COLOR,
-			    0x44332211, 0x00000000, 0xff00ff00))
+			    0x44332211, 0x00000000, 0xff00ff00, 0))
 			return 3;
 	} else if (mode == DUMP_DISPLAY_DEPTH_CLEAR) {
 		if (wc3d_build_fragment_clear(
@@ -242,6 +250,20 @@ int main(int argc, char **argv)
 		if (wc3d_build_fragment_clear(
 			    &writer, &target, WC3D_CLEAR_DEPTH,
 			    0x00000000, 0x7fffff80))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_STENCIL_CLEAR) {
+		/* ABI 1.34: colour + depth + stencil, value 0x5a through a
+		 * 0xff write-enable mask, so CG_STEN reads 0x0000ff5a. */
+		if (wc3d_build_fragment_clear_masked(
+			    &writer, &target,
+			    WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH |
+			    WC3D_CLEAR_STENCIL,
+			    0xff000000, 0xffffff00, 0xffffffff, 0xff5a))
+			return 3;
+	} else if (mode == DUMP_DISPLAY_STENCIL_READBACK_16X16) {
+		if (wc3d_build_stencil_readback_rect_setup(&writer, &target,
+							  0, 0, 16, 16) ||
+		    wc3d_build_readback_close(&writer))
 			return 3;
 	} else if (mode == DUMP_DISPLAY_CLEAR_IMAGE1) {
 		if (wc3d_build_pbuffer_clear(&writer, &target, 0xff000000))

@@ -166,6 +166,127 @@
 #define WC3C_BLEND_INV_CONSTANT_ALPHA	13u
 #define WC3C_BLEND_SRC_ALPHA_SATURATE	14u
 
+/*
+ * The 16 ternary ROP codes CG_DLCTRL selects (ABI 1.34).
+ *
+ * These are the X11 GX codes, and that is not a coincidence to be re-derived:
+ * __CGValidateFragmentRegisters@00100c52 computes the selector as
+ * `pGC->dwLogicOp & 0xf` over the range __glim_LogicOp@0007dd58 accepts, which
+ * is exactly GL_CLEAR..GL_SET = 0x1500..0x150f.  So the GL enum's low nibble IS
+ * the hardware code, for all 16, with no table.
+ *
+ * `dst := ` describes the result; s is the source (fragment) colour and d the
+ * destination (framebuffer) colour.
+ */
+#define WC3C_ROP_CLEAR		0x0u	/* dst := 0 */
+#define WC3C_ROP_AND		0x1u	/* dst := s & d */
+#define WC3C_ROP_AND_REVERSE	0x2u	/* dst := s & ~d */
+#define WC3C_ROP_COPY		0x3u	/* dst := s -- and the DISABLED value */
+#define WC3C_ROP_AND_INVERTED	0x4u	/* dst := ~s & d */
+#define WC3C_ROP_NOOP		0x5u	/* dst := d */
+#define WC3C_ROP_XOR		0x6u	/* dst := s ^ d */
+#define WC3C_ROP_OR		0x7u	/* dst := s | d */
+#define WC3C_ROP_NOR		0x8u	/* dst := ~(s | d) */
+#define WC3C_ROP_EQUIV		0x9u	/* dst := ~(s ^ d) */
+#define WC3C_ROP_INVERT		0xau	/* dst := ~d */
+#define WC3C_ROP_OR_REVERSE	0xbu	/* dst := s | ~d */
+#define WC3C_ROP_COPY_INVERTED	0xcu	/* dst := ~s */
+#define WC3C_ROP_OR_INVERTED	0xdu	/* dst := ~s | d */
+#define WC3C_ROP_NAND		0xeu	/* dst := ~(s & d) */
+#define WC3C_ROP_SET		0xfu	/* dst := 1 */
+
+/* GL_CLEAR..GL_SET -> the code above; anything else is refused with 0x10. */
+static inline uint32_t wc3c_logicop_from_gl(uint32_t gl_enum)
+{
+	return (gl_enum >= 0x1500u && gl_enum <= 0x150fu) ? (gl_enum & 0xfu)
+							  : 0x10u;
+}
+
+/*
+ * The three-bit stencil operation codes CG_STENCTRL carries, read out of
+ * __CGValidateFragmentRegisters' three arms (fail base 0x00010000, zfail
+ * 0x00080000, zpass 0x00400000).  GL_KEEP contributes nothing, GL_ZERO and
+ * GL_INVERT have explicit arms for 1 and 5, and the generic arm
+ * `((gl_enum & 3) + 1) * base` supplies REPLACE 2 / INCR 3 / DECR 4.
+ *
+ * INCR_WRAP and DECR_WRAP are the plain INCR/DECR code plus that stage's wrap
+ * bit, which is why they are expressed as an OR here rather than as codes 6 and
+ * 7: the vendor's 0x10030000 / 0x10040000 (fail), 0x20180000 / 0x20200000
+ * (zfail) and 0x40c00000 / 0x41000000 (zpass) are code 3/4 with bit 28/29/30.
+ */
+#define WC3C_STENCIL_KEEP	0u
+#define WC3C_STENCIL_ZERO	1u
+#define WC3C_STENCIL_REPLACE	2u
+#define WC3C_STENCIL_INCR	3u
+#define WC3C_STENCIL_DECR	4u
+#define WC3C_STENCIL_INVERT	5u
+#define WC3C_STENCIL_WRAP	8u	/* OR with INCR or DECR */
+#define WC3C_STENCIL_INCR_WRAP	(WC3C_STENCIL_INCR | WC3C_STENCIL_WRAP)
+#define WC3C_STENCIL_DECR_WRAP	(WC3C_STENCIL_DECR | WC3C_STENCIL_WRAP)
+
+static inline int wc3c_stencil_op_valid(uint32_t op)
+{
+	return (op & ~WC3C_STENCIL_WRAP) <= WC3C_STENCIL_INVERT &&
+	       (!(op & WC3C_STENCIL_WRAP) ||
+		(op & ~WC3C_STENCIL_WRAP) == WC3C_STENCIL_INCR ||
+		(op & ~WC3C_STENCIL_WRAP) == WC3C_STENCIL_DECR);
+}
+
+/*
+ * CG_STENCTRL, composed exactly as __CGValidateFragmentRegisters does:
+ *
+ *	 7:0	reference		15:8	value / compare mask
+ *	18:16	fail			21:19	zfail			24:22	zpass
+ *	27:25	compare function	28/29/30 wrap for fail/zfail/zpass
+ *	31	never set by any producer in either binary
+ *
+ * Cross-checked against our own bootstrap capture: 0x0e00ff00 is
+ * (ALWAYS, ref 0, mask 0xff, KEEP/KEEP/KEEP), the OpenGL default.
+ */
+static inline uint32_t wc3c_stencil_control(uint32_t func, uint32_t ref,
+					    uint32_t value_mask,
+					    uint32_t fail, uint32_t zfail,
+					    uint32_t zpass)
+{
+	return (ref & 0xffu) | ((value_mask & 0xffu) << 8) |
+	       ((fail & 7u) << 16) | ((zfail & 7u) << 19) |
+	       ((zpass & 7u) << 22) | ((func & 7u) << 25) |
+	       ((fail & WC3C_STENCIL_WRAP) ? 0x10000000u : 0u) |
+	       ((zfail & WC3C_STENCIL_WRAP) ? 0x20000000u : 0u) |
+	       ((zpass & WC3C_STENCIL_WRAP) ? 0x40000000u : 0u);
+}
+
+/*
+ * CG_STEN.  Bits 15:8 are the write-enable mask and bits 7:0 the clear/fill
+ * value -- so a DRAW sends the mask alone, and only a CLEAR sets the low byte.
+ * Proved by the kernel's CGClear@00011d6a / CGClearPbuffer@00012291, whose
+ * payload word is `(byte)dwClearStencil | (dwStencilWriteMask << 8)`, and by
+ * ICDClear@00010dd4, which builds that mask as `(byte)mask << 8` and leaves it
+ * zero for a colour-or-depth clear.  The DRI's fragment arm rebuilds only
+ * bits 15:8 and preserves the rest, which agrees.
+ */
+static inline uint32_t wc3c_stencil_write_word(uint32_t write_mask)
+{
+	return (write_mask & 0xffu) << 8;
+}
+
+static inline uint32_t wc3c_stencil_clear_word(uint32_t value,
+					      uint32_t write_mask)
+{
+	return (value & 0xffu) | wc3c_stencil_write_word(write_mask);
+}
+
+/*
+ * CG_DLCTRL.  The same code goes in both selector fields, and 0x00330000 --
+ * COPY twice -- is what the producer writes when logic op is disabled.
+ */
+static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
+{
+	uint32_t code = enabled ? (rop & 0xfu) : WC3C_ROP_COPY;
+
+	return code << 16 | code << 20;
+}
+
 /* These deliberately match PIPE_BLEND_* and the vendor equation switch. */
 #define WC3C_BLEND_ADD			0u
 #define WC3C_BLEND_SUBTRACT		1u
@@ -233,13 +354,18 @@
  *   texture 66 (a 13-level mip bind: header + 13 addresses, which is 7 words
  *   more than the 6-address cube bind it replaced as the worst case),
  *   polygon offset 21, polygon stipple 46 (the 43-word Cougar frame and the
- *   3-word geometry polygon-mode pair), fragment 74 (blend + blend colour
+ *   3-word geometry polygon-mode pair), fragment 80 (blend + blend colour
  *   + scissor + destination alpha, plus its vertex modes, plus ABI 1.31's
  *   fog colour 2, 32-word ramp 33, two geometry register pairs 6 and the
- *   fog output-function and selector packets 4)            = 310
- * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 6 = 38
+ *   fog output-function and selector packets 4, plus ABI 1.34's stencil
+ *   control and write-mask pairs 4 and the logic-op pair 2)  = 316
+ * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 6   = 38
+ *
+ * ABI 1.34 adds no ENTRY: its three register pairs go inside the existing
+ * fragment frame, so only the word count moves.  That is the distinction
+ * WC3C_FRAGMENT_STATE_ENTRIES_BASE exists to protect -- see its comment.
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	320u
+#define WC3C_MAX_STATE_BLOCK_WORDS	326u
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
 					 WC3C_MODELVIEW_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
@@ -320,6 +446,43 @@ struct wc3c_fragment_state {
 	 * straight through, so there is one emitter path either way.
 	 */
 	float fog_scale, fog_bias;
+	/*
+	 * ABI 1.34 colour logic operations.  `logicop_rop` is the 4-bit X11 GX ROP
+	 * code, which is also the low nibble of the GL enum -- use
+	 * wc3c_logicop_from_gl() or the WC3C_ROP_* names below.
+	 *
+	 * `prev_logicop` exists for the same reason polygon stipple's does: there
+	 * is no enable bit for this register, so the ROP stays live until something
+	 * overwrites it, and a frame that simply stops emitting it would inherit
+	 * the previous frame's operation.  The pair `logicop || prev_logicop` emits
+	 * the register while it is live AND once more on the transition back off,
+	 * which is what keeps every unrelated stream byte-identical.
+	 *
+	 * Blending is refused alongside it: the vendor emits no blend word at all
+	 * while logic op is enabled, and GL says logic op wins.  A caller with both
+	 * set must clear `blend`.
+	 */
+	int logicop;
+	int prev_logicop;
+	uint32_t logicop_rop;
+	/*
+	 * ABI 1.34 stencil test, ONE FACE (GL 1.3).  Codes are WC3C_STENCIL_*;
+	 * `stencil_ref` and `stencil_value_mask` are 0..255, and the write mask is
+	 * emitted as its own register so a caller may leave the planes read-only
+	 * with `stencil_write_mask` 0.
+	 *
+	 * Unlike logic op this needs no transition form: geometry-mode bit 24 gates
+	 * the whole unit and goes out in every frame, so the two registers are
+	 * emitted only while the test is on -- exactly as the vendor does.
+	 */
+	int stencil;
+	uint32_t stencil_func;		/* 0..7, same encoding as depth_func */
+	uint32_t stencil_ref;
+	uint32_t stencil_value_mask;
+	uint32_t stencil_write_mask;
+	uint32_t stencil_fail;
+	uint32_t stencil_zfail;
+	uint32_t stencil_zpass;
 	/*
 	 * Texturing is not fragment state, but the geometry-mode and vertex-mode
 	 * registers are shared: every validator ORs its own target contribution
@@ -1158,8 +1321,9 @@ static inline uint32_t wc3c_route_word(uint32_t units)
 	return units > 1u ? 0x540800ffu : 0x54ff00ffu;
 }
 
-static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
-					  int blend, int texture, int scissor)
+static inline uint32_t wc3c_geometry_mode_stencil(int depth_test, int alpha_test,
+						 int blend, int texture,
+						 int scissor, int stencil)
 {
 	uint32_t mode = 0x80201000;
 
@@ -1173,7 +1337,27 @@ static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
 		mode |= 0x00020000;
 	if (scissor)
 		mode |= 0x00100000;
+	/*
+	 * ABI 1.34: bit 24 is the stencil-test enable, and it is the ONLY thing
+	 * that gates the unit -- __CGValidateFragmentRegisters' disabled arm does
+	 * nothing but clear it (`dwTcGeometryMode &= 0xfeffffff`), leaving
+	 * CG_STENCTRL and CG_STEN untouched.  That is why the two stencil
+	 * registers need no disable transition of their own.
+	 *
+	 * Bit 28 is GL_DITHER and is deliberately absent: see
+	 * DRM_WILDCAT_FEATURE_LOGICOP.  Its vendor producer is dead code, so the
+	 * bit is unproven and must not be written.
+	 */
+	if (stencil)
+		mode |= 0x01000000;
 	return mode;
+}
+
+static inline uint32_t wc3c_geometry_mode(int depth_test, int alpha_test,
+					  int blend, int texture, int scissor)
+{
+	return wc3c_geometry_mode_stencil(depth_test, alpha_test, blend, texture,
+					  scissor, 0);
 }
 
 static inline void wc3c_put(struct wc3c_stream *s, uint32_t word)
@@ -1736,7 +1920,15 @@ static inline uint32_t wc3c_pack_blend_color(const float rgba[4])
 static inline int
 wc3c_fragment_needs_alpha(const struct wc3c_fragment_state *state)
 {
-	return state && (state->blend ||
+	/*
+	 * Logic op cancels blend's contribution, exactly as the vendor's
+	 * dwEnableFlags bit 0 does: its gate is
+	 * `(bBlendEnabled && !bColorLogicOpEnabled)`.  The emitter refuses the
+	 * pair outright anyway, so this is belt and braces -- but it is the term
+	 * that would silently arm an unsatisfiable vertex mode if the refusal were
+	 * ever relaxed.
+	 */
+	return state && ((state->blend && !state->logicop) ||
 		       (state->alpha_test && state->alpha_func != 0 &&
 			state->alpha_func != 7) ||
 		       (state->destination_alpha && state->alpha_buffer &&
@@ -1926,10 +2118,31 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	int alpha_output;
 	int depth_output;
 	int blend_constant = 0;
+	int logicop_word;
 
 	if (!state || state->depth_func > 7 || state->alpha_func > 7 ||
 	    state->alpha_ref > 255 || state->blend_func > WC3C_BLEND_MAX ||
 	    state->texture_units > 2u ||
+	    /*
+	     * ABI 1.34.  Logic op and blending are mutually exclusive in the
+	     * vendor -- its blend arm emits no word at all while logic op is on --
+	     * and GL agrees that logic op wins.  Refuse rather than pick one.
+	     */
+	    (state->logicop && (state->blend || state->logicop_rop > 0xfu)) ||
+	    (state->stencil &&
+	     (state->stencil_func > 7 || state->stencil_ref > 255 ||
+	      state->stencil_value_mask > 255 ||
+	      state->stencil_write_mask > 255 ||
+	      !wc3c_stencil_op_valid(state->stencil_fail) ||
+	      !wc3c_stencil_op_valid(state->stencil_zfail) ||
+	      !wc3c_stencil_op_valid(state->stencil_zpass))) ||
+	    /* Stencil state with the test off is dead words; the vendor's
+	     * disabled arm emits nothing but the cleared geometry bit. */
+	    (!state->stencil &&
+	     (state->stencil_func || state->stencil_ref ||
+	      state->stencil_value_mask || state->stencil_write_mask ||
+	      state->stencil_fail || state->stencil_zfail ||
+	      state->stencil_zpass)) ||
 	    /*
 	     * Fog is UNTEXTURED ONLY and the kernel refuses the combination too,
 	     * so catch it here rather than build a stream that cannot pass.
@@ -2027,9 +2240,17 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (alpha_effective)
 		alpha_depth |= state->alpha_ref | state->alpha_func << 8;
 
-	geometry_mode = wc3c_geometry_mode(state->depth_test, alpha_effective,
-					  state->blend, state->texture,
-					  state->scissor);
+	/*
+	 * The register is live whenever it is emitted, so it goes out while logic
+	 * op is on AND once more on the transition back off -- the polygon-stipple
+	 * pattern.  Without the second form the previous frame's ROP would stay
+	 * latched, because CG_DLCTRL has no enable bit of its own.
+	 */
+	logicop_word = state->logicop || state->prev_logicop;
+	geometry_mode = wc3c_geometry_mode_stencil(state->depth_test,
+						  alpha_effective, state->blend,
+						  state->texture, state->scissor,
+						  state->stencil);
 	vertex_mode = wc3c_vertex_mode_units(depth_output, alpha_output,
 					     state->texture,
 					     state->texture_units ?
@@ -2057,7 +2278,9 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		    (state->scissor ? 3u : 0u) +
 		    (state->destination_alpha ? 4u : 0u) +
 		    (state->fog ? 2u : 0u) +
-		    (state->fog_ramp_reload ? 33u : 0u));
+		    (state->fog_ramp_reload ? 33u : 0u) +
+		    (state->stencil ? 4u : 0u) +
+		    (logicop_word ? 2u : 0u));
 	wc3c_put(s, 0x5b000002);
 	wc3c_put(s, 0x5a000000);
 	wc3c_put(s, 0x53000000);
@@ -2091,6 +2314,23 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	}
 	wc3c_put(s, WC_CG_LOAD(0x63, CG_ADTSTCTRL));
 	wc3c_put(s, alpha_depth);
+	/*
+	 * ABI 1.34 stencil, in the vendor's own position: its 0x05800000 arm runs
+	 * immediately after the 0x3c7 alpha/depth arm and immediately before the
+	 * 0x40034 blend arm, which is also ascending register order
+	 * (0x20b7 -> 0x20b8 -> 0x20b9 -> 0x20ba).
+	 */
+	if (state->stencil) {
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_STENCTRL));
+		wc3c_put(s, wc3c_stencil_control(state->stencil_func,
+						 state->stencil_ref,
+						 state->stencil_value_mask,
+						 state->stencil_fail,
+						 state->stencil_zfail,
+						 state->stencil_zpass));
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_STEN));
+		wc3c_put(s, wc3c_stencil_write_word(state->stencil_write_mask));
+	}
 	if (state->blend) {
 		wc3c_put(s, WC_CG_LOAD(0x63, CG_BLNDCTRL));
 		wc3c_put(s, blend_control);
@@ -2104,6 +2344,18 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (blend_constant) {
 		wc3c_put(s, WC_CG_LOAD(0x63, CG_BLNDCNSTCLR));
 		wc3c_put(s, state->blend_color);
+	}
+	/*
+	 * ABI 1.34 logic op.  0x20be follows the blend colour's 0x20bb, which is
+	 * both the vendor's code order (its 0xc0400 arm runs after the 0x8 blend
+	 * colour arm) and ascending register order.  It sits BEFORE the legacy
+	 * scissor position below, which has been out of register order since ABI
+	 * 1.12 and is why ABI 1.20 moved scissor to the front of the frame.
+	 */
+	if (logicop_word) {
+		wc3c_put(s, WC_CG_LOAD(0x63, CG_DLCTRL));
+		wc3c_put(s, wc3c_logicop_control(state->logicop,
+						state->logicop_rop));
 	}
 	/*
 	 * Bank 0x63 registers 3 and 4, in ascending register order, exactly as
