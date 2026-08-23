@@ -909,6 +909,17 @@ struct wc3c_texture_state {
 	uint32_t env_mode;
 	uint32_t base_format;
 	/*
+	 * ABI 1.35.  GL_TEXTURE_ENV_COLOR, already packed by
+	 * wc3c_pack_blend_color() -- __glColorToULONG@00105b14, which the vendor
+	 * uses for this word, the blend colour and the border colour alike, is
+	 * the same clamp-and-round with R in the low byte.
+	 *
+	 * Zero is what every stream sent before this field existed, and only
+	 * WC3C_TEXENV_BLEND consumes it, so leaving it zero keeps a
+	 * MODULATE/REPLACE stream byte-identical.
+	 */
+	uint32_t env_color;
+	/*
 	 * The mip chain.  `levels` counts resident levels starting at level 0, so
 	 * 0 and 1 both mean "base level only" and the pre-mipmap behaviour is the
 	 * zero-initialised one.  `level_address[0]` is unused -- level 0's address
@@ -1023,6 +1034,11 @@ static inline uint32_t wc3c_tex_lod_clamp(float min_lod, float max_lod)
  */
 #define WC3C_TEXENV_MODULATE		0u
 #define WC3C_TEXENV_REPLACE		1u
+/*
+ * ABI 1.35.  GL_BLEND -- env mode 0xbe2 in __C3ValidateTexturing's switch.
+ * It is the first mode that reads `env_color`; the other two ignore it.
+ */
+#define WC3C_TEXENV_BLEND		2u
 
 #define WC3C_TEX_BASE_RGBA		0u
 #define WC3C_TEX_BASE_ALPHA		1u
@@ -1052,8 +1068,44 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 			uint32_t *alpha_operand)
 {
 	if (!combine || !rgb_operand || !alpha_operand ||
-	    env_mode > WC3C_TEXENV_REPLACE || unit > 1u)
+	    env_mode > WC3C_TEXENV_BLEND || unit > 1u)
 		return 0;
+
+	/*
+	 * ABI 1.35, GL_BLEND: __C3ValidateTexturing's `envMode == 0xbe2` arm.
+	 * Its ALPHA case is byte-for-byte the GL_MODULATE ALPHA case -- GL says
+	 * so too, since GL_BLEND over a base format with no colour leaves RGB at
+	 * the fragment colour and multiplies the alphas -- so it falls through
+	 * to the shared arms below and only the three colour-bearing cases are
+	 * special.  0x80000 is the extra term the vendor ORs in for LUMINANCE /
+	 * RGB / LUMINANCE_ALPHA / RGBA and 0x1080000 for INTENSITY, on top of
+	 * exactly the GL_MODULATE equation for the same format.
+	 */
+	if (env_mode == WC3C_TEXENV_BLEND) {
+		switch (base_format) {
+		case WC3C_TEX_BASE_RGB:
+		case WC3C_TEX_BASE_LUMINANCE:
+			*combine = unit ? 0x80081200u : 0x80081000u;
+			*rgb_operand = 0x00183221u;
+			*alpha_operand = 0x00000081u;
+			return 1;
+		case WC3C_TEX_BASE_RGBA:
+		case WC3C_TEX_BASE_LUMINANCE_ALPHA:
+			*combine = unit ? 0x800a5200u : 0x800a1000u;
+			*rgb_operand = 0x00183221u;
+			*alpha_operand = 0x00000021u;
+			return 1;
+		case WC3C_TEX_BASE_INTENSITY:
+			*combine = unit ? 0x810a5200u : 0x810a1000u;
+			*rgb_operand = 0x00183221u;
+			*alpha_operand = 0x00183221u;
+			return 1;
+		case WC3C_TEX_BASE_ALPHA:
+			break;		/* identical to GL_MODULATE */
+		default:
+			return 0;
+		}
+	}
 
 	switch (base_format) {
 	case WC3C_TEX_BASE_ALPHA:
@@ -1105,6 +1157,11 @@ wc3c_tex_env_words_valid_unit(uint32_t combine, uint32_t rgb_operand,
 	uint32_t rgb_only = unit ? 0x80001200u : 0x80001000u;
 	uint32_t modulate = unit ? 0x80025200u : 0x80021000u;
 	uint32_t replace = unit ? 0x80000129u : 0x80000108u;
+	/* ABI 1.35, the GL_BLEND arms; GL_BLEND over GL_ALPHA is `alpha_only`
+	 * with the modulate operands and is already covered above. */
+	uint32_t blend_rgb = unit ? 0x80081200u : 0x80081000u;
+	uint32_t blend_rgba = unit ? 0x800a5200u : 0x800a1000u;
+	uint32_t blend_intensity = unit ? 0x810a5200u : 0x810a1000u;
 
 	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
@@ -1114,7 +1171,13 @@ wc3c_tex_env_words_valid_unit(uint32_t combine, uint32_t rgb_operand,
 	       (combine == modulate && rgb_operand == 0x00000021u &&
 		alpha_operand == 0x00000021u) ||
 	       (combine == replace && rgb_operand == 0x00000081u &&
-		alpha_operand == 0x00000081u);
+		alpha_operand == 0x00000081u) ||
+	       (combine == blend_rgb && rgb_operand == 0x00183221u &&
+		alpha_operand == 0x00000081u) ||
+	       (combine == blend_rgba && rgb_operand == 0x00183221u &&
+		alpha_operand == 0x00000021u) ||
+	       (combine == blend_intensity && rgb_operand == 0x00183221u &&
+		alpha_operand == 0x00183221u);
 }
 
 static inline int
@@ -2557,7 +2620,7 @@ wc3c_emit_texture_state_units(
 	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
-	    tex->env_mode > WC3C_TEXENV_REPLACE ||
+	    tex->env_mode > WC3C_TEXENV_BLEND ||
 	    tex->base_format > WC3C_TEX_BASE_INTENSITY) {
 		s->failed = 1;
 		return;
@@ -2637,7 +2700,7 @@ wc3c_emit_texture_state_units(
 		    tex1->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
-		    tex1->env_mode > WC3C_TEXENV_REPLACE ||
+		    tex1->env_mode > WC3C_TEXENV_BLEND ||
 		    tex1->base_format > WC3C_TEX_BASE_INTENSITY ||
 		    !wc3c_tex_extent_valid(tex1->width) ||
 		    !wc3c_tex_extent_valid(tex1->height) ||
@@ -2717,8 +2780,17 @@ wc3c_emit_texture_state_units(
 		 *
 		 * Each unit's combine/RGB/alpha triple comes from the exact vendor
 		 * base-format matrix, with unit 1's two 4-bit source selectors
-		 * carrying 1 instead of 0 so it reads its own texture.  The packed
-		 * environment colour remains zero for the two modes exposed here.
+		 * carrying 1 instead of 0 so it reads its own texture.
+		 *
+		 * The fifth word of each record is stage register 3, the PACKED
+		 * ENVIRONMENT COLOUR (ABI 1.35).  Only GL_BLEND reads it, and
+		 * `env_color` is zero for every other mode, so a MODULATE or
+		 * REPLACE stream is byte-identical to what pre-1.35 emitted.  The
+		 * vendor keeps it in the context and re-sends it with every
+		 * validation regardless of mode (__C3ValidateTexturing's tail
+		 * copies aC3TextureUnitPackets[unit].dwEnvironmentColorPacked
+		 * unconditionally), which is exactly what this does.
+		 *
 		 * With no bound unit-1 texture the vendor explicitly zeroes its
 		 * combine equation and leaves the other three words at their zero
 		 * initialisation, which is what tears the unit down.
@@ -2727,12 +2799,12 @@ wc3c_emit_texture_state_units(
 		wc3c_put(s, combine);
 		wc3c_put(s, rgb_operand);
 		wc3c_put(s, alpha_operand);
-		wc3c_put(s, 0x00000000);
+		wc3c_put(s, tex->env_color);
 		wc3c_put(s, 0x6d01000f);
 		wc3c_put(s, combine1);
 		wc3c_put(s, rgb_operand1);
 		wc3c_put(s, alpha_operand1);
-		wc3c_put(s, 0x00000000);
+		wc3c_put(s, tex1 ? tex1->env_color : 0u);
 		/*
 		 * The sampler group.  With one unit it is broadcast to both
 		 * Cougars, which is what makes a single texture usable by either.

@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	34	/* ABI 1.34: logic op, stencil */
+#define DRM_WILDCAT_ABI_MINOR	35	/* ABI 1.35: texture environment colour */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -187,6 +187,62 @@
  * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 3, 4, 6 and 7.
  */
 #define DRM_WILDCAT_FEATURE_STENCIL	(1ULL << 21)
+/*
+ * ABI 1.35.  GL_TEXTURE_ENV_COLOR, and with it the GL_BLEND texture
+ * environment -- CMD_STATE_TEXTURE's existing frame, no new command class.
+ *
+ * The transport was always there.  Each texture stage is loaded by opcode 0x6d
+ * LoadTexStageRegisters, named on a third binary (the Solaris DDX tracer's
+ * string table at /solaris9/ddxSUNWjfb.so.1 0x69ffc, decoded by
+ * process_cougar@00051930, which is also where the header's shape comes from:
+ * unlike the 0x61-0x64 bank loads it masks the register set with 0xffff, so
+ * bits [23:16] are the STAGE index -- 0xff broadcast, as the RHEL3 kernel's own
+ * 0x6dff0001 teardown uses).  The stage window's four registers are
+ *
+ *	0  combine equation	2  alpha source/operand control
+ *	1  RGB source/operand	3  PACKED ENVIRONMENT COLOUR
+ *
+ * and this driver has been sending register 3 as a hardcoded zero since the
+ * first textured draw.  __C3ValidateTexturing@001037d6 fills it from
+ * `__glColorToULONG(pGC->aTextureUnits[unit].aEnvColor)` under dirty bit 0x80
+ * and stores it into aC3TextureUnitPackets[unit].dwEnvironmentColorPacked,
+ * which its tail copies to words 4 and 9 of the 0x6d pair.
+ *
+ * __glColorToULONG@00105b14 packs R into bits 7:0, G into 15:8, B into 23:16
+ * and A into 31:24, each clamped to [0,1] and rounded as x*255 + 0.5 -- the
+ * identical routine the blend and fog colours use, so wc3c_pack_blend_color
+ * already produces the wire word.
+ *
+ * NOT CG_TXTENVBLNDCLR.  0x20b1 exists and is a real texture-environment blend
+ * colour, but it belongs to the OTHER pipeline: the single-unit CG path's
+ * __CGValidateTexturing@000ffa20 emits {0x63000003, mode, colour} into
+ * CG_TXTENV/CG_TXTENVBLNDCLR, while __C3ValidateTexturing -- the two-unit C3
+ * path this driver transcribes -- emits no bank-0x63 word at all.  A scan of
+ * every 0x63xxxxxx immediate in both RHEL3 binaries finds bank bit 1 set in
+ * exactly two places, both of them the CG path (__CGValidateTexturing and
+ * WCRendInitializeContext's 0x6301cf9f context init); the kernel module never
+ * sets it, and our own transcribed bootstrap's 0x6301fffc deliberately skips
+ * bits 0 and 1.
+ *
+ * GL_BLEND adds four combine triples to the existing vendor matrix, all from
+ * __C3ValidateTexturing's env-mode 0xbe2 arm:
+ *
+ *	ALPHA			the GL_MODULATE alpha arm, unchanged
+ *	RGB / LUMINANCE		0x80081000  0x00183221  0x00000081
+ *	RGBA / LUM_ALPHA	0x800a1000  0x00183221  0x00000021
+ *	INTENSITY		0x810a1000  0x00183221  0x00183221
+ *
+ * (unit 1 adds 0x200 and 0x4000, the same two source-selector terms as every
+ * other arm.)  Nothing else moves: __C3ValidateTexturing's texture-control
+ * cascade -- the run of `combine & 0xf / 0x1e0 / 0x1e00 / 0x3c000 / 0x3c0000 /
+ * 0x7800000` tests it runs on the finished equation, whose 0/0x20000/0x40000
+ * answer becomes dwTextureControl0/1 -- gives every GL_BLEND arm the SAME
+ * answer it gives the GL_MODULATE arm of the same base format (0 on unit 0,
+ * 0x40000 on unit 1), so no other register changes.
+ *
+ * findings/phase8_go_wild/A4_texenv_color_done_2026-08-23.md.
+ */
+#define DRM_WILDCAT_FEATURE_TEXENV_COLOR	(1ULL << 22)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

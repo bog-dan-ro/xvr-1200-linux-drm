@@ -1492,6 +1492,43 @@ int main(void)
 			  0x80000108, 0x81, 0x81 },
 			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_INTENSITY,
 			  0x80000108, 0x81, 0x81 },
+			/*
+			 * ABI 1.35, __C3ValidateTexturing's envMode 0xbe2 arm.
+			 * GL_BLEND over GL_ALPHA is the GL_MODULATE ALPHA triple
+			 * unchanged -- GL defines the same equation for a base
+			 * format with no colour -- so it is listed here too, and
+			 * a change that split them would fail this case.
+			 */
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_ALPHA,
+			  0x80020000, 0x81, 0x21 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGB,
+			  0x80081000, 0x183221, 0x81 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_LUMINANCE,
+			  0x80081000, 0x183221, 0x81 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGBA,
+			  0x800a1000, 0x183221, 0x21 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_LUMINANCE_ALPHA,
+			  0x800a1000, 0x183221, 0x21 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_INTENSITY,
+			  0x810a1000, 0x183221, 0x183221 },
+		};
+		/* Unit 1 is the same matrix with the two 4-bit source selectors
+		 * carrying 1: +0x200 in the RGB one and +0x4000 in the alpha
+		 * one, except the unshifted GL_REPLACE RGBA arm.  Listed rather
+		 * than computed so a change to either side has to agree with a
+		 * transcription. */
+		static const struct {
+			uint32_t env, base, combine;
+		} unit1_cases[] = {
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_ALPHA, 0x80024000 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_RGB, 0x80001200 },
+			{ WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_RGBA, 0x80025200 },
+			{ WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_RGBA, 0x80000129 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_ALPHA, 0x80024000 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGB, 0x80081200 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGBA, 0x800a5200 },
+			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_INTENSITY,
+			  0x810a5200 },
 		};
 		uint32_t combine, rgb, alpha;
 		uint32_t start;
@@ -1505,8 +1542,24 @@ int main(void)
 			      wc3c_tex_env_words_valid(combine, rgb, alpha),
 			      "base-format texture-environment triple matches RHEL3");
 		}
+		for (i = 0; i < sizeof(unit1_cases) / sizeof(unit1_cases[0]); i++) {
+			check(wc3c_tex_env_words_unit(unit1_cases[i].env,
+						      unit1_cases[i].base, 1,
+						      &combine, &rgb, &alpha) &&
+			      combine == unit1_cases[i].combine &&
+			      wc3c_tex_env_words_valid_unit(combine, rgb, alpha, 1),
+			      "unit 1 texture-environment triple matches RHEL3");
+		}
 		check(!wc3c_tex_env_words_valid(0x80020000, 0x21, 0x21),
 		      "reject a cross-combined texture-environment triple");
+		/* The GL_BLEND equations are unit 0's; unit 1 must not accept
+		 * them, and vice versa. */
+		check(!wc3c_tex_env_words_valid_unit(0x800a1000, 0x183221, 0x21, 1) &&
+		      !wc3c_tex_env_words_valid_unit(0x800a5200, 0x183221, 0x21, 0),
+		      "a GL_BLEND triple is refused on the wrong unit");
+		check(!wc3c_tex_env_words_valid(0x800a1000, 0x21, 0x21) &&
+		      !wc3c_tex_env_words_valid(0x80021000, 0x183221, 0x21),
+		      "reject a GL_BLEND equation with GL_MODULATE operands");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "sampler-selector base builds");
@@ -1554,9 +1607,54 @@ int main(void)
 		      words[start + 7] == 0x81 && words[start + 8] == 0x81,
 		      "GL_REPLACE selects combine 0x80000108 with operand 0x81");
 
+		/*
+		 * ABI 1.35.  The fifth word of each 0x6d record is the packed
+		 * environment colour; it was a hardcoded zero before.  Both
+		 * halves matter: a GL_BLEND stream carries it, and every other
+		 * stream must still carry zero or a MODULATE draw is no longer
+		 * byte-identical to what pre-1.35 emitted.
+		 */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "GL_BLEND base builds");
+		tex.env_mode = WC3C_TEXENV_BLEND;
+		tex.base_format = WC3C_TEX_BASE_RGBA;
+		tex.env_color = 0x8033cc19;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 5] == 0x6d00000f &&
+		      words[start + 6] == 0x800a1000 &&
+		      words[start + 7] == 0x00183221 &&
+		      words[start + 8] == 0x00000021 &&
+		      words[start + 9] == 0x8033cc19 &&
+		      words[start + 10] == 0x6d01000f &&
+		      words[start + 14] == 0x00000000,
+		      "GL_BLEND sends the packed environment colour in stage 0 "
+		      "register 3 and leaves the unbound stage 1 at zero");
+
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "environment-colour zero base builds");
+		tex.env_mode = WC3C_TEXENV_MODULATE;
+		tex.env_color = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 9] == 0x00000000 &&
+		      words[start + 14] == 0x00000000,
+		      "a GL_MODULATE stream still carries a zero environment "
+		      "colour in both stage records");
+
+		/* wc3c_pack_blend_color IS __glColorToULONG: red in the low
+		 * byte, alpha in the high one, clamped and rounded. */
+		{
+			static const float rgba[4] = { 1.0f, 0.5f, 0.0f, -1.0f };
+
+			check(wc3c_pack_blend_color(rgba) == 0x000080ff,
+			      "the environment colour packs R low, A high, "
+			      "clamped");
+		}
+
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "out-of-range selector base builds");
-		tex.env_mode = WC3C_TEXENV_REPLACE + 1;
+		tex.env_mode = WC3C_TEXENV_BLEND + 1;
 		wc3c_emit_texture_state(&stream, &tex, NULL);
 		check(stream.failed, "reject an unsupported texture environment");
 

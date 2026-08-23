@@ -337,7 +337,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_FOG |
 				  DRM_WILDCAT_FEATURE_POLY_STIPPLE |
 				  DRM_WILDCAT_FEATURE_LOGICOP |
-				  DRM_WILDCAT_FEATURE_STENCIL;
+				  DRM_WILDCAT_FEATURE_STENCIL |
+				  DRM_WILDCAT_FEATURE_TEXENV_COLOR;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -683,6 +684,16 @@ static bool wc_tex_env_words_valid_unit(u32 combine, u32 rgb_operand,
 	u32 rgb_only = unit ? 0x80001200u : 0x80001000u;
 	u32 modulate = unit ? 0x80025200u : 0x80021000u;
 	u32 replace = unit ? 0x80000129u : 0x80000108u;
+	/*
+	 * ABI 1.35, the GL_BLEND arms of the same matrix (envMode 0xbe2).  Each
+	 * is the GL_MODULATE equation for that base format plus one extra term
+	 * -- 0x80000 for the colour formats, 0x1080000 for INTENSITY -- with the
+	 * RGB operand word 0x183221 instead of 0x21.  GL_BLEND over GL_ALPHA is
+	 * the GL_MODULATE ALPHA triple unchanged and is already accepted above.
+	 */
+	u32 blend_rgb = unit ? 0x80081200u : 0x80081000u;
+	u32 blend_rgba = unit ? 0x800a5200u : 0x800a1000u;
+	u32 blend_intensity = unit ? 0x810a5200u : 0x810a1000u;
 
 	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
@@ -692,7 +703,13 @@ static bool wc_tex_env_words_valid_unit(u32 combine, u32 rgb_operand,
 	       (combine == modulate && rgb_operand == 0x00000021u &&
 		alpha_operand == 0x00000021u) ||
 	       (combine == replace && rgb_operand == 0x00000081u &&
-		alpha_operand == 0x00000081u);
+		alpha_operand == 0x00000081u) ||
+	       (combine == blend_rgb && rgb_operand == 0x00183221u &&
+		alpha_operand == 0x00000081u) ||
+	       (combine == blend_rgba && rgb_operand == 0x00183221u &&
+		alpha_operand == 0x00000021u) ||
+	       (combine == blend_intensity && rgb_operand == 0x00183221u &&
+		alpha_operand == 0x00183221u);
 }
 
 static bool wc_scissor_words_valid(const struct wc3d_target *target,
@@ -1185,10 +1202,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			if (!wc_tex_env_words_valid_unit(combine, rgb_operand,
 							 alpha_operand, 0))
 				return -EINVAL;
+			/*
+			 * off+9 and off+14 are stage register 3, the PACKED
+			 * ENVIRONMENT COLOUR (ABI 1.35).  Any 32-bit value is
+			 * legal: it is four clamped bytes that only reach the
+			 * combiner, it names no memory and selects no routine,
+			 * so there is nothing here to constrain.  Before 1.35
+			 * this driver sent a hardcoded zero and the validator
+			 * required it; the requirement is what is being lifted,
+			 * not a safety property.
+			 */
 			if (wc_cmd_word(cmd, off + 5) != 0x6d00000f ||
-			    wc_cmd_word(cmd, off + 9) != 0x00000000 ||
-			    wc_cmd_word(cmd, off + 10) != 0x6d01000f ||
-			    wc_cmd_word(cmd, off + 14) != 0x00000000)
+			    wc_cmd_word(cmd, off + 10) != 0x6d01000f)
 				return -EINVAL;
 			/*
 			 * ABI 1.24.  Unit 1's triple comes from the same vendor
@@ -3626,8 +3651,19 @@ static void wc_decode_cmd_header(struct seq_file *m, u32 hdr)
 	case 0x63: base = 0x20b0; break;
 	case 0x64: base = 0x20c8; break;
 	case 0x6d:
-		seq_printf(m, WC_DBG_PAD "%u word(s), stage mask 0x%04x\n",
-			   hweight32(hdr & 0xffff) + 1, hdr & 0xffff);
+		/*
+		 * LoadTexStageRegisters is NOT one of the four register-bank
+		 * loads: process_cougar@00051930 in the Solaris DDX masks its
+		 * register set with 0xffff, not 0xffffff, so bits [23:16] are
+		 * the texture STAGE index and 0xff broadcasts to all of them
+		 * (the RHEL3 kernel's own teardown word is 0x6dff0001).  The
+		 * four stage registers are combine equation, RGB source/operand
+		 * control, alpha source/operand control, environment colour.
+		 */
+		seq_printf(m, WC_DBG_PAD
+			   "%u word(s), stage 0x%02x, register mask 0x%04x\n",
+			   hweight32(hdr & 0xffff) + 1, (hdr >> 16) & 0xff,
+			   hdr & 0xffff);
 		return;
 	case 0x6e:
 		seq_printf(m, WC_DBG_PAD "%u word(s), mask 0x%06x\n",
