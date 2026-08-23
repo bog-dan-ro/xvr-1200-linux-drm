@@ -149,6 +149,7 @@ mesa-stream-gate:
 # list is empty today.
 
 ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wc3dstipple \
+		   wc3dlogicop wc3dstencil \
 		   wcauth wcreadback \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  Promoted out of
@@ -224,8 +225,15 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # glwcstipple is the same for the hardware polygon stipple (ABI 1.33): the mask
 # format is pinned by two vendor binaries, but which hardware pixel row 0 lands
 # on is not in either of them, so it is measured.
+# glwclogicop and glwcstencil are the ABI 1.34 pair.  Their direct siblings
+# tests/wc3dlogicop and tests/wc3dstencil pin the HARDWARE rule; these two cover
+# the Mesa layer above it, which is where the risk actually is -- enum
+# pipe_logicop is not in X11 GX order, enum pipe_stencil_op has two more values
+# than the hardware has codes, the stencil reference is separate pipe state, and
+# glReadPixels(GL_STENCIL_INDEX) has to come back from the hardware planes rather
+# than from softpipe's stale shadow.
 # Needs X UP, unlike the EGL probes above.
-GLX_PROBES ?= glwcfog glwcstipple
+GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

@@ -135,6 +135,17 @@ group_drm() {
 	# BAR0 directly, and it is the only cover for the kernel's
 	# CMD_STATE_POLYSTIPPLE validator arm.
 	reg wc3dstipple  120 ./wc3dstipple
+	# ABI 1.34: the two halves of the fragment frame A2/A3 added, each at
+	# the layer no GL test can isolate.  gl-1.0-logicop checks GL's rule,
+	# which is the hardware ROP composed with Gallium's pipe_logicop
+	# ordering (NOT the X11 GX order) and st/mesa's colour handling; the
+	# stencil tests add softpipe's shadow zs surface on top of that.  These
+	# two pin the bottom layer, and they are the only cover for the CLEAR
+	# ioctl's stencil arm, the STENCIL readback, and the validator's
+	# refusals -- including that a client cannot set the unproved dither
+	# bit 28.
+	reg wc3dlogicop  120 ./wc3dlogicop
+	reg wc3dstencil  180 ./wc3dstencil
 	# A fragment clear used to leave shared raster state selected for 3D,
 	# turning the otherwise-green 2D result from 33/0 into 11/22.
 	reg wc2d_after_3d 120 ./wc2dtest
