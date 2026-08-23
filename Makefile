@@ -232,8 +232,14 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # than the hardware has codes, the stencil reference is separate pipe state, and
 # glReadPixels(GL_STENCIL_INDEX) has to come back from the hardware planes rather
 # than from softpipe's stale shadow.
+# glwctexenv is the ABI 1.35 one: the fixed-function texture environment read
+# out of the fragment program rather than guessed.  It covers three modes x six
+# legacy base formats x both spellings of the primary colour (an FS constant or
+# a COLOR varying), 36 checks, and it found two defects that had no test at all
+# -- GL_BLEND rendered as GL_MODULATE, and GL_REPLACE over RGB/LUMINANCE/ALPHA
+# doing the same.
 # Needs X UP, unlike the EGL probes above.
-GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil
+GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

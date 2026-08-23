@@ -13,7 +13,7 @@
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
-#   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop
+#   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwctexenv
 #                                              hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
@@ -162,7 +162,7 @@ x_up
 # gate on a disabled feature either always passes, which gates nothing, or always
 # fails, which blocks everyone.  Run it by hand with WILDCAT_STENCIL=1 while
 # finishing that work, and add it here on the commit that turns stencil on.
-for probe in glwcfog glwcstipple glwclogicop; do
+for probe in glwcfog glwcstipple glwclogicop glwctexenv; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
