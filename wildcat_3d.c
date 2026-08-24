@@ -39,23 +39,48 @@ void wc_3d_context_init(struct wildcat_device *wc)
 void wc_3d_target_update(struct wildcat_device *wc)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
-	struct wc3d_target target;
+	struct wc3d_target display_target, private_target, target;
+	u64 bar0_bytes = pci_resource_len(pdev, 0);
 	u64 generation;
-	int ret;
+	int display_ret, private_ret, ret;
 
-	ret = wc3d_plan_target(&target, wc->width, wc->height, wc->stride_px,
-			       wc->num_cougars, pci_resource_len(pdev, 0),
-			       READ_ONCE(param_display_target));
+	display_ret = wc3d_plan_target(&display_target, wc->width, wc->height,
+				  wc->stride_px, wc->num_cougars,
+				  bar0_bytes, 1);
+	private_ret = wc3d_plan_target(&private_target, wc->width, wc->height,
+				  wc->stride_px, wc->num_cougars,
+				  bar0_bytes, 0);
+	if (!private_ret && READ_ONCE(param_pbuffer_bar0_probe) &&
+	    !READ_ONCE(param_display_target)) {
+		u64 image_span = (u64)wc->stride_px * wc->height * 4;
+		u64 image1 = wc3d_align_u64(image_span, 0x1000);
+
+		private_ret = wc3d_rebase_target(&private_target, image1,
+						  bar0_bytes);
+		if (!private_ret)
+			drm_warn(&wc->drm,
+				 "LAB pbuffer BAR0 probe: explicit target overlays IMAGE1 at global +%08llx / per-Cougar +%08x (PB %08x); reload before normal use\n",
+				 (unsigned long long)image1,
+				 private_target.per_cougar_byte_offset,
+				 private_target.pixel_pitch_base);
+	}
+	ret = READ_ONCE(param_display_target) ? display_ret : private_ret;
+	target = READ_ONCE(param_display_target) ? display_target : private_target;
 	if (!ret && READ_ONCE(param_display_target) &&
 	    READ_ONCE(param_double_buffer)) {
 		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
 	/* Overrides one word of the first-use system image; see the knob. */
+	display_target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
+	private_target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 	target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 
 	mutex_lock(&wc->dma_mutex);
+	wc->context3d.display_target = display_target;
+	wc->context3d.private_target = private_target;
 	wc->context3d.target = target;
+	wc->context3d.target_owner = NULL;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
 	wc->context3d.saved_bdu_valid = false;
@@ -123,10 +148,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	*out_words = 0;
 	*out_first_use = false;
 	*out_execute_table = false;
-	if (!wc->context3d.target.valid ||
-	    wc->context3d.target.width != wc->width ||
-	    wc->context3d.target.height != wc->height ||
-	    wc->context3d.target.stride != wc->stride_px ||
+	if (!wc->context3d.target.valid || !wc->context3d.target.width ||
+	    !wc->context3d.target.height || !wc->context3d.target.stride ||
 	    wc->context3d.target.num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
 	if (client_words > capacity_words)
@@ -198,9 +221,8 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 
 	*out_words = 0;
 	*out_first_use = false;
-	if (!target->valid || target->width != wc->width ||
-	    target->height != wc->height ||
-	    target->stride != wc->stride_px ||
+	if (!target->valid || !target->width || !target->height ||
+	    !target->stride ||
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
 	if (wc3d_build_preamble(&writer, target, first_use) ||
@@ -298,9 +320,8 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 
 	*setup_words = 0;
 	*close_words = 0;
-	if (!target->valid || target->width != wc->width ||
-	    target->height != wc->height ||
-	    target->stride != wc->stride_px ||
+	if (!target->valid || !target->width || !target->height ||
+	    !target->stride ||
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
 	if (!width || !height || x >= target->width || y >= target->height ||

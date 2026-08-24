@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	35	/* ABI 1.35: texture environment colour */
+#define DRM_WILDCAT_ABI_MINOR	36	/* ABI 1.36: kernel-owned offscreen target */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -243,6 +243,8 @@
  * findings/phase8_go_wild/A4_texenv_color_done_2026-08-23.md.
  */
 #define DRM_WILDCAT_FEATURE_TEXENV_COLOR	(1ULL << 22)
+/* Runtime bind of the kernel-owned explicit-base offscreen reservation. */
+#define DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET	(1ULL << 23)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -686,6 +688,32 @@ struct drm_wildcat_wait {
 #define DRM_WILDCAT_WAIT	0x03
 #define DRM_IOCTL_WILDCAT_WAIT \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_WAIT, struct drm_wildcat_wait)
+
+/*
+ * ABI 1.36: bind either the display target or a bounded view of the one
+ * kernel-owned offscreen reservation.  No address, handle or command word
+ * crosses this interface: OFFSCREEN chooses width/height, the kernel derives
+ * pitch and the proved non-zero DRAW/READ base from its reserved VRAM range.
+ *
+ * Target selection is file-owned and globally exclusive.  Closing the owner
+ * or binding DISPLAY restores the live single-buffer display target.  A client
+ * must disable double buffering before selecting OFFSCREEN.
+ */
+#define DRM_WILDCAT_TARGET_DISPLAY	0
+#define DRM_WILDCAT_TARGET_OFFSCREEN	1
+
+struct drm_wildcat_target {
+	__u32 size;		/* = sizeof(struct drm_wildcat_target) */
+	__u32 op;		/* DRM_WILDCAT_TARGET_* */
+	__u32 flags;		/* must be 0 */
+	__u32 width;		/* OFFSCREEN: 1..current display width; DISPLAY: 0 */
+	__u32 height;		/* OFFSCREEN: 1..current display height; DISPLAY: 0 */
+	__u32 reserved[3];	/* must be 0 */
+};
+
+#define DRM_WILDCAT_TARGET	0x08
+#define DRM_IOCTL_WILDCAT_TARGET \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_TARGET, struct drm_wildcat_target)
 
 /*
  * Kernel-built full-drawable fragment clear (ABI 1.5).

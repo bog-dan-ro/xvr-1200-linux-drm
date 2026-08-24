@@ -272,12 +272,17 @@ struct wc_3d_context {
 	 * DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER; NULL means the module-parameter
 	 * default is in force.  Reverted in wildcat_postclose(). */
 	struct drm_file *double_buffer_owner;
+	/* The explicit offscreen target is one kernel reservation shared by the
+	 * device.  Its binding is therefore exclusive and restored on close. */
+	struct drm_file *target_owner;
 	/* Set by DRAW and CLEAR, cleared by SWAP: a swap with this false has no
 	 * new frame to present, so it keeps showing the current one. */
 	bool drawn_since_swap;
 	u8 display_image;
 	u8 draw_image;
 	u64 target_generation;
+	struct wc3d_target display_target;
+	struct wc3d_target private_target;
 	struct wc3d_target target;
 };
 
@@ -532,6 +537,7 @@ extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
+extern int param_pbuffer_bar0_probe;
 extern int param_readback_engine;
 extern int param_line_aa_quality;
 extern int param_alpha_buffer;
@@ -600,6 +606,8 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 			bool alpha_buffer, u32 stencil_word, u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
+int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
+		     bool offscreen, u32 width, u32 height);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		    u32 width, u32 height, u32 depth, u32 address, void *buffer);
 int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,

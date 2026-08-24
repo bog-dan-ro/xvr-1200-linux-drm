@@ -164,8 +164,10 @@ def validate_ifb_init_frames(words: list[int]) -> None:
         raise AssertionError("ifb_init frames do not close at word 63")
 
 
-def canonical_target() -> dict[str, int]:
-    width, height, stride, cougars = 1280, 1024, 2048, 2
+def canonical_target(
+    width: int = 1280, height: int = 1024, stride: int = 2048
+) -> dict[str, int]:
+    cougars = 2
     surface_bytes = stride * height
     image_span = surface_bytes * 4
     image1 = align(image_span, 0x1000)
@@ -202,6 +204,24 @@ def canonical_target() -> dict[str, int]:
         "pixel_pitch_base": pixel_pb,
         "accum_pitch_base": accum_pb,
     }
+
+
+def rebase_target(
+    source: dict[str, int], global_offset: int
+) -> dict[str, int]:
+    target = source.copy()
+    per_cougar_offset = global_offset // 2
+    accum_delta = (target["pitch32"] // 2) * target["tile_rows"]
+
+    target["global_byte_offset"] = global_offset
+    target["per_cougar_byte_offset"] = per_cougar_offset
+    target["pixel_pitch_base"] = (
+        target["pitch32"] << 16
+    ) | (per_cougar_offset >> 14)
+    target["accum_pitch_base"] = (
+        target["pitch64"] << 16
+    ) | (((per_cougar_offset + accum_delta) >> 6) << 8)
+    return target
 
 
 def dynamic_words(
@@ -607,6 +627,8 @@ def main() -> int:
     validate_ifb_init_frames(ifb_init)
     target = canonical_target()
     display_target = canonical_target()
+    rebased_target = rebase_target(target, 0x00800000)
+    small_target = rebase_target(canonical_target(256, 128, 256), 0x02000000)
     expected_first = first_use_words(system, bdu, vertex, target)
     expected_display_first = first_use_words(
         system, bdu, vertex, display_target, display=True
@@ -649,6 +671,11 @@ def main() -> int:
         + expected_display_dynamic_image1
     )
     expected_dynamic = dynamic_words(target)
+    expected_rebased_dynamic = dynamic_words(rebased_target)
+    expected_small_dynamic = dynamic_words(small_target)
+    expected_small_readback = readback_words(
+        small_target, 112, 48, 32, 32
+    )
     expected_pbuffer_clear = pbuffer_clear_words(target)
     expected_first_clear = (
         expected_first + expected_pbuffer_clear + expected_dynamic
@@ -713,6 +740,15 @@ def main() -> int:
 
     actual_first, first_metadata_raw = run_dump(executable, None)
     actual_dynamic, dynamic_metadata_raw = run_dump(executable, "dynamic")
+    actual_rebased_dynamic, rebased_dynamic_metadata_raw = run_dump(
+        executable, "rebased-dynamic"
+    )
+    actual_small_dynamic, small_dynamic_metadata_raw = run_dump(
+        executable, "small-dynamic"
+    )
+    actual_small_readback, small_readback_metadata_raw = run_dump(
+        executable, "small-readback-32x32"
+    )
     actual_pbuffer_clear, pbuffer_clear_metadata_raw = run_dump(
         executable, "pbuffer-clear"
     )
@@ -797,6 +833,21 @@ def main() -> int:
     ) = run_dump(executable, "display-first-clear-image1")
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
+    compare(
+        "descriptor-covered rebased dynamic target",
+        actual_rebased_dynamic,
+        expected_rebased_dynamic,
+    )
+    compare(
+        "bounded 256x128 dynamic target",
+        actual_small_dynamic,
+        expected_small_dynamic,
+    )
+    compare(
+        "bounded 256x128 target readback 32x32",
+        actual_small_readback,
+        expected_small_readback,
+    )
     compare("pbuffer clear", actual_pbuffer_clear, expected_pbuffer_clear)
     compare(
         "first-use plus pbuffer clear and target restore",
@@ -1026,6 +1077,45 @@ def main() -> int:
                 f"oracle {expected_words}"
             )
 
+    for label, raw, expected_target in (
+        (
+            "descriptor-covered rebased dynamic target",
+            rebased_dynamic_metadata_raw,
+            rebased_target,
+        ),
+        (
+            "bounded 256x128 dynamic target",
+            small_dynamic_metadata_raw,
+            small_target,
+        ),
+    ):
+        metadata = parse_metadata(raw)
+        for key, expected in expected_target.items():
+            if metadata.get(key) != expected:
+                raise AssertionError(
+                    f"{label} metadata {key}: builder "
+                    f"{metadata.get(key)!r}, oracle 0x{expected:x}"
+                )
+        if metadata.get("words") != DYNAMIC_WORDS:
+            raise AssertionError(
+                f"{label} metadata words: builder "
+                f"{metadata.get('words')!r}, oracle {DYNAMIC_WORDS}"
+            )
+
+    small_readback_metadata = parse_metadata(small_readback_metadata_raw)
+    for key, expected in small_target.items():
+        if small_readback_metadata.get(key) != expected:
+            raise AssertionError(
+                f"bounded 256x128 target readback metadata {key}: builder "
+                f"{small_readback_metadata.get(key)!r}, oracle 0x{expected:x}"
+            )
+    if small_readback_metadata.get("words") != READBACK_WORDS:
+        raise AssertionError(
+            "bounded 256x128 target readback metadata words: builder "
+            f"{small_readback_metadata.get('words')!r}, "
+            f"oracle {READBACK_WORDS}"
+        )
+
     first_bytes = struct.pack(f"<{len(actual_first)}I", *actual_first)
     dynamic_bytes = struct.pack(f"<{len(actual_dynamic)}I", *actual_dynamic)
     pbuffer_clear_bytes = struct.pack(
@@ -1103,13 +1193,15 @@ def main() -> int:
         for actual, _ in actual_ifb_init_frames
     ]
     print(
-        "PASS: first-use 1871/1871, dynamic 46/46, pbuffer clear 24/24, "
+        "PASS: first-use 1871/1871, dynamic, rebased dynamic, and "
+        "bounded 256x128 dynamic 46/46, pbuffer clear 24/24, "
         "first-use+clear+restore 1941/1941, ifb_init 63/63, "
         "depthvis reset 7/7, fragment flush 9/9, "
         "swap IMAGE0/IMAGE1 17/17, "
         "first-use+clear+restore+depthvis 1948/1948, "
         "ifb_init frames 2/2+25/25+19/19+17/17, and "
         "ifb_init+first-use 1934/1934, readback 1x1, 16x16, 1280x16, "
+        "bounded-target 32x32, "
         "and display-depth 16x16 33/33, execute-address table 92/92, and "
         "first-use+clear+restore+depthvis+execute 2040/2040, and "
         "display-target first-use 1849/1849, dynamic 24/24, "

@@ -2267,6 +2267,126 @@ out:
 }
 
 /*
+ * ABI 1.36 target selection.  The client chooses dimensions, never an address:
+ * every explicit target is a layout-compatible view rebased onto the one
+ * kernel reservation made at modeset.  Switching drains the old target before
+ * publishing the new one, and file ownership prevents two clients from
+ * changing the device-global target underneath each other.
+ */
+int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
+		     bool offscreen, u32 width, u32 height)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_target target;
+	unsigned long irq_flags;
+	u64 generation, seq;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (wc->context3d.target_owner &&
+	    wc->context3d.target_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!wc->context3d.display_target.valid ||
+	    !wc->context3d.private_target.valid) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (offscreen) {
+		u64 reservation_end;
+
+		if (wc->context3d.double_buffered) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (!width || !height ||
+		    width > wc->context3d.display_target.width ||
+		    height > wc->context3d.display_target.height) {
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = wc3d_plan_target(&target, width, height, width,
+					 wc->num_cougars,
+					 pci_resource_len(pdev, 0), 0);
+		if (ret) {
+			ret = -EINVAL;
+			goto out;
+		}
+		reservation_end =
+			(u64)wc->context3d.private_target.global_byte_offset +
+			wc->context3d.private_target.total_bytes;
+		ret = wc3d_rebase_target(
+			&target,
+			wc->context3d.private_target.global_byte_offset,
+			reservation_end);
+		if (ret) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
+	} else {
+		if (width || height) {
+			ret = -EINVAL;
+			goto out;
+		}
+		target = wc->context3d.display_target;
+	}
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	seq = wc->submit_seq_next;
+	if (seq && wc->context3d.machine_3d) {
+		wc_write_gsr(wc, wc->gsr_main);
+		ret = wc_3d_render_finish_locked(wc);
+		if (ret)
+			goto out;
+		spin_lock_irqsave(&wc->irq_lock, irq_flags);
+		if (seq > wc->submit_seq_render_done)
+			WRITE_ONCE(wc->submit_seq_render_done, seq);
+		spin_unlock_irqrestore(&wc->irq_lock, irq_flags);
+		wake_up_all(&wc->submit_wq);
+	}
+
+	wc->context3d.target = target;
+	wc->context3d.target_owner = offscreen ? file : NULL;
+	wc->context3d.double_buffered = false;
+	wc->context3d.display_image = 0;
+	wc->context3d.draw_image = 0;
+	wc->context3d.drawn_since_swap = false;
+	generation = ++wc->context3d.target_generation;
+	drm_info(&wc->drm,
+		 "3D target gen %llu: bound %s %ux%u, BAR0 +%08x, per-Cougar +%08x, PB %08x\n",
+		 (unsigned long long)generation,
+		 offscreen ? "offscreen" : "display", target.width,
+		 target.height, target.global_byte_offset,
+		 target.per_cougar_byte_offset, target.pixel_pitch_base);
+	ret = 0;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/*
  * Return the live display target's depth words in top-first row order.
  *
  * The hardware packet addresses a GL lower-left rectangle and returns its

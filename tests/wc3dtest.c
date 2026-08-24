@@ -51,7 +51,14 @@ static void cache_flush(void) { volatile long s = 0; unsigned i; if (!thrash) re
 }
 static uint32_t next_pow2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 static void bar_rgb(unsigned x, unsigned y, uint8_t *r, uint8_t *g, uint8_t *b)
-{ size_t off = ((size_t)y * STRIDE_PX + x) * 4; *r = bar0[off]; *g = bar0[off+1]; *b = bar0[off+2]; }
+{
+	size_t off = ((size_t)y * STRIDE_PX + x) * 4;
+
+	/* As with every promoted BAR0 oracle, discard the stale first aperture
+	 * access after an engine write and trust the immediate second read. */
+	*r = bar0[off]; *g = bar0[off + 1]; *b = bar0[off + 2];
+	*r = bar0[off]; *g = bar0[off + 1]; *b = bar0[off + 2];
+}
 static void check(int cond, const char *what)
 { printf("  [%s] %s\n", cond ? "PASS" : "FAIL", what); if (cond) pass_count++; else fail_count++; }
 
@@ -73,20 +80,185 @@ static size_t bar_diff(const volatile uint8_t *base, size_t nbytes, size_t step,
 	for (i = 0; i < n; i++) {
 		size_t b = i * step;
 		const volatile uint8_t *q = base + b;
-		if (q[0]==snap[i*3] && q[1]==snap[i*3+1] && q[2]==snap[i*3+2]) continue;
+		uint8_t q0, q1, q2;
+
+		/* The first BAR0 access after an engine write can return one stale
+		 * prefetched line on this host.  Every promoted BAR0 oracle elsewhere
+		 * in this tree reads twice; use the same rule for the private-target
+		 * aperture scan instead of silently comparing the stale first copy. */
+		q0 = q[0]; q1 = q[1]; q2 = q[2];
+		q0 = q[0]; q1 = q[1]; q2 = q[2];
+		if (q0 == snap[i*3] && q1 == snap[i*3+1] &&
+		    q2 == snap[i*3+2])
+			continue;
 		changed++;
 		if (b < lo) lo = b;
 		if (b > hi) hi = b;
 		if (shown < 6) { printf("    [%s] changed @0x%zx: %02x%02x%02x -> %02x%02x%02x\n",
-			label, b, snap[i*3],snap[i*3+1],snap[i*3+2], q[0],q[1],q[2]); shown++; }
+			label, b, snap[i*3], snap[i*3+1], snap[i*3+2],
+			q0, q1, q2); shown++; }
 	}
 	printf("  DIFF[%s] (step %zu, %zu samples): %zu changed, byte range 0x%zx..0x%zx\n",
 	       label, step, n, changed, lo==(size_t)-1?0:lo, hi);
 	return changed;
 }
 
+#define LAYOUT_X 640
+#define LAYOUT_Y 512
+#define LAYOUT_DIM 32
+
+struct layout_marker {
+	unsigned x, y;
+	uint8_t r, g, b;
+};
+
+static const struct layout_marker layout_markers[] = {
+	{   0,   0, 0xc0, 0x20, 0x60 },
+	{  32,   0, 0xc1, 0x21, 0x61 },
+	{   0,  32, 0xc2, 0x22, 0x62 },
+	{  32,  32, 0xc3, 0x23, 0x63 },
+	{ 672, 512, 0xc4, 0x24, 0x64 },
+	{ 640, 544, 0xc5, 0x25, 0x65 },
+	{ 672, 544, 0xc6, 0x26, 0x66 },
+	{1248, 992, 0xc7, 0x27, 0x67 },
+};
+
+struct layout_hit {
+	size_t offset;
+	uint8_t r_slot, g_slot, b_slot;
+};
+
+static int bar_layout_report(size_t bar0_size)
+{
+	struct layout_hit hits[LAYOUT_DIM][LAYOUT_DIM];
+	struct {
+		size_t first, last;
+		unsigned count;
+		uint8_t r_slot, g_slot, b_slot;
+	} markers[sizeof(layout_markers) / sizeof(layout_markers[0])];
+	size_t scan = bar0_size < 0x02000000 ? bar0_size : 0x02000000;
+	unsigned found = 0, consistent = 0, marker_tiles = 0;
+	unsigned x, y, marker;
+	size_t off;
+
+	memset(hits, 0xff, sizeof(hits));
+	memset(markers, 0, sizeof(markers));
+	for (marker = 0; marker < sizeof(markers) / sizeof(markers[0]); marker++)
+		markers[marker].first = SIZE_MAX;
+
+	for (off = 0; off + 4 <= scan; off += 4) {
+		const volatile uint8_t *q = bar0 + off;
+		uint8_t value[4];
+		int r_slot = -1, g_slot = -1, b_slot = -1;
+		unsigned slot;
+
+		/* First access may be stale after the engine write. */
+		for (slot = 0; slot < 4; slot++)
+			value[slot] = q[slot];
+		for (slot = 0; slot < 4; slot++)
+			value[slot] = q[slot];
+
+		for (slot = 0; slot < 4; slot++) {
+			if (value[slot] >= 0x20 && value[slot] <= 0x3f)
+				r_slot = slot;
+			if (value[slot] >= 0x80 && value[slot] <= 0x9f)
+				g_slot = slot;
+			if (value[slot] >= 0x40 && value[slot] <= 0x5f)
+				b_slot = slot;
+		}
+		if (r_slot >= 0 && g_slot >= 0 && b_slot >= 0 &&
+		    r_slot != g_slot && r_slot != b_slot && g_slot != b_slot) {
+			x = value[r_slot] - 0x20;
+			y = value[g_slot] - 0x80;
+			if (value[b_slot] == 0x40 + (x ^ y) &&
+			    hits[y][x].offset == SIZE_MAX) {
+				hits[y][x].offset = off;
+				hits[y][x].r_slot = r_slot;
+				hits[y][x].g_slot = g_slot;
+				hits[y][x].b_slot = b_slot;
+				found++;
+			}
+		}
+
+		for (marker = 0;
+		     marker < sizeof(markers) / sizeof(markers[0]); marker++) {
+			const struct layout_marker *expected =
+				&layout_markers[marker];
+
+			r_slot = g_slot = b_slot = -1;
+			for (slot = 0; slot < 4; slot++) {
+				if (value[slot] == expected->r)
+					r_slot = slot;
+				if (value[slot] == expected->g)
+					g_slot = slot;
+				if (value[slot] == expected->b)
+					b_slot = slot;
+			}
+			if (r_slot < 0 || g_slot < 0 || b_slot < 0 ||
+			    r_slot == g_slot || r_slot == b_slot ||
+			    g_slot == b_slot)
+				continue;
+			if (!markers[marker].count) {
+				markers[marker].first = off;
+				markers[marker].r_slot = r_slot;
+				markers[marker].g_slot = g_slot;
+				markers[marker].b_slot = b_slot;
+			}
+			markers[marker].last = off;
+			markers[marker].count++;
+		}
+	}
+
+	if (found) {
+		uint8_t r_slot = 0xff, g_slot = 0xff, b_slot = 0xff;
+
+		for (y = 0; y < LAYOUT_DIM; y++)
+			for (x = 0; x < LAYOUT_DIM; x++) {
+				if (hits[y][x].offset == SIZE_MAX)
+					continue;
+				if (r_slot == 0xff) {
+					r_slot = hits[y][x].r_slot;
+					g_slot = hits[y][x].g_slot;
+					b_slot = hits[y][x].b_slot;
+				}
+				if (hits[y][x].r_slot == r_slot &&
+				    hits[y][x].g_slot == g_slot &&
+				    hits[y][x].b_slot == b_slot)
+					consistent++;
+			}
+		printf("  LAYOUT coded pixels %u/%u; byte slots R=%u G=%u B=%u; consistent %u/%u\n",
+		       found, LAYOUT_DIM * LAYOUT_DIM, r_slot, g_slot, b_slot,
+		       consistent, found);
+	}
+	for (y = 0; y < LAYOUT_DIM; y++) {
+		printf("  LAYOUT_MAP y=%02u", y);
+		for (x = 0; x < LAYOUT_DIM; x++) {
+			if (hits[y][x].offset == SIZE_MAX)
+				printf(" -");
+			else
+				printf(" %08zx", hits[y][x].offset);
+		}
+		printf("\n");
+	}
+	for (marker = 0; marker < sizeof(markers) / sizeof(markers[0]); marker++) {
+		printf("  TILE_MARKER %u GL(%u,%u) rgb=%02x%02x%02x count=%u range=%08zx..%08zx slots=%u/%u/%u\n",
+		       marker, layout_markers[marker].x,
+		       layout_markers[marker].y, layout_markers[marker].r,
+		       layout_markers[marker].g, layout_markers[marker].b,
+		       markers[marker].count,
+		       markers[marker].first == SIZE_MAX ? 0 :
+			markers[marker].first,
+		       markers[marker].last, markers[marker].r_slot,
+		       markers[marker].g_slot, markers[marker].b_slot);
+		if (markers[marker].count)
+			marker_tiles++;
+	}
+	return found == LAYOUT_DIM * LAYOUT_DIM && consistent == found &&
+	       marker_tiles >= 2 ? 0 : -1;
+}
+
 /* --- command-stream builder (words stored LE) --- */
-static uint32_t cmd[4096];		/* host-order scratch */
+static uint32_t cmd[65536];		/* host-order scratch */
 static uint32_t ncmd;
 static struct drm_wildcat_cmd_entry ent[64];
 static uint32_t nent;
@@ -94,6 +266,80 @@ static void emit(uint32_t w) { cmd[ncmd++] = w; }
 static void emit_f(float f) { union { float f; uint32_t u; } u; u.f = f; emit(u.u); }
 static void begin_entry(uint32_t type) { ent[nent].type = type; ent[nent].offset_words = ncmd; ent[nent].flags = 0; }
 static void end_entry(void) { ent[nent].words = ncmd - ent[nent].offset_words; nent++; }
+
+static float layout_ndc(unsigned coordinate, unsigned extent)
+{
+	return 2.0f * (float)coordinate / (float)extent - 1.0f;
+}
+
+static void layout_emit_vertex(unsigned x, unsigned y,
+			       uint8_t r, uint8_t g, uint8_t b)
+{
+	emit_f((float)r / 255.0f);
+	emit_f((float)g / 255.0f);
+	emit_f((float)b / 255.0f);
+	emit_f(layout_ndc(x, W));
+	emit_f(layout_ndc(y, H));
+	emit_f(0.0f);
+}
+
+static void layout_emit_rect(unsigned x, unsigned y,
+			     unsigned width, unsigned height,
+			     uint8_t r, uint8_t g, uint8_t b)
+{
+	unsigned x1 = x + width, y1 = y + height;
+
+	layout_emit_vertex(x,  y,  r, g, b);
+	layout_emit_vertex(x1, y,  r, g, b);
+	layout_emit_vertex(x1, y1, r, g, b);
+	layout_emit_vertex(x,  y,  r, g, b);
+	layout_emit_vertex(x1, y1, r, g, b);
+	layout_emit_vertex(x,  y1, r, g, b);
+}
+
+/* One exact tile carries a coordinate code in every pixel: R=0x20+x,
+ * G=0x80+y, B=0x40+(x XOR y).  The three disjoint ranges identify component
+ * byte slots without assuming endian or packing.  Eight solid neighboring and
+ * corner tiles identify tile order.  Primitive entries stay below the 9-bit
+ * vertex-count limit and the whole stream remains below the ABI byte cap. */
+static void build_layout_primitives(uint32_t exec_word, uint32_t iva)
+{
+	const unsigned coded = LAYOUT_DIM * LAYOUT_DIM;
+	const unsigned total = coded + sizeof(layout_markers) /
+					       sizeof(layout_markers[0]);
+	unsigned first;
+
+	for (first = 0; first < total; first += 85) {
+		unsigned count = total - first;
+		unsigned item;
+
+		if (count > 85)
+			count = 85;
+		begin_entry(DRM_WILDCAT_CMD_PRIM_TRIANGLES);
+		emit(0x6201433a);
+		emit((exec_word & 0x8ffffbfe) | iva | (count * 6));
+		for (item = first; item < first + count; item++) {
+			if (item < coded) {
+				unsigned x = item % LAYOUT_DIM;
+				unsigned y = item / LAYOUT_DIM;
+
+				layout_emit_rect(LAYOUT_X + x, LAYOUT_Y + y,
+						 1, 1, 0x20 + x, 0x80 + y,
+						 0x40 + (x ^ y));
+			} else {
+				const struct layout_marker *marker =
+					&layout_markers[item - coded];
+
+				layout_emit_rect(marker->x, marker->y,
+						 LAYOUT_DIM, LAYOUT_DIM,
+						 marker->r, marker->g,
+						 marker->b);
+			}
+		}
+		emit(0x61c00000);
+		end_entry();
+	}
+}
 
 /* __TCDefaultBDUState @ DRI 0x233420 (203 words) — the render-context default
  * fragment/material image the vendor DMAs once per context. ABI 1.2 moved this
@@ -232,23 +478,26 @@ static void build_triangle(uint32_t exec_fn, int order)
 	emit(0x1c413002); emit(0x000000c4); emit(0x000000c4);
 	end_entry();
 
-	/* --- C. GL_TRIANGLES primitive: begin framing, 3 verts, end --- */
-	begin_entry(DRM_WILDCAT_CMD_PRIM_TRIANGLES);
-	emit(0x6201433a); emit(begin1);
-	for (v = 0; v < 3; v++) {
-		if (order == 2) {		/* DEGENERATE: all 3 verts coincident -> zero
-						 * coverage; occlusion-probe control */
-			emit_f(1); emit_f(0); emit_f(0);	/* colour */
-			emit_f(0.0f); emit_f(0.0f); emit_f(0.0f);	/* same point */
-		} else if (order == 0) {	/* colour-first [r,g,b,x,y,z] */
-			for (i = 0; i < 6; i++) emit_f(V[v][i]);
-		} else {			/* position-first [x,y,z,r,g,b] */
-			emit_f(V[v][3]); emit_f(V[v][4]); emit_f(V[v][5]);
-			emit_f(V[v][0]); emit_f(V[v][1]); emit_f(V[v][2]);
+	/* --- C. GL_TRIANGLES primitives --- */
+	if (order == 3) {
+		build_layout_primitives(exec_word, iva);
+	} else {
+		begin_entry(DRM_WILDCAT_CMD_PRIM_TRIANGLES);
+		emit(0x6201433a); emit(begin1);
+		for (v = 0; v < 3; v++) {
+			if (order == 2) {	/* DEGENERATE: zero coverage */
+				emit_f(1); emit_f(0); emit_f(0);
+				emit_f(0.0f); emit_f(0.0f); emit_f(0.0f);
+			} else if (order == 0) {
+				for (i = 0; i < 6; i++) emit_f(V[v][i]);
+			} else {
+				emit_f(V[v][3]); emit_f(V[v][4]); emit_f(V[v][5]);
+				emit_f(V[v][0]); emit_f(V[v][1]); emit_f(V[v][2]);
+			}
 		}
+		emit(0x61c00000);
+		end_entry();
 	}
-	emit(0x61c00000);
-	end_entry();
 
 	/* --- D. 7-word PassThrough flush trailer --- */
 	begin_entry(DRM_WILDCAT_CMD_FLUSH_TRAILER);
@@ -263,7 +512,7 @@ static void build_triangle(uint32_t exec_fn, int order)
  * a little-endian image of cmd[].  It used to be a dumb BO -- created, mapped,
  * written, unmapped, passed by handle.
  */
-static uint32_t cmd_le[4096];
+static uint32_t cmd_le[65536];
 
 static const void *pack_cmd_le(void)
 {
@@ -300,6 +549,31 @@ static int clear(uint32_t color)
 	return submit_wait(&s);
 }
 
+static int bind_target(uint32_t op, uint32_t width, uint32_t height)
+{
+	struct drm_wildcat_target target = {
+		.size = sizeof(target),
+		.op = op,
+		.width = width,
+		.height = height,
+	};
+
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_TARGET, &target);
+}
+
+static int clear_target(uint32_t color, uint64_t *sequence)
+{
+	struct drm_wildcat_clear clear = {
+		.size = sizeof(clear),
+		.buffers = DRM_WILDCAT_CLEAR_COLOR,
+		.color = color,
+	};
+	int ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_CLEAR, &clear);
+
+	*sequence = ret ? 0 : clear.out_sequence;
+	return ret;
+}
+
 /* Wait on the separate render-finished fence (never advanced by the DMA IRQ). */
 static int wait_render(uint64_t seq, uint64_t timeout_ns)
 {
@@ -332,6 +606,7 @@ int main(int argc, char **argv)
 	struct drm_mode_create_dumb creq = { 0 };
 	struct drm_wildcat_get_info info = { .size = sizeof(info) };
 	uint32_t crtc_id;
+	unsigned display_w, display_h;
 	int i, bar_fd;
 	size_t map;
 	uint8_t r, g, b;
@@ -365,6 +640,7 @@ int main(int argc, char **argv)
 	}
 	mode = conn->modes[i];
 	W = mode.hdisplay; H = mode.vdisplay; STRIDE_PX = next_pow2(W);
+	display_w = W; display_h = H;
 	crtc_id = res->crtcs[0];
 	printf("mode %ux%u, hw stride %u px\n", W, H, STRIDE_PX);
 
@@ -450,19 +726,83 @@ int main(int argc, char **argv)
 	 * state/primitive/trailer words only; ABI 1.2 prepends the oracle-verified
 	 * privileged bootstrap and private pbuffer target in the kernel. Run only
 	 * with nofbdev=1 so a wedge reboots instead of cascading through fbdev. */
+	int layout_tri = argc > 3 && !strcmp(argv[3], "layout");
+	int bind_small = argc > 3 && !strcmp(argv[3], "bindsmall");
 	int try_tri = (argc > 3 &&
 		       (!strcmp(argv[3], "triangle") ||
-			!strcmp(argv[3], "triangle2")));
+			!strcmp(argv[3], "triangle2") || layout_tri ||
+			bind_small));
 	int repeat_tri = (argc > 3 && !strcmp(argv[3], "triangle2"));
 	printf("\n== native triangle (SUBMIT/DRAW) %s ==\n",
 	       try_tri ? "" : "[skipped — pass 'triangle' to opt in; CAN PANIC]");
 	if (try_tri && (info.features & DRM_WILDCAT_FEATURE_SUBMIT)) {
 		uint32_t sweep_fn = (argc > 4) ? (uint32_t)strtoul(argv[4], NULL, 0) : 0x10;
-		int sweep_order = (argc > 5) ? atoi(argv[5]) : 0;
-		clear(0x00202020);			/* dark background */
+		int sweep_order = layout_tri ? 3 :
+			(argc > 5) ? atoi(argv[5]) : 0;
+
+		if (bind_small) {
+			struct drm_wildcat_submit double_buffer = {
+				.size = sizeof(double_buffer),
+				.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER,
+				.flags = DRM_WILDCAT_DOUBLE_BUFFER_ENABLE,
+			};
+			struct drm_wildcat_target contender_target = {
+				.size = sizeof(contender_target),
+				.op = DRM_WILDCAT_TARGET_DISPLAY,
+			};
+			uint64_t clear_seq;
+			int bret, contender, cret, dbret;
+
+			check(info.features & DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET,
+			      "FEATURE_OFFSCREEN_TARGET advertised");
+			bret = bind_target(DRM_WILDCAT_TARGET_OFFSCREEN,
+					   256, 128);
+			printf("  TARGET OFFSCREEN 256x128 ret %d (errno %d %s)\n",
+			       bret, bret ? errno : 0,
+			       bret ? strerror(errno) : "-");
+			check(bret == 0,
+			      "bind a bounded smaller kernel-owned explicit target");
+			if (bret)
+				exit(3);
+
+			contender = open(card, O_RDWR | O_CLOEXEC);
+			errno = 0;
+			if (contender >= 0)
+				bret = drmIoctl(contender, DRM_IOCTL_WILDCAT_TARGET,
+						 &contender_target);
+			else
+				bret = 0;
+			check(contender >= 0 && bret != 0 && errno == EBUSY,
+			      "a second file cannot replace the owned target");
+			if (contender >= 0)
+				close(contender);
+
+			errno = 0;
+			dbret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT,
+					 &double_buffer);
+			check(dbret != 0 && errno == EOPNOTSUPP,
+			      "double buffering stays isolated from an offscreen target");
+
+			cret = clear_target(0x00202020, &clear_seq);
+			printf("  TARGET CLEAR 202020 ret %d seq %llu (errno %d %s)\n",
+			       cret, (unsigned long long)clear_seq,
+			       cret ? errno : 0, cret ? strerror(errno) : "-");
+			check(cret == 0 && clear_seq != 0,
+			      "typed 3D CLEAR follows the bounded offscreen target");
+			if (cret)
+				exit(3);
+			W = 256;
+			H = 128;
+		}
+		if (!bind_small)
+			clear(0x00202020);		/* dark background */
 		printf("  config: exec_fn=0x%x vertex_order=%d\n", sweep_fn, sweep_order);
 		build_triangle(sweep_fn, sweep_order);
-		dump_stream();
+		if (layout_tri)
+			printf("  layout stream: %u words, %u entries\n", ncmd,
+			       nent);
+		else
+			dump_stream();
 		{
 			struct drm_wildcat_submit s = { .size = sizeof(s),
 				.op = DRM_WILDCAT_SUBMIT_DRAW,
@@ -531,13 +871,16 @@ int main(int argc, char **argv)
 				printf("  FINISH ret %d seq %llu (draw seq %llu), WAIT|RENDER ret %d\n",
 				       fret, (unsigned long long)fin_seq,
 				       (unsigned long long)draw_seq, wret);
-				check(fret == 0 && fin_seq >= draw_seq && wret == 0,
-				      "FINISH drains the triangle and publishes its render fence");
+					check(fret == 0 && fin_seq >= draw_seq && wret == 0,
+					      "FINISH drains the triangle and publishes its render fence");
 				if (fret) {
 					fprintf(stderr, "  *** post-DRAW FINISH failed (%s): sync and REBOOT before further engine ops ***\n",
 						strerror(errno));
-					exit(2);
-				}
+						exit(2);
+					}
+					if (layout_tri)
+						check(bar_layout_report(map) == 0,
+						      "non-zero target tile/row/component layout is fully decoded");
 				/* Present the frame.  On a display target this is
 				 * the drain; nothing is copied or flipped. */
 				{
@@ -589,6 +932,15 @@ int main(int argc, char **argv)
 					exit(2);
 				}
 			}
+		}
+		if (bind_small) {
+			int bret = bind_target(DRM_WILDCAT_TARGET_DISPLAY, 0, 0);
+
+			printf("  TARGET DISPLAY ret %d (errno %d %s)\n", bret,
+			       bret ? errno : 0, bret ? strerror(errno) : "-");
+			check(bret == 0, "restore the display target");
+			W = display_w;
+			H = display_h;
 		}
 	} else {
 		printf("  skipped (FEATURE_SUBMIT not set)\n");
@@ -647,6 +999,34 @@ int main(int argc, char **argv)
 				.flags = ~DRM_WILDCAT_WAIT_RENDER, .sequence = 0 };
 			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_WAIT, &w) != 0,
 			      "reject unknown WAIT flags");
+		}
+		if (info.abi_minor >= 36) {
+			struct drm_wildcat_target target;
+
+			target = (struct drm_wildcat_target) {
+				.size = 4, .op = DRM_WILDCAT_TARGET_DISPLAY };
+			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_TARGET, &target) != 0,
+			      "reject bad TARGET size");
+			target = (struct drm_wildcat_target) {
+				.size = sizeof(target),
+				.op = DRM_WILDCAT_TARGET_DISPLAY, .width = 1 };
+			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_TARGET, &target) != 0,
+			      "reject dimensions on DISPLAY target");
+			target = (struct drm_wildcat_target) {
+				.size = sizeof(target),
+				.op = DRM_WILDCAT_TARGET_OFFSCREEN };
+			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_TARGET, &target) != 0,
+			      "reject zero-sized OFFSCREEN target");
+			target = (struct drm_wildcat_target) {
+				.size = sizeof(target),
+				.op = DRM_WILDCAT_TARGET_OFFSCREEN,
+				.width = display_w + 1, .height = display_h };
+			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_TARGET, &target) != 0,
+			      "reject OFFSCREEN target beyond display bounds");
+			target = (struct drm_wildcat_target) {
+				.size = sizeof(target), .op = 99 };
+			check(drmIoctl(fd, DRM_IOCTL_WILDCAT_TARGET, &target) != 0,
+			      "reject unknown TARGET op");
 		}
 	}
 

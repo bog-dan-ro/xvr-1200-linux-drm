@@ -208,6 +208,16 @@ int param_display_target = 1;
 module_param_named(display_target, param_display_target, int, 0444);
 MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target, 1=render straight into the live display buffer (default)");
 
+/* Lab-only Batch-F experiment.  With display_target=0, place the otherwise
+ * unchanged explicit target over descriptor-covered IMAGE1 instead of the
+ * engine-only allocation after INVALID.  This makes the tiled writes visible
+ * through CPU BAR0 and proves the non-zero base/layout before any binding ABI
+ * is designed.  It deliberately corrupts the display/depth allocations and
+ * therefore requires an isolated nofbdev run followed by a module reload. */
+int param_pbuffer_bar0_probe;
+module_param_named(pbuffer_bar0_probe, param_pbuffer_bar0_probe, int, 0444);
+MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visible IMAGE1 for the isolated Batch-F layout experiment");
+
 /*
  * double_buffer=1 starts with IMAGE0 displayed and routes 3D into hidden
  * IMAGE1.  SWAP drains fragments, selects that image through the proved
@@ -339,6 +349,9 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LOGICOP |
 				  DRM_WILDCAT_FEATURE_STENCIL |
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR;
+		if (wc->context3d.display_target.valid &&
+		    wc->context3d.private_target.valid)
+			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb &&
@@ -3015,6 +3028,29 @@ out:
 	return ret;
 }
 
+static int wildcat_target_ioctl(struct drm_device *dev, void *data,
+				struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_target *a = data;
+	bool offscreen;
+
+	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
+	    a->reserved[1] || a->reserved[2])
+		return -EINVAL;
+	switch (a->op) {
+	case DRM_WILDCAT_TARGET_DISPLAY:
+		offscreen = false;
+		break;
+	case DRM_WILDCAT_TARGET_OFFSCREEN:
+		offscreen = true;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return wc_3d_set_target(wc, file, offscreen, a->width, a->height);
+}
+
 /* Master-only diagnostic access to jfb's four framebuffer engine regions per
  * Cougar.  The engine command producer lives in wildcat_dma.c and is a direct
  * port of jfb's fully typed PM save/restore chain; no raw packet reaches
@@ -3348,6 +3384,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,
 			  DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_TARGET, wildcat_target_ioctl, DRM_AUTH),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
@@ -3361,13 +3398,14 @@ DEFINE_DRM_GEM_FOPS(wildcat_fops);
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
-	bool release_double_buffer;
+	bool release_double_buffer, release_target;
 
 	mutex_lock(&wc->dma_mutex);
 	wc_tex_release_file(wc, file);
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
 	if (release_double_buffer)
 		wc->context3d.double_buffer_owner = NULL;
+	release_target = wc->context3d.target_owner == file;
 	mutex_unlock(&wc->dma_mutex);
 
 	/*
@@ -3376,6 +3414,21 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	 * drawing into whichever IMAGE happens to be hidden.  Takes dma_mutex
 	 * itself, hence outside the section above.
 	 */
+	if (release_target && wc_3d_set_target(wc, file, false, 0, 0)) {
+		/* A wedged/stopping device cannot execute the ordering boundary.
+		 * It rejects further work anyway, but never retain a closing file's
+		 * pointer or private-target policy in persistent context state. */
+		mutex_lock(&wc->dma_mutex);
+		if (wc->context3d.target_owner == file) {
+			wc->context3d.target_owner = NULL;
+			wc->context3d.target = wc->context3d.display_target;
+			wc->context3d.target_generation++;
+		}
+		mutex_unlock(&wc->dma_mutex);
+	}
+	/* Target restoration must come first: an explicit target deliberately
+	 * refuses double buffering.  Once DISPLAY is live, restore the configured
+	 * buffering default for a file that owned both policies. */
 	if (release_double_buffer)
 		wc_3d_set_double_buffer(wc, READ_ONCE(param_double_buffer) &&
 					    READ_ONCE(param_display_target));

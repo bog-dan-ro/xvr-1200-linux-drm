@@ -168,6 +168,48 @@ static inline wc3d_u64 wc3d_align_u64(wc3d_u64 value, wc3d_u64 alignment)
 	return (value + alignment - 1) & ~(alignment - 1);
 }
 
+/* Rebase an already-sized explicit target without changing its layout.  The
+ * helper exists for the bounded BAR0 alias experiment: normal planning puts
+ * the private target after every display/depth/stencil span, in engine-only
+ * DDR, while the experiment deliberately overlays descriptor-covered IMAGE1
+ * so the CPU aperture can witness the exact tiled writes. */
+static inline int
+wc3d_rebase_target(struct wc3d_target *target, wc3d_u64 global_offset,
+		   wc3d_u64 vram_bytes)
+{
+	wc3d_u64 allocation_alignment, per_cougar_offset;
+	wc3d_u64 accum_delta, accum_encoding;
+
+	if (!target->valid || !target->num_cougars || !target->pitch32 ||
+	    !target->pitch64 || !target->tile_rows || !target->total_bytes)
+		return -1;
+	allocation_alignment =
+		(wc3d_u64)target->num_cougars * WC3D_TILE_BYTES;
+	if (global_offset & (allocation_alignment - 1))
+		return -1;
+	per_cougar_offset = global_offset / target->num_cougars;
+	if ((per_cougar_offset & (WC3D_TILE_BYTES - 1)) ||
+	    per_cougar_offset >> 14 > 0xffff ||
+	    global_offset > 0xffffffffu ||
+	    global_offset + target->total_bytes > vram_bytes)
+		return -1;
+
+	/* Exact ogl_ifb_eval_pbuffer@0x11a84c..0x11a8c8 expression. */
+	accum_delta = (target->pitch32 / 2) * target->tile_rows;
+	accum_encoding =
+		((per_cougar_offset + accum_delta) >> 6) << 8;
+	if (accum_encoding > 0xffffffffu)
+		return -1;
+
+	target->global_byte_offset = (wc3d_u32)global_offset;
+	target->per_cougar_byte_offset = (wc3d_u32)per_cougar_offset;
+	target->pixel_pitch_base = (target->pitch32 << 16) |
+		(wc3d_u32)(per_cougar_offset >> 14);
+	target->accum_pitch_base = (target->pitch64 << 16) |
+		(wc3d_u32)accum_encoding;
+	return 0;
+}
+
 /*
  * Reserve one shared two-Cougar allocation after every buffer base installed
  * by wc_modeset.  The extra `bytes` after INVALID conservatively reserves a
@@ -183,7 +225,7 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 	wc3d_u64 depth, stencil, invalid, global_offset;
 	wc3d_u64 per_width, pitch32, pitch64, rows;
 	wc3d_u64 color_per_cougar, accum_per_cougar, total;
-	wc3d_u64 per_cougar_offset, accum_delta, accum_encoding;
+	wc3d_u64 per_cougar_offset;
 	wc3d_u64 allocation_alignment;
 
 	*target = (struct wc3d_target) { 0 };
@@ -216,19 +258,8 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 	    pitch32 > 0xffff || pitch64 > 0xffff ||
 	    per_cougar_offset >> 14 > 0xffff ||
 	    global_offset > 0xffffffffu || total > 0xffffffffu ||
-	    global_offset + total > vram_bytes ||
 	    (per_cougar_offset & (WC3D_TILE_BYTES - 1)) ||
 	    (total & 0x1fff))
-		return -1;
-
-	/*
-	 * Exact ogl_ifb_eval_pbuffer@0x11a84c..0x11a8c8 encoding.
-	 * accum_delta is a vendor tile-count term added to a byte-offset handle;
-	 * its physical interpretation remains deliberately unresolved.
-	 */
-	accum_delta = (pitch32 / 2) * rows;
-	accum_encoding = ((per_cougar_offset + accum_delta) >> 6) << 8;
-	if (accum_encoding > 0xffffffffu)
 		return -1;
 
 	target->valid = 1;
@@ -236,18 +267,12 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 	target->height = height;
 	target->stride = stride;
 	target->num_cougars = num_cougars;
-	target->global_byte_offset = (wc3d_u32)global_offset;
-	target->per_cougar_byte_offset = (wc3d_u32)per_cougar_offset;
 	target->color_bytes_per_cougar = (wc3d_u32)color_per_cougar;
 	target->accum_bytes_per_cougar = (wc3d_u32)accum_per_cougar;
 	target->total_bytes = (wc3d_u32)total;
 	target->pitch32 = (wc3d_u32)pitch32;
 	target->pitch64 = (wc3d_u32)pitch64;
 	target->tile_rows = (wc3d_u32)rows;
-	target->pixel_pitch_base = (wc3d_u32)(pitch32 << 16) |
-				  (wc3d_u32)(per_cougar_offset >> 14);
-	target->accum_pitch_base = (wc3d_u32)(pitch64 << 16) |
-				  (wc3d_u32)accum_encoding;
 	target->explicit_base = display_target ? 0 : 1;
 	target->color_mode = display_target ? WC3D_COLOR_MODE_DISPLAY :
 					     WC3D_COLOR_MODE_PBUFFER;
@@ -258,7 +283,7 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 	target->clip_high[0] = (width - 1) | ((height - 1) << 16);
 	target->plane_mask_control = 0x00030000;
 	target->route = WC3D_ROUTE_BOTH;
-	return 0;
+	return wc3d_rebase_target(target, global_offset, vram_bytes);
 }
 
 /*

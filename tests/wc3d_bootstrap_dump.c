@@ -65,6 +65,9 @@ int main(int argc, char **argv)
 	enum {
 		DUMP_FIRST_USE,
 		DUMP_DYNAMIC,
+		DUMP_REBASED_DYNAMIC,
+		DUMP_SMALL_DYNAMIC,
+		DUMP_SMALL_READBACK_32X32,
 		DUMP_PBUFFER_CLEAR,
 		DUMP_FIRST_USE_CLEAR,
 		DUMP_DEPTHVIS_RESET,
@@ -122,6 +125,12 @@ int main(int argc, char **argv)
 	if (argc == 2) {
 		if (!strcmp(argv[1], "dynamic"))
 			mode = DUMP_DYNAMIC;
+		else if (!strcmp(argv[1], "rebased-dynamic"))
+			mode = DUMP_REBASED_DYNAMIC;
+		else if (!strcmp(argv[1], "small-dynamic"))
+			mode = DUMP_SMALL_DYNAMIC;
+		else if (!strcmp(argv[1], "small-readback-32x32"))
+			mode = DUMP_SMALL_READBACK_32X32;
 		else if (!strcmp(argv[1], "pbuffer-clear"))
 			mode = DUMP_PBUFFER_CLEAR;
 		else if (!strcmp(argv[1], "first-use-clear"))
@@ -190,25 +199,45 @@ int main(int argc, char **argv)
 		mode = DUMP_EXEC_ADDRESS_TABLE;
 		exec_segment = loaded_segment;
 	}
-	if (wc3d_plan_target(&target, 1280, 1024, 2048, 2, 0x08000000,
-			     mode == DUMP_DISPLAY_FIRST_USE ||
-			     mode == DUMP_DISPLAY_DYNAMIC ||
-			     mode == DUMP_DISPLAY_CLEAR ||
-			     mode == DUMP_DISPLAY_MASKED_CLEAR ||
-			     mode == DUMP_DISPLAY_DEPTH_CLEAR ||
-			     mode == DUMP_DISPLAY_DEPTH_ONLY ||
-			     mode == DUMP_DISPLAY_STENCIL_CLEAR ||
-			     mode == DUMP_DISPLAY_STENCIL_READBACK_16X16 ||
-			     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
-			     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
-			     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16))
-		return 2;
+	if (mode == DUMP_SMALL_DYNAMIC || mode == DUMP_SMALL_READBACK_32X32) {
+		if (wc3d_plan_target(&target, 256, 128, 256, 2, 0x08000000,
+				     0) ||
+		    wc3d_rebase_target(&target, 0x02000000, 0x03e00000))
+			return 2;
+	} else {
+		if (wc3d_plan_target(&target, 1280, 1024, 2048, 2,
+				     0x08000000,
+				     mode == DUMP_DISPLAY_FIRST_USE ||
+				     mode == DUMP_DISPLAY_DYNAMIC ||
+				     mode == DUMP_DISPLAY_CLEAR ||
+				     mode == DUMP_DISPLAY_MASKED_CLEAR ||
+				     mode == DUMP_DISPLAY_DEPTH_CLEAR ||
+				     mode == DUMP_DISPLAY_DEPTH_ONLY ||
+				     mode == DUMP_DISPLAY_STENCIL_CLEAR ||
+				     mode == DUMP_DISPLAY_STENCIL_READBACK_16X16 ||
+				     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
+				     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
+				     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16))
+			return 2;
+		if (mode == DUMP_REBASED_DYNAMIC &&
+		    wc3d_rebase_target(&target, 0x00800000, 0x08000000))
+			return 2;
+	}
 	if (mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
 	    mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1) {
 		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
-	if (mode == DUMP_EXEC_ADDRESS_TABLE) {
+	if (mode == DUMP_SMALL_READBACK_32X32) {
+		if (wc3d_build_readback_rect_setup(&writer, &target,
+					       112, 48, 32, 32) ||
+		    wc3d_build_readback_close(&writer))
+			return 3;
+	} else if (mode == DUMP_REBASED_DYNAMIC ||
+		   mode == DUMP_SMALL_DYNAMIC) {
+		if (wc3d_build_preamble(&writer, &target, 0))
+			return 3;
+	} else if (mode == DUMP_EXEC_ADDRESS_TABLE) {
 		if (wc3d_build_execute_address_table(&writer, exec_segment,
 						     exec_segment_bytes,
 						     function_ids)) {
@@ -339,11 +368,13 @@ int main(int argc, char **argv)
 		return 4;
 
 	fprintf(stderr,
-		"words=%u global_byte_offset=%08x per_cougar_byte_offset=%08x "
+		"words=%u width=%u height=%u global_byte_offset=%08x "
+		"per_cougar_byte_offset=%08x "
 		"color_bytes_per_cougar=%08x accum_bytes_per_cougar=%08x "
 		"total_bytes=%08x pitch32=%u pitch64=%u tile_rows=%u "
 		"pixel_pitch_base=%08x accum_pitch_base=%08x\n",
-		writer.count, target.global_byte_offset,
+		writer.count, target.width, target.height,
+		target.global_byte_offset,
 		target.per_cougar_byte_offset, target.color_bytes_per_cougar,
 		target.accum_bytes_per_cougar, target.total_bytes,
 		target.pitch32, target.pitch64, target.tile_rows,
