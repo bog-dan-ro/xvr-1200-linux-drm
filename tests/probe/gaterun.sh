@@ -173,6 +173,19 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
 	if grep -aq "^== PASS" "$log"; then
+		# A7 extends glwcfog with a single-2D-texture arm.  Correct pixels
+		# alone could still be softpipe; require submitted geometry draws and
+		# forbid both fog diversion counters.
+		if [ "$probe" = glwcfog ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
+			   grep -aqE 'diverted to softpipe:.*fog=[1-9][0-9]*' "$log" ||
+			   grep -aqE 'fog dropped on the draw module=[1-9][0-9]*' "$log"; then
+				echo "### GATE FAILED: glwcfog pixels passed without clean native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|wildcat: diverted to softpipe:' "$log" || true
+				exit 1
+			fi
+		fi
 		# glwcstencil once passed all 78 pixels while 68/69 draws ran on
 		# softpipe.  Its process-exit counters are the witness that this gate
 		# measured the hardware path rather than a correct CPU fallback.

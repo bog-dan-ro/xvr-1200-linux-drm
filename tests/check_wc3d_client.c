@@ -2161,6 +2161,76 @@ int main(void)
 		check(stream.failed, "an unreachable stencil op code is refused");
 	}
 
+	/*
+	 * A7 textured fog.  Pass R1 closes the pre-lit, one-unit 2D selector:
+	 * fragment output 0xbf and packed-vertex selector 0x1b.  The same producer
+	 * remains 0xbd without texture, while multitexture and 3D/cube targets are
+	 * deliberately outside the closure.
+	 */
+	{
+		struct wc3c_fragment_state frag;
+		uint32_t output = 0, selector = 0;
+		uint32_t entry_start;
+		unsigned j;
+
+		memset(&frag, 0, sizeof(frag));
+		frag.depth_func = 7;
+		frag.alpha_func = 7;
+		frag.texture = 0x00060000u;
+		frag.texture_units = 1;
+		frag.fog = 1;
+		frag.fog_mode = WC3C_FOG_LINEAR;
+		frag.fog_color = 0;
+		check(wc3c_fog_scale_bias(frag.fog_mode, 10.0f, 50.0f, 1.0f,
+					  &frag.fog_scale, &frag.fog_bias) == 0,
+		      "textured-fog scale and bias build");
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "textured-fog base builds");
+		entry_start = stream.entry_count;
+		wc3c_emit_fragment_state(&stream, &frag);
+		for (j = entry_start; j < stream.entry_count; j++) {
+			uint32_t off = stream.entries[j].offset_words;
+
+			if (words[off] == 0x1c016801u)
+				output = words[off + 1];
+			else if (words[off] == 0x1c01d001u)
+				selector = words[off + 1];
+		}
+		check(!stream.failed && output == 0xbfu && selector == 0x1bu,
+		      "one 2D texture plus fog emits vertex output 0xbf and "
+		      "selector 0x1b");
+
+		frag.texture = 0;
+		frag.texture_units = 0;
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "untextured-fog comparison base builds");
+		entry_start = stream.entry_count;
+		output = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		for (j = entry_start; j < stream.entry_count; j++) {
+			uint32_t off = stream.entries[j].offset_words;
+
+			if (words[off] == 0x1c016801u)
+				output = words[off + 1];
+		}
+		check(!stream.failed && output == 0xbdu,
+		      "untextured fog retains vertex output 0xbd");
+
+		frag.texture = 0x00070000u;
+		frag.texture_units = 1;
+		stream.failed = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(stream.failed,
+		      "fog with a 3D texture remains refused");
+
+		frag.texture = 0x00060000u;
+		frag.texture_units = 2;
+		stream.failed = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		check(stream.failed,
+		      "fog with two texture units remains refused");
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

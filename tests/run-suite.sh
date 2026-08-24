@@ -127,6 +127,10 @@ group_drm() {
 	reg wcvblank     30  ./wcvblank
 	reg wc2dtest     120 ./wc2dtest
 	reg wc3dtest     120 ./wc3dtest
+	# A7: the exact pre-lit fog selector pair.  The positive arms distinguish
+	# untextured output 0xbd from one-2D-texture output 0xbf by pixel colour;
+	# the negative arm mutates 0xbf back to 0xbd and requires -EINVAL.
+	reg wc3dfog      120 ./wc3dfog "$NODE" all
 	# ABI 1.33: the polygon stipple, at the layer the two GL tests cannot
 	# isolate.  glwcstipple and piglit's wc-polygon-stipple both check GL's
 	# rule, which is the hardware's rule composed with st/mesa's row

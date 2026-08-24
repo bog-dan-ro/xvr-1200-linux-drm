@@ -428,10 +428,12 @@ struct wc3c_fragment_state {
 	int destination_alpha;
 	int alpha_buffer;
 	/*
-	 * ABI 1.31 fog, UNTEXTURED ONLY -- the textured vertex output function is
-	 * unproved (see DRM_WILDCAT_FEATURE_FOG).  `fog_ramp_reload` asks for the
-	 * 32-word ramp to go out with this frame; the vendor sends it only when
-	 * the mode changes, and the register keeps its contents otherwise.
+	 * ABI 1.31 fog.  The closed pre-lit path accepts no texture or exactly one
+	 * ordinary 2D texture; its vertex output is 0xbd or 0xbf respectively.
+	 * Multitexture and 3D/cube texture combinations remain refused.
+	 * `fog_ramp_reload` asks for the 32-word ramp to go out with this frame;
+	 * the vendor sends it only when the mode changes, and the register keeps
+	 * its contents otherwise.
 	 * `fog_color` is already packed by wc3c_pack_fog_color().
 	 */
 	int fog;
@@ -2207,11 +2209,15 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	      state->stencil_fail || state->stencil_zfail ||
 	      state->stencil_zpass)) ||
 	    /*
-	     * Fog is UNTEXTURED ONLY and the kernel refuses the combination too,
-	     * so catch it here rather than build a stream that cannot pass.
+	     * Pass R1 closes one textured fog state: the pre-lit, single-unit 2D
+	     * path selects vertex output 0xbf.  Keep every wider combination
+	     * fail-closed rather than extending that proof by analogy.
 	     */
-	    (state->fog && (state->texture || state->texture_units ||
-			    !wc3c_fog_ramp(state->fog_mode))) ||
+	    (state->fog &&
+	     (!wc3c_fog_ramp(state->fog_mode) ||
+	      (state->texture &&
+	       (((state->texture == 1u ? 0x00060000u : state->texture) !=
+		 0x00060000u) || state->texture_units > 1u)))) ||
 	    (state->fog_ramp_reload && !state->fog) ||
 	    /* Two units are 2D-only: the vertex mode's target term is idempotent
 	     * only for equal targets, and wc_vertex_mode_stride returns 0 -- an
@@ -2486,13 +2492,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * unfogged 0xbc/0x1a every draw -- which is also what disarms fog for
 	 * free on the next unfogged draw, with nothing to emit here.
 	 *
-	 * 0xbd is the untextured fog vertex output function.  0x1b is
+	 * 0xbd is the untextured fog vertex output function.  Pass R1 closes 0xbf
+	 * for this driver's pre-lit, one-2D-texture state: unit 0 is enabled, unit
+	 * 1 is disabled, dwTexCoordFunction is 0xa0, no complex-light flag is set,
+	 * and the lighting-selector low nibble is zero.  0x1b remains
 	 * __TC3VertexFunctionTable[0x44]: selector bit value 4 is "texture OR
-	 * fog", so fog asks for the selector a textured draw already uses.
+	 * fog", so either fog form asks for the same packed-vertex selector.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
 	wc3c_put(s, 0x1c016801);
-	wc3c_put(s, 0x000000bd);
+	wc3c_put(s, state->texture ? 0x000000bfu : 0x000000bdu);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */

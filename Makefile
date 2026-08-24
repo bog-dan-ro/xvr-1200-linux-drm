@@ -148,8 +148,8 @@ mesa-stream-gate:
 # fails and XPASS -- which fails the gate -- if it starts passing again.  The
 # list is empty today.
 
-ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wc3dstipple \
-		   wc3dlogicop wc3dstencil \
+ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dfog wc3dtex wc3ddepth \
+		   wc3dstipple wc3dlogicop wc3dstencil \
 		   wcauth wcreadback \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  The group includes

@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	36	/* ABI 1.36: kernel-owned offscreen target */
+#define DRM_WILDCAT_ABI_MINOR	37	/* ABI 1.37: one-2D-texture fog selector */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -74,7 +74,7 @@
  */
 #define DRM_WILDCAT_FEATURE_MULTITEX_COORDS	(1ULL << 17)
 /*
- * ABI 1.31.  Hardware fog for UNTEXTURED triangles.
+ * ABI 1.31.  Hardware fog for triangles.
  *
  * Fog has two producers in the vendor driver, which is why it looked
  * unimplementable while only one had been read.  The fragment validator
@@ -89,10 +89,11 @@
  * (0x3ff = fog factor 1.0), proven three ways in
  * findings/phase7_dri/fog_call_chain_2026-08-21.md section 3.
  *
- * UNTEXTURED ONLY, deliberately.  The vendor's vertex output function is 0xbd
- * for fog without texture, but the textured+fog choice between 0xbd and 0xbf
- * depends on a lighting-selector term this driver has not proved, so a fogged
- * textured draw stays on the CPU rather than guess it.
+ * FEATURE_FOG by itself retains ABI 1.31's untextured contract.  Pass R1 later
+ * closed the exact pre-lit state this driver produces: no texture uses 0xbd,
+ * and one ordinary 2D texture uses 0xbf.  ABI 1.37 advertises that wider state
+ * separately with FEATURE_TEXTURED_FOG.  Multitexture and 3D/cube texture
+ * combinations remain outside that proof and stay refused.
  */
 #define DRM_WILDCAT_FEATURE_FOG		(1ULL << 18)
 /*
@@ -245,6 +246,13 @@
 #define DRM_WILDCAT_FEATURE_TEXENV_COLOR	(1ULL << 22)
 /* Runtime bind of the kernel-owned explicit-base offscreen reservation. */
 #define DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET	(1ULL << 23)
+/*
+ * ABI 1.37.  Fog plus exactly one ordinary 2D texture.  No new register or
+ * command is transported: this bit says the kernel validator accepts the
+ * Pass-R1-closed vertex-output pair 0xbf/0x1b.  FEATURE_FOG is also required;
+ * without this bit a client must retain ABI 1.31's untextured-only boundary.
+ */
+#define DRM_WILDCAT_FEATURE_TEXTURED_FOG	(1ULL << 24)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

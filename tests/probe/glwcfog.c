@@ -23,13 +23,18 @@
  *     (Z_NEAR..Z_FAR), so a coordinate normalised to the depth range cannot
  *     accidentally agree.
  *
- * Method: one full-screen quad per frame at a known eye distance, white on a
- * black fog colour.  GL_LINEAR fog then makes the read-back grey level BE the
- * fog factor f = (end - d)/(end - start) clamped to [0,1], so the measurement
- * is direct and the numbers are printed whether they pass or fail.
+ * Method: one full-screen quad per frame at a known eye distance, first white
+ * and then modulated by a solid non-grey 2D texture, on a black fog colour.
+ * GL_LINEAR fog makes every read-back channel equal to base_channel *
+ * f = (end - d)/(end - start), clamped to [0,1].  The textured arm is the A7
+ * selector gate: it must run natively with vertex output 0xbf, not merely
+ * reproduce the old untextured 0xbd pixels.
  *
  * Run it BOTH ways -- WILDCAT_FOG=1 is the hardware, WILDCAT_FOG=0 diverts to
- * softpipe and is the reference arm.  It refuses to report anything unless
+ * softpipe and is the reference arm.  GLWCFOG_ARM=untextured, textured or
+ * textured-varying selects one diagnostic arm; the gate leaves it unset and
+ * always covers all three.
+ * It refuses to report anything unless
  * GL_RENDERER says the native path is installed, because a probe that silently
  * measured softpipe is exactly how this project has fooled itself before -- and
  * on 2026-08-22 a MISSING statistics line (wildcat_report_drops used to bail out
@@ -108,14 +113,37 @@ int main(void)
 		None
 	};
 	const GLfloat fog_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	static const GLubyte texels[2 * 2 * 4] = {
+		224, 128, 64, 255,  224, 128, 64, 255,
+		224, 128, 64, 255,  224, 128, 64, 255,
+	};
 	Display *dpy;
 	XVisualInfo *vi;
 	GLXContext ctx;
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer;
-	unsigned W, H, i;
+	GLuint texture;
+	const char *arm;
+	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 3;
 	int native;
+
+	arm = getenv("GLWCFOG_ARM");
+	if (arm && *arm) {
+		if (!strcmp(arm, "untextured"))
+			arm_end = 1;
+		else if (!strcmp(arm, "textured")) {
+			arm_first = 1;
+			arm_end = 2;
+		} else if (!strcmp(arm, "textured-varying"))
+			arm_first = 2;
+		else {
+			fprintf(stderr,
+				"GLWCFOG_ARM must be untextured, textured or "
+				"textured-varying\n");
+			return 2;
+		}
+	}
 
 	dpy = XOpenDisplay(NULL);
 	if (!dpy) {
@@ -180,55 +208,100 @@ int main(void)
 	glFogf(GL_FOG_END, FOG_END);
 	glFogfv(GL_FOG_COLOR, fog_color);
 	glEnable(GL_FOG);
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
+		     GL_UNSIGNED_BYTE, texels);
 
-	for (i = 0; i < NPROBE; i++) {
-		const float d = probe_distance[i];
-		/*
-		 * A quad that covers the window at this distance.  With
-		 * glFrustum(-1,1,-1,1,n,f) the visible half-extent at eye
-		 * distance d is d/n; 1.2x guarantees the centre pixel is inside
-		 * it whatever the aspect ratio does.
-		 */
-		const float e = 1.2f * d / Z_NEAR;
-		unsigned char px[4] = { 0, 0, 0, 0 };
-		float want, got;
-		char label[96];
+	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
+		const int textured = arm_index != 0;
+		const int varying_color = arm_index == 2;
+		const unsigned base[3] = {
+			textured ? 224u : 255u,
+			textured ? 128u : 255u,
+			textured ?  64u : 255u,
+		};
 
-		glClearColor(0.0f, 0.0f, 1.0f, 1.0f);	/* blue: never expected */
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-		glLoadIdentity();
-		glTranslatef(0.0f, 0.0f, -d);
-		glColor3f(1.0f, 1.0f, 1.0f);
-		glBegin(GL_QUADS);
-		glVertex3f(-e, -e, 0.0f);
-		glVertex3f( e, -e, 0.0f);
-		glVertex3f( e,  e, 0.0f);
-		glVertex3f(-e,  e, 0.0f);
-		glEnd();
+		printf("\n-- %s fog arm --\n",
+		       varying_color ?
+			"single 2D textured, vertex colour (expect output 0xbf)" :
+		       textured ?
+			"single 2D textured, constant colour (expect output 0xbf)" :
+			"untextured (output 0xbd control)");
+		if (textured)
+			glEnable(GL_TEXTURE_2D);
+		else
+			glDisable(GL_TEXTURE_2D);
 
-		glFinish();
-		glReadPixels((GLint)(W / 2), (GLint)(H / 2), 1, 1, GL_RGBA,
-			     GL_UNSIGNED_BYTE, px);
-		glXSwapBuffers(dpy, win);
+		for (i = 0; i < NPROBE; i++) {
+			const float d = probe_distance[i];
+			/*
+			 * A quad that covers the window at this distance.  With
+			 * glFrustum(-1,1,-1,1,n,f) the visible half-extent at eye
+			 * distance d is d/n; 1.2x guarantees the centre pixel is
+			 * inside it whatever the aspect ratio does.
+			 */
+			const float e = 1.2f * d / Z_NEAR;
+			unsigned char px[4] = { 0, 0, 0, 0 };
+			unsigned want[3], c;
+			float factor;
+			char label[160];
 
-		want = expected_factor(d);
-		got = (float)px[0] / 255.0f;
-		snprintf(label, sizeof(label),
-			 "d=%5.1f  f expected %.3f, measured %.3f  "
-			 "(grey %3u, want %3u)", d, want, got, px[0],
-			 (unsigned)(want * 255.0f + 0.5f));
-		check(fabsf((float)px[0] - want * 255.0f) <= (float)TOL, label);
-		/*
-		 * A blue pixel means the quad never covered the centre, which
-		 * would make the grey comparison meaningless rather than wrong.
-		 */
-		if (px[2] > px[0] + TOL)
-			check(0, "  ...and the quad did not cover the centre "
-			         "(read back the clear colour)");
+			glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glLoadIdentity();
+			glTranslatef(0.0f, 0.0f, -d);
+			glColor3f(1.0f, 1.0f, 1.0f);
+			glBegin(GL_QUADS);
+			glTexCoord2f(0.0f, 0.0f);
+			if (varying_color)
+				glColor3f(1.0f, 1.0f, 1.0f);
+			glVertex3f(-e, -e, 0.0f);
+			glTexCoord2f(1.0f, 0.0f);
+			if (varying_color)
+				glColor3f(1.0f, 1.0f, 1.0f);
+			glVertex3f( e, -e, 0.0f);
+			glTexCoord2f(1.0f, 1.0f);
+			if (varying_color)
+				glColor3f(1.0f, 1.0f, 1.0f);
+			glVertex3f( e,  e, 0.0f);
+			glTexCoord2f(0.0f, 1.0f);
+			if (varying_color)
+				glColor3f(1.0f, 1.0f, 1.0f);
+			glVertex3f(-e,  e, 0.0f);
+			glEnd();
+
+			glFinish();
+			glReadPixels((GLint)(W / 2), (GLint)(H / 2), 1, 1,
+				     GL_RGBA, GL_UNSIGNED_BYTE, px);
+			glXSwapBuffers(dpy, win);
+
+			factor = expected_factor(d);
+			for (c = 0; c < 3; c++)
+				want[c] =
+					(unsigned)(factor * (float)base[c] + 0.5f);
+			snprintf(label, sizeof(label),
+				 "d=%5.1f f=%.3f RGB got %3u/%3u/%3u, want "
+				 "%3u/%3u/%3u", d, factor, px[0], px[1], px[2],
+				 want[0], want[1], want[2]);
+			check(abs((int)px[0] - (int)want[0]) <= TOL &&
+			      abs((int)px[1] - (int)want[1]) <= TOL &&
+			      abs((int)px[2] - (int)want[2]) <= TOL, label);
+			/* The clear is blue and no expected sample is. */
+			if (px[2] > px[0] + TOL)
+				check(0, "  ...and the quad did not cover the "
+				         "centre (read back the clear colour)");
+		}
 	}
 
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
 			: "== PASS: %d failure(s) ==\n", failures);
+	glDeleteTextures(1, &texture);
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);
 	XDestroyWindow(dpy, win);
