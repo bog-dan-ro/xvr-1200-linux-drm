@@ -76,7 +76,11 @@ done
 # screensaver for the duration, and refuse to run without a scanout.
 DISPLAY=$DISPLAY xset s reset 2>/dev/null || true
 DISPLAY=$DISPLAY xset s off 2>/dev/null || true
-CRTCPROBE=${CRTCPROBE:-$(dirname "$0")/wccrtcprobe}
+# Resolve this before the script changes to $MESA below.  Keeping `./wccrtcprobe`
+# made the pre-run gate work from /root/wildcat/bench but silently skipped the
+# post-run gate after `cd /root/mesa`.
+SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
+CRTCPROBE=${CRTCPROBE:-$SCRIPT_DIR/wccrtcprobe}
 if [ -x "$CRTCPROBE" ]; then
 	if ! "$CRTCPROBE" /dev/dri/card0 > "${TMPDIR:-/tmp}/wccrtc.before" 2>&1; then
 		echo "REFUSED: no CRTC is scanning out, so every native draw would be"
