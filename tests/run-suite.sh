@@ -336,6 +336,11 @@ group_mesa() {
 	mesa_run reg glnativeblend        120 2 ./glnativeblend
 	mesa_run reg glnativeblend_current 120 2 ./glnativeblend \
 		GLNATIVE_BLEND_CURRENT=1
+	# ABI 1.36: the production WILDCAT_NATIVE=1 offscreen path.  The first FBO
+	# is rendered natively, staged by ordered engine readback on the bind, then
+	# uploaded and sampled into a second native FBO.  TRACE is part of the gate:
+	# its log distinguishes submitted draws from a pixel-correct softpipe pass.
+	mesa_run reg glnativefbo          180 1 ./glnativefbo WILDCAT_TRACE=1
 }
 
 case "${1:-regression}" in

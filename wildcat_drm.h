@@ -881,14 +881,12 @@ struct drm_wildcat_fb_transfer {
  * glReadPixels return rendered pixels rather than whatever the software
  * rasterizer last put in its own copy of the buffer.
  *
- * Flag zero serves only the display-buffer target, the one `display_target=1`
- * selects, which is the live scanout and is plain linear XRGB8888 in the CPU
- * aperture at the hardware stride.  Reading it is then a bounds-checked copy
- * with no engine involvement.  DRM_WILDCAT_READBACK_DEPTH selects the same
- * display target's hardware depth allocation through the bounded vendor
- * setup -> device-to-host DB read -> close operation.
- *
- * A private pbuffer target (display_target=0) is refused with -EOPNOTSUPP.
+ * Flag zero serves the selected colour target.  A display target is the live
+ * scanout and may use its CPU aperture; ABI 1.36 also serves the authenticated
+ * file's bound OFFSCREEN target through the ordered vendor engine readback.
+ * The latter is the safe staged render-to-texture path: no tiled framebuffer
+ * address crosses the ABI.  DRM_WILDCAT_READBACK_DEPTH/STENCIL still select
+ * only the display target's separately bounded allocations.
  *
  * The caller is responsible for having drained its own rendering first
  * (SUBMIT_FINISH + WAIT_RENDER); this drains the ring and waits for the

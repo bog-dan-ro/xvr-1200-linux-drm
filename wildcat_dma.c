@@ -2374,7 +2374,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	wc->context3d.draw_image = 0;
 	wc->context3d.drawn_since_swap = false;
 	generation = ++wc->context3d.target_generation;
-	drm_info(&wc->drm,
+	drm_dbg(&wc->drm,
 		 "3D target gen %llu: bound %s %ux%u, BAR0 +%08x, per-Cougar +%08x, PB %08x\n",
 		 (unsigned long long)generation,
 		 offscreen ? "offscreen" : "display", target.width,
@@ -2521,7 +2521,7 @@ int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 }
 
 /*
- * Return the live display target's colour pixels in top-first row order,
+ * Return the selected target's colour pixels in top-first row order,
  * using the vendor's ordered engine readback rather than a CPU aperture read.
  *
  * WHY THIS EXISTS.  The aperture read in wildcat_readback_ioctl() is a CPU
@@ -2579,7 +2579,6 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 	if (!wc->context3d.target.valid ||
-	    wc->context3d.target.explicit_base ||
 	    !width || !height || width > WC_READBACK_MAX_WIDTH ||
 	    x >= wc->context3d.target.width ||
 	    y >= wc->context3d.target.height ||

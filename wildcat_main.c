@@ -354,8 +354,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
-		if (wc->truecolor && wc->fb &&
-		    !wc->context3d.target.explicit_base)
+		if (wc->truecolor && wc->fb && wc->context3d.target.valid)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
@@ -3204,12 +3203,11 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
  * DRM_MASTER because only the display owner has any business issuing it.
  */
 /*
- * ABI 1.11/1.22.  Copy a rectangle of the render target to host memory.
- *
- * Only the display-buffer target is served.  Color is a CPU-aperture copy of
- * its linear XRGB8888 image.  ABI 1.22 raw depth uses the separately bounded
- * vendor setup -> DB-read -> close chain.  A private pbuffer
- * (display_target=0) is still refused.
+ * ABI 1.11/1.22/1.36.  Copy a rectangle of the selected render target to host
+ * memory.  The display target may use either the ordered colour engine path or
+ * its CPU aperture; an ABI 1.36 explicit target is colour-only, file-owned and
+ * necessarily uses the ordered engine path.  Depth/stencil remain display-only
+ * until their explicit-base layouts have their own hardware gate.
  */
 static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
@@ -3223,7 +3221,6 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	u32 *row;
 	int ret = 0;
 
-	(void)file;
 	if (a->size != sizeof(*a) ||
 	    (a->flags & ~(DRM_WILDCAT_READBACK_DEPTH |
 			  DRM_WILDCAT_READBACK_STENCIL)) || a->pad0)
@@ -3244,13 +3241,19 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
-	if (!wc->context3d.target.valid ||
-	    wc->context3d.target.explicit_base) {
+	if (!wc->context3d.target.valid) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EOPNOTSUPP;
 	}
-	if (a->x >= wc->width || a->y >= wc->height ||
-	    a->width > wc->width - a->x || a->height > wc->height - a->y) {
+	if (wc->context3d.target.explicit_base &&
+	    (wc->context3d.target_owner != file || depth || stencil)) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EOPNOTSUPP;
+	}
+	if (a->x >= wc->context3d.target.width ||
+	    a->y >= wc->context3d.target.height ||
+	    a->width > wc->context3d.target.width - a->x ||
+	    a->height > wc->context3d.target.height - a->y) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EINVAL;
 	}
@@ -3262,6 +3265,10 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	engine = !depth && !stencil && READ_ONCE(param_readback_engine) &&
 		 a->width <= WC_READBACK_MAX_WIDTH;
+	if (wc->context3d.target.explicit_base && !engine) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EOPNOTSUPP;
+	}
 	row = kvmalloc((depth || stencil || engine) ?
 			 (size_t)row_bytes * a->height : row_bytes,
 			 GFP_KERNEL);

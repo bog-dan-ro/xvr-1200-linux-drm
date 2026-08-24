@@ -152,11 +152,10 @@ ON_TARGET_TESTS := wildcat_info wc2dtest wc3dtest wc3dtex wc3ddepth wc3dstipple 
 		   wc3dlogicop wc3dstencil \
 		   wcauth wcreadback \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch
-# Needs EGL/GBM/GL, so it cannot join the plain loop below.  Promoted out of
-# tests/probe/ on 2026-08-08: it is the only gate on a real EGL window surface's
-# double buffering, and it must be run inside the Mesa devenv with
-# WILDCAT_NATIVE=1 (run-suite.sh does that).
-GL_TESTS        := eglgbmswap glnativeblend
+# Needs EGL/GBM/GL, so it cannot join the plain loop below.  The group includes
+# the real EGL window double-buffer gate and the ABI 1.36 staged FBO gate;
+# every member runs inside the Mesa devenv with explicit native mode.
+GL_TESTS        := eglgbmswap glnativeblend glnativefbo
 GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL -lm
 # GLX benchmarks: full-screen double-buffered GL clients that report a frame
 # rate rather than pass/fail, so they are MEASURED by gaterun.sh (beside
@@ -239,7 +238,8 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # -- GL_BLEND rendered as GL_MODULATE, and GL_REPLACE over RGB/LUMINANCE/ALPHA
 # doing the same.
 # Needs X UP, unlike the EGL probes above.
-GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv
+GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
+	      glxnativepbuffer
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
@@ -260,8 +260,8 @@ probe-deploy:
 			cp $$p /root/wildcat/probe/$$p; \
 		done && \
 		for p in $(GLX_PROBES); do \
-			gcc -O2 -Wall -Wextra -std=c99 -o $$p $$p.c \
-			    $(GLX_BENCH_LIBS) || exit 1; \
+			gcc -O2 -Wall -Wextra -std=c99 -I/usr/include/libdrm \
+			    -o $$p $$p.c $(GLX_BENCH_LIBS) -ldrm || exit 1; \
 			cp $$p /root/wildcat/probe/$$p; \
 		done && echo "probes rebuilt: $(PROBES) $(GL_PROBES) $(GLX_PROBES)"'
 

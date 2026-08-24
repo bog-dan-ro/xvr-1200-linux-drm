@@ -574,6 +574,25 @@ static int clear_target(uint32_t color, uint64_t *sequence)
 	return ret;
 }
 
+static int readback_target(uint32_t x, uint32_t y,
+			   uint32_t width, uint32_t height,
+			   uint32_t flags, uint32_t *pixels)
+{
+	struct drm_wildcat_readback readback = {
+		.size = sizeof(readback),
+		.flags = flags,
+		.x = x,
+		.y = y,
+		.width = width,
+		.height = height,
+		.stride = width * sizeof(*pixels),
+		.data = (uintptr_t)pixels,
+		.data_size = (uint64_t)width * height * sizeof(*pixels),
+	};
+
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_READBACK, &readback);
+}
+
 /* Wait on the separate render-finished fence (never advanced by the DMA IRQ). */
 static int wait_render(uint64_t seq, uint64_t timeout_ns)
 {
@@ -871,16 +890,47 @@ int main(int argc, char **argv)
 				printf("  FINISH ret %d seq %llu (draw seq %llu), WAIT|RENDER ret %d\n",
 				       fret, (unsigned long long)fin_seq,
 				       (unsigned long long)draw_seq, wret);
-					check(fret == 0 && fin_seq >= draw_seq && wret == 0,
-					      "FINISH drains the triangle and publishes its render fence");
+				check(fret == 0 && fin_seq >= draw_seq && wret == 0,
+				      "FINISH drains the triangle and publishes its render fence");
 				if (fret) {
 					fprintf(stderr, "  *** post-DRAW FINISH failed (%s): sync and REBOOT before further engine ops ***\n",
 						strerror(errno));
-						exit(2);
+					exit(2);
+				}
+				if (bind_small) {
+					uint32_t pixels[16 * 8];
+					unsigned mismatch = 0, p;
+					int rbret;
+
+					errno = 0;
+					rbret = readback_target(0, 0, 16, 8, 0,
+								 pixels);
+					printf("  TARGET READBACK 16x8@0,0 ret %d "
+					       "(errno %d %s) first %08x\n",
+					       rbret, rbret ? errno : 0,
+					       rbret ? strerror(errno) : "-",
+					       rbret ? 0 : pixels[0]);
+					check(rbret == 0,
+					      "ordered color READBACK serves the owned explicit target");
+					if (!rbret) {
+						for (p = 0; p < 16 * 8; p++)
+							if ((pixels[p] & 0x00ffffff) !=
+							    0x00202020)
+								mismatch++;
 					}
-					if (layout_tri)
-						check(bar_layout_report(map) == 0,
-						      "non-zero target tile/row/component layout is fully decoded");
+					check(!rbret && mismatch == 0,
+					      "off-triangle pixels retain the typed clear color");
+
+					errno = 0;
+					rbret = readback_target(0, 0, 1, 1,
+								 DRM_WILDCAT_READBACK_DEPTH,
+								 pixels);
+					check(rbret != 0 && errno == EOPNOTSUPP,
+					      "depth readback stays isolated from an explicit color target");
+				}
+				if (layout_tri)
+					check(bar_layout_report(map) == 0,
+					      "non-zero target tile/row/component layout is fully decoded");
 				/* Present the frame.  On a display target this is
 				 * the drain; nothing is copied or flipped. */
 				{

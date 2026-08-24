@@ -14,7 +14,7 @@
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
 #   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
-#                 glwctexenv
+#                 glwctexenv, glxnativepbuffer
 #                                              hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
@@ -150,15 +150,17 @@ x_up
 
 # ---------------------------------------------------------------------------
 # PIXEL GATES, X up.  These are pass/fail, not measurements, and they belong
-# here rather than in a "run these by hand" list: no piglit test can reach them.
-# The native draw path installs only for a full-screen client on the scanout,
-# so piglit's fog, stipple, logic-op and stencil tests all run entirely on
-# softpipe -- they would pass identically with the hardware unit broken.  Each
-# probe refuses to report unless GL_RENDERER says the native path is installed.
+# here rather than in a "run these by hand" list.  A9 lets a narrow colour-only
+# FBO shape use the native path, but Piglit is not a stable hardware witness:
+# many tests use unsupported ZS/multiple-attachment shapes, and a pixel pass
+# alone does not distinguish native execution from softpipe.  These probes use
+# deliberately supported drawables and enforce their native statistics.  Each
+# also refuses to report unless GL_RENDERER says the native path is installed.
 #
 # They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
 # session that adds a feature remembers, the session that regresses it does not.
-for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv; do
+for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
+	     glxnativepbuffer; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -180,6 +182,15 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv; do
 			   grep -aqE 'diverted to softpipe:.*sw-owned-depth=[1-9][0-9]*' "$log"; then
 				echo "### GATE FAILED: glwcstencil pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: diverted to softpipe:' "$log" || true
+				exit 1
+			fi
+		fi
+		if [ "$probe" = glxnativepbuffer ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aq '0 fell back to the draw module' "$log" ||
+			   ! grep -aq 'DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log"; then
+				echo "### GATE FAILED: GLX pbuffer pixels passed without clean native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
 				exit 1
 			fi
 		fi
