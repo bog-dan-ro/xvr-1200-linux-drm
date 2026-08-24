@@ -13,7 +13,8 @@
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
-#   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwctexenv
+#   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
+#                 glwctexenv
 #                                              hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
@@ -157,12 +158,7 @@ x_up
 #
 # They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
 # session that adds a feature remembers, the session that regresses it does not.
-# glwcstencil is deliberately NOT here.  Hardware stencil ships DEFAULT OFF
-# (its zs-shadow ownership is unfinished -- see wildcat_stencil_enabled()), and a
-# gate on a disabled feature either always passes, which gates nothing, or always
-# fails, which blocks everyone.  Run it by hand with WILDCAT_STENCIL=1 while
-# finishing that work, and add it here on the commit that turns stencil on.
-for probe in glwcfog glwcstipple glwclogicop glwctexenv; do
+for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -175,6 +171,18 @@ for probe in glwcfog glwcstipple glwclogicop glwctexenv; do
 		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
 	if grep -aq "^== PASS" "$log"; then
+		# glwcstencil once passed all 78 pixels while 68/69 draws ran on
+		# softpipe.  Its process-exit counters are the witness that this gate
+		# measured the hardware path rather than a correct CPU fallback.
+		if [ "$probe" = glwcstencil ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   grep -aqE 'diverted to softpipe:.*stencil=[1-9][0-9]*' "$log" ||
+			   grep -aqE 'diverted to softpipe:.*sw-owned-depth=[1-9][0-9]*' "$log"; then
+				echo "### GATE FAILED: glwcstencil pixels passed without clean native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: diverted to softpipe:' "$log" || true
+				exit 1
+			fi
+		fi
 		grep -aE "^== PASS" "$log"
 	else
 		echo "### GATE FAILED: $probe -- see $log"
