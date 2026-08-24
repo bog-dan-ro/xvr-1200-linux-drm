@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	37	/* ABI 1.37: one-2D-texture fog selector */
+#define DRM_WILDCAT_ABI_MINOR	38	/* ABI 1.38: typed 2D scanout upload */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -254,6 +254,12 @@
  */
 #define DRM_WILDCAT_FEATURE_TEXTURED_FOG	(1ULL << 24)
 /*
+ * ABI 1.38.  Kernel-constructed 0x31701080 host-image upload into the active
+ * 32-bpp scanout.  The source is copied into page-aligned kernel storage and
+ * every strip stays below the vendor's 0x17f3c-word command-buffer threshold.
+ */
+#define DRM_WILDCAT_FEATURE_2D_UPLOAD		(1ULL << 25)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -397,6 +403,39 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_2D		0x01
 #define DRM_IOCTL_WILDCAT_2D \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_2D, struct drm_wildcat_2d)
+
+/*
+ * Typed host-to-scanout image upload (ABI 1.38).
+ *
+ * This is deliberately separate from struct drm_wildcat_2d: adding a pointer
+ * to that fixed 44-byte request would change its ioctl number.  The destination
+ * is subject to the same ownership rule as FILL/COPY: `handle` must name the
+ * file-owned framebuffer currently bound to the active primary plane.
+ *
+ * `pixels` points to native-endian XRGB8888 rows.  `src_pitch` may include
+ * padding but must cover at least w*4 bytes.  The kernel copies all requested
+ * rows into page-aligned private storage before it submits anything, converts
+ * them to the Wildcat red-low wire order, splits only at whole-row boundaries,
+ * and constructs every FIFO word.  Return 0 means the final 2D primitive has
+ * retired; userspace may immediately reuse or free the source.  No raw command,
+ * MMIO address or target address crosses this ABI.  flags and pad must be 0.
+ */
+struct drm_wildcat_2d_upload {
+	__u32 handle;		/* GEM handle of the active scanout framebuffer */
+	__u32 flags;		/* must be 0 */
+	__u32 dst_x;
+	__u32 dst_y;
+	__u32 w;
+	__u32 h;
+	__u32 src_pitch;	/* bytes between source rows; >= w * 4 */
+	__u32 pad;		/* must be 0 */
+	__u64 pixels;		/* userspace pointer to native XRGB8888 */
+};
+
+#define DRM_WILDCAT_2D_UPLOAD	0x09
+#define DRM_IOCTL_WILDCAT_2D_UPLOAD \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_2D_UPLOAD, \
+		struct drm_wildcat_2d_upload)
 
 /*
  * Native 3D command submission (ABI 1.2, DRM_WILDCAT_FEATURE_SUBMIT).

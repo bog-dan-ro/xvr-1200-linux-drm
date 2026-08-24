@@ -599,6 +599,8 @@ void wc_flush_rect32_dma(struct wildcat_device *wc,
 int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color,
 	     u64 *out_seq);
+int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
+		 const u32 *pixels);
 int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		 u64 *out_seq);
 int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,

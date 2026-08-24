@@ -50,6 +50,7 @@
 #include "wildcat_3d_bootstrap.h"
 #include <linux/math64.h>
 #include <linux/bitops.h>
+#include <linux/overflow.h>
 #include <linux/uaccess.h>
 #include <linux/seq_file.h>
 #include <drm/drm_debugfs.h>
@@ -324,6 +325,9 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		info->features |= DRM_WILDCAT_FEATURE_GEOMETRY_UCODE;
 	if (wc->truecolor)	/* engine FILL/COPY on the IMAGE-plane scanout */
 		info->features |= DRM_WILDCAT_FEATURE_ACCEL_2D;
+	if (wc->truecolor && wc->dma_ok && !wc->raw_dma_blocked &&
+	    !READ_ONCE(wc->dma_stopping) && !wc_engine_is_wedged(wc))
+		info->features |= DRM_WILDCAT_FEATURE_2D_UPLOAD;
 	/* Native 3D submit is available only when the DMA ring, geometry
 	 * dispatcher, two-Cougar topology and kernel-owned tiled target are ready. */
 	if (wc->ring_ok && wc->truecolor && !wc->raw_dma_blocked &&
@@ -432,6 +436,90 @@ static int wildcat_2d_ioctl(struct drm_device *dev, void *data,
 	ret = wc_2d_op(wc, is_copy, a->dst_x, a->dst_y, a->w, a->h,
 		       a->src_x, a->src_y, wc_xrgb_to_rlow(a->color), NULL);
 	drm_gem_object_put(obj);
+	return ret;
+}
+
+/*
+ * Typed host-image upload into the active scanout.  Copy every source row into
+ * page-aligned kernel memory before touching the engine: an EFAULT therefore
+ * cannot leave a partially uploaded rectangle, and the caller's pointer has no
+ * lifetime beyond this ioctl.  wc_2d_upload() owns conversion, whole-row
+ * splitting, FIFO serialization and the render-retired completion boundary.
+ */
+static int wildcat_2d_upload_ioctl(struct drm_device *dev, void *data,
+				    struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_2d_upload *a = data;
+	struct drm_plane *plane = &wc->pipe.plane;
+	struct drm_gem_object *obj;
+	const u8 __user *source;
+	u8 *pixels;
+	size_t row_bytes, total_bytes;
+	u64 last_offset, source_end;
+	bool scanout_match;
+	u32 row;
+	int ret;
+
+	if (a->flags || a->pad || !a->pixels)
+		return -EINVAL;
+	if (!wc->truecolor)
+		return -EOPNOTSUPP;
+	if (!wc->dma_ok || wc->raw_dma_blocked ||
+	    READ_ONCE(wc->dma_stopping))
+		return -EOPNOTSUPP;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (!wc->width || !wc->height)
+		return -EIO;
+	if (!a->w || !a->h || a->w > wc->width || a->h > wc->height ||
+	    a->dst_x > wc->width - a->w || a->dst_y > wc->height - a->h)
+		return -EINVAL;
+	if (check_mul_overflow((size_t)a->w, sizeof(u32), &row_bytes))
+		return -EOVERFLOW;
+	if (a->src_pitch < row_bytes)
+		return -EINVAL;
+	if (check_mul_overflow(row_bytes, (size_t)a->h, &total_bytes) ||
+	    check_mul_overflow((u64)(a->h - 1), (u64)a->src_pitch,
+			       &last_offset) ||
+	    check_add_overflow(last_offset, (u64)row_bytes, &source_end) ||
+	    check_add_overflow(a->pixels, source_end, &source_end))
+		return -EOVERFLOW;
+
+	/* vmalloc is page-aligned even for a small EXA upload. */
+	pixels = vmalloc(total_bytes);
+	if (!pixels)
+		return -ENOMEM;
+	source = u64_to_user_ptr(a->pixels);
+	for (row = 0; row < a->h; row++) {
+		if (copy_from_user(pixels + (size_t)row * row_bytes,
+				   source + (size_t)row * a->src_pitch,
+				   row_bytes)) {
+			ret = -EFAULT;
+			goto out_free;
+		}
+	}
+
+	obj = drm_gem_object_lookup(file, a->handle);
+	if (!obj) {
+		ret = -ENOENT;
+		goto out_free;
+	}
+	drm_modeset_lock(&plane->mutex, NULL);
+	scanout_match = plane->state && plane->state->fb &&
+			plane->state->fb->obj[0] == obj;
+	drm_modeset_unlock(&plane->mutex);
+	if (!scanout_match) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	ret = wc_2d_upload(wc, a->dst_x, a->dst_y, a->w, a->h,
+			   (const u32 *)pixels);
+out_put:
+	drm_gem_object_put(obj);
+out_free:
+	vfree(pixels);
 	return ret;
 }
 
@@ -3407,6 +3495,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,
+			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_AUTH),

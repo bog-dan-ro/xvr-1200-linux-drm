@@ -1272,6 +1272,94 @@ out:
 }
 
 /*
+ * Upload packed native-endian XRGB8888 rows through the RHEL3
+ * 0x31701080 image-write primitive.  The ioctl has already copied `pixels`
+ * into page-aligned kernel storage and proved the active-scanout ownership.
+ *
+ * The 2 MiB shared bounce is larger than the vendor command-buffer envelope;
+ * obey the stricter 0x17f3c-word limit and split only between complete rows.
+ * Each synchronous DMA return makes the bounce reusable.  The final ROP wait
+ * is the separate render-retired boundary promised by ABI 1.38.
+ */
+int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
+		 const u32 *pixels)
+{
+	const unsigned int max_words =
+		min_t(unsigned int, WC_IMGWR_MAX_WORDS,
+		      WC_DMABUF_SIZE / sizeof(u32));
+	const unsigned int cap_px = max_words - WC_IMGWR_OVERHEAD;
+	unsigned int rows_per, ry;
+	int ret = 0;
+
+	if (!pixels || !w || !h)
+		return -EINVAL;
+	if (!wc->dma_ok || wc->raw_dma_blocked ||
+	    READ_ONCE(wc->dma_stopping))
+		return -EOPNOTSUPP;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	rows_per = cap_px / w;
+	if (!rows_per)
+		return -E2BIG;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (!wc_rop_wait(wc->regs)) {
+		ret = -ETIMEDOUT;
+		wc_engine_wedge(wc, "2D upload pre-submit idle timeout");
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_restore_2d_machine_locked(wc);
+	if (ret)
+		goto out;
+
+	for (ry = 0; ry < h; ry += rows_per) {
+		unsigned int strip_rows = min(rows_per, h - ry);
+		unsigned int i, row, column;
+		u32 *bounce = wc->dmabuf;
+
+		i = wc_image_write_hdr(bounce, dx, dy + ry, w, strip_rows);
+		for (row = 0; row < strip_rows; row++) {
+			const u32 *source = pixels + (size_t)(ry + row) * w;
+
+			for (column = 0; column < w; column++)
+				bounce[i++] = wc_xrgb_to_dma(source[column]);
+		}
+		bounce[i++] = cpu_to_le32(0x5a000001);
+		bounce[i++] = cpu_to_le32(0x5b000001);
+		if (WARN_ON_ONCE(i > max_words)) {
+			ret = -E2BIG;
+			goto out;
+		}
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					  i * sizeof(u32), WC_TBUS_FIFO, 0);
+		if (ret)
+			goto out;
+	}
+
+	if (!wc_rop_wait(wc->regs)) {
+		ret = -ETIMEDOUT;
+		wc_engine_wedge(wc, "2D upload completion timeout");
+	}
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/*
  * Full-target fragment clear.  It follows the current 3D target, so it covers
  * private pbuffers, single-buffered IMAGE0 and hidden IMAGE1 without exposing
  * a target address to userspace.  A clear may be the first 3D command: in that
