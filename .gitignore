@@ -11,4 +11,5 @@ modules.order
 .tmp_versions/
 tests/__pycache__/
 tests/check_wc3d_client
+tests/check_wc_scanout
 tests/wc3d_bootstrap_dump

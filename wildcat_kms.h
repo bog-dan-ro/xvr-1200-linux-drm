@@ -61,6 +61,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_mode_config.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_probe_helper.h>
@@ -70,6 +71,7 @@
 #include "wildcat_regs.h"
 #include "wildcat_drm.h"
 #include "wildcat_3d_bootstrap.h"
+#include "wildcat_scanout.h"
 
 /* M11 scanout ring geometry. WC_RING_SLOTS must be a power of two (masked
  * indexing) and WC_RING_SLOTS * WC_CB_BYTES must fit one page (the CBs share a
@@ -331,6 +333,18 @@ struct wildcat_device {
 	bool suppress_1c_vcc_bit1;	/* strap bit7 (1-cougar boards only) */
 	u32 gsr_main, gsr_load, gsr_slave;
 
+	/* drm_simple_display_pipe's initialized vtables, extended only with the
+	 * read-only CG_FRMLN scanout callback and DRM's standard precise-vblank
+	 * timestamp helper.  Keeping per-device copies preserves every simple-pipe
+	 * callback without duplicating the helper's private wrappers.
+	 */
+	struct drm_crtc_funcs crtc_funcs;
+	struct drm_crtc_helper_funcs crtc_helper_funcs;
+	atomic_t scanout_queries;
+	u32 scanout_last_raw;
+	s32 scanout_last_vpos;
+	s32 scanout_last_hpos;
+
 	/* Tomcat firmware state.  Full geometry firmware remains referenced so
 	 * later native-GL work can swap the ARB-imaging overlay segments without
 	 * reparsing or copying Sun's container. */
@@ -552,6 +566,7 @@ extern const struct hwmon_chip_info wc_hwmon_chip;		/* wildcat_i2c.c */
 extern const u32 wc_cmc_console[4];				/* wildcat_modeset.c */
 extern const u64 wildcat_modifiers[];				/* wildcat_cursor.c */
 extern const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs;
+void wc_install_scanout_position(struct wildcat_device *wc);
 extern const struct drm_connector_funcs wildcat_conn_funcs;
 extern const struct drm_connector_helper_funcs wildcat_conn_helper_funcs;
 extern const struct drm_mode_config_funcs wildcat_mode_config_funcs;

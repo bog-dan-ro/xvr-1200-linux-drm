@@ -23,6 +23,7 @@
 
 #define VBLANK_WAITS 120
 #define PAGE_FLIPS 60
+#define ENGINE_DEBUGFS "/sys/kernel/debug/dri/0/wildcat_engine"
 
 struct dumb_fb {
 	uint32_t handle;
@@ -41,6 +42,27 @@ static double elapsed(const struct timespec *a, const struct timespec *b)
 {
 	return (double)(b->tv_sec - a->tv_sec) +
 	       (double)(b->tv_nsec - a->tv_nsec) / 1000000000.0;
+}
+
+static int read_scanout_queries(unsigned int *queries)
+{
+	char line[256];
+	FILE *file = fopen(ENGINE_DEBUGFS, "r");
+
+	if (!file) {
+		perror(ENGINE_DEBUGFS);
+		return -1;
+	}
+	while (fgets(line, sizeof(line), file)) {
+		if (sscanf(line, "scanout_timestamp %u queries", queries) == 1) {
+			fclose(file);
+			return 0;
+		}
+	}
+	fclose(file);
+	fprintf(stderr, "scanout_timestamp line missing from %s\n",
+		ENGINE_DEBUGFS);
+	return -1;
 }
 
 static void page_flip_handler(int fd, unsigned int frame,
@@ -146,6 +168,7 @@ int main(int argc, char **argv)
 	struct timespec t0, t1;
 	drmVBlank vbl = { 0 };
 	unsigned int previous = 0;
+	unsigned int scanout_before, scanout_after;
 	double seconds, hz;
 	int fd, i, ret = 1;
 	int master = 0;
@@ -155,6 +178,8 @@ int main(int argc, char **argv)
 		perror(node);
 		return 1;
 	}
+	if (read_scanout_queries(&scanout_before))
+		goto out;
 
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (i = 0; i < VBLANK_WAITS; i++) {
@@ -181,6 +206,16 @@ int main(int argc, char **argv)
 	}
 	printf("PASS: %d consecutive hardware vblanks in %.3fs (%.3f Hz), last %u\n",
 	       VBLANK_WAITS, seconds, hz, previous);
+	if (read_scanout_queries(&scanout_after))
+		goto out;
+	if ((uint32_t)(scanout_after - scanout_before) < VBLANK_WAITS - 1) {
+		fprintf(stderr,
+			"scanout timestamp: %u queries across %u VRT waits\n",
+			(uint32_t)(scanout_after - scanout_before), VBLANK_WAITS);
+		goto out;
+	}
+	printf("PASS: CG_FRMLN scanout callback served %u precise timestamp queries\n",
+	       (uint32_t)(scanout_after - scanout_before));
 	if (argc > 2 && !strcmp(argv[2], "vblank")) {
 		ret = 0;
 		goto out;

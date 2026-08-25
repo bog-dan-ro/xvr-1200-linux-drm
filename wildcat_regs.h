@@ -89,11 +89,13 @@
  * WC_GSR_BOOT above).  CGGetFrameUsage@0x220c0 uses the safe per-head form
  * (0x101 << head*bitsPerHead) | 0x10f0000 instead.
  *
- * 0x2014 CG_FRMLN is name-only: no producer or consumer has been found in any
- * binary, so "frame/line counter" is the dump's name and nothing more.  It is
- * surfaced beside 0x2059 purely so the two can be compared on hardware, which
- * is the reconciliation R1 section 12 left open.  V1 owns any writing of it. */
-#define WC_CG_FRAME_LINE	0x8050	/* 0x2014 CG_FRMLN -- name only, read */
+ * B1 discharged the 0x2014 CG_FRMLN comparison on XVR-1200 silicon: low 16
+ * bits count half-lines through exactly 2*vtotal, bits 20:16 are a five-bit
+ * frame counter, and bit 21 remains unknown.  V1a reads it for precise DRM
+ * vblank timestamps; it is never written.  The masks and pure decoder live in
+ * wildcat_scanout.h.
+ */
+#define WC_CG_FRAME_LINE	0x8050	/* 0x2014 CG_FRMLN -- scanout read */
 #define WC_CG_DRAW_STAT		0x8164	/* 0x2059 CG_MVDRAWSTAT, read-only */
 #define WC_DRAWSTAT_LINE	0x0000ffff	/* scan line within the frame */
 #define WC_DRAWSTAT_FRAME	0x000f0000	/* frame counter since tracking began */

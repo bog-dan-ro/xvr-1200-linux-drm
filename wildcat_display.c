@@ -174,6 +174,64 @@ wildcat_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
 	return wc_mode_check(to_wildcat(pipe->crtc.dev), mode);
 }
 
+static bool wildcat_get_scanout_position(struct drm_crtc *crtc,
+					 bool in_vblank_irq,
+					 int *vpos, int *hpos,
+					 ktime_t *stime, ktime_t *etime,
+					 const struct drm_display_mode *mode)
+{
+	struct wildcat_device *wc = to_wildcat(crtc->dev);
+	struct wc_scanout_position position;
+	u32 raw;
+
+	(void)in_vblank_irq;
+	if (!crtc->state || !crtc->state->active || !mode->crtc_vtotal ||
+	    !mode->crtc_htotal)
+		return false;
+
+	if (stime)
+		*stime = ktime_get();
+	raw = readl(wc->regs + WC_CG_FRAME_LINE);
+	if (etime)
+		*etime = ktime_get();
+
+	if (wc_decode_scanout_position(raw, mode->crtc_vdisplay,
+				       mode->crtc_vtotal, mode->crtc_htotal,
+				       &position))
+		return false;
+
+	*vpos = position.vpos;
+	*hpos = position.hpos;
+	WRITE_ONCE(wc->scanout_last_raw, raw);
+	WRITE_ONCE(wc->scanout_last_vpos, position.vpos);
+	WRITE_ONCE(wc->scanout_last_hpos, position.hpos);
+	atomic_inc(&wc->scanout_queries);
+
+	return true;
+}
+
+/*
+ * drm_simple_display_pipe_init() installs private static CRTC vtables and has
+ * no scanout-position slots in struct drm_simple_display_pipe_funcs.  Extend
+ * per-device copies before registration, preserving every initialized simple-
+ * pipe callback byte-for-byte and adding only the two timestamp entries.
+ */
+void wc_install_scanout_position(struct wildcat_device *wc)
+{
+	struct drm_crtc *crtc = &wc->pipe.crtc;
+
+	atomic_set(&wc->scanout_queries, 0);
+	wc->crtc_funcs = *crtc->funcs;
+	wc->crtc_funcs.get_vblank_timestamp =
+		drm_crtc_vblank_helper_get_vblank_timestamp;
+	crtc->funcs = &wc->crtc_funcs;
+
+	wc->crtc_helper_funcs = *crtc->helper_private;
+	wc->crtc_helper_funcs.get_scanout_position =
+		wildcat_get_scanout_position;
+	drm_crtc_helper_add(crtc, &wc->crtc_helper_funcs);
+}
+
 static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 				struct drm_crtc_state *crtc_state,
 				struct drm_plane_state *plane_state)

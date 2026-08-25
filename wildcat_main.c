@@ -3866,6 +3866,7 @@ static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
 	u32 csr = readl(wc->regs + WC_STATUS);
 	u32 hdr = readl(wc->regs + WC_CG_LAST_VALID_HDR);
 	u32 drawstat;
+	u32 frame_line;
 	int i;
 
 	seq_printf(m, "cg_csr            0x%08x  %s, %s, %s\n", csr,
@@ -3883,21 +3884,27 @@ static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
 	else
 		seq_puts(m, WC_DBG_PAD "reads zero -- no header recorded\n");
 
-	/*
-	 * Scanout position, from R1's decode of CGFrameTracking.  Two candidate
-	 * sources are printed side by side on purpose: 0x2059's layout is
-	 * derived from the vendor's own arithmetic, while 0x2014 CG_FRMLN is a
-	 * name in a register dump and nothing more.  Comparing them across a
-	 * frame on real hardware is the reconciliation R1 could not do on paper
-	 * (R1 section 12), and it is what a DRM get_scanout_position would need.
+	/* B1 discharged R1's reconciliation on hardware: CG_FRMLN is the beam
+	 * position in half-lines; CG_MVDRAWSTAT remains an unarmed zero.
 	 */
 	drawstat = readl(wc->regs + WC_CG_DRAW_STAT);
 	seq_printf(m, "drawstat          0x%08x  line %u, frame %u%s\n", drawstat,
 		   drawstat & WC_DRAWSTAT_LINE,
 		   (drawstat & WC_DRAWSTAT_FRAME) >> 16,
 		   (drawstat & WC_DRAWSTAT_MISSED) ? ", MISSED" : "");
-	seq_printf(m, "frame_line        0x%08x  (CG_FRMLN -- name only, undecoded)\n",
-		   readl(wc->regs + WC_CG_FRAME_LINE));
+	frame_line = readl(wc->regs + WC_CG_FRAME_LINE);
+	seq_printf(m, "frame_line        0x%08x  half %u line %u%s frame %u bit21 %u (unknown)\n",
+		   frame_line,
+		   frame_line & WC_FRMLN_HALF_LINE_MASK,
+		   (frame_line & WC_FRMLN_HALF_LINE_MASK) >> 1,
+		   (frame_line & 1) ? ".5" : "",
+		   (frame_line & WC_FRMLN_FRAME_MASK) >> WC_FRMLN_FRAME_SHIFT,
+		   !!(frame_line & WC_FRMLN_UNKNOWN21));
+	seq_printf(m, "scanout_timestamp %d queries, last raw 0x%08x vpos %d hpos %d\n",
+		   atomic_read(&wc->scanout_queries),
+		   READ_ONCE(wc->scanout_last_raw),
+		   READ_ONCE(wc->scanout_last_vpos),
+		   READ_ONCE(wc->scanout_last_hpos));
 
 	if (!(csr & WC_CSR_REQ_DATA)) {
 		seq_puts(m, "reqfifo           empty (CG_CSR bit 0x10 clear)\n");
@@ -4177,6 +4184,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 					   &wc->connector);
 	if (ret)
 		return ret;
+	wc_install_scanout_position(wc);
 	if (wc->irq_requested) {
 		ret = drm_vblank_init(dev, 1);
 		if (ret)
