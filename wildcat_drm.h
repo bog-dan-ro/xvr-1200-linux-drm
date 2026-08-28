@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	38	/* ABI 1.38: typed 2D scanout upload */
+#define DRM_WILDCAT_ABI_MINOR	39	/* ABI 1.39: native-window 4x MSAA */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -259,6 +259,19 @@
  * every strip stays below the vendor's 0x17f3c-word command-buffer threshold.
  */
 #define DRM_WILDCAT_FEATURE_2D_UPLOAD		(1ULL << 25)
+/*
+ * ABI 1.39.  Four-sample multisampling for the native display drawable.
+ *
+ * The fixed multisample store is allocated by the kernel from the high tail of
+ * BAR0 and is never named by userspace.  DRM_IOCTL_WILDCAT_MSAA owns the
+ * device-global store/resolver lifetime; CMD_STATE_MULTISAMPLE carries only
+ * the RHEL3 producer's bounded live GL state.  Exactly four samples, two
+ * Cougars, XRGB8888 and no stencil are exposed.  The feature bit describes
+ * the proved 1024x768 configuration independently of Xorg's transient firmware
+ * console mode; the enable ioctl replans against the live mode and insufficient
+ * non-overlapping BAR0 space fails closed.
+ */
+#define DRM_WILDCAT_FEATURE_MSAA4		(1ULL << 26)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -642,6 +655,13 @@ struct drm_wildcat_2d_upload {
  * live -> dead transition because register 7 persists across submissions).
  */
 #define DRM_WILDCAT_CMD_STATE_POLYSTIPPLE	21
+/*
+ * ABI 1.39: exact 43-word __C3ValidateRasterizationRegisters multisample
+ * frame: PassThrough setup, CG_MSCTRL, 32 dither words and close.  The kernel
+ * accepts only the closed four-sample/no-stencil control-word family and
+ * validates its live enable against the primitive selector/output functions.
+ */
+#define DRM_WILDCAT_CMD_STATE_MULTISAMPLE	22
 
 /*
  * Typed entries one DRAW may carry.
@@ -761,6 +781,26 @@ struct drm_wildcat_target {
 #define DRM_WILDCAT_TARGET	0x08
 #define DRM_IOCTL_WILDCAT_TARGET \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_TARGET, struct drm_wildcat_target)
+
+/*
+ * Own or release the native-window four-sample store/resolver (ABI 1.39).
+ * samples is 4 to enable and 0 to disable.  All other fields are fixed-zero;
+ * the kernel derives every address and restores all saved routing on release
+ * or file close.
+ */
+#define DRM_WILDCAT_MSAA_SAMPLES_NONE	0
+#define DRM_WILDCAT_MSAA_SAMPLES_4	4
+
+struct drm_wildcat_msaa {
+	__u32 size;		/* = sizeof(struct drm_wildcat_msaa) */
+	__u32 samples;		/* DRM_WILDCAT_MSAA_SAMPLES_* */
+	__u32 flags;		/* must be 0 */
+	__u32 reserved;		/* must be 0 */
+};
+
+#define DRM_WILDCAT_MSAA	0x0a
+#define DRM_IOCTL_WILDCAT_MSAA \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_MSAA, struct drm_wildcat_msaa)
 
 /*
  * Kernel-built full-drawable fragment clear (ABI 1.5).

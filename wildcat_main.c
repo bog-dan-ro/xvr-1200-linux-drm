@@ -220,6 +220,18 @@ module_param_named(pbuffer_bar0_probe, param_pbuffer_bar0_probe, int, 0444);
 MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visible IMAGE1 for the isolated Batch-F layout experiment");
 
 /*
+ * A11's deliberately isolated silicon gate.  Merely selecting a stage changes
+ * no hardware: the exact bounded experiment runs only when its named debugfs
+ * file is read, and restores the saved resolver/link state before the read
+ * returns.  Keep this separate from the production ABI until the hardware
+ * resolve and hidden-tag cleanup have both been witnessed.
+ */
+int param_msaa_probe;
+module_param_named(msaa_probe, param_msaa_probe, int, 0444);
+MODULE_PARM_DESC(msaa_probe,
+	"1=fixed-store/routing only, 2=add 0x1a table transition, 3=bounded 4x draw, 4=full-frame high-tail draw/present to IMAGE1 (default 0; lab only)");
+
+/*
  * double_buffer=1 starts with IMAGE0 displayed and routes 3D into hidden
  * IMAGE1.  SWAP drains fragments, selects that image through the proved
  * control-plane packet, then routes the next DRAW into the newly hidden image.
@@ -290,6 +302,45 @@ MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildc
 #define WC_SUBMIT_MAX_WORDS	((WC_RING_SLOT_BYTES / 4) - \
 				 WC3D_MAX_DRAW_PREFIX_WORDS)
 
+static bool wildcat_msaa_capable(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_msaa_layout layout;
+	u64 display_end, private_end, reserved_end;
+
+	/* Destination-alpha support is a per-format feature and may remain enabled:
+	 * the A11 visual callback exposes XRGB only, and the validator independently
+	 * refuses a destination-alpha frame while the MSAA lifetime is active. */
+	if (!wc->truecolor || wc->num_cougars != 2 ||
+	    !wc->indirect_exec_enabled ||
+	    !wc->context3d.display_target.valid ||
+	    !wc->context3d.private_target.valid)
+		return false;
+	display_end = (u64)wc->context3d.display_target.global_byte_offset +
+		wc->context3d.display_target.total_bytes;
+	private_end = (u64)wc->context3d.private_target.global_byte_offset +
+		wc->context3d.private_target.total_bytes;
+	reserved_end = max(display_end, private_end);
+	return !wc3d_plan_msaa_store(&layout, wc->width, wc->height,
+				     wc->num_cougars, WC3D_MSAA_SAMPLES_4,
+				     pci_resource_len(pdev, 0), reserved_end);
+}
+
+static bool wildcat_msaa_supported(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_msaa_layout layout;
+
+	/* FBConfigs are built while Xorg still inherits the firmware console mode.
+	 * Advertise the exact proved 1024x768 capability independently of that
+	 * transient layout; WILDCAT_MSAA rechecks the live mode before enabling. */
+	if (!wc->truecolor || wc->num_cougars != 2 ||
+	    !wc->indirect_exec_enabled)
+		return false;
+	return !wc3d_plan_msaa_feature_store(&layout, wc->num_cougars,
+					      pci_resource_len(pdev, 0));
+}
+
 static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
@@ -354,6 +405,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_STENCIL |
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR |
 				  DRM_WILDCAT_FEATURE_TEXTURED_FOG;
+		if (wildcat_msaa_supported(wc))
+			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
 		    wc->context3d.private_target.valid)
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
@@ -593,11 +646,21 @@ struct wc_cmd_validation {
 	bool line_quality_seen;
 	bool point_tomcat_seen;
 	bool raster_output_seen;
+	bool clip_output_seen;
+	bool msaa_visual;
+	bool msaa_state_seen;
+	bool multisample_enabled;
+	bool fragment_state_seen;
+	bool fragment_base_alpha_output;
 	u32 point_raster_mode;
 	u32 point_diameter;
 	u32 point_tomcat_mode;
 	u32 raster_output_front;
 	u32 raster_output_back;
+	u32 clip_output_front;
+	u32 clip_output_back;
+	u32 msctrl;
+	u32 required_execute_function;
 };
 
 /*
@@ -672,6 +735,70 @@ static u32 wc_cmd_route_word(const struct wc_cmd_validation *validation)
 static u32 wc_cmd_unit1_mode_bit(const struct wc_cmd_validation *validation)
 {
 	return validation->texture_units == 2 ? 0x00000020u : 0u;
+}
+
+static u32 wc_cmd_msaa_execute_function(
+	const struct wc_cmd_validation *validation)
+{
+	if (validation->texture_units == 2 ||
+	    validation->texture_vertex_mode == 0x00070000 ||
+	    validation->texture_vertex_mode == 0x00030000)
+		return 0x21;
+	/* __TC3ValidateFunctions' ordinary-texture mask bit is also the fog bit:
+	 * `(ef & 0x300) || bFogEnabled`.  MSAA forces bit 0x40 in addition, so
+	 * an untextured fogged draw selects the same 0x1b entry as one ordinary
+	 * texture, not the simple untextured 0x1a entry. */
+	return validation->texture_bound || validation->fog ? 0x1b : 0x1a;
+}
+
+static int wc_cmd_validate_msaa_primitive(
+	struct wc_cmd_validation *validation, u32 *execute_function)
+{
+	u32 function = 0x10;
+	bool alpha_to_coverage;
+
+	if (!validation->msaa_visual)
+		return 0;
+	if (!validation->msaa_state_seen)
+		return -EINVAL;
+	alpha_to_coverage = validation->multisample_enabled &&
+		(validation->msctrl & BIT(26));
+	/*
+	 * RHEL3 omits sample-alpha-to-coverage from dwEnableFlags bit 0 even
+	 * though the operation consumes source alpha.  This ABI repairs that
+	 * omission with the already-closed RGBA vertex layout, but admits the
+	 * extra component only when it is justified by the trusted fragment
+	 * state or by live MSCTRL bit 26.  Checking again here also closes a
+	 * reordered stream that tried to change MSCTRL after its fragment frame.
+	 */
+	if (!validation->fragment_state_seen) {
+		if (alpha_to_coverage)
+			return -EINVAL;
+	} else if (!!(validation->vertex_mode & 0x00008000u) !=
+		   (validation->fragment_base_alpha_output || alpha_to_coverage)) {
+		return -EINVAL;
+	}
+	if (validation->multisample_enabled) {
+		function = wc_cmd_msaa_execute_function(validation);
+		if (validation->vertex_selector != function ||
+		    !validation->raster_output_seen ||
+		    !validation->clip_output_seen ||
+		    validation->raster_output_front !=
+			validation->raster_output_back ||
+		    validation->clip_output_front != validation->clip_output_back ||
+		    (validation->raster_output_front != 0xb7 &&
+		     validation->raster_output_front != 0xb8 &&
+		     validation->raster_output_front != 0xb9) ||
+		    validation->clip_output_front !=
+			(validation->raster_output_front == 0xb9 ? 0x9f : 0x9e))
+			return -EINVAL;
+	}
+	if (validation->required_execute_function &&
+	    validation->required_execute_function != function)
+		return -EINVAL;
+	validation->required_execute_function = function;
+	*execute_function = function;
+	return 0;
 }
 
 static void wc_cmd_require_vertex_mode(struct wc_cmd_validation *validation,
@@ -888,7 +1015,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 alpha_depth, geometry_mode, blend_control, vertex_mode, quality;
 	u32 color_write_mask, framebuffer_mode;
 	u32 combine, rgb_operand, alpha_operand, configuration;
-	u32 begin, count, stride, exec_fn, depth_func, alpha_func;
+	u32 begin, count, stride, exec_fn, msaa_exec = 0, depth_func, alpha_func;
 	u32 tex_width = 0, tex_height = 0, tex_depth = 0;
 	u32 texture_target = 0, texture_vertex_mode = 0;
 	u32 map_count = 0, tail = 0, texcoords = 0;
@@ -902,6 +1029,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool stencil = false, logicop_present = false;
 	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
+	bool base_alpha_output;
 	bool texture, maps_valid;
 
 	if (e->flags || off != validation->cursor ||
@@ -948,6 +1076,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_STATE_TRANSFORM:		/* combined MVP */
 		if (hdr != 0x1d000010 || n != 17)
 			return -EINVAL;
+		if (validation->msaa_visual) {
+			/* A transform starts the next vendor state block.  Its live
+			 * multisample frame and output selectors must follow again. */
+			validation->msaa_state_seen = false;
+			validation->raster_output_seen = false;
+			validation->clip_output_seen = false;
+		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_MODELVIEW:		/* eye-space fog matrix */
 		if (hdr != 0x1d022010 || n != 17)
@@ -1015,6 +1150,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			validation->raster_output_front = wc_cmd_word(cmd, off + 1);
 			validation->raster_output_back = wc_cmd_word(cmd, off + 2);
 			validation->raster_output_seen = true;
+		} else if (hdr == 0x1c40f002) {
+			validation->clip_output_front = wc_cmd_word(cmd, off + 1);
+			validation->clip_output_back = wc_cmd_word(cmd, off + 2);
+			validation->clip_output_seen = true;
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_VMODES:
@@ -1452,6 +1591,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		validation->texture_vertex_mode = texture ? texture_vertex_mode : 0;
 		validation->texture_units = texture ? texture_units : 0;
 		validation->texcoord_seen = false;
+		/*
+		 * Do not clear msaa_state_seen here.  The CLOSED RHEL3 producer order
+		 * is rasterization/MSCTRL, then texturing, then fragment state; a
+		 * texture transition after MSCTRL is therefore part of the same valid
+		 * state block.  STATE_TRANSFORM above marks the actual next-block
+		 * boundary and already clears the multisample/output witnesses there.
+		 */
 		break;
 	case DRM_WILDCAT_CMD_STATE_TEXCOORD:
 		/*
@@ -1838,6 +1984,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     (validation->texture_units != 1u ||
 		      validation->texture_vertex_mode != 0x00060000u)))
 			return -EINVAL;
+		if (validation->msaa_visual && (stencil || destination_alpha))
+			return -EOPNOTSUPP;
 		validation->fog = fog;
 
 		depth_test = geometry_mode & 0x02000000;
@@ -1851,9 +1999,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 
 		depth_output = depth_test && depth_func != 0 &&
 			       ((alpha_depth & 0x80000000) || depth_func != 7);
-		alpha_output = blend || (alpha_test && alpha_func != 0) ||
-			       (destination_alpha && alpha_buffer &&
-				(color_write_mask & 0xff000000));
+		base_alpha_output = blend || (alpha_test && alpha_func != 0) ||
+			(destination_alpha && alpha_buffer &&
+			 (color_write_mask & 0xff000000));
+		validation->fragment_state_seen = true;
+		validation->fragment_base_alpha_output = base_alpha_output;
+		/*
+		 * __C3ValidateSystem emits the multisample frame before fragment
+		 * state.  Use that exact producer order to couple A2C to RGBA
+		 * output; alpha-to-one alone replaces alpha and does not consume it.
+		 */
+		alpha_output = base_alpha_output ||
+			(validation->msaa_visual &&
+			 validation->multisample_enabled &&
+			 (validation->msctrl & BIT(26)));
 		wc_cmd_require_vertex_mode(validation,
 			0x20004300 |
 			(depth_output ? 0x00000800 : 0) |
@@ -1938,6 +2097,36 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    (WC_CG_OP_LOAD_POLYGON_STIPPLE << 24))
 			return -EINVAL;
 		break;
+	case DRM_WILDCAT_CMD_STATE_MULTISAMPLE: {
+		u32 variable = BIT(1) | GENMASK(26, 16) | BIT(30);
+		u32 msctrl;
+
+		/* Exact RHEL3 __C3ValidateRasterizationRegisters frame.  The
+		 * dither table is fixed zero for this RGBA8 ABI and the control word
+		 * may vary only in the closed GL multisample state fields. */
+		if (!validation->msaa_visual || n != WC3D_MSAA_STATE_WORDS ||
+		    hdr != 0x00400027 ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
+		    wc_cmd_word(cmd, off + 5) != 0x63010000 ||
+		    wc_cmd_word(cmd, off + 7) != 0x6c000000 ||
+		    wc_cmd_word(cmd, off + 40) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + 41) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + 42) != 0x5b000001)
+			return -EINVAL;
+		msctrl = wc_cmd_word(cmd, off + 6);
+		if ((msctrl & ~variable) != WC3D_MSAA_MODE_DISABLED)
+			return -EINVAL;
+		for (i = 0; i < WC3D_MSAA_DITHER_WORDS; i++)
+			if (wc_cmd_word(cmd, off + 8 + i))
+				return -EINVAL;
+		validation->msctrl = msctrl;
+		validation->multisample_enabled = msctrl & BIT(1);
+		validation->msaa_state_seen = true;
+		break;
+	}
 	case DRM_WILDCAT_CMD_STATE_PRIM_RASTER:
 		/*
 		 * ABI 1.19: exactly the common-C3 point or line transition from
@@ -2083,6 +2272,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		default:
 			return -EINVAL;
 		}
+		if (wc_cmd_validate_msaa_primitive(validation, &msaa_exec))
+			return -EINVAL;
 		/*
 		 * ABI 1.16.  The vendor picks the vertex execution function from
 		 * __TC3VertexFunctionTable[vertexStateMask] and puts it in this
@@ -2106,7 +2297,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * and RASTER classes above already carry.
 		 */
 		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES) {
-			if (validation->texture_units == 2) {
+			if (validation->msaa_visual &&
+			    validation->multisample_enabled) {
+				if (exec_fn != msaa_exec)
+					return -EINVAL;
+			} else if (validation->texture_units == 2) {
 				/*
 				 * Two units set vertex-state mask bit 0x80 through
 				 * `(ef & 0x300) && (ef & 0x80600)`, the same bit a
@@ -2145,17 +2340,26 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 
 			if (!validation->point_raster_seen ||
 			    !validation->point_tomcat_seen ||
-			    !validation->raster_output_seen ||
 			    validation->point_tomcat_mode != 0x0c ||
 			    !count || count > 511)
 				return -EINVAL;
-			if (exec_fn == plain_exec) {
+			if (validation->msaa_visual &&
+			    validation->multisample_enabled) {
+				if (exec_fn != msaa_exec ||
+				    !wc_positive_float_le(validation->point_diameter,
+							  0x43000000u))
+					return -EINVAL;
+			} else if (exec_fn == plain_exec) {
+				if (!validation->raster_output_seen)
+					return -EINVAL;
 				if (!wc_positive_float_le(validation->point_diameter,
 							  0x43000000u) ||
 				    validation->raster_output_front != 0xb4 ||
 				    validation->raster_output_back != 0xb4)
 					return -EINVAL;
 			} else {
+				if (!validation->raster_output_seen)
+					return -EINVAL;
 				if (exec_fn != smooth_exec ||
 				    validation->point_raster_mode != 0 ||
 				    !wc_positive_float_le(validation->point_diameter,
@@ -2168,7 +2372,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			u32 expected = texcoords == 3 ? 0x20 : 0x10;
 
 			if (!validation->line_raster_seen ||
-			    !validation->line_quality_seen || exec_fn != expected ||
+			    !validation->line_quality_seen ||
+			    exec_fn != ((validation->msaa_visual &&
+					 validation->multisample_enabled) ?
+					msaa_exec : expected) ||
 			    !count || count % 2 || count > 510)
 				return -EINVAL;
 		}
@@ -2200,7 +2407,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * is `(ef & 0x300) || bFogEnabled` -- texture OR FOG.  An
 		 * untextured fogged draw legitimately asks for 0x1b.
 		 */
-		if (validation->vertex_selector !=
+		if (!(validation->msaa_visual &&
+		      validation->multisample_enabled) &&
+		    validation->vertex_selector !=
 		    (texcoords >= 3 ? 0x21 :
 		     (texcoords || validation->fog) ? 0x1b : 0x1a))
 			return -EINVAL;
@@ -2269,6 +2478,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		nverts = (n - 2) / vstride;
 		if (!nverts || nverts % 3 || nverts > 510)
 			return -EINVAL;
+		if (wc_cmd_validate_msaa_primitive(validation, &msaa_exec))
+			return -EINVAL;
 		/*
 		 * The state this stream requires: both units bound, their
 		 * register blocks sent, the packed-vertex selector the two-unit
@@ -2315,7 +2526,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, g + 6) !=
 				    (color_n == 4 ? 0x30004004 : 0x30004003) ||
 			    (pos & ~0x0fc00000u) != 0x70000401u ||
-			    (pos_fn != 0x20 && pos_fn != 0x22))
+			    ((validation->msaa_visual &&
+			      validation->multisample_enabled) ?
+			     pos_fn != msaa_exec :
+			     (pos_fn != 0x20 && pos_fn != 0x22)))
 				return -EINVAL;
 			if (v == 0)
 				attr_exec_fn = pos_fn;
@@ -2343,9 +2557,18 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 {
 	struct drm_wildcat_cmd_entry *entries;
 	struct wc_cmd_validation validation = {};
+	struct wc3d_target target;
+	u64 target_generation;
 	u32 words = a->command_words, i;
 	u32 *cmd;
 	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	target = wc->context3d.target;
+	target_generation = wc->context3d.target_generation;
+	validation.msaa_visual =
+		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
+	mutex_unlock(&wc->dma_mutex);
 
 	if (a->clear_color)
 		return -EINVAL;
@@ -2401,7 +2624,7 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 
 	for (i = 0; i < a->num_entries; i++) {
 		ret = wc_check_cmd_entry(&entries[i], cmd, words,
-					 &wc->context3d.target, wc, file,
+					 &target, wc, file,
 					 &validation);
 		if (ret) {
 			u32 dbg_off = entries[i].offset_words;
@@ -2427,10 +2650,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 				      dbg_off < words ?
 				      le32_to_cpu(*(const __le32 *)&cmd[dbg_off]) : 0,
 				      ret,
-				      wc->context3d.target.valid,
-				      wc->context3d.target.width,
-				      wc->context3d.target.height,
-				      wc->context3d.target.window_extent);
+				      target.valid, target.width, target.height,
+				      target.window_extent);
 			goto free_cmd;
 		}
 	}
@@ -2443,7 +2664,10 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		goto free_cmd;
 	}
 
-	ret = wc_3d_submit(wc, cmd, words, seq);
+	ret = wc_3d_submit(wc, file, cmd, words, target_generation,
+			   validation.msaa_visual,
+			   validation.required_execute_function ?: 0x10,
+			   validation.msctrl, seq);
 
 free_cmd:
 	kfree(cmd);
@@ -2470,6 +2694,9 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	if (!wc->truecolor || !wc->width || !wc->height)
 		return -EOPNOTSUPP;	/* no established IMAGE0 surface */
+	if (READ_ONCE(wc->context3d.msaa_active) &&
+	    READ_ONCE(wc->context3d.msaa_owner) != file)
+		return -EBUSY;
 
 	switch (a->op) {
 	case DRM_WILDCAT_SUBMIT_DRAW:
@@ -2480,7 +2707,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		    a->num_entries || a->entries)
 			return -EINVAL;
 		if (READ_ONCE(wc->context3d.double_buffered))
-			ret = wc_3d_clear(wc, WC3D_CLEAR_COLOR,
+			ret = wc_3d_clear(wc, file, WC3D_CLEAR_COLOR,
 					  wc_xrgb_to_rlow(0xff000000 |
 							 a->clear_color), 0,
 					  0xffffffff, false, 0, &seq);
@@ -2491,6 +2718,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		break;
 	case DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER: {
 		bool enable = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_ENABLE;
+		bool claimed = false;
 
 		if (a->flags & ~DRM_WILDCAT_DOUBLE_BUFFER_ENABLE)
 			return -EINVAL;
@@ -2503,18 +2731,28 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		 * other's frames.
 		 */
 		mutex_lock(&wc->dma_mutex);
-		if (wc->context3d.double_buffer_owner &&
-		    wc->context3d.double_buffer_owner != file) {
+		if ((wc->context3d.msaa_active &&
+		     wc->context3d.msaa_owner != file) ||
+		    (wc->context3d.double_buffer_owner &&
+		     wc->context3d.double_buffer_owner != file)) {
 			mutex_unlock(&wc->dma_mutex);
 			return -EBUSY;
 		}
+		/* Claim before dropping the mutex for the ordered hardware change.
+		 * Claiming afterwards let two files both observe NULL and race an
+		 * idempotent enable, with the last one silently stealing ownership. */
+		if (enable && !wc->context3d.double_buffer_owner) {
+			wc->context3d.double_buffer_owner = file;
+			claimed = true;
+		}
 		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_double_buffer(wc, enable);
-		if (!ret) {
-			mutex_lock(&wc->dma_mutex);
-			wc->context3d.double_buffer_owner = file;
-			mutex_unlock(&wc->dma_mutex);
-		}
+		mutex_lock(&wc->dma_mutex);
+		if (!ret)
+			wc->context3d.double_buffer_owner = enable ? file : NULL;
+		else if (claimed && wc->context3d.double_buffer_owner == file)
+			wc->context3d.double_buffer_owner = NULL;
+		mutex_unlock(&wc->dma_mutex);
 		break;
 	}
 	case DRM_WILDCAT_SUBMIT_SWAP:
@@ -2522,7 +2760,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
 		if (READ_ONCE(wc->context3d.double_buffered)) {
-			ret = wc_3d_swap(wc, &seq);
+			ret = wc_3d_swap(wc, file, &seq);
 			break;
 		}
 		if (!wc->context3d.target.explicit_base) {
@@ -2603,7 +2841,9 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 	u64 seq = 0;
 	int ret;
 
-	(void)file;
+	if (READ_ONCE(wc->context3d.msaa_active) &&
+	    READ_ONCE(wc->context3d.msaa_owner) != file)
+		return -EBUSY;
 	/*
 	 * ABI 1.34 grew the struct by two words.  A pre-1.34 caller passes the
 	 * old size and DRM zero-fills the tail, so its `stencil`/`stencil_mask`
@@ -2658,7 +2898,7 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 	}
 	if (a->buffers & DRM_WILDCAT_CLEAR_DEPTH)
 		depth = wc_depth_unorm_to_native(a->depth);
-	ret = wc_3d_clear(wc, a->buffers, color, depth, color_mask,
+	ret = wc_3d_clear(wc, file, a->buffers, color, depth, color_mask,
 			  alpha_buffer, stencil_word, &seq);
 	if (ret)
 		return ret;
@@ -3161,6 +3401,22 @@ static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 	return wc_3d_set_target(wc, file, offscreen, a->width, a->height);
 }
 
+static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_msaa *a = data;
+
+	if (a->size != sizeof(*a) || a->flags || a->reserved ||
+	    (a->samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
+	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_4))
+		return -EINVAL;
+	if (a->samples == DRM_WILDCAT_MSAA_SAMPLES_4 &&
+	    !wildcat_msaa_capable(wc))
+		return -EOPNOTSUPP;
+	return wc_3d_set_msaa(wc, file, a->samples);
+}
+
 /* Master-only diagnostic access to jfb's four framebuffer engine regions per
  * Cougar.  The engine command producer lives in wildcat_dma.c and is a direct
  * port of jfb's fully typed PM save/restore chain; no raw packet reaches
@@ -3505,6 +3761,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TARGET, wildcat_target_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_MSAA, wildcat_msaa_ioctl, DRM_AUTH),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
@@ -3518,15 +3775,23 @@ DEFINE_DRM_GEM_FOPS(wildcat_fops);
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
-	bool release_double_buffer, release_target;
+	bool release_double_buffer, release_target, release_msaa;
 
 	mutex_lock(&wc->dma_mutex);
 	wc_tex_release_file(wc, file);
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
-	if (release_double_buffer)
-		wc->context3d.double_buffer_owner = NULL;
 	release_target = wc->context3d.target_owner == file;
+	release_msaa = wc->context3d.msaa_owner == file;
 	mutex_unlock(&wc->dma_mutex);
+
+	/* The resolver/store uses the display target and double-buffer routing, so
+	 * retire it before restoring either of those independently. */
+	if (release_msaa && wc_3d_force_msaa_off(wc)) {
+		mutex_lock(&wc->dma_mutex);
+		if (wc->context3d.msaa_owner == file)
+			wc->context3d.msaa_owner = NULL;
+		mutex_unlock(&wc->dma_mutex);
+	}
 
 	/*
 	 * Put buffering back to the module-parameter default.  Without this a
@@ -3549,9 +3814,14 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	/* Target restoration must come first: an explicit target deliberately
 	 * refuses double buffering.  Once DISPLAY is live, restore the configured
 	 * buffering default for a file that owned both policies. */
-	if (release_double_buffer)
+	if (release_double_buffer) {
 		wc_3d_set_double_buffer(wc, READ_ONCE(param_double_buffer) &&
 					    READ_ONCE(param_display_target));
+		mutex_lock(&wc->dma_mutex);
+		if (wc->context3d.double_buffer_owner == file)
+			wc->context3d.double_buffer_owner = NULL;
+		mutex_unlock(&wc->dma_mutex);
+	}
 }
 
 static const struct drm_driver wildcat_drm_driver = {
@@ -3600,6 +3870,19 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
 	seq_printf(m, "double_buf_owner  %s\n",
 		   wc->context3d.double_buffer_owner ? "held" : "none");
+	seq_printf(m, "msaa_active       %u\n", wc->context3d.msaa_active);
+	seq_printf(m, "msaa_owner        %s\n",
+		   wc->context3d.msaa_owner ? "held" : "none");
+	seq_printf(m, "msaa_msctrl       0x%08x\n",
+		   wc->context3d.msaa_msctrl);
+	seq_printf(m,
+		   "msaa_store        base_tile 0x%08x, base_word 0x%08x, global +0x%08x, pitch %u, %u blocks/cougar, %u bytes\n",
+		   wc->context3d.msaa_layout.base_tile,
+		   wc->context3d.msaa_layout.base_word,
+		   wc->context3d.msaa_layout.global_byte_offset,
+		   wc->context3d.msaa_layout.pitch,
+		   wc->context3d.msaa_layout.blocks_per_cougar,
+		   wc->context3d.msaa_layout.total_bytes);
 	seq_printf(m, "img0_offset       0x%x\n", wc->img0);
 	seq_printf(m, "img1_offset       0x%x\n", wc->img1);
 	seq_printf(m, "swap_count        %u\n", wc->swap_count);
@@ -3694,6 +3977,14 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 			   (v & BIT(31)) ? "" : "  (never went valid)");
 	}
 	return 0;
+}
+
+static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+
+	return wc_msaa_probe_run(m, wc);
 }
 
 /*
@@ -3973,6 +4264,7 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_state", wildcat_debugfs_state, 0 },
 	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
+	{ "wildcat_msaa_probe", wildcat_debugfs_msaa_probe, 0 },
 	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
 };
 

@@ -53,6 +53,7 @@
 #define WC3C_CMD_STATE_MODELVIEW	20u
 #define WC3C_CMD_PRIM_TRIANGLES_ATTR	19u
 #define WC3C_CMD_STATE_POLYSTIPPLE	21u
+#define WC3C_CMD_STATE_MULTISAMPLE	22u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -95,6 +96,17 @@
 #define WC3C_EXEC_FUNCTION_STR		0x20u
 #define WC3C_EXEC_FUNCTION_STR_POINT	0x21u
 #define WC3C_EXEC_FUNCTION_CULL_STR	0x22u
+
+/* RHEL3 WCRendInitializeContext + __C3ValidateRasterizationRegisters. */
+#define WC3C_MSAA_MODE_DISABLED		0x800021edu
+#define WC3C_MSAA_MODE_4X		0x800021efu
+#define WC3C_MSAA_ENABLE		0x00000002u
+#define WC3C_MSAA_COVERAGE_ENABLE	0x01000000u
+#define WC3C_MSAA_COVERAGE_INVERT	0x02000000u
+#define WC3C_MSAA_ALPHA_TO_COVERAGE	0x04000000u
+#define WC3C_MSAA_ALPHA_TO_ONE		0x40000000u
+#define WC3C_MSAA_COVERAGE_SHIFT	16u
+#define WC3C_MSAA_COVERAGE_MASK		0x00ff0000u
 /* One begin packet carries its vertex count in bits[8:0]. */
 #define WC3C_MAX_PRIM_VERTICES		511u
 /* Largest triangle-list chunk one begin packet can carry (170 triangles). */
@@ -333,6 +345,9 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  * Both forms -- live and the disable transition -- emit exactly these two.
  */
 #define WC3C_POLYSTIPPLE_STATE_ENTRIES	2u
+/* ABI 1.39: final raster/clip/vertex selectors plus the exact MSCTRL frame. */
+#define WC3C_MULTISAMPLE_STATE_ENTRIES	4u
+#define WC3C_MULTISAMPLE_STATE_WORDS	51u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \
@@ -365,13 +380,14 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  * fragment frame, so only the word count moves.  That is the distinction
  * WC3C_FRAGMENT_STATE_ENTRIES_BASE exists to protect -- see its comment.
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	326u
+#define WC3C_MAX_STATE_BLOCK_WORDS	377u
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
 					 WC3C_MODELVIEW_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
 					 WC3C_POLYOFFSET_STATE_ENTRIES + \
 					 WC3C_POLYSTIPPLE_STATE_ENTRIES + \
-					 WC3C_FRAGMENT_STATE_ENTRIES)
+					 WC3C_FRAGMENT_STATE_ENTRIES + \
+					 WC3C_MULTISAMPLE_STATE_ENTRIES)
 #define WC3C_TRAILER_WORDS		7u
 
 struct wc3c_entry {
@@ -425,6 +441,15 @@ struct wc3c_fragment_state {
 	int depth_test;
 	int alpha_test;
 	int blend;
+	/*
+	 * A live multisample alpha-to-coverage operation consumes source alpha
+	 * even when blend and alpha test do not.  RHEL3 carries the operation in
+	 * MSCTRL bit 26 but omits it from dwEnableFlags bit 0, so its vertex mode
+	 * can incorrectly remain RGB.  The bounded client sets this only when
+	 * MSCTRL enable and alpha-to-coverage are both live; the kernel couples
+	 * the resulting RGBA vertex mode back to those trusted state bits.
+	 */
+	int sample_alpha_to_coverage;
 	int destination_alpha;
 	int alpha_buffer;
 	/*
@@ -1505,6 +1530,77 @@ static inline void wc3c_end(struct wc3c_stream *s)
 }
 
 /*
+ * Exact RHEL3 multisample-control frame.  The visual's store and resolver are
+ * owned by DRM_IOCTL_WILDCAT_MSAA; this entry carries only live GL sample
+ * state.  The transparency-dither image is fixed to zero for the bounded 4x
+ * RGBA8 path, matching the producer's default 32-word table.
+ */
+static inline void wc3c_emit_multisample_control(struct wc3c_stream *s,
+						 uint32_t units,
+						 uint32_t msctrl)
+{
+	uint32_t i;
+
+	wc3c_begin(s, WC3C_CMD_STATE_MULTISAMPLE);
+	wc3c_put(s, 0x00400027);
+	wc3c_put(s, 0x5b000002);
+	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, 0x53000000);
+	wc3c_put(s, wc3c_route_word(units));
+	wc3c_put(s, 0x63010000);
+	wc3c_put(s, msctrl);
+	wc3c_put(s, 0x6c000000);
+	for (i = 0; i < 32u; i++)
+		wc3c_put(s, 0x00000000);
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+}
+
+/*
+ * __TC3ValidateFunctions with the multisample vertex-state bit forced.
+ * These selectors are emitted last because ordinary texture, fragment and
+ * polygon-offset frames write the same Tomcat registers.  `offset_routines`
+ * is the producer's derived polygon-offset flag (armed and factor != 1.0).
+ */
+static inline void wc3c_emit_multisample_functions(
+	struct wc3c_stream *s,
+	const struct wc3c_primitive_raster_state *raster,
+	int offset_routines, uint32_t exec_function)
+{
+	uint32_t raster_output;
+	uint32_t clip_output;
+
+	if (exec_function != WC3C_EXEC_FUNCTION_CULL &&
+	    exec_function != WC3C_EXEC_FUNCTION_CULL_TEX &&
+	    exec_function != WC3C_EXEC_FUNCTION_STR_POINT) {
+		s->failed = 1;
+		return;
+	}
+	raster_output = offset_routines ? 0xb9u :
+		(raster && raster->flatshade ? 0xb8u : 0xb7u);
+	clip_output = offset_routines ? 0x9fu : 0x9eu;
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c40e002);
+	wc3c_put(s, raster_output);
+	wc3c_put(s, raster_output);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, clip_output);
+	wc3c_put(s, clip_output);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, exec_function);
+	wc3c_end(s);
+}
+
+/*
  * The combined model/view/projection matrix the geometry engine applies.
  *
  * `m` is 16 floats in stream order, which is ROW-MAJOR for a COLUMN VECTOR:
@@ -1993,7 +2089,8 @@ wc3c_fragment_needs_alpha(const struct wc3c_fragment_state *state)
 	 * that would silently arm an unsatisfiable vertex mode if the refusal were
 	 * ever relaxed.
 	 */
-	return state && ((state->blend && !state->logicop) ||
+	return state && (state->sample_alpha_to_coverage ||
+		       (state->blend && !state->logicop) ||
 		       (state->alpha_test && state->alpha_func != 0 &&
 			state->alpha_func != 7) ||
 		       (state->destination_alpha && state->alpha_buffer &&
@@ -3441,10 +3538,9 @@ static inline void wc3c_emit_triangles_layout(struct wc3c_stream *s,
 				exec_function);
 }
 
-static inline void wc3c_emit_points_layout(
+static inline void wc3c_emit_points_layout_exec(
 	struct wc3c_stream *s, const float *vertices, uint32_t n_vertices,
-	uint32_t texcoords, int rgba,
-	const struct wc3c_primitive_raster_state *raster)
+	uint32_t texcoords, int rgba, uint32_t exec_function)
 {
 	uint32_t iva, floats;
 
@@ -3454,9 +3550,37 @@ static inline void wc3c_emit_points_layout(
 	}
 
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats, iva,
-		wc3c_point_exec_function(raster, texcoords),
+		exec_function,
 		WC3C_CMD_PRIM_POINTS,
 		0x62810300, 1u, WC3C_MAX_PRIM_VERTICES);
+}
+
+static inline void wc3c_emit_points_layout(
+	struct wc3c_stream *s, const float *vertices, uint32_t n_vertices,
+	uint32_t texcoords, int rgba,
+	const struct wc3c_primitive_raster_state *raster)
+{
+	wc3c_emit_points_layout_exec(s, vertices, n_vertices, texcoords, rgba,
+		wc3c_point_exec_function(raster, texcoords));
+}
+
+static inline void wc3c_emit_lines_layout_exec(struct wc3c_stream *s,
+					       const float *vertices,
+					       uint32_t n_vertices,
+					       uint32_t texcoords, int rgba,
+					       uint32_t exec_function)
+{
+	uint32_t iva, floats;
+
+	if (!wc3c_vertex_layout(texcoords, rgba, &floats, &iva)) {
+		s->failed = 1;
+		return;
+	}
+
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats, iva,
+		exec_function,
+		WC3C_CMD_PRIM_LINES, 0x62811315,
+		2u, WC3C_MAX_PRIM_TRI_VERTICES);
 }
 
 static inline void wc3c_emit_lines_layout(struct wc3c_stream *s,
@@ -3464,17 +3588,8 @@ static inline void wc3c_emit_lines_layout(struct wc3c_stream *s,
 					  uint32_t n_vertices,
 					  uint32_t texcoords, int rgba)
 {
-	uint32_t iva, floats;
-
-	if (!wc3c_vertex_layout(texcoords, rgba, &floats, &iva)) {
-		s->failed = 1;
-		return;
-	}
-
-	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats, iva,
-		texcoords == 3 ? WC3C_EXEC_FUNCTION_STR : WC3C_EXEC_FUNCTION,
-		WC3C_CMD_PRIM_LINES, 0x62811315,
-		2u, WC3C_MAX_PRIM_TRI_VERTICES);
+	wc3c_emit_lines_layout_exec(s, vertices, n_vertices, texcoords, rgba,
+		texcoords == 3 ? WC3C_EXEC_FUNCTION_STR : WC3C_EXEC_FUNCTION);
 }
 
 static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
@@ -3620,7 +3735,8 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 	if (!n_vertices || n_vertices % 3u ||
 	    n_vertices > WC3C_MAX_PRIM_TRI_VERTICES ||
 	    (exec_function != WC3C_EXEC_FUNCTION_STR &&
-	     exec_function != WC3C_EXEC_FUNCTION_CULL_STR)) {
+	     exec_function != WC3C_EXEC_FUNCTION_CULL_STR &&
+	     exec_function != WC3C_EXEC_FUNCTION_STR_POINT)) {
 		s->failed = 1;
 		return;
 	}

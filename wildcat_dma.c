@@ -1271,6 +1271,1719 @@ out:
 	return ret;
 }
 
+/* ---- A11 bounded four-sample silicon gate ------------------------------ */
+
+static int wc_3d_render_finish_locked(struct wildcat_device *wc);
+
+/*
+ * This is deliberately a lab instrument, not production MSAA state.  The
+ * complete RHEL3 producer/consumer chain is recorded in
+ * findings/phase8_go_wild/passR1_R3_A11_msaa_closure_2026-08-23.md.  Its first
+ * hardware question is whether the fixed multisample store, four link banks
+ * and scanout resolver work on this XVR-1200.  Keep the experiment behind
+ * msaa_probe=1 and a named debugfs read until that question and cleanup are
+ * both answered.
+ *
+ * At 1024x768, IMAGE1 is a 3 MiB descriptor-backed region and is unused while
+ * the production display target is single-buffered on IMAGE0.  Four-sample
+ * storage for exactly 32 drawable rows is 86 16-KiB tiles per Cougar, or
+ * 2.6875 MiB globally, so it fits entirely inside IMAGE1.  That gives the
+ * hardware its required per-Cougar tiled address while also giving the oracle
+ * one CPU-visible raw view.  No other mode or buffering state is admitted.
+ */
+#define WC_MSAA_PROBE_WIDTH	1024u
+#define WC_MSAA_PROBE_HEIGHT	32u
+#define WC_MSAA_PROBE_SAMPLES	4u
+#define WC_MSAA_TILE_BYTES	WC3D_MSAA_TILE_BYTES
+#define WC_MSAA_TILE_WORDS	2096u
+#define WC_MSAA_LINK_FIXED	0x00f00000u
+#define WC_MSAA_LINK_ROUTE	0x010f01ffu
+#define WC_MSAA_MODE_4X		WC3D_MSAA_MODE_4X
+#define WC_MSAA_MODE_DISABLED	WC3D_MSAA_MODE_DISABLED
+#define WC_MSAA_COLOR_ROUTE	WC3D_MSAA_COLOR_ROUTE
+#define WC_MSAA_ALPHA_ROUTE	WC3D_MSAA_ALPHA_ROUTE
+#define WC_MSAA_CLEANUP_TAG	0x8000004du
+#define WC_MSAA_CLEANUP_MODE	0x02000208u
+#define WC_MSAA_PANEL_LEFT	BIT(0)
+#define WC_MSAA_PANEL_RIGHT	BIT(1)
+#define WC_MSAA_CLIENT_WORDS	256u
+
+static const u32 wc_msaa_link_reg[4] = {
+	WC_CG_MSLINK0, WC_CG_MSLINK1, WC_CG_MSLINK2, WC_CG_MSLINK3,
+};
+
+/* Exact CGJitterOffset4Table@00048620, including its PassThrough envelope. */
+static const u32 wc_msaa_jitter4_packet[134] = {
+	0x00400085u, 0x5b000002u, 0x5a000000u, 0x6a020000u,
+	0x38c773adu, 0xd8827e16u, 0x83377dcau, 0x827e07eau,
+	0xc857b23eu, 0x7a84cc32u, 0x3962e6bdu, 0x82e86d06u,
+	0xc8277fa3u, 0xc729ad52u, 0x8977c33eu, 0x97f87c02u,
+	0x8863c41cu, 0x38729ee5u, 0x8c572ad3u, 0x8fe7621bu,
+	0x8b64c31cu, 0x688337dcu, 0x388df762u, 0x389e61e5u,
+	0x78e79f30u, 0xc79e0951u, 0xd8276fa0u, 0x8cc63a62u,
+	0x7a8306fdu, 0x7ac79f32u, 0x488ec710u, 0xd917a15eu,
+	0x6ab6dc33u, 0x8c663ae3u, 0x99452cc2u, 0x08d7ae41u,
+	0x88743cd2u, 0x872953cfu, 0x588317edu, 0x8d18f751u,
+	0x97e96c02u, 0x9d722af4u, 0xa73851cfu, 0x806c17eau,
+	0x389dc543u, 0x36da5cb2u, 0xc718ac41u, 0xc7ad3a42u,
+	0x7ad7bf31u, 0x1873d7acu, 0x9871e60cu, 0xc79f521bu,
+	0x9b47d31cu, 0x3873adf4u, 0x799cd710u, 0x8973c40du,
+	0x94c97c13u, 0x6884cd31u, 0x798cc530u, 0xc837b24fu,
+	0xb7723bcfu, 0x17a3cb5eu, 0x8347f83fu, 0xc816a15fu,
+	0x48e7be31u, 0x28a570cdu, 0x578d3af2u, 0x78c79e11u,
+	0x8b453cd1u, 0x8007da4eu, 0xe892064du, 0x7339aef4u,
+	0x7c90ea34u, 0x987c16c0u, 0x927f25ebu, 0x8c600bf4u,
+	0x37e9b24eu, 0x877dda12u, 0x377e90eau, 0x66aa3dd2u,
+	0xa847c32eu, 0x80da5c25u, 0xc709bf40u, 0x69c79f30u,
+	0x9cd70953u, 0x79c6be33u, 0x8d6619f3u, 0x946cea33u,
+	0xa863e53cu, 0x0873e6bfu, 0x8136ea6fu, 0xc993064du,
+	0xa957c13eu, 0xae61e51bu, 0xba73e62du, 0x8b71c50eu,
+	0x89354dc2u, 0x8e3960d4u, 0xe8366fb2u, 0x866bdd32u,
+	0x93da265fu, 0x9970d40cu, 0xc773ac19u, 0xc65bbc33u,
+	0x8e3963f5u, 0x70bc2ae5u, 0x49f7ad20u, 0x37a34bccu,
+	0x63adc42bu, 0x8226db4du, 0x37915debu, 0x8b640ce3u,
+	0x926d06fbu, 0x79c5bd33u, 0xac1944c3u, 0xb944c32du,
+	0xa66cfa23u, 0x36b3eb5fu, 0xe8a2254eu, 0x38a453cdu,
+	0x88d5430cu, 0x588d17f0u, 0xc9365ca0u, 0x39adc441u,
+	0xa65cea23u, 0xd9366eb0u, 0x876aec03u, 0x8d631bf5u,
+	0xaa7e34c2u, 0x845bce23u, 0x588217eeu, 0x74d9b31fu,
+	0x5a000001u, 0x5b000001u,
+};
+
+/* Exact CGJitterShuffleTable@00048a60. */
+static const u32 wc_msaa_shuffle[64] = {
+	0x78b0d88fu, 0x4f45cff1u, 0x09950e9eu, 0x1690f66au,
+	0x3e079b2au, 0xd1728912u, 0x81254802u, 0xec63fea9u,
+	0xe6a6e9c9u, 0x18faade0u, 0x3adda265u, 0xd42d3459u,
+	0x7f22bfc0u, 0x1d5e42b8u, 0x52548774u, 0x33b5c56du,
+	0xaa640500u, 0x601c3167u, 0x267db26bu, 0xbe369c4bu,
+	0x2ed3da75u, 0xb6bcc4d0u, 0x49ebf351u, 0xace87e70u,
+	0xef5c469au, 0x84af77ffu, 0xfb11cdf7u, 0xd906f0a7u,
+	0x868c1e56u, 0xa3bb8380u, 0x19a10a3bu, 0xf51a4038u,
+	0xc88a6f4eu, 0xdb98e517u, 0xa83d8820u, 0x94152968u,
+	0xb401dceau, 0x5fc669e7u, 0x0cc7a06eu, 0xed7a66a4u,
+	0x08b9f2cau, 0x994185d7u, 0x04244a3fu, 0xaea5bd6cu,
+	0x033c965au, 0x27f49fe3u, 0xd6ce1071u, 0x500f141bu,
+	0xf9e2c139u, 0xcc9161b3u, 0x8e21ba9du, 0x2b5d13d2u,
+	0x82b10de4u, 0x550bb7c3u, 0x288d3576u, 0x1fd537f8u,
+	0x32927ccbu, 0xe1abfd4du, 0x9743c27bu, 0x62fc4c5bu,
+	0x4753938bu, 0x57587344u, 0xeedf302cu, 0x23792fdeu,
+};
+
+static inline void wc_msaa_put(__le32 *dst, u32 *index, u32 word)
+{
+	dst[(*index)++] = cpu_to_le32(word);
+}
+
+/* One exact fixed-store tile: four banks, 524 words per bank. */
+static u32 wc_msaa_build_store_tile(__le32 *dst, u32 tile)
+{
+	u32 bank, i, off, index = 0;
+
+	for (bank = 0; bank < 4; bank++) {
+		wc_msaa_put(dst, &index, 0x00400062);
+		wc_msaa_put(dst, &index, 0x58000000);
+		for (i = 0; i < 24; i++) {
+			u32 address = 0xf0000000u | (tile << 10) |
+				      (bank << 8) | (i << 1);
+
+			wc_msaa_put(dst, &index, address);
+			wc_msaa_put(dst, &index, 0x0008ffff);
+			wc_msaa_put(dst, &index, address | 1u);
+			wc_msaa_put(dst, &index, 0x00000000);
+		}
+		wc_msaa_put(dst, &index, 0xffffffff);
+
+		wc_msaa_put(dst, &index, 0x00400062);
+		wc_msaa_put(dst, &index, 0x58000000);
+		for (off = 0x60; off < 0x90; off++) {
+			wc_msaa_put(dst, &index, 0xf0000000u | (tile << 10) |
+					      (bank << 8) | off);
+			wc_msaa_put(dst, &index, 0xffffff00);
+		}
+		wc_msaa_put(dst, &index, 0xffffffff);
+
+		wc_msaa_put(dst, &index, 0x00400062);
+		wc_msaa_put(dst, &index, 0x58000000);
+		for (off = 0x30; off < 0x60; off++) {
+			wc_msaa_put(dst, &index, 0xf0000000u | (tile << 10) |
+					      (bank << 8) | off);
+			wc_msaa_put(dst, &index, 0x00000000);
+		}
+		wc_msaa_put(dst, &index, 0xffffffff);
+
+		wc_msaa_put(dst, &index, 0x004000e2);
+		wc_msaa_put(dst, &index, 0x58000000);
+		for (off = 0x90; off < 0x100; off++) {
+			wc_msaa_put(dst, &index, 0xf0000000u | (tile << 10) |
+					      (bank << 8) | off);
+			wc_msaa_put(dst, &index, 0x00000000);
+		}
+		wc_msaa_put(dst, &index, 0xffffffff);
+	}
+	return index;
+}
+
+static int wc_msaa_submit_words_locked(struct wildcat_device *wc,
+				       const u32 *words, u32 count)
+{
+	__le32 *dst = wc->dmabuf;
+	u32 i;
+
+	if (count > WC_DMABUF_SIZE / sizeof(*dst))
+		return -E2BIG;
+	for (i = 0; i < count; i++)
+		dst[i] = cpu_to_le32(words[i]);
+	return __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  count * sizeof(*dst), WC_TBUS_FIFO, 0);
+}
+
+static int wc_msaa_init_store_locked(struct wildcat_device *wc, u32 base_tile,
+				     u32 pitch, u32 blocks)
+{
+	__le32 *dst = wc->dmabuf;
+	const u32 capacity = WC_DMABUF_SIZE / sizeof(*dst);
+	u32 msbase = 0x80000000u | (pitch << 16) | base_tile;
+	u32 tile, i = 0, n, j;
+	int ret;
+
+	/* CGInitMSBuffer: open PassThrough, route both, load the paired bases. */
+	wc_msaa_put(dst, &i, 0x00400004);
+	wc_msaa_put(dst, &i, 0x5b000002);
+	wc_msaa_put(dst, &i, 0x5a000000);
+	wc_msaa_put(dst, &i, 0x54ff00ff);
+	wc_msaa_put(dst, &i, 0x5c0000ff);
+	wc_msaa_put(dst, &i, 0x00400003);
+	wc_msaa_put(dst, &i, 0x64003000);
+	wc_msaa_put(dst, &i, msbase);
+	wc_msaa_put(dst, &i, msbase);
+
+	for (tile = base_tile; tile < base_tile + blocks; tile++) {
+		if (capacity - i < WC_MSAA_TILE_WORDS) {
+			ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+						  i * sizeof(*dst), WC_TBUS_FIFO, 0);
+			if (ret)
+				return ret;
+			i = 0;
+		}
+		n = wc_msaa_build_store_tile(dst + i, tile);
+		if (n != WC_MSAA_TILE_WORDS)
+			return -EIO;
+		i += n;
+	}
+	if (capacity - i < 69) {
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+						  i * sizeof(*dst), WC_TBUS_FIFO, 0);
+		if (ret)
+			return ret;
+		i = 0;
+	}
+	/* Exact 64-word shuffle upload, then close the long PassThrough frame. */
+	wc_msaa_put(dst, &i, 0x00400041);
+	wc_msaa_put(dst, &i, 0x6b020000);
+	for (j = 0; j < ARRAY_SIZE(wc_msaa_shuffle); j++)
+		wc_msaa_put(dst, &i, wc_msaa_shuffle[j]);
+	wc_msaa_put(dst, &i, 0x00400002);
+	wc_msaa_put(dst, &i, 0x5a000001);
+	wc_msaa_put(dst, &i, 0x5b000001);
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					  i * sizeof(*dst), WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+
+	/* TCProcessRequestBuffer's exact index-2 (four-sample) upload. */
+	return wc_msaa_submit_words_locked(wc, wc_msaa_jitter4_packet,
+					   ARRAY_SIZE(wc_msaa_jitter4_packet));
+}
+
+static u32 wc_msaa_misr_sample(struct wildcat_device *wc)
+{
+	u32 value = 0;
+	int i;
+
+	writel(0, wc->regs + WC_MISR);
+	for (i = 0; i < 400; i++) {
+		value = readl(wc->regs + WC_MISR);
+		if (value & BIT(31))
+			break;
+		usleep_range(200, 400);
+	}
+	return value;
+}
+
+static u32 wc_msaa_raw_hash(struct wildcat_device *wc, u32 start, u32 bytes,
+			    u32 sample[8])
+{
+	u32 hash = 2166136261u;
+	u32 off, i;
+
+	/* A raw, sparse signature of descriptor-backed IMAGE1 after initialization. */
+	for (off = 0; off < bytes; off += 64) {
+		u32 value = readl(wc->fb + start + off);
+
+		hash ^= value;
+		hash *= 16777619u;
+	}
+	for (i = 0; i < 8; i++)
+		sample[i] = readl(wc->fb + start + i * sizeof(u32));
+	return hash;
+}
+
+struct wc_msaa_emit_state {
+	__le32 *dst;
+	u32 index;
+};
+
+struct wc_msaa_panel_stats {
+	u32 hash;
+	u32 black;
+	u32 white;
+	u32 intermediate;
+	u32 other;
+};
+
+static int wc_msaa_emit_le(void *opaque, wc3d_u32 word)
+{
+	struct wc_msaa_emit_state *state = opaque;
+
+	state->dst[state->index++] = cpu_to_le32(word);
+	return 0;
+}
+
+static void wc_msaa_stage(struct wildcat_device *wc, int mode,
+			  const char *stage)
+{
+	drm_info(&wc->drm, "A11 MSAA probe mode %d stage %s\n", mode, stage);
+}
+
+/*
+ * GSR is global to the board and wc_irq reads routed subsystem registers.
+ * Match RHEL3's WCSerialSaveSpinlock boundary: no IRQ may observe a temporary
+ * broadcast route, and link banks are read only after restoring gsr_main.
+ */
+static void wc_msaa_route_main(struct wildcat_device *wc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc_write_gsr(wc, wc->gsr_main);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+static void wc_msaa_snapshot_registers(struct wildcat_device *wc,
+				       const u32 link_reg[4],
+				       u32 *resolver, u32 link[4],
+				       u32 *msctrl, u32 *rd_base,
+				       u32 *wr_base)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc_write_gsr(wc, wc->gsr_main);
+	*resolver = readl(wc->regs + WC_CG_RESOLVER);
+	for (i = 0; i < 4; i++)
+		link[i] = readl(wc->regs + link_reg[i]);
+	*msctrl = readl(wc->regs + WC_CG_BYTE(CG_MSCTRL));
+	*rd_base = readl(wc->regs + WC_CG_BYTE(CG_MSBUFRDBASE));
+	*wr_base = readl(wc->regs + WC_CG_BYTE(CG_MSBUFWRTBASE));
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+static void wc_msaa_enable_routing(struct wildcat_device *wc,
+				   const u32 link_reg[4],
+				   u32 saved_resolver,
+				   u32 active_link[4],
+				   u32 *active_resolver)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc_write_gsr(wc, WC_MSAA_LINK_ROUTE);
+	for (i = 0; i < 4; i++)
+		writel(WC_MSAA_LINK_FIXED, wc->regs + link_reg[i]);
+	wc_write_gsr(wc, wc->gsr_main);
+	for (i = 0; i < 4; i++)
+		active_link[i] = readl(wc->regs + link_reg[i]);
+	writel(saved_resolver | BIT(3), wc->regs + WC_CG_RESOLVER);
+	*active_resolver = readl(wc->regs + WC_CG_RESOLVER);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+static void wc_msaa_restore_routing(struct wildcat_device *wc,
+				    const u32 link_reg[4],
+				    u32 saved_resolver,
+				    const u32 saved_link[4])
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc_write_gsr(wc, wc->gsr_main);
+	writel(saved_resolver, wc->regs + WC_CG_RESOLVER);
+	wc_write_gsr(wc, WC_MSAA_LINK_ROUTE);
+	for (i = 0; i < 4; i++)
+		writel(saved_link[i], wc->regs + link_reg[i]);
+	wc_write_gsr(wc, wc->gsr_main);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+static int wc_msaa_submit_exec_table_locked(struct wildcat_device *wc,
+					    u32 function_id)
+{
+	struct wc_msaa_emit_state emit = {
+		.dst = wc->dmabuf,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_msaa_emit_le,
+		.opaque = &emit,
+		.capacity = WC_DMABUF_SIZE / sizeof(__le32),
+	};
+	wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT];
+	u32 i;
+	int ret;
+
+	if (function_id != 0x10 && function_id != 0x1a &&
+	    function_id != 0x1b && function_id != 0x21)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
+		function_ids[i] = function_id;
+	if (wc3d_build_execute_address_table(
+		    &writer, wc->ucode_segments[0].code,
+		    wc->ucode_segments[0].units * 32, function_ids) ||
+	    writer.count != emit.index ||
+	    writer.count != WC3D_EXEC_ADDRESS_WORDS)
+		return -EIO;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  writer.count * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	ret = wc_3d_render_finish_locked(wc);
+	if (!ret) {
+		wc->context3d.execute_table_emitted = true;
+		wc->context3d.execute_table_function = function_id;
+	}
+	return ret;
+}
+
+/*
+ * Exact hardware-proved ordinary RGB client state, with only the three A11
+ * selector changes closed by __TC3ValidateFunctions and the primitive-table
+ * consumer: 0xb7 raster, 0x9e clip and execution function 0x1a.  Both panels
+ * use the same subpixel triangle translated by exactly 512 pixels.
+ */
+static u32 wc_msaa_build_triangle_client(__le32 *dst, u32 panels,
+					 bool multisample)
+{
+	static const u32 panel_x[2][3] = {
+		{ 0xbf6ff000, 0xbf6ff000, 0xbf0ff000 },
+		{ 0x3d808000, 0x3d808000, 0x3ee02000 },
+	};
+	static const u32 vertex_y[3] = {
+		0x3f7d4000, 0x3f6deaab, 0x3f7d4000,
+	};
+	u32 i = 0, j, panel;
+
+	wc_msaa_put(dst, &i, 0x1d000010);
+	for (j = 0; j < 16; j++)
+		wc_msaa_put(dst, &i, (j % 5) == 0 ? 0x3f800000 : 0);
+
+	wc_msaa_put(dst, &i, 0x10808006);
+	wc_msaa_put(dst, &i, 0x44000000);
+	wc_msaa_put(dst, &i, 0x4590000a);
+	wc_msaa_put(dst, &i, 0x43c00000);
+	wc_msaa_put(dst, &i, 0x458c000a);
+	wc_msaa_put(dst, &i, 0x4effffff);
+	wc_msaa_put(dst, &i, 0x4effffff);
+	wc_msaa_put(dst, &i, 0x0040000b);
+	wc_msaa_put(dst, &i, 0x5b000002);
+	wc_msaa_put(dst, &i, 0x5a000000);
+	wc_msaa_put(dst, &i, 0x61000006);
+	wc_msaa_put(dst, &i, 0xfffffc00);
+	wc_msaa_put(dst, &i, 0xfffffc00);
+	wc_msaa_put(dst, &i, 0x64000001);
+	wc_msaa_put(dst, &i, 0x02ff0000);
+	wc_msaa_put(dst, &i, 0x61000001);
+	wc_msaa_put(dst, &i, 0x80201000);
+	wc_msaa_put(dst, &i, 0x5a000001);
+	wc_msaa_put(dst, &i, 0x5b000001);
+
+	wc_msaa_put(dst, &i, 0x1c010001);
+	wc_msaa_put(dst, &i, 0x000000da);
+	wc_msaa_put(dst, &i, 0x1c012801);
+	wc_msaa_put(dst, &i, 0x00000000);
+	wc_msaa_put(dst, &i, 0x1c811003);
+	wc_msaa_put(dst, &i, 0x000000d0);
+	wc_msaa_put(dst, &i, 0x000000d1);
+	wc_msaa_put(dst, &i, 0x000000d1);
+	wc_msaa_put(dst, &i, 0x1c014001);
+	wc_msaa_put(dst, &i, 0x00000048);
+	wc_msaa_put(dst, &i, 0x1c01d801);
+	wc_msaa_put(dst, &i, 0x00000000);
+	wc_msaa_put(dst, &i, 0x1c41c002);
+	wc_msaa_put(dst, &i, 0x00000000);
+	wc_msaa_put(dst, &i, 0x00000000);
+	wc_msaa_put(dst, &i, 0x1c421002);
+	wc_msaa_put(dst, &i, 0x3f000000);
+	wc_msaa_put(dst, &i, 0x0000000c);
+	wc_msaa_put(dst, &i, 0x1080b005);
+	wc_msaa_put(dst, &i, 0x20004302);
+	wc_msaa_put(dst, &i, 0x20004302);
+	wc_msaa_put(dst, &i, 0x20004302);
+	wc_msaa_put(dst, &i, 0x20004302);
+	wc_msaa_put(dst, &i, 0x20004300);
+	wc_msaa_put(dst, &i, 0x1c016801);
+	wc_msaa_put(dst, &i, 0x000000bc);
+	wc_msaa_put(dst, &i, 0x1c40e002);
+	wc_msaa_put(dst, &i, multisample ? 0x000000b7 : 0x000000b4);
+	wc_msaa_put(dst, &i, multisample ? 0x000000b7 : 0x000000b4);
+	wc_msaa_put(dst, &i, 0x1c40f002);
+	wc_msaa_put(dst, &i, multisample ? 0x0000009e : 0x0000008f);
+	wc_msaa_put(dst, &i, multisample ? 0x0000009e : 0x0000008f);
+	wc_msaa_put(dst, &i, 0x1c01d001);
+	wc_msaa_put(dst, &i, 0x0000001a);
+	wc_msaa_put(dst, &i, 0x1c413002);
+	wc_msaa_put(dst, &i, 0x000000c4);
+	wc_msaa_put(dst, &i, 0x000000c4);
+
+	for (panel = 0; panel < 2; panel++) {
+		if (!(panels & BIT(panel)))
+			continue;
+		wc_msaa_put(dst, &i, 0x6201433a);
+		wc_msaa_put(dst, &i,
+			    multisample ? 0x76803403 : 0x74003403);
+		for (j = 0; j < 3; j++) {
+			wc_msaa_put(dst, &i, 0x3f800000);
+			wc_msaa_put(dst, &i, 0x3f800000);
+			wc_msaa_put(dst, &i, 0x3f800000);
+			wc_msaa_put(dst, &i, panel_x[panel][j]);
+			wc_msaa_put(dst, &i, vertex_y[j]);
+			wc_msaa_put(dst, &i, 0x00000000);
+		}
+		wc_msaa_put(dst, &i, 0x61c00000);
+	}
+
+	wc_msaa_put(dst, &i, 0x00400006);
+	wc_msaa_put(dst, &i, 0x5b000002);
+	wc_msaa_put(dst, &i, 0x5a000000);
+	wc_msaa_put(dst, &i, 0x63800000);
+	wc_msaa_put(dst, &i, 0x00000000);
+	wc_msaa_put(dst, &i, 0x5a000001);
+	wc_msaa_put(dst, &i, 0x5b000001);
+	return i;
+}
+
+static u32 wc_msaa_build_normal_client(__le32 *dst,
+				       const struct wc3d_target *target)
+{
+	struct wc_msaa_emit_state emit = { .dst = dst };
+	struct wc3d_writer writer = {
+		.emit_word = wc_msaa_emit_le,
+		.opaque = &emit,
+		.capacity = WC_MSAA_CLIENT_WORDS,
+	};
+	struct wc3d_target slice = *target;
+	u32 triangle_words;
+
+	slice.height = WC_MSAA_PROBE_HEIGHT;
+	if (wc3d_build_fragment_clear_masked(&writer, &slice,
+			WC3D_CLEAR_COLOR, 0xff000000, 0,
+			0xffffffff, 0) ||
+	    wc3d_build_preamble(&writer, target, false) ||
+	    writer.count != emit.index)
+		return 0;
+	triangle_words = wc_msaa_build_triangle_client(
+		dst + writer.count, WC_MSAA_PANEL_LEFT | WC_MSAA_PANEL_RIGHT,
+		false);
+	if (!triangle_words || writer.count + triangle_words > writer.capacity)
+		return 0;
+	return writer.count + triangle_words;
+}
+
+static u32 wc_msaa_build_ms_client(__le32 *dst,
+				   const struct wc3d_target *target)
+{
+	struct wc_msaa_emit_state emit = { .dst = dst };
+	struct wc3d_writer writer = {
+		.emit_word = wc_msaa_emit_le,
+		.opaque = &emit,
+		.capacity = WC_MSAA_CLIENT_WORDS,
+	};
+	u32 triangle_words;
+
+	if (wc3d_build_msaa_clear(&writer, target, WC_MSAA_COLOR_ROUTE,
+				   WC_MSAA_ALPHA_ROUTE,
+				   WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH,
+				   0xff000000, 0xffffff00, 0xffffffff, 0,
+				   WC_MSAA_MODE_4X,
+				   WC_MSAA_PROBE_WIDTH / 2, 0,
+				   WC_MSAA_PROBE_WIDTH / 2,
+				   WC_MSAA_PROBE_HEIGHT) ||
+	    wc3d_build_preamble(&writer, target, false) ||
+	    wc3d_build_msaa_state(&writer, 0x54ff00ff,
+				     WC_MSAA_MODE_4X, NULL) ||
+	    writer.count != emit.index)
+		return 0;
+	triangle_words = wc_msaa_build_triangle_client(
+		dst + writer.count, WC_MSAA_PANEL_RIGHT, true);
+	if (!triangle_words || writer.count + triangle_words > writer.capacity)
+		return 0;
+	return writer.count + triangle_words;
+}
+
+static u32 wc_msaa_build_cleanup(__le32 *dst,
+				 const struct wc3d_target *target,
+				 u32 width, u32 height)
+{
+	struct wc_msaa_emit_state emit = { .dst = dst };
+	struct wc3d_writer writer = {
+		.emit_word = wc_msaa_emit_le,
+		.opaque = &emit,
+		.capacity = WC3D_MSAA_CLEANUP_WORDS,
+	};
+
+	if (wc3d_build_msaa_cleanup(&writer, target, WC_MSAA_COLOR_ROUTE,
+				     WC_MSAA_ALPHA_ROUTE,
+				     WC_MSAA_CLEANUP_TAG,
+				     WC_MSAA_CLEANUP_MODE, 0, 0,
+				     width, height) ||
+	    writer.count != emit.index)
+		return 0;
+	return writer.count;
+}
+
+static int wc_msaa_submit_le_words_locked(struct wildcat_device *wc,
+					  const __le32 *words, u32 count)
+{
+	if (!count || count > WC_DMABUF_SIZE / sizeof(*words))
+		return -E2BIG;
+	memcpy(wc->dmabuf, words, (size_t)count * sizeof(*words));
+	return __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  count * sizeof(*words), WC_TBUS_FIFO, 0);
+}
+
+static int wc_msaa_submit_client_locked(struct wildcat_device *wc,
+					const __le32 *client, u32 count,
+					u32 execute_function)
+{
+	u32 stream_words;
+	bool execute_table, first_use;
+	int ret;
+
+	ret = wc_3d_build_stream_locked(
+		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+		(const u32 *)client, count, 0, false, execute_function,
+		&stream_words, &first_use, &execute_table);
+	if (ret)
+		return ret;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  stream_words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	wc->context3d.machine_3d = true;
+	wc_3d_state_queued_locked(wc, first_use, execute_table,
+				  execute_function);
+	return wc_3d_render_finish_locked(wc);
+}
+
+static bool wc_msaa_misr_stable(struct wildcat_device *wc, u32 *value)
+{
+	u32 current, previous = wc_msaa_misr_sample(wc);
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		current = wc_msaa_misr_sample(wc);
+		if (current == previous) {
+			*value = current;
+			return true;
+		}
+		previous = current;
+	}
+	*value = previous;
+	return false;
+}
+
+static void wc_msaa_accumulate_panel(const u8 *image, u32 stride,
+				     u32 first_x,
+				     struct wc_msaa_panel_stats *stats)
+{
+	u32 x, y;
+
+	memset(stats, 0, sizeof(*stats));
+	stats->hash = 2166136261u;
+	for (y = 0; y < WC_MSAA_PROBE_HEIGHT; y++) {
+		for (x = first_x; x < first_x + WC_MSAA_PROBE_WIDTH / 2;
+		     x++) {
+			const u8 *pixel = image + ((size_t)y * stride + x) * 4;
+			u8 red = pixel[0], green = pixel[1], blue = pixel[2];
+			int component;
+
+			for (component = 0; component < 4; component++) {
+				stats->hash ^= pixel[component];
+				stats->hash *= 16777619u;
+			}
+			if (!red && !green && !blue)
+				stats->black++;
+			else if (red == 0xff && green == 0xff && blue == 0xff)
+				stats->white++;
+			else if (red == green && green == blue)
+				stats->intermediate++;
+			else
+				stats->other++;
+		}
+	}
+}
+
+static void wc_msaa_capture_panels(struct wildcat_device *wc, u32 image_base,
+				   u8 *image,
+				   struct wc_msaa_panel_stats *left,
+				   struct wc_msaa_panel_stats *right)
+{
+	size_t bytes = (size_t)wc->stride_px * WC_MSAA_PROBE_HEIGHT * 4;
+
+	memcpy_fromio(image, wc->fb + image_base, bytes);
+	wc_msaa_accumulate_panel(image, wc->stride_px, 0, left);
+	wc_msaa_accumulate_panel(image, wc->stride_px,
+				 WC_MSAA_PROBE_WIDTH / 2, right);
+}
+
+/* Exact ordinary control-plane presentation used by the CLOSED RHEL3 swap
+ * tail.  The probe holds dma_mutex, so it can select IMAGE1 temporarily
+ * without publishing inconsistent context state to another producer. */
+static int wc_msaa_select_display_locked(struct wildcat_device *wc, u32 image)
+{
+	u32 words;
+	int ret;
+
+	if (image > 1)
+		return -EINVAL;
+	ret = wc_3d_build_swap(wc->dmabuf,
+			       WC_DMABUF_SIZE / sizeof(__le32), image,
+			       wc->width, wc->height, &words);
+	if (ret)
+		return ret;
+	wc_vblank_window_open(wc, true);
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  words * sizeof(__le32), WC_TBUS_FIFO, 0);
+	wc_vblank_window_close(wc);
+	if (ret)
+		return ret;
+	return wc_3d_render_finish_locked(wc);
+}
+
+static int wc_msaa_probe_phase1_run(struct seq_file *m,
+				    struct wildcat_device *wc)
+{
+	static const u32 link_reg[4] = {
+		WC_CG_MSLINK0, WC_CG_MSLINK1, WC_CG_MSLINK2, WC_CG_MSLINK3,
+	};
+	u32 restore[10] = {
+		0x00400009, 0x5b000002, 0x5a000000, 0x63010000, 0,
+		0x64003000, 0, 0, 0x5a000001, 0x5b000001,
+	};
+	u32 saved_link[4] = { 0 }, active_link[4] = { 0 };
+	u32 restored_link[4] = { 0 };
+	u32 sample_before[8] = { 0 }, sample_after[8] = { 0 };
+	u32 saved_resolver = 0, active_resolver = 0, restored_resolver = 0;
+	u32 saved_msctrl = 0, saved_rd_base = 0, saved_wr_base = 0;
+	u32 restored_msctrl = 0, restored_rd_base = 0, restored_wr_base = 0;
+	u32 image_bytes = 0, image_per_cougar = 0;
+	u32 store_per_cougar = 0, store_bytes = 0;
+	u32 per_cougar_base = 0, per_cougar_width = 0;
+	u32 pitch = 0, rows = 0, blocks = 0;
+	u32 base_tile = 0, msbase = 0, raw_before = 0, raw_after = 0;
+	u32 misr_before = 0, misr_active = 0, misr_restored = 0;
+	bool have_snapshot = false;
+	int ret = 0, restore_ret = 0;
+
+	if (!READ_ONCE(param_msaa_probe))
+		return -EPERM;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	/* Nothing may still be producing fragments while the global links move. */
+	wc_msaa_stage(wc, 1, "begin");
+	wc_msaa_route_main(wc);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out_unlock;
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	if (!wc->truecolor || wc->width != WC_MSAA_PROBE_WIDTH ||
+	    wc->height != 768 || wc->stride_px != WC_MSAA_PROBE_WIDTH ||
+	    wc->num_cougars != 2 || !wc->context3d.target.valid ||
+	    wc->context3d.target.explicit_base ||
+	    wc->context3d.target_owner || wc->context3d.double_buffered ||
+	    wc->context3d.display_image != 0 ||
+	    wc->context3d.draw_image != 0) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	image_bytes = wc->stride_px * wc->height * sizeof(u32);
+	if (!image_bytes || image_bytes % wc->num_cougars ||
+	    wc->img1 % wc->num_cougars) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	image_per_cougar = image_bytes / wc->num_cougars;
+	per_cougar_base = wc->img1 / wc->num_cougars;
+	per_cougar_width = DIV_ROUND_UP(wc->width, wc->num_cougars);
+	pitch = DIV_ROUND_UP(per_cougar_width, 12u);
+	rows = DIV_ROUND_UP(WC_MSAA_PROBE_HEIGHT, 32u);
+	blocks = ((pitch * WC_MSAA_PROBE_SAMPLES) >> 1) * rows;
+	store_per_cougar = blocks * WC_MSAA_TILE_BYTES;
+	store_bytes = store_per_cougar * wc->num_cougars;
+	base_tile = per_cougar_base / WC_MSAA_TILE_BYTES;
+	msbase = 0x80000000u | (pitch << 16) | base_tile;
+	if (!pitch || pitch > 0xffff || !blocks || (blocks & 1) ||
+	    (per_cougar_base & (WC_MSAA_TILE_BYTES - 1)) ||
+	    (base_tile & 1) || store_per_cougar > image_per_cougar ||
+	    wc->img1 > WC_VRAM_CPU || store_bytes > WC_VRAM_CPU - wc->img1 ||
+	    store_bytes > image_bytes) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
+
+	/*
+	 * RHEL3's CGInitMSBuffer/CGAllocDynamicMSBuffer use 0x010f01ff for
+	 * these four direct MMIO writes.  Snapshot under the per-pipe main
+	 * route; a broadcast read has no producer in the complete chain.
+	 */
+	wc_msaa_snapshot_registers(wc, link_reg, &saved_resolver,
+				   saved_link, &saved_msctrl,
+				   &saved_rd_base, &saved_wr_base);
+	have_snapshot = true;
+	if ((saved_resolver & BIT(3)) || saved_link[0] || saved_link[1] ||
+	    saved_link[2] || saved_link[3]) {
+		ret = -EBUSY;
+		goto out_restore;
+	}
+
+	misr_before = wc_msaa_misr_sample(wc);
+	raw_before = wc_msaa_raw_hash(wc, wc->img1, store_bytes,
+				       sample_before);
+
+	wc_msaa_stage(wc, 1, "store-init");
+	ret = wc_msaa_init_store_locked(wc, base_tile, pitch, blocks);
+	if (ret)
+		goto out_restore;
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out_restore;
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out_restore;
+	}
+	raw_after = wc_msaa_raw_hash(wc, wc->img1, store_bytes, sample_after);
+
+	wc_msaa_stage(wc, 1, "links-resolver");
+	wc_msaa_enable_routing(wc, link_reg, saved_resolver, active_link,
+			       &active_resolver);
+	misr_active = wc_msaa_misr_sample(wc);
+
+out_restore:
+	/* A wedged board can machine-check on the very first recovery read/write. */
+	if (have_snapshot && !wc_engine_is_wedged(wc)) {
+		wc_msaa_stage(wc, 1, "routing-restore");
+		wc_msaa_restore_routing(wc, link_reg, saved_resolver,
+					saved_link);
+
+		restore[4] = saved_msctrl;
+		restore[6] = saved_rd_base;
+		restore[7] = saved_wr_base;
+		restore_ret = wc_msaa_submit_words_locked(wc, restore,
+						     ARRAY_SIZE(restore));
+		if (!restore_ret)
+			restore_ret = wc_3d_render_finish_locked(wc);
+		if (!restore_ret && !wc_engine_is_wedged(wc)) {
+			wc_msaa_snapshot_registers(
+				wc, link_reg, &restored_resolver,
+				restored_link, &restored_msctrl,
+				&restored_rd_base, &restored_wr_base);
+			misr_restored = wc_msaa_misr_sample(wc);
+			if (restored_resolver != saved_resolver ||
+			    restored_msctrl != saved_msctrl ||
+			    restored_rd_base != saved_rd_base ||
+			    restored_wr_base != saved_wr_base ||
+			    memcmp(restored_link, saved_link,
+				   sizeof(restored_link)))
+				restore_ret = -EIO;
+		}
+	}
+	if (!ret && restore_ret)
+		ret = restore_ret;
+
+	if (have_snapshot) {
+		seq_printf(m,
+			   "layout %ux%u probe_h=%u image1=%08x image_bytes=%08x base_tile=%x pitch=%u blocks=%u store=%08x msbase=%08x\n",
+			   wc->width, wc->height, WC_MSAA_PROBE_HEIGHT, wc->img1,
+			   image_bytes, base_tile, pitch, blocks, store_bytes,
+			   msbase);
+		seq_printf(m,
+			   "saved resolver=%08x links=%08x,%08x,%08x,%08x msctrl=%08x rd=%08x wr=%08x\n",
+			   saved_resolver, saved_link[0], saved_link[1],
+			   saved_link[2], saved_link[3], saved_msctrl,
+			   saved_rd_base, saved_wr_base);
+		if (!ret || active_resolver) {
+			seq_printf(m,
+				   "active resolver=%08x links=%08x,%08x,%08x,%08x misr=%08x\n",
+				   active_resolver, active_link[0], active_link[1],
+				   active_link[2], active_link[3], misr_active);
+			seq_printf(m,
+				   "raw before=%08x after=%08x changed=%u samples-before=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x samples-after=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+				   raw_before, raw_after, raw_before != raw_after,
+				   sample_before[0], sample_before[1],
+				   sample_before[2], sample_before[3],
+				   sample_before[4], sample_before[5],
+				   sample_before[6], sample_before[7],
+				   sample_after[0], sample_after[1],
+				   sample_after[2], sample_after[3],
+				   sample_after[4], sample_after[5],
+				   sample_after[6], sample_after[7]);
+		}
+		seq_printf(m,
+			   "restored resolver=%08x links=%08x,%08x,%08x,%08x msctrl=%08x rd=%08x wr=%08x misr-before=%08x misr-restored=%08x restore-ret=%d wedged=%u\n",
+			   restored_resolver, restored_link[0], restored_link[1],
+			   restored_link[2], restored_link[3], restored_msctrl,
+			   restored_rd_base, restored_wr_base, misr_before,
+			   misr_restored, restore_ret, wc_engine_is_wedged(wc));
+	}
+out_unlock:
+	wc_msaa_stage(wc, 1, ret ? "failed" : "done");
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_msaa_layout full_layout = { 0 };
+	static const u32 link_reg[4] = {
+		WC_CG_MSLINK0, WC_CG_MSLINK1, WC_CG_MSLINK2, WC_CG_MSLINK3,
+	};
+	u32 restore[10] = {
+		0x00400009, 0x5b000002, 0x5a000000, 0x63010000, 0,
+		0x64003000, 0, 0, 0x5a000001, 0x5b000001,
+	};
+	__le32 *command_storage = NULL;
+	__le32 *normal_client = NULL, *ms_client = NULL, *cleanup = NULL;
+	struct wc_msaa_panel_stats normal_left = { 0 }, normal_right = { 0 };
+	struct wc_msaa_panel_stats active_left = { 0 }, active_right = { 0 };
+	struct wc_msaa_panel_stats off_left = { 0 }, off_right = { 0 };
+	u32 saved_link[4] = { 0 }, active_link[4] = { 0 };
+	u32 restored_link[4] = { 0 };
+	u32 sample_before[8] = { 0 }, sample_initialized[8] = { 0 };
+	u32 sample_drawn[8] = { 0 }, sample_cleaned[8] = { 0 };
+	u32 saved_resolver = 0, active_resolver = 0, restored_resolver = 0;
+	u32 saved_msctrl = 0, saved_rd_base = 0, saved_wr_base = 0;
+	u32 restored_msctrl = 0, restored_rd_base = 0, restored_wr_base = 0;
+	u32 image_bytes = 0, image_per_cougar = 0, draw_image_base = 0;
+	u32 store_per_cougar = 0, store_bytes = 0;
+	u32 per_cougar_base = 0, per_cougar_width = 0;
+	u32 pitch = 0, rows = 0, blocks = 0;
+	u32 base_tile = 0, msbase = 0, store_global_base = 0;
+	u32 cleanup_height = WC_MSAA_PROBE_HEIGHT;
+	u32 raw_before = 0, raw_initialized = 0, raw_drawn = 0, raw_cleaned = 0;
+	u32 misr_before = 0, misr_normal = 0, misr_active = 0;
+	u32 misr_cleaned = 0, misr_restored = 0;
+	u32 normal_words = 0, ms_words = 0, cleanup_words = 0;
+	size_t snapshot_bytes = (size_t)WC_MSAA_PROBE_WIDTH *
+		WC_MSAA_PROBE_HEIGHT * sizeof(u32);
+	u8 *snapshot = NULL, *snapshot0 = NULL, *snapshot1 = NULL;
+	u8 *capture = NULL;
+	bool have_registers = false, have_image = false;
+	bool ms_touched = false, cleanup_done = false;
+	bool table_1a_touched = false, table_10_restored = false;
+	bool normal_valid = false, active_valid = false, image_restored = false;
+	bool image0_exact = false, image1_exact = false;
+	bool display_image1 = false, image1_presented = false;
+	bool display_restored = false;
+	bool raw_available = false;
+	bool stable_before = false, stable_normal = false, stable_active = false;
+	bool stable_cleaned = false, stable_restored = false;
+	bool double_buffer_probe;
+	int mode = READ_ONCE(param_msaa_probe);
+	int ret = 0, cleanup_ret = 0, table_ret = 0, restore_ret = 0;
+	int swap_ret = 0;
+
+	if (!mode)
+		return -EPERM;
+	if (mode == 1)
+		return wc_msaa_probe_phase1_run(m, wc);
+	if (mode < 2 || mode > 4)
+		return -EINVAL;
+	double_buffer_probe = mode == 4;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	snapshot = kvmalloc(2 * snapshot_bytes, GFP_KERNEL);
+	capture = kvmalloc(snapshot_bytes, GFP_KERNEL);
+	command_storage = kvmalloc_array(2 * WC_MSAA_CLIENT_WORDS +
+					 WC3D_MSAA_CLEANUP_WORDS,
+					 sizeof(*command_storage), GFP_KERNEL);
+	if (!snapshot || !capture || !command_storage) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	normal_client = command_storage;
+	ms_client = normal_client + WC_MSAA_CLIENT_WORDS;
+	cleanup = ms_client + WC_MSAA_CLIENT_WORDS;
+	snapshot0 = snapshot;
+	snapshot1 = snapshot + snapshot_bytes;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out_report;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out_report;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out_report;
+	}
+
+	/* Freeze every engine producer before snapshotting the displayed rows. */
+	wc_msaa_stage(wc, mode, "begin");
+	wc_msaa_route_main(wc);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret || wc_engine_is_wedged(wc)) {
+		if (!ret)
+			ret = -EIO;
+		goto out_report;
+	}
+	if (!wc->truecolor || wc->width != WC_MSAA_PROBE_WIDTH ||
+	    wc->height != 768 || wc->stride_px != WC_MSAA_PROBE_WIDTH ||
+	    wc->num_cougars != 2 || !wc->context3d.target.valid ||
+	    wc->context3d.target.explicit_base ||
+	    wc->context3d.target_owner ||
+	    wc->img0 > WC_VRAM_CPU || snapshot_bytes > WC_VRAM_CPU - wc->img0 ||
+	    wc->img1 > WC_VRAM_CPU || snapshot_bytes > WC_VRAM_CPU - wc->img1) {
+		ret = -EINVAL;
+		goto out_report;
+	}
+	if (double_buffer_probe) {
+		if (!wc->context3d.double_buffered ||
+		    wc->context3d.display_image != 0 ||
+		    wc->context3d.draw_image != 1 ||
+		    !(wc->context3d.target.color_mode & WC3D_COLOR_MODE_IMAGE1) ||
+		    !wc->context3d.private_target.valid) {
+			ret = -EINVAL;
+			goto out_report;
+		}
+	} else if (wc->context3d.double_buffered ||
+		   wc->context3d.display_image != 0 ||
+		   wc->context3d.draw_image != 0) {
+		ret = -EINVAL;
+		goto out_report;
+	}
+
+	image_bytes = wc->stride_px * wc->height * sizeof(u32);
+	if (!image_bytes || image_bytes % wc->num_cougars ||
+	    wc->img1 % wc->num_cougars) {
+		ret = -EINVAL;
+		goto out_report;
+	}
+	per_cougar_width = DIV_ROUND_UP(wc->width, wc->num_cougars);
+	image_per_cougar = image_bytes / wc->num_cougars;
+	if (double_buffer_probe) {
+		if (wc3d_plan_msaa_store(
+			    &full_layout, wc->width, wc->height,
+			    wc->num_cougars, WC_MSAA_PROBE_SAMPLES,
+			    pci_resource_len(pdev, 0),
+			    wc->context3d.private_target.global_byte_offset)) {
+			ret = -ENOSPC;
+			goto out_report;
+		}
+		pitch = full_layout.pitch;
+		rows = full_layout.tile_rows;
+		blocks = full_layout.blocks_per_cougar;
+		store_per_cougar = full_layout.bytes_per_cougar;
+		store_bytes = full_layout.total_bytes;
+		per_cougar_base = full_layout.per_cougar_byte_offset;
+		store_global_base = full_layout.global_byte_offset;
+		base_tile = full_layout.base_tile;
+		msbase = full_layout.base_word;
+		cleanup_height = wc->height;
+		draw_image_base = wc->img1;
+	} else {
+		per_cougar_base = wc->img1 / wc->num_cougars;
+		pitch = DIV_ROUND_UP(per_cougar_width, 12u);
+		rows = DIV_ROUND_UP(WC_MSAA_PROBE_HEIGHT, 32u);
+		blocks = ((pitch * WC_MSAA_PROBE_SAMPLES) >> 1) * rows;
+		store_per_cougar = blocks * WC_MSAA_TILE_BYTES;
+		store_bytes = store_per_cougar * wc->num_cougars;
+		store_global_base = wc->img1;
+		base_tile = per_cougar_base / WC_MSAA_TILE_BYTES;
+		msbase = 0x80000000u | (pitch << 16) | base_tile;
+		draw_image_base = wc->img0;
+		if (!pitch || pitch > 0xffff || !blocks || (blocks & 1) ||
+		    (per_cougar_base & (WC_MSAA_TILE_BYTES - 1)) ||
+		    (base_tile & 1) || store_per_cougar > image_per_cougar ||
+		    wc->img1 > WC_VRAM_CPU ||
+		    store_bytes > WC_VRAM_CPU - wc->img1 ||
+		    store_bytes > image_bytes) {
+			ret = -ENOSPC;
+			goto out_report;
+		}
+	}
+	raw_available = store_global_base <= WC_VRAM_CPU &&
+		store_bytes <= WC_VRAM_CPU - store_global_base;
+
+	wc_msaa_snapshot_registers(wc, link_reg, &saved_resolver,
+				   saved_link, &saved_msctrl,
+				   &saved_rd_base, &saved_wr_base);
+	have_registers = true;
+	if ((saved_resolver & BIT(3)) || saved_link[0] || saved_link[1] ||
+	    saved_link[2] || saved_link[3]) {
+		ret = -EBUSY;
+		goto out_restore;
+	}
+
+	memcpy_fromio(snapshot0, wc->fb + wc->img0, snapshot_bytes);
+	memcpy_fromio(snapshot1, wc->fb + wc->img1, snapshot_bytes);
+	have_image = true;
+	stable_before = wc_msaa_misr_stable(wc, &misr_before);
+	if (raw_available)
+		raw_before = wc_msaa_raw_hash(wc, store_global_base,
+					      store_bytes, sample_before);
+
+	/* Two byte-identical single-sample panels are the mandatory control. */
+	normal_words = wc_msaa_build_normal_client(
+		normal_client, &wc->context3d.target);
+	if (!normal_words) {
+		ret = -EINVAL;
+		goto out_restore;
+	}
+	wc_msaa_stage(wc, mode, "normal-control");
+	ret = wc_msaa_submit_client_locked(wc, normal_client, normal_words,
+					   0x10);
+	if (ret)
+		goto out_restore;
+	wc_msaa_capture_panels(wc, draw_image_base, capture,
+			       &normal_left, &normal_right);
+	stable_normal = wc_msaa_misr_stable(wc, &misr_normal);
+	normal_valid = normal_left.hash == normal_right.hash &&
+		normal_left.white && !normal_left.intermediate &&
+		!normal_left.other && normal_left.black == normal_right.black &&
+		normal_left.white == normal_right.white &&
+		normal_left.intermediate == normal_right.intermediate &&
+		normal_left.other == normal_right.other;
+	if (!normal_valid) {
+		ret = -ENODATA;
+		goto out_restore;
+	}
+
+	wc_msaa_stage(wc, mode, "store-init");
+	ret = wc_msaa_init_store_locked(wc, base_tile, pitch, blocks);
+	if (ret)
+		goto out_restore;
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret || wc_engine_is_wedged(wc)) {
+		if (!ret)
+			ret = -EIO;
+		goto out_restore;
+	}
+	if (raw_available)
+		raw_initialized = wc_msaa_raw_hash(
+			wc, store_global_base, store_bytes, sample_initialized);
+
+	/*
+	 * Direct link MMIO is broadcast-write only.  The helper excludes wc_irq,
+	 * restores gsr_main, and only then obtains the per-pipe readback.
+	 */
+	wc_msaa_stage(wc, mode, "links-resolver");
+	wc_msaa_enable_routing(wc, link_reg, saved_resolver, active_link,
+			       &active_resolver);
+
+	wc_msaa_stage(wc, mode, "table-1a");
+	table_1a_touched = true;
+	ret = wc_msaa_submit_exec_table_locked(wc, 0x1a);
+	if (ret)
+		goto out_restore;
+	if (mode == 2)
+		goto out_restore;
+
+	ms_words = wc_msaa_build_ms_client(ms_client, &wc->context3d.target);
+	if (!ms_words) {
+		ret = -EINVAL;
+		goto out_restore;
+	}
+	/* The clear is the first word-bearing operation; cleanup owns it now. */
+	ms_touched = true;
+	wc_msaa_stage(wc, mode, "ms-draw");
+	ret = wc_msaa_submit_client_locked(wc, ms_client, ms_words, 0x1a);
+	if (ret)
+		goto out_restore;
+	wc_msaa_capture_panels(wc, draw_image_base, capture,
+			       &active_left, &active_right);
+	active_valid = active_left.hash == normal_left.hash &&
+		active_left.black == normal_left.black &&
+		active_left.white == normal_left.white &&
+		active_left.intermediate == normal_left.intermediate &&
+		active_left.other == normal_left.other &&
+		active_right.hash != normal_right.hash &&
+		active_right.intermediate && !active_right.other;
+	if (!active_valid) {
+		ret = -ENODATA;
+		goto out_restore;
+	}
+	if (raw_available)
+		raw_drawn = wc_msaa_raw_hash(wc, store_global_base,
+					     store_bytes, sample_drawn);
+	if (double_buffer_probe) {
+		wc_msaa_stage(wc, mode, "swap-image1");
+		swap_ret = wc_msaa_select_display_locked(wc, 1);
+		if (swap_ret) {
+			ret = swap_ret;
+			goto out_restore;
+		}
+		display_image1 = true;
+		image1_presented = true;
+		stable_active = wc_msaa_misr_stable(wc, &misr_active);
+		if (!stable_before || !stable_active || misr_before == misr_active) {
+			ret = -ENODATA;
+			goto out_restore;
+		}
+
+		wc_msaa_stage(wc, mode, "swap-image0");
+		swap_ret = wc_msaa_select_display_locked(wc, 0);
+		if (swap_ret) {
+			ret = swap_ret;
+			goto out_restore;
+		}
+		display_image1 = false;
+		display_restored = true;
+	} else {
+		stable_active = wc_msaa_misr_stable(wc, &misr_active);
+	}
+
+	cleanup_words = wc_msaa_build_cleanup(cleanup,
+					      &wc->context3d.target,
+					      wc->width, cleanup_height);
+	if (!cleanup_words) {
+		ret = -EINVAL;
+		goto out_restore;
+	}
+	wc_msaa_stage(wc, mode, "cleanup");
+	cleanup_ret = wc_msaa_submit_le_words_locked(wc, cleanup,
+						     cleanup_words);
+	if (!cleanup_ret)
+		cleanup_ret = wc_3d_render_finish_locked(wc);
+	if (cleanup_ret) {
+		ret = cleanup_ret;
+		goto out_restore;
+	}
+	cleanup_done = true;
+	if (raw_available)
+		raw_cleaned = wc_msaa_raw_hash(wc, store_global_base,
+					       store_bytes, sample_cleaned);
+	stable_cleaned = wc_msaa_misr_stable(wc, &misr_cleaned);
+
+out_restore:
+	/* Never leave the experimental back image selected for scanout. */
+	if (double_buffer_probe && display_image1 &&
+	    !wc_engine_is_wedged(wc)) {
+		wc_msaa_stage(wc, mode, "swap-image0-recovery");
+		swap_ret = wc_msaa_select_display_locked(wc, 0);
+		if (!swap_ret) {
+			display_image1 = false;
+			display_restored = true;
+		} else if (!ret) {
+			ret = swap_ret;
+		}
+	}
+
+	/* Hidden MS tags must be retired before resolver/link teardown. */
+	if (ms_touched && !cleanup_done && !wc_engine_is_wedged(wc)) {
+		cleanup_words = wc_msaa_build_cleanup(
+			cleanup, &wc->context3d.target, wc->width,
+			cleanup_height);
+		if (!cleanup_words)
+			cleanup_ret = -EINVAL;
+		else
+			cleanup_ret = wc_msaa_submit_le_words_locked(
+				wc, cleanup, cleanup_words);
+		if (!cleanup_ret)
+			cleanup_ret = wc_3d_render_finish_locked(wc);
+		if (!cleanup_ret)
+			cleanup_done = true;
+	}
+	if (!ret && cleanup_ret)
+		ret = cleanup_ret;
+
+	if (table_1a_touched && !wc_engine_is_wedged(wc)) {
+		wc_msaa_stage(wc, mode, "table-10");
+		table_ret = wc_msaa_submit_exec_table_locked(wc, 0x10);
+		if (!table_ret)
+			table_10_restored = true;
+	}
+	if (!ret && table_ret)
+		ret = table_ret;
+
+	/* A wedged board can machine-check on the first recovery read/write. */
+	if (have_registers && !wc_engine_is_wedged(wc)) {
+		wc_msaa_stage(wc, mode, "routing-restore");
+		wc_msaa_restore_routing(wc, link_reg, saved_resolver,
+					saved_link);
+
+		restore[4] = saved_msctrl;
+		restore[6] = saved_rd_base;
+		restore[7] = saved_wr_base;
+		restore_ret = wc_msaa_submit_words_locked(
+			wc, restore, ARRAY_SIZE(restore));
+		if (!restore_ret)
+			restore_ret = wc_3d_render_finish_locked(wc);
+		if (!restore_ret && !wc_engine_is_wedged(wc)) {
+			wc_msaa_snapshot_registers(
+				wc, link_reg, &restored_resolver,
+				restored_link, &restored_msctrl,
+				&restored_rd_base, &restored_wr_base);
+			if (restored_resolver != saved_resolver ||
+			    restored_msctrl != saved_msctrl ||
+			    restored_rd_base != saved_rd_base ||
+			    restored_wr_base != saved_wr_base ||
+			    memcmp(restored_link, saved_link,
+				   sizeof(restored_link)))
+				restore_ret = -EIO;
+		}
+	}
+
+	if (have_image && !wc_engine_is_wedged(wc)) {
+		wc_msaa_stage(wc, mode, "image-restore");
+		wc_msaa_capture_panels(wc, draw_image_base, capture,
+				       &off_left, &off_right);
+		memcpy_toio(wc->fb + wc->img0, snapshot0, snapshot_bytes);
+		(void)readb(wc->fb + wc->img0 + snapshot_bytes - 1);
+		memcpy_toio(wc->fb + wc->img1, snapshot1, snapshot_bytes);
+		(void)readb(wc->fb + wc->img1 + snapshot_bytes - 1);
+		memcpy_fromio(capture, wc->fb + wc->img0, snapshot_bytes);
+		image0_exact = !memcmp(snapshot0, capture, snapshot_bytes);
+		memcpy_fromio(capture, wc->fb + wc->img1, snapshot_bytes);
+		image1_exact = !memcmp(snapshot1, capture, snapshot_bytes);
+		image_restored = image0_exact && image1_exact;
+		stable_restored = wc_msaa_misr_stable(wc, &misr_restored);
+		/* The next real client must reinstall ordinary output state. */
+		wc->context3d.bootstrap_emitted = false;
+		wc->context3d.execute_table_emitted = false;
+		wc->context3d.machine_3d = true;
+	}
+	if (!ret && restore_ret)
+		ret = restore_ret;
+
+out_report:
+	seq_printf(m,
+		   "phase2 mode=%d layout %ux%u probe_h=%u cleanup_h=%u double=%u draw-base=%08x image1=%08x store-base=%08x base_tile=%x pitch=%u rows=%u blocks=%u store=%08x msbase=%08x normal_words=%u ms_words=%u cleanup_words=%u\n",
+		   mode, wc->width, wc->height, WC_MSAA_PROBE_HEIGHT,
+		   cleanup_height, double_buffer_probe, draw_image_base, wc->img1,
+		   store_global_base, base_tile, pitch, rows, blocks, store_bytes,
+		   msbase,
+		   normal_words, ms_words, cleanup_words);
+	seq_printf(m,
+		   "routing link-route=%08x color=%08x alpha=%08x mode4=%08x saved resolver=%08x links=%08x,%08x,%08x,%08x msctrl=%08x rd=%08x wr=%08x\n",
+		   WC_MSAA_LINK_ROUTE, WC_MSAA_COLOR_ROUTE,
+		   WC_MSAA_ALPHA_ROUTE, WC_MSAA_MODE_4X, saved_resolver,
+		   saved_link[0], saved_link[1], saved_link[2], saved_link[3],
+		   saved_msctrl, saved_rd_base, saved_wr_base);
+	seq_printf(m,
+		   "normal left hash=%08x black=%u white=%u intermediate=%u other=%u right hash=%08x black=%u white=%u intermediate=%u other=%u valid=%u\n",
+		   normal_left.hash, normal_left.black, normal_left.white,
+		   normal_left.intermediate, normal_left.other,
+		   normal_right.hash, normal_right.black, normal_right.white,
+		   normal_right.intermediate, normal_right.other, normal_valid);
+	seq_printf(m,
+		   "active resolver=%08x links=%08x,%08x,%08x,%08x left hash=%08x black=%u white=%u intermediate=%u other=%u right hash=%08x black=%u white=%u intermediate=%u other=%u valid=%u\n",
+		   active_resolver, active_link[0], active_link[1], active_link[2],
+		   active_link[3], active_left.hash, active_left.black,
+		   active_left.white, active_left.intermediate, active_left.other,
+		   active_right.hash, active_right.black, active_right.white,
+		   active_right.intermediate, active_right.other, active_valid);
+	seq_printf(m,
+		   "presentation image1-presented=%u display0-restored=%u swap-ret=%d\n",
+		   image1_presented, display_restored, swap_ret);
+	seq_printf(m,
+		   "resolver-off left hash=%08x black=%u white=%u intermediate=%u other=%u right hash=%08x black=%u white=%u intermediate=%u other=%u\n",
+		   off_left.hash, off_left.black, off_left.white,
+		   off_left.intermediate, off_left.other, off_right.hash,
+		   off_right.black, off_right.white, off_right.intermediate,
+		   off_right.other);
+	seq_printf(m,
+		   "raw valid=%u before=%08x initialized=%08x drawn=%08x cleaned=%08x init-changed=%u draw-changed=%u cleanup-changed=%u\n",
+		   raw_available, raw_before, raw_initialized, raw_drawn, raw_cleaned,
+		   raw_before != raw_initialized, raw_initialized != raw_drawn,
+		   raw_drawn != raw_cleaned);
+	seq_printf(m,
+		   "misr before=%08x/%u normal=%08x/%u active=%08x/%u cleaned=%08x/%u restored=%08x/%u active-changed=%u restored-equal=%u\n",
+		   misr_before, stable_before, misr_normal, stable_normal,
+		   misr_active, stable_active, misr_cleaned, stable_cleaned,
+		   misr_restored, stable_restored,
+		   stable_normal && stable_active && misr_normal != misr_active,
+		   stable_before && stable_restored &&
+		   misr_before == misr_restored);
+	seq_printf(m,
+		   "restored resolver=%08x links=%08x,%08x,%08x,%08x msctrl=%08x rd=%08x wr=%08x image-exact=%u image0-exact=%u image1-exact=%u display0-restored=%u cleanup-done=%u table10-restored=%u cleanup-ret=%d table-ret=%d swap-ret=%d restore-ret=%d ret=%d wedged=%u\n",
+		   restored_resolver, restored_link[0], restored_link[1],
+		   restored_link[2], restored_link[3], restored_msctrl,
+		   restored_rd_base, restored_wr_base, image_restored,
+		   image0_exact, image1_exact, display_restored,
+		   cleanup_done, table_10_restored, cleanup_ret, table_ret,
+		   swap_ret, restore_ret, ret,
+		   wc_engine_is_wedged(wc));
+	wc_msaa_stage(wc, mode, ret ? "failed" : "done");
+	mutex_unlock(&wc->dma_mutex);
+out_free:
+	kvfree(command_storage);
+	kvfree(capture);
+	kvfree(snapshot);
+	return ret;
+}
+
+/* ---- ABI 1.39 native-window four-sample lifetime ----------------------- */
+
+static u64 wc_msaa_target_end(const struct wc3d_target *target)
+{
+	if (!target->valid)
+		return 0;
+	return (u64)target->global_byte_offset + target->total_bytes;
+}
+
+static int wc_msaa_plan_locked(struct wildcat_device *wc,
+			       struct wc3d_msaa_layout *layout)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	u64 reserved_end;
+
+	/* `target.alpha_buffer` is only the bootstrap default, not a separate
+	 * allocation.  The owning A11 visual is XRGB and its typed fragment frames
+	 * are independently pinned to no destination alpha, so the module-wide
+	 * ability to expose ordinary RGBA visuals must not disable this lifetime. */
+	if (!wc->truecolor || wc->num_cougars != 2 ||
+	    !wc->indirect_exec_enabled || !wc->context3d.display_target.valid ||
+	    !wc->context3d.private_target.valid ||
+	    wc->context3d.target.explicit_base || wc->context3d.target_owner ||
+	    wc->context3d.target.width != wc->width ||
+	    wc->context3d.target.height != wc->height ||
+	    wc->context3d.target.stride != wc->stride_px ||
+	    !wc->context3d.double_buffered)
+		return -EOPNOTSUPP;
+
+	reserved_end = max(wc_msaa_target_end(&wc->context3d.display_target),
+			   wc_msaa_target_end(&wc->context3d.private_target));
+	if (wc3d_plan_msaa_store(layout, wc->width, wc->height,
+				 wc->num_cougars, WC3D_MSAA_SAMPLES_4,
+				 pci_resource_len(pdev, 0), reserved_end))
+		return -ENOSPC;
+	return 0;
+}
+
+static int wc_msaa_submit_state_locked(struct wildcat_device *wc, u32 msctrl)
+{
+	struct wc_msaa_emit_state emit = {
+		.dst = wc->dmabuf,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_msaa_emit_le,
+		.opaque = &emit,
+		.capacity = WC_DMABUF_SIZE / sizeof(__le32),
+	};
+	int ret;
+
+	if (wc3d_build_msaa_state(&writer, 0x54ff00ff, msctrl, NULL) ||
+	    writer.count != emit.index ||
+	    writer.count != WC3D_MSAA_STATE_WORDS)
+		return -EIO;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  writer.count * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	return wc_3d_render_finish_locked(wc);
+}
+
+static int wc_msaa_restore_registers_locked(struct wildcat_device *wc)
+{
+	u32 restore[10] = {
+		0x00400009, 0x5b000002, 0x5a000000, 0x63010000,
+		wc->context3d.msaa_saved_msctrl,
+		0x64003000,
+		wc->context3d.msaa_saved_rd_base,
+		wc->context3d.msaa_saved_wr_base,
+		0x5a000001, 0x5b000001,
+	};
+	int ret;
+
+	ret = wc_msaa_submit_words_locked(wc, restore, ARRAY_SIZE(restore));
+	if (ret)
+		return ret;
+	return wc_3d_render_finish_locked(wc);
+}
+
+static void wc_msaa_clear_context_locked(struct wildcat_device *wc)
+{
+	wc->context3d.msaa_active = false;
+	wc->context3d.msaa_owner = NULL;
+	wc->context3d.msaa_layout = (struct wc3d_msaa_layout) { 0 };
+	wc->context3d.msaa_msctrl = 0;
+	wc->context3d.msaa_saved_resolver = 0;
+	memset(wc->context3d.msaa_saved_link, 0,
+	       sizeof(wc->context3d.msaa_saved_link));
+	wc->context3d.msaa_saved_msctrl = 0;
+	wc->context3d.msaa_saved_rd_base = 0;
+	wc->context3d.msaa_saved_wr_base = 0;
+}
+
+static int wc_msaa_enable_locked(struct wildcat_device *wc,
+				 struct drm_file *file)
+{
+	struct wc3d_msaa_layout layout;
+	u32 active_link[4] = { 0 }, active_resolver = 0;
+	bool routing_enabled = false;
+	int ret, restore_ret = 0;
+
+	if (wc->context3d.msaa_active)
+		return wc->context3d.msaa_owner == file ? 0 : -EBUSY;
+	/* The resolver targets the hidden display image.  It may only be acquired
+	 * by the same file that owns that image-selection policy; otherwise one
+	 * client could swap or release underneath another client's store. */
+	if (wc->context3d.double_buffer_owner != file)
+		return -EBUSY;
+	ret = wc_msaa_plan_locked(wc, &layout);
+	if (ret)
+		return ret;
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		return ret;
+
+	wc_msaa_snapshot_registers(
+		wc, wc_msaa_link_reg, &wc->context3d.msaa_saved_resolver,
+		wc->context3d.msaa_saved_link,
+		&wc->context3d.msaa_saved_msctrl,
+		&wc->context3d.msaa_saved_rd_base,
+		&wc->context3d.msaa_saved_wr_base);
+	if ((wc->context3d.msaa_saved_resolver & BIT(3)) ||
+	    wc->context3d.msaa_saved_link[0] ||
+	    wc->context3d.msaa_saved_link[1] ||
+	    wc->context3d.msaa_saved_link[2] ||
+	    wc->context3d.msaa_saved_link[3]) {
+		wc_msaa_clear_context_locked(wc);
+		return -EBUSY;
+	}
+
+	ret = wc_msaa_init_store_locked(wc, layout.base_tile, layout.pitch,
+					layout.blocks_per_cougar);
+	if (ret)
+		goto fail;
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto fail;
+
+	wc_msaa_enable_routing(wc, wc_msaa_link_reg,
+			       wc->context3d.msaa_saved_resolver,
+			       active_link, &active_resolver);
+	routing_enabled = true;
+	/*
+	 * RHEL3 writes WC_MSAA_LINK_FIXED only while GSR selects the broadcast
+	 * link route; it has no broadcast readback.  active_link[] is sampled
+	 * after wc_msaa_enable_routing() restores gsr_main, so it must still
+	 * match the saved per-pipe bank, not the value written through the
+	 * broadcast bank.  The completed mode-3/mode-4 hardware oracles observe
+	 * exactly this split (active resolver bit set, main-route links unchanged).
+	 */
+	if (!(active_resolver & BIT(3)) ||
+	    memcmp(active_link, wc->context3d.msaa_saved_link,
+		   sizeof(active_link))) {
+		ret = -EIO;
+		goto fail;
+	}
+
+	/* Storage/resolver lifetime is live, but GL_MULTISAMPLE starts disabled. */
+	ret = wc_msaa_submit_state_locked(wc, WC_MSAA_MODE_DISABLED);
+	if (ret)
+		goto fail;
+
+	wc->context3d.msaa_layout = layout;
+	wc->context3d.msaa_msctrl = WC_MSAA_MODE_DISABLED;
+	wc->context3d.msaa_owner = file;
+	wc->context3d.msaa_active = true;
+	drm_info(&wc->drm,
+		 "native 4x MSAA: %ux%u store +%08x..+%08x, base %08x, owner acquired\n",
+		 wc->width, wc->height, layout.global_byte_offset,
+		 layout.global_byte_offset + layout.total_bytes,
+		 layout.base_word);
+	return 0;
+
+fail:
+	/* No multisample primitive was admitted before ownership was published. */
+	if (!wc_engine_is_wedged(wc) && routing_enabled)
+		wc_msaa_restore_routing(wc, wc_msaa_link_reg,
+					wc->context3d.msaa_saved_resolver,
+					wc->context3d.msaa_saved_link);
+	if (!wc_engine_is_wedged(wc))
+		restore_ret = wc_msaa_restore_registers_locked(wc);
+	wc_msaa_clear_context_locked(wc);
+	return ret ? ret : restore_ret;
+}
+
+static int wc_msaa_disable_locked(struct wildcat_device *wc)
+{
+	u32 cleanup_words;
+	int ret = 0, cleanup_ret = 0, table_ret = 0, restore_ret = 0;
+	bool routing_restored = false;
+
+	if (!wc->context3d.msaa_active)
+		return 0;
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	wc_write_gsr(wc, wc->gsr_main);
+	cleanup_ret = wc_3d_render_finish_locked(wc);
+	if (!cleanup_ret) {
+		cleanup_words = wc_msaa_build_cleanup(
+			wc->dmabuf, &wc->context3d.target,
+			wc->context3d.target.width,
+			wc->context3d.target.height);
+		if (!cleanup_words)
+			cleanup_ret = -EINVAL;
+		else
+			cleanup_ret = __wc_dma_run_locked(
+				wc, wc->dmabuf_bus,
+				cleanup_words * sizeof(__le32), WC_TBUS_FIFO, 0);
+		if (!cleanup_ret)
+			cleanup_ret = wc_3d_render_finish_locked(wc);
+	}
+	if (cleanup_ret)
+		ret = cleanup_ret;
+
+	if (!wc_engine_is_wedged(wc)) {
+		table_ret = wc_msaa_submit_exec_table_locked(wc, 0x10);
+		if (table_ret) {
+			wc->context3d.execute_table_emitted = false;
+			wc->context3d.execute_table_function = 0;
+			if (!ret)
+				ret = table_ret;
+		}
+	}
+
+	if (!wc_engine_is_wedged(wc)) {
+		wc_msaa_restore_routing(wc, wc_msaa_link_reg,
+					wc->context3d.msaa_saved_resolver,
+					wc->context3d.msaa_saved_link);
+		routing_restored = true;
+		restore_ret = wc_msaa_restore_registers_locked(wc);
+		if (restore_ret && !ret)
+			ret = restore_ret;
+	}
+
+	/* Releasing ownership requires the routing/base snapshot to be restored. */
+	if (routing_restored && !restore_ret) {
+		wc_msaa_clear_context_locked(wc);
+		drm_info(&wc->drm,
+			 "native 4x MSAA: store/resolver released%s\n",
+			 ret ? " after recovered teardown error" : "");
+	}
+	return ret;
+}
+
+int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
+		   u32 samples)
+{
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+	if (samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
+	    samples != DRM_WILDCAT_MSAA_SAMPLES_4)
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (wc->context3d.msaa_active &&
+	    wc->context3d.msaa_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = samples == DRM_WILDCAT_MSAA_SAMPLES_4 ?
+		wc_msaa_enable_locked(wc, file) : wc_msaa_disable_locked(wc);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+int wc_3d_force_msaa_off(struct wildcat_device *wc)
+{
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	ret = wc_msaa_disable_locked(wc);
+	if (ret && wc->context3d.msaa_active) {
+		/* A failed cleanup whose routing/base restore nevertheless completed
+		 * already cleared msaa_active.  Reaching this branch means hardware
+		 * state is still unknown.  Refuse every later operation rather than
+		 * publish an ordinary context over live resolver routing, then drop the
+		 * closing file pointer unconditionally. */
+		if (!wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping))
+			wc_engine_wedge(wc, "native MSAA teardown restore failed");
+		wc_msaa_clear_context_locked(wc);
+		wc->context3d.execute_table_emitted = false;
+		wc->context3d.execute_table_function = 0;
+	}
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 /*
  * Upload packed native-endian XRGB8888 rows through the RHEL3
  * 0x31701080 image-write primitive.  The ioctl has already copied `pixels`
@@ -1366,9 +3079,10 @@ out:
  * case the builder installs the context/target bootstrap but deliberately
  * leaves the primitive execute table for the first DRAW.
  */
-int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
-		u32 clear_depth, u32 color_write_mask, bool alpha_buffer,
-		u32 stencil_word, u64 *out_seq)
+int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
+		u32 buffers, u32 clear_color, u32 clear_depth,
+		u32 color_write_mask, bool alpha_buffer, u32 stencil_word,
+		u64 *out_seq)
 {
 	unsigned long flags;
 	u32 command_words;
@@ -1398,6 +3112,11 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 		ret = -EIO;
 		goto out;
 	}
+	if (wc->context3d.msaa_active &&
+	    wc->context3d.msaa_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (wc->context3d.draw_image > 1) {
 		ret = -EOPNOTSUPP;
 		goto out;
@@ -1422,7 +3141,7 @@ int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
 		goto out;
 	wc->context3d.machine_3d = true;
 
-	wc_3d_state_queued_locked(wc, first_use, false);
+	wc_3d_state_queued_locked(wc, first_use, false, 0);
 	seq = ++wc->submit_seq_next;
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	if (seq > READ_ONCE(wc->submit_seq_dma_done))
@@ -2034,7 +3753,8 @@ out:
  * exact vendor bank-0x64/control-plane packet selecting the completed draw
  * image.  State toggles only after that packet's DMA has retired.
  */
-int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
+int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
+	       u64 *out_seq)
 {
 	unsigned long flags;
 	u32 completed_image, next_image, swap_words;
@@ -2060,6 +3780,11 @@ int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq)
 	}
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
+		goto out;
+	}
+	if (wc->context3d.msaa_active &&
+	    wc->context3d.msaa_owner != file) {
+		ret = -EBUSY;
 		goto out;
 	}
 	if (!wc->context3d.double_buffered ||
@@ -2304,6 +4029,11 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
+	if (wc->context3d.msaa_active &&
+	    wc->context3d.double_buffered != enable) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (wc->context3d.double_buffered == enable) {
 		ret = 0;			/* idempotent */
 		goto out;
@@ -2389,6 +4119,10 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	}
 	if (wc->context3d.target_owner &&
 	    wc->context3d.target_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (wc->context3d.msaa_active) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -2936,7 +4670,9 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
  * legacy synchronous path.  GSR is reasserted before the slot is linked; a
  * misrouted FIFO write is fatal.  Requires the resident geometry dispatcher.
  */
-int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
+int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
+		 const u32 *cmd_le, u32 n_words, u64 target_generation,
+		 bool expected_msaa, u32 execute_function, u32 msctrl,
 		 u64 *out_seq)
 {
 	unsigned long flags;
@@ -2970,6 +4706,26 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 		ret = -EIO;
 		goto out;
 	}
+	/* Validation runs on a stable snapshot without holding dma_mutex across
+	 * copy_from_user().  Refuse the finished stream if either its target or its
+	 * device-global MSAA lifetime changed in that interval. */
+	if (wc->context3d.target_generation != target_generation) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (wc->context3d.msaa_active) {
+		if (wc->context3d.msaa_owner != file) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (!expected_msaa) {
+			ret = -EAGAIN;
+			goto out;
+		}
+	} else if (expected_msaa) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	ret = wc_ring_reserve_locked(wc, &slot);
 	if (ret)
 		goto out;
@@ -2986,7 +4742,7 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	ret = wc_3d_build_stream_locked(wc, wc->slot_buf[slot],
 					WC_RING_SLOT_BYTES / sizeof(u32),
 					cmd_le, n_words, clear_probe,
-					reset_depthvis,
+					reset_depthvis, execute_function,
 					&stream_words,
 					&first_use,
 					&execute_table);
@@ -3007,7 +4763,10 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 	wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_GEOMETRY, seq);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	wc->context3d.machine_3d = true;
-	wc_3d_state_queued_locked(wc, first_use, execute_table);
+	wc_3d_state_queued_locked(wc, first_use, execute_table,
+				  execute_function);
+	if (wc->context3d.msaa_active && msctrl)
+		wc->context3d.msaa_msctrl = msctrl;
 	*out_seq = seq;
 	ret = 0;
 	if (clear_probe)
@@ -3017,8 +4776,8 @@ int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
 			 clear_probe == 2 ? "colour+depth" : "colour");
 	if (execute_table)
 		drm_info(&wc->drm,
-			 "Tomcat execute table: DRAW installed five primitive slots from segment-0 function 0x10 (%u words)\n",
-			 WC3D_EXEC_ADDRESS_WORDS);
+			 "Tomcat execute table: DRAW installed five primitive slots from segment-0 function 0x%x (%u words)\n",
+			 execute_function, WC3D_EXEC_ADDRESS_WORDS);
 
 	if (reset_depthvis) {
 		/*

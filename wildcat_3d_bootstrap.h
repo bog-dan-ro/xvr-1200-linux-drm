@@ -43,6 +43,17 @@ typedef uint64_t wc3d_u64;
 					 WC3D_TARGET_FRAME_WORDS)
 #define WC3D_IFB_INIT_ORPHAN_WORDS	63u
 #define WC3D_PBUFFER_CLEAR_WORDS	24u
+#define WC3D_MSAA_CLEAR_WORDS		30u
+#define WC3D_MSAA_STATE_WORDS		43u
+#define WC3D_MSAA_CLEANUP_BODY_WORDS	28u
+#define WC3D_MSAA_CLEANUP_WORDS		(WC3D_MSAA_CLEANUP_BODY_WORDS + 6u)
+#define WC3D_MSAA_DITHER_WORDS		32u
+#define WC3D_MSAA_TILE_BYTES		0x4000u
+#define WC3D_MSAA_SAMPLES_4		4u
+#define WC3D_MSAA_MODE_4X		0x800021efu
+#define WC3D_MSAA_MODE_DISABLED		0x800021edu
+#define WC3D_MSAA_COLOR_ROUTE		0x54ff03ffu
+#define WC3D_MSAA_ALPHA_ROUTE		0x54ff0303u
 #define WC3D_DEPTHVIS_RESET_WORDS	7u
 #define WC3D_FRAGMENT_FLUSH_WORDS	9u
 #define WC3D_SWAP_WORDS			17u
@@ -127,6 +138,19 @@ struct wc3d_target {
 	wc3d_u32 alpha_buffer;
 };
 
+struct wc3d_msaa_layout {
+	wc3d_u32 samples;
+	wc3d_u32 pitch;
+	wc3d_u32 tile_rows;
+	wc3d_u32 blocks_per_cougar;
+	wc3d_u32 bytes_per_cougar;
+	wc3d_u32 total_bytes;
+	wc3d_u32 per_cougar_byte_offset;
+	wc3d_u32 global_byte_offset;
+	wc3d_u32 base_tile;
+	wc3d_u32 base_word;
+};
+
 typedef int (*wc3d_emit_word_fn)(void *opaque, wc3d_u32 word);
 
 struct wc3d_writer {
@@ -166,6 +190,68 @@ wc3d_ifb_init_orphan_state[WC3D_IFB_INIT_ORPHAN_WORDS] = {
 static inline wc3d_u64 wc3d_align_u64(wc3d_u64 value, wc3d_u64 alignment)
 {
 	return (value + alignment - 1) & ~(alignment - 1);
+}
+
+/*
+ * RHEL3 CGInitMSBuffer's fixed-store geometry, placed at the high tail of the
+ * framebuffer aperture.  The fixed allocation is aligned to two 16-KiB tiles
+ * because the two-Cougar block count and base are both even.  `reserved_end`
+ * is a global BAR0 byte offset after IMAGE/overlay/depth/stencil/invalid state;
+ * no layout is returned if the high-tail store would overlap it.
+ */
+static inline int
+wc3d_plan_msaa_store(struct wc3d_msaa_layout *layout, wc3d_u32 width,
+		      wc3d_u32 height, wc3d_u32 num_cougars,
+		      wc3d_u32 samples, wc3d_u64 vram_bytes,
+		      wc3d_u64 reserved_end)
+{
+	wc3d_u64 per_width, pitch, rows, blocks;
+	wc3d_u64 bytes_per_cougar, total_bytes, per_cougar_top;
+	wc3d_u64 per_cougar_base, global_base;
+	wc3d_u64 alignment = 2u * WC3D_MSAA_TILE_BYTES;
+
+	*layout = (struct wc3d_msaa_layout) { 0 };
+	if (!width || !height || num_cougars != 2 ||
+	    samples != WC3D_MSAA_SAMPLES_4 ||
+	    !vram_bytes || vram_bytes % num_cougars)
+		return -1;
+
+	per_width = (width + num_cougars - 1) / num_cougars;
+	pitch = (per_width + 11) / 12;
+	rows = (height + 31) / 32;
+	blocks = ((pitch * samples) >> 1) * rows;
+	bytes_per_cougar = blocks * WC3D_MSAA_TILE_BYTES;
+	total_bytes = bytes_per_cougar * num_cougars;
+	per_cougar_top = vram_bytes / num_cougars;
+	if (!pitch || pitch > 0x7fff || !rows || !blocks || (blocks & 1) ||
+	    bytes_per_cougar > per_cougar_top ||
+	    total_bytes > 0xffffffffu)
+		return -1;
+
+	per_cougar_base = (per_cougar_top - bytes_per_cougar) &
+		~(alignment - 1);
+	global_base = per_cougar_base * num_cougars;
+	if ((per_cougar_base & (alignment - 1)) ||
+	    per_cougar_base + bytes_per_cougar > per_cougar_top ||
+	    per_cougar_base / WC3D_MSAA_TILE_BYTES > 0xffff ||
+	    global_base < reserved_end ||
+	    global_base + total_bytes > vram_bytes ||
+	    global_base > 0xffffffffu)
+		return -1;
+
+	layout->samples = samples;
+	layout->pitch = (wc3d_u32)pitch;
+	layout->tile_rows = (wc3d_u32)rows;
+	layout->blocks_per_cougar = (wc3d_u32)blocks;
+	layout->bytes_per_cougar = (wc3d_u32)bytes_per_cougar;
+	layout->total_bytes = (wc3d_u32)total_bytes;
+	layout->per_cougar_byte_offset = (wc3d_u32)per_cougar_base;
+	layout->global_byte_offset = (wc3d_u32)global_base;
+	layout->base_tile = (wc3d_u32)(per_cougar_base /
+		WC3D_MSAA_TILE_BYTES);
+	layout->base_word = 0x80000000u | ((wc3d_u32)pitch << 16) |
+		layout->base_tile;
+	return 0;
 }
 
 /* Rebase an already-sized explicit target without changing its layout.  The
@@ -284,6 +370,43 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 	target->plane_mask_control = 0x00030000;
 	target->route = WC3D_ROUTE_BOTH;
 	return wc3d_rebase_target(target, global_offset, vram_bytes);
+}
+
+/*
+ * A GLX server builds its immutable FBConfig list before Xorg replaces the
+ * firmware console mode.  Report the A11 feature from the exact bounded mode
+ * whose complete store was proved, rather than from that transient console
+ * layout.  Enabling the lifetime still replans against the live mode and its
+ * real reservations in wc_msaa_plan_locked().
+ */
+#define WC3D_MSAA_FEATURE_WIDTH		1024u
+#define WC3D_MSAA_FEATURE_HEIGHT	768u
+
+static inline int
+wc3d_plan_msaa_feature_store(struct wc3d_msaa_layout *layout,
+			      wc3d_u32 num_cougars, wc3d_u64 vram_bytes)
+{
+	struct wc3d_target display_target, private_target;
+	wc3d_u64 display_end, private_end, reserved_end;
+
+	if (wc3d_plan_target(&display_target, WC3D_MSAA_FEATURE_WIDTH,
+			     WC3D_MSAA_FEATURE_HEIGHT,
+			     WC3D_MSAA_FEATURE_WIDTH, num_cougars,
+			     vram_bytes, 1) ||
+	    wc3d_plan_target(&private_target, WC3D_MSAA_FEATURE_WIDTH,
+			     WC3D_MSAA_FEATURE_HEIGHT,
+			     WC3D_MSAA_FEATURE_WIDTH, num_cougars,
+			     vram_bytes, 0))
+		return -1;
+	display_end = (wc3d_u64)display_target.global_byte_offset +
+		display_target.total_bytes;
+	private_end = (wc3d_u64)private_target.global_byte_offset +
+		private_target.total_bytes;
+	reserved_end = display_end > private_end ? display_end : private_end;
+	return wc3d_plan_msaa_store(layout, WC3D_MSAA_FEATURE_WIDTH,
+				    WC3D_MSAA_FEATURE_HEIGHT, num_cougars,
+				    WC3D_MSAA_SAMPLES_4, vram_bytes,
+				    reserved_end);
 }
 
 /*
@@ -818,6 +941,169 @@ wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
 {
 	return wc3d_build_fragment_clear(writer, target, WC3D_CLEAR_COLOR,
 					 clear_color, 0);
+}
+
+/*
+ * Exact RHEL3 ICDClear -> CGClearMS packet for one screen rectangle.  Unlike
+ * the ordinary clear, the multisample consumer inserts CG_MSCTRL and emits a
+ * paired relative 0x13800000 MS-store clear plus absolute 0x11000001 colour
+ * fill.  The caller owns the fixed-store/link/resolver lifetime.
+ */
+static inline int
+wc3d_build_msaa_clear(struct wc3d_writer *writer,
+		       const struct wc3d_target *target,
+		       wc3d_u32 color_routing, wc3d_u32 alpha_routing,
+		       wc3d_u32 buffers, wc3d_u32 clear_color,
+		       wc3d_u32 clear_depth, wc3d_u32 color_write_mask,
+		       wc3d_u32 stencil_word, wc3d_u32 msctrl,
+		       wc3d_u32 x, wc3d_u32 y, wc3d_u32 width,
+		       wc3d_u32 height)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 xy, wh;
+
+	if (!target->valid || target->num_cougars != 2 || !buffers ||
+	    (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH |
+			 WC3D_CLEAR_STENCIL)) ||
+	    (stencil_word & ~0x0000ffffu) ||
+	    !!(buffers & WC3D_CLEAR_STENCIL) != !!(stencil_word & 0xff00u) ||
+	    !width || !height || x >= target->width || y >= target->height ||
+	    width > target->width - x || height > target->height - y ||
+	    x > 0xffff || y > 0xffff || width > 0xffff || height > 0xffff)
+		return -1;
+	xy = (y << 16) | x;
+	wh = (height << 16) | width;
+	if (wc3d_put(writer, 0x0040001d) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, color_routing) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
+		      clear_depth : 0x00000000) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
+		      clear_color : 0x00000000) ||
+	    wc3d_put(writer, 0x6301c280) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
+		      0x80000000 : 0x00000000) ||
+	    wc3d_put(writer, stencil_word) ||
+	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
+		      color_write_mask : 0x00000000) ||
+	    wc3d_put(writer, msctrl) ||
+	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, target->plane_mask_control) ||
+	    wc3d_put(writer, target->clear_mode) ||
+	    wc3d_put(writer, alpha_routing) ||
+	    wc3d_put(writer, 0x13800000) ||
+	    wc3d_put(writer, xy) ||
+	    wc3d_put(writer, wh) ||
+	    wc3d_put(writer, color_routing) ||
+	    wc3d_put(writer, 0x11000001) ||
+	    wc3d_put(writer, xy) ||
+	    wc3d_put(writer, wh) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_MSAA_CLEAR_WORDS)
+		return -1;
+	return 0;
+}
+
+/* __C3ValidateRasterizationRegisters' framed MSCTRL plus 32 dither words. */
+static inline int
+wc3d_build_msaa_state(struct wc3d_writer *writer, wc3d_u32 route,
+		       wc3d_u32 msctrl,
+		       const wc3d_u32 dither[WC3D_MSAA_DITHER_WORDS])
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 i;
+
+	if (wc3d_put(writer, 0x00400027) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x53000000) ||
+	    wc3d_put(writer, route) ||
+	    wc3d_put(writer, 0x63010000) ||
+	    wc3d_put(writer, msctrl) ||
+	    wc3d_put(writer, 0x6c000000))
+		return -1;
+	for (i = 0; i < WC3D_MSAA_DITHER_WORDS; i++)
+		if (wc3d_put(writer, dither ? dither[i] : 0))
+			return -1;
+	if (wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_MSAA_STATE_WORDS)
+		return -1;
+	return 0;
+}
+
+/*
+ * Complete standalone WCCleanupMsMemory chain for one non-stereo rectangle.
+ * The RHEL3 function first opens PassThrough through CGSetMachineState, emits
+ * the 28-word Cougar cleanup body, and leaves PassThrough open for later
+ * direct-FIFO work.  This builder closes it again because its caller next
+ * submits a Tomcat execute-table packet.  tag is the already-derived hardware
+ * tag word (0x8000004d for the bounded no-stencil experiment).
+ */
+static inline int
+wc3d_build_msaa_cleanup(struct wc3d_writer *writer,
+			 const struct wc3d_target *target,
+			 wc3d_u32 color_routing, wc3d_u32 alpha_routing,
+			 wc3d_u32 tag,
+			 wc3d_u32 cleanup_mode, wc3d_u32 x, wc3d_u32 y,
+			 wc3d_u32 width, wc3d_u32 height)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 xy, wh;
+
+	if (!target->valid || target->num_cougars != 2 ||
+	    !width || !height || x >= target->width || y >= target->height ||
+	    width > target->width - x || height > target->height - y ||
+	    x > 0xffff || y > 0xffff || width > 0xffff || height > 0xffff)
+		return -1;
+	xy = (y << 16) | x;
+	wh = (height << 16) | width;
+	if (wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x0040000f) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x61000001) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x6301c280) ||
+	    wc3d_put(writer, 0x80000000) ||
+	    wc3d_put(writer, 0x0000ff00) ||
+	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, 0xffffffff) ||
+	    wc3d_put(writer, tag) ||
+	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, target->plane_mask_control) ||
+	    wc3d_put(writer, cleanup_mode) ||
+	    wc3d_put(writer, 0x00400008) ||
+	    wc3d_put(writer, alpha_routing) ||
+	    wc3d_put(writer, 0x13800000) ||
+	    wc3d_put(writer, xy) ||
+	    wc3d_put(writer, wh) ||
+	    wc3d_put(writer, color_routing) ||
+	    wc3d_put(writer, 0x11000001) ||
+	    wc3d_put(writer, xy) ||
+	    wc3d_put(writer, wh) ||
+	    wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x63010000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_MSAA_CLEANUP_WORDS)
+		return -1;
+	return 0;
 }
 
 /*

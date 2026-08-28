@@ -14,7 +14,7 @@
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
 #   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
-#                 glwctexenv, glxnativepbuffer
+#                 glwctexenv, glxnativepbuffer, glwcmsaa
 #                                              hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
@@ -66,6 +66,9 @@ if [ -w /sys/module/printk/parameters/ignore_loglevel ] &&
 fi
 
 XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /root/wildcat/ddx-dri3open-stage/lib64/xorg/modules,/usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
+XGBM_BACKENDS_PATH=/root/mesa/b-wildcat/src/gbm/backends/dri
+XLD_LIBRARY_PATH=/root/mesa/b-wildcat/src/gbm:/root/mesa/b-wildcat/src/gallium/targets/dri:/root/mesa/b-wildcat/src/glx:/root/mesa/b-wildcat/src/egl
+XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril
 
 # WAIT FOR THE CONDITION, NOT AN INTERVAL.  This used to be "pkill; sleep 3",
 # and three seconds is not always enough for an X server that has been running
@@ -96,7 +99,13 @@ x_down() {
 # trip on 2026-08-19; `fuser -v /run/lock/wildcat-bench.lock` names the culprit.
 x_up() {
 	pgrep -x Xorg >/dev/null && return 0
+	# The A11 DRI2 AIGLX provider is the config-only dril target backed by this
+	# build's EGL/GBM stack.  Starting X against the system libraries silently
+	# drops the native four-sample GLX configs before the pixel-gate half.
 	# shellcheck disable=SC2086
+	GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH \
+	LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
+	LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH \
 	setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- &
 	n=0
 	while ! pgrep -x Xorg >/dev/null; do
@@ -160,7 +169,7 @@ x_up
 # They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
-	     glxnativepbuffer; do
+	     glxnativepbuffer glwcmsaa; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -203,6 +212,19 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aq '0 fell back to the draw module' "$log" ||
 			   ! grep -aq 'DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log"; then
 				echo "### GATE FAILED: GLX pbuffer pixels passed without clean native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
+				exit 1
+			fi
+		fi
+		# A11 is useful only if every pixel arm stayed native and the
+		# device-global resolver/store ownership was released by context
+		# teardown.  The probe asserts the latter; process-exit counters prove
+		# that no correct-looking pixels came from the draw module or softpipe.
+		if [ "$probe" = glwcmsaa ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aq '0 fell back to the draw module' "$log" ||
+			   ! grep -aq 'DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log"; then
+				echo "### GATE FAILED: GLX MSAA pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
 				exit 1
 			fi

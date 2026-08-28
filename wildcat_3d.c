@@ -83,7 +83,18 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.target_owner = NULL;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
+	wc->context3d.execute_table_function = 0;
 	wc->context3d.saved_bdu_valid = false;
+	wc->context3d.msaa_active = false;
+	wc->context3d.msaa_owner = NULL;
+	wc->context3d.msaa_layout = (struct wc3d_msaa_layout) { 0 };
+	wc->context3d.msaa_msctrl = 0;
+	wc->context3d.msaa_saved_resolver = 0;
+	memset(wc->context3d.msaa_saved_link, 0,
+	       sizeof(wc->context3d.msaa_saved_link));
+	wc->context3d.msaa_saved_msctrl = 0;
+	wc->context3d.msaa_saved_rd_base = 0;
+	wc->context3d.msaa_saved_wr_base = 0;
 	wc->context3d.double_buffered =
 		!ret && READ_ONCE(param_display_target) &&
 		READ_ONCE(param_double_buffer);
@@ -121,14 +132,12 @@ void wc_3d_target_update(struct wildcat_device *wc)
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, u32 clear_probe,
-			      bool reset_depthvis,
+			      bool reset_depthvis, u32 execute_function,
 			      u32 *out_words,
 			      bool *out_first_use,
 			      bool *out_execute_table)
 {
-	static const wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT] = {
-		0x10, 0x10, 0x10, 0x10, 0x10,
-	};
+	wc3d_u32 function_ids[WC3D_EXEC_FUNCTION_COUNT];
 	struct wc_3d_emit_state emit = {
 		.dst = dst,
 	};
@@ -138,8 +147,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 		.capacity = capacity_words,
 	};
 	bool first_use = !wc->context3d.bootstrap_emitted;
-	bool execute_table = wc->indirect_exec_enabled &&
-			     !wc->context3d.execute_table_emitted;
+	bool execute_table;
+	u32 i;
 
 	static_assert(ARRAY_SIZE(wc3d_system_state) == WC3D_SYSTEM_WORDS);
 	static_assert(ARRAY_SIZE(wc3d_bdu_state) == WC3D_BDU_WORDS);
@@ -148,6 +157,14 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	*out_words = 0;
 	*out_first_use = false;
 	*out_execute_table = false;
+	if (execute_function != 0x10 && execute_function != 0x1a &&
+	    execute_function != 0x1b && execute_function != 0x21)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
+		function_ids[i] = execute_function;
+	execute_table = wc->indirect_exec_enabled &&
+		(!wc->context3d.execute_table_emitted ||
+		 wc->context3d.execute_table_function != execute_function);
 	if (!wc->context3d.target.valid || !wc->context3d.target.width ||
 	    !wc->context3d.target.height || !wc->context3d.target.stride ||
 	    wc->context3d.target.num_cougars != wc->num_cougars)
@@ -225,12 +242,28 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 	    !target->stride ||
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
-	if (wc3d_build_preamble(&writer, target, first_use) ||
-	    wc3d_build_fragment_clear_masked(&writer, target, buffers,
-					     clear_color, clear_depth,
-					     color_write_mask, stencil_word) ||
-	    wc3d_build_preamble(&writer, target, false))
+	if (wc->context3d.msaa_active) {
+		/* The ABI exposes XRGB/no-stencil MS visuals.  Clearing a multisample
+		 * drawable follows ICDClear's CGClearMS arm even while the live
+		 * GL_MULTISAMPLE rasterization enable is off. */
+		if (alpha_buffer || (buffers & WC3D_CLEAR_STENCIL) || stencil_word)
+			return -EOPNOTSUPP;
+		if (wc3d_build_preamble(&writer, target, first_use) ||
+		    wc3d_build_msaa_clear(
+			    &writer, target, WC3D_MSAA_COLOR_ROUTE,
+			    WC3D_MSAA_ALPHA_ROUTE, buffers, clear_color,
+			    clear_depth, color_write_mask, 0,
+			    WC3D_MSAA_MODE_4X, 0, 0,
+			    target->width, target->height) ||
+		    wc3d_build_preamble(&writer, target, false))
+			return -E2BIG;
+	} else if (wc3d_build_preamble(&writer, target, first_use) ||
+		   wc3d_build_fragment_clear_masked(&writer, target, buffers,
+						clear_color, clear_depth,
+						color_write_mask, stencil_word) ||
+		   wc3d_build_preamble(&writer, target, false)) {
 		return -E2BIG;
+	}
 	if (emit.index != writer.count)
 		return -EIO;
 	*out_words = writer.count;
@@ -458,10 +491,12 @@ int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 target,
 }
 
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
-			       bool execute_table)
+			       bool execute_table, u32 execute_function)
 {
 	if (first_use)
 		wc->context3d.bootstrap_emitted = true;
-	if (execute_table)
+	if (execute_table) {
 		wc->context3d.execute_table_emitted = true;
+		wc->context3d.execute_table_function = execute_function;
+	}
 }

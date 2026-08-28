@@ -973,7 +973,7 @@ int main(void)
 			wc3c_emit_triangles_attr_exec(&stream, v, 3, 0,
 						      WC3C_EXEC_FUNCTION);
 			check(stream.failed,
-			      "a per-attribute execution routine other than 0x20 or 0x22 is refused");
+			      "a per-attribute execution routine outside 0x20/0x21/0x22 is refused");
 		}
 
 		/* Two units are 2D-only, and unit 1 alone never reaches here. */
@@ -2159,6 +2159,117 @@ int main(void)
 		stream.failed = 0;
 		wc3c_emit_fragment_state(&stream, &frag);
 		check(stream.failed, "an unreachable stencil op code is refused");
+	}
+
+	/*
+	 * A11 native 4x MSAA.  The control frame is the exact primary RHEL3
+	 * __C3ValidateRasterizationRegisters image; the three function entries are
+	 * the final __TC3ValidateFunctions overrides which must follow ordinary
+	 * texture/fragment/offset state.
+	 */
+	{
+		static const uint32_t control[43] = {
+			0x00400027, 0x5b000002, 0x5a000000, 0x53000000,
+			0x54ff00ff, 0x63010000, 0x800021ef, 0x6c000000,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0x00400002, 0x5a000001, 0x5b000001,
+		};
+		static const uint32_t smooth_functions[] = {
+			0x1c40e002, 0x000000b7, 0x000000b7,
+			0x1c40f002, 0x0000009e, 0x0000009e,
+			0x1c01d001, 0x0000001a,
+		};
+		struct wc3c_primitive_raster_state raster = {
+			.primitive = WC3C_PRIMITIVE_TRIANGLES,
+		};
+		struct wc3c_texture_state texture_off = {
+			.prev_enabled = 1,
+		};
+		struct wc3c_fragment_state frag = {
+			.depth_func = 7,
+			.alpha_func = 7,
+		};
+		float attr[3 * WC3C_ST2_FLOATS_PER_VERTEX] = {0};
+		uint32_t start, vertex_mode = 0;
+		unsigned j;
+
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_multisample_control(&stream, 1, WC3C_MSAA_MODE_4X);
+		check(!stream.failed && stream.count == 43 &&
+		      stream.entry_count == 1 &&
+		      stream.entries[0].type == WC3C_CMD_STATE_MULTISAMPLE &&
+		      !memcmp(words, control, sizeof(control)),
+		      "4x MSCTRL and zero-dither frame matches RHEL3 exactly");
+		wc3c_emit_texture_state_units(&stream, &texture_off, NULL, NULL,
+					       &raster);
+		check(!stream.failed && stream.entry_count > 1 &&
+		      stream.entries[0].type == WC3C_CMD_STATE_MULTISAMPLE &&
+		      stream.entries[1].type == WC3C_CMD_STATE_TEXTURE &&
+		      words[stream.entries[1].offset_words] == 0x00400010u,
+		      "RHEL3 orders MSCTRL before a required texture teardown");
+
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_multisample_control(
+			&stream, 1,
+			WC3C_MSAA_MODE_4X | WC3C_MSAA_ALPHA_TO_COVERAGE);
+		check(!stream.failed && words[6] == 0x840021efu,
+		      "live alpha-to-coverage is MSCTRL bit 26");
+
+		check(!wc3c_fragment_needs_alpha(&frag),
+		      "plain multisampling retains RGB vertices");
+		frag.sample_alpha_to_coverage = 1;
+		check(wc3c_fragment_needs_alpha(&frag),
+		      "live alpha-to-coverage requires source alpha");
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_fragment_state(&stream, &frag);
+		for (j = 0; j < stream.entry_count; j++) {
+			start = stream.entries[j].offset_words;
+			if (stream.entries[j].type == WC3C_CMD_STATE_VMODES)
+				vertex_mode = words[start + 5];
+		}
+		check(!stream.failed && (vertex_mode & 0x00008000u),
+		      "alpha-to-coverage selects the closed RGBA vertex mode");
+
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_multisample_functions(
+			&stream, &raster, 0, WC3C_EXEC_FUNCTION_CULL);
+		check(!stream.failed && stream.entry_count == 3 &&
+		      stream.count == sizeof(smooth_functions) /
+				      sizeof(smooth_functions[0]) &&
+		      !memcmp(words, smooth_functions, sizeof(smooth_functions)),
+		      "smooth MSAA selects b7/9e and packed function 0x1a");
+
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		raster.flatshade = 1;
+		wc3c_emit_multisample_functions(
+			&stream, &raster, 0, WC3C_EXEC_FUNCTION_CULL_TEX);
+		check(!stream.failed && words[1] == 0xb8 && words[4] == 0x9e &&
+		      words[7] == 0x1b,
+		      "flat textured MSAA selects b8/9e and function 0x1b");
+
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_multisample_functions(
+			&stream, &raster, 1, WC3C_EXEC_FUNCTION_STR_POINT);
+		check(!stream.failed && words[1] == 0xb9 && words[4] == 0x9f &&
+		      words[7] == 0x21,
+		      "offset/complex MSAA selects b9/9f and function 0x21");
+
+		stream.count = stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_triangles_attr_exec(&stream, attr, 3, 0,
+						      WC3C_EXEC_FUNCTION_STR_POINT);
+		start = stream.entries[0].offset_words;
+		check(!stream.failed && words[start + 11] == 0x78400401,
+		      "MSAA two-unit attribute positions carry function 0x21");
 	}
 
 	/*

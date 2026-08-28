@@ -132,7 +132,8 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 	 * on the next damage.  This is the fullscreen-exclusive scope option A
 	 * already commits to; it was simply not enforced.
 	 */
-	if (READ_ONCE(wc->context3d.double_buffer_owner)) {
+	if (READ_ONCE(wc->context3d.double_buffer_owner) ||
+	    READ_ONCE(wc->context3d.msaa_active)) {
 		wc->scanout_writes_suppressed++;
 		return;
 	}
@@ -244,6 +245,12 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 			"refusing modeset on wedged graphics engine\n");
 		return;
 	}
+	if (READ_ONCE(wc->context3d.msaa_active) &&
+	    wc_3d_force_msaa_off(wc)) {
+		drm_err(&wc->drm,
+			"cannot tear down native MSAA before modeset\n");
+		return;
+	}
 	wc_ring_drain(wc);	/* finish any DMA to the old surface first */
 	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
 	wc_vrt_forget_period(wc);
@@ -312,6 +319,11 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+
+	if (READ_ONCE(wc->context3d.msaa_active) &&
+	    wc_3d_force_msaa_off(wc))
+		drm_err(&wc->drm,
+			"native MSAA teardown failed before pipe disable\n");
 
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_off(&pipe->crtc);

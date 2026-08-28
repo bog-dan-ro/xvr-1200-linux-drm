@@ -30,6 +30,7 @@ HOSTCFLAGS    ?= -O2 -std=gnu11 -Wall -Wextra -Werror
 ORACLE_BIN    := tests/wc3d_bootstrap_dump
 CLIENT_ORACLE := tests/check_wc3d_client
 SCANOUT_ORACLE := tests/check_wc_scanout
+MSAA_ORACLE   := tests/check_wc3d_msaa
 # The Mesa Gallium driver carries byte-identical copies of the client emitter
 # and of the Cougar register map it includes.
 MESA_CLIENT   := ../mesa/src/gallium/drivers/wildcat/wildcat_3d_client.h
@@ -47,7 +48,7 @@ all:
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
-	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE)
+	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE)
 
 $(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
@@ -59,13 +60,17 @@ $(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h \
 $(SCANOUT_ORACLE): tests/check_wc_scanout.c wildcat_scanout.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
+$(MSAA_ORACLE): tests/check_wc3d_msaa.c wildcat_3d_bootstrap.h
+	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
+
 # The kernel-prefix oracle, client-emitter oracle, pure scanout-position oracle,
 # and a check that none of Mesa's FOUR vendored copies -- the client emitter,
 # the Cougar register map and the two copies of the ABI header -- has drifted.
-oracle: $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE)
+oracle: $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE)
 	python3 tests/check_wc3d_bootstrap.py ./$(ORACLE_BIN)
 	./$(CLIENT_ORACLE)
 	./$(SCANOUT_ORACLE)
+	./$(MSAA_ORACLE)
 	@if [ -f $(MESA_CLIENT) ]; then \
 		cmp wildcat_3d_client.h $(MESA_CLIENT) && \
 		echo "PASS: Mesa's vendored client emitter matches"; \
@@ -242,9 +247,12 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # a COLOR varying), 36 checks, and it found two defects that had no test at all
 # -- GL_BLEND rendered as GL_MODULATE, and GL_REPLACE over RGB/LUMINANCE/ALPHA
 # doing the same.
+# glwcmsaa is the ABI 1.39 gate.  It selects the exact four-sample FBConfig and
+# verifies edge pixels, sample coverage, alpha-to-coverage, the kernel-owned
+# store/MSCTRL state, contender exclusion, swaps and context teardown.
 # Needs X UP, unlike the EGL probes above.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
-	      glxnativepbuffer
+	      glxnativepbuffer glwcmsaa
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

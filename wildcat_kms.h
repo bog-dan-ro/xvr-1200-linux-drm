@@ -267,13 +267,17 @@ struct wc_tex_pool {
 struct wc_3d_context {
 	bool bootstrap_emitted;
 	bool execute_table_emitted;
+	u8 execute_table_function;
 	bool saved_bdu_valid;
 	bool machine_3d;	/* fragment work selected 3D shared machine state */
 	bool double_buffered;
+	bool msaa_active;
 	/* Client that asked for the current buffering mode via
 	 * DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER; NULL means the module-parameter
 	 * default is in force.  Reverted in wildcat_postclose(). */
 	struct drm_file *double_buffer_owner;
+	/* ABI 1.39 native-window multisample store/resolver ownership. */
+	struct drm_file *msaa_owner;
 	/* The explicit offscreen target is one kernel reservation shared by the
 	 * device.  Its binding is therefore exclusive and restored on close. */
 	struct drm_file *target_owner;
@@ -283,6 +287,13 @@ struct wc_3d_context {
 	u8 display_image;
 	u8 draw_image;
 	u64 target_generation;
+	struct wc3d_msaa_layout msaa_layout;
+	u32 msaa_msctrl;
+	u32 msaa_saved_resolver;
+	u32 msaa_saved_link[4];
+	u32 msaa_saved_msctrl;
+	u32 msaa_saved_rd_base;
+	u32 msaa_saved_wr_base;
 	struct wc3d_target display_target;
 	struct wc3d_target private_target;
 	struct wc3d_target target;
@@ -552,6 +563,7 @@ extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
 extern int param_pbuffer_bar0_probe;
+extern int param_msaa_probe;
 extern int param_readback_engine;
 extern int param_line_aa_quality;
 extern int param_alpha_buffer;
@@ -616,12 +628,19 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	     u64 *out_seq);
 int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 		 const u32 *pixels);
-int wc_3d_submit(struct wildcat_device *wc, const u32 *cmd_le, u32 n_words,
+int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
+		 const u32 *cmd_le, u32 n_words, u64 target_generation,
+		 bool expected_msaa, u32 execute_function, u32 msctrl,
 		 u64 *out_seq);
-int wc_3d_clear(struct wildcat_device *wc, u32 buffers, u32 clear_color,
-			u32 clear_depth, u32 color_write_mask,
-			bool alpha_buffer, u32 stencil_word, u64 *out_seq);
+int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
+		 u32 buffers, u32 clear_color, u32 clear_depth,
+		 u32 color_write_mask, bool alpha_buffer, u32 stencil_word,
+		 u64 *out_seq);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
+int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc);
+int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
+		   u32 samples);
+int wc_3d_force_msaa_off(struct wildcat_device *wc);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		     bool offscreen, u32 width, u32 height);
@@ -630,7 +649,8 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
 		      u32 region, u32 word_offset, u32 word_count,
 		      u32 *buffer);
-int wc_3d_swap(struct wildcat_device *wc, u64 *out_seq);
+int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
+	       u64 *out_seq);
 
 /* ---- wildcat_3d.c ------------------------------------------------------- */
 void wc_3d_context_init(struct wildcat_device *wc);
@@ -638,7 +658,7 @@ void wc_3d_target_update(struct wildcat_device *wc);
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, u32 clear_probe,
-			      bool reset_depthvis,
+			      bool reset_depthvis, u32 execute_function,
 			      u32 *out_words,
 			      bool *out_first_use,
 			      bool *out_execute_table);
@@ -674,7 +694,7 @@ int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
-			       bool execute_table);
+			       bool execute_table, u32 execute_function);
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
 			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
 			   u32 route_mask, u32 payload_words, u32 *out_words);
