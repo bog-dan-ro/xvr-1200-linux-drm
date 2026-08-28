@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	39	/* ABI 1.39: native-window 4x MSAA */
+#define DRM_WILDCAT_ABI_MINOR	40	/* ABI 1.40: typed accumulation ops */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -272,6 +272,12 @@
  * non-overlapping BAR0 space fails closed.
  */
 #define DRM_WILDCAT_FEATURE_MSAA4		(1ULL << 26)
+/*
+ * ABI 1.40.  Hardware accumulation operations against the accumulation half
+ * of the current kernel-owned target.  Userspace names an operation, rectangle
+ * and typed scalar data; it never supplies an address or command word.
+ */
+#define DRM_WILDCAT_FEATURE_ACCUM		(1ULL << 27)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -801,6 +807,64 @@ struct drm_wildcat_msaa {
 #define DRM_WILDCAT_MSAA	0x0a
 #define DRM_IOCTL_WILDCAT_MSAA \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_MSAA, struct drm_wildcat_msaa)
+
+/*
+ * Typed hardware accumulation-buffer operation (ABI 1.40).
+ *
+ * The kernel derives the accumulation, DRAW and READ pitch/base words from the
+ * selected target.  x/y are bottom-origin target coordinates and the rectangle
+ * must fit wholly inside it.  `factor_bits` is one already-translated IEEE-754
+ * binary32 operand: value*0.50194544 for LOAD/ACCUM, value*1.9922483 for
+ * RETURN, value for MULT and value*127.99609 for ADD.  It is zero for CLEAR.
+ * These are pixel values, not command words, and arbitrary finite/NaN payloads
+ * cannot alter routing or addressing.
+ *
+ * CLEAR carries four signed-16 words produced by round(clamp(c,-1,1)*32767).
+ * Other operations require those fields to be zero.  RETURN alone carries the
+ * canonical AARRGGBB byte write mask.  ALPHA_BUFFER selects the real-alpha
+ * framebuffer mode; without it the destination alpha lane is forced writable,
+ * matching an X8 drawable.  Return 0 is a render-finished boundary.
+ *
+ * `context_cookie` distinguishes live GL contexts that share one DRI file.
+ * CLEAR/LOAD may replace another cookie's complete store; incremental ops may
+ * consume only their own cookie.  RELEASE drops that cookie's ownership with
+ * a zeroed request and does not issue a hardware command.
+ */
+#define DRM_WILDCAT_ACCUM_CLEAR		0
+#define DRM_WILDCAT_ACCUM_LOAD		1
+#define DRM_WILDCAT_ACCUM_ACCUM		2
+#define DRM_WILDCAT_ACCUM_RETURN	3
+#define DRM_WILDCAT_ACCUM_MULT		4
+#define DRM_WILDCAT_ACCUM_ADD		5
+
+#define DRM_WILDCAT_ACCUM_ALPHA_BUFFER	(1u << 0)
+/*
+ * Drop this context's persistent-store ownership without touching hardware.
+ * op and every operation operand must be zero.
+ */
+#define DRM_WILDCAT_ACCUM_RELEASE	(1u << 1)
+
+struct drm_wildcat_accum {
+	__u32 size;		/* = sizeof(struct drm_wildcat_accum) */
+	__u32 op;		/* DRM_WILDCAT_ACCUM_* */
+	__u32 flags;		/* DRM_WILDCAT_ACCUM_ALPHA_BUFFER */
+	__u32 x;
+	__u32 y;
+	__u32 width;
+	__u32 height;
+	__u32 factor_bits;	/* translated IEEE-754 binary32 operand */
+	__s32 clear_red;	/* CLEAR only, -32767..32767 */
+	__s32 clear_green;
+	__s32 clear_blue;
+	__s32 clear_alpha;
+	__u32 color_mask;	/* RETURN only, canonical AARRGGBB byte mask */
+	__u32 context_cookie;	/* nonzero, stable for this live GL context */
+	__u64 out_sequence;	/* render-finished sequence */
+};
+
+#define DRM_WILDCAT_ACCUM	0x0b
+#define DRM_IOCTL_WILDCAT_ACCUM \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_ACCUM, struct drm_wildcat_accum)
 
 /*
  * Kernel-built full-drawable fragment clear (ABI 1.5).

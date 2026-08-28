@@ -2777,6 +2777,12 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 
 	if (wc->context3d.msaa_active)
 		return wc->context3d.msaa_owner == file ? 0 : -EBUSY;
+	/*
+	 * Both facilities own persistent device-global fragment storage.  A
+	 * different GL context cannot silently invalidate an accumulation mirror.
+	 */
+	if (wc->context3d.accum_owner)
+		return -EBUSY;
 	/* The resolver targets the hidden display image.  It may only be acquired
 	 * by the same file that owns that image-selection policy; otherwise one
 	 * client could swap or release underneath another client's store. */
@@ -3163,6 +3169,189 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
+}
+
+/*
+ * Typed accumulation operation against the accumulation half of the current
+ * kernel-owned target.  Unlike DRAW, this is synchronous: the vendor's
+ * operation changes shared fragment state and glAccum's next operation may
+ * immediately consume its result, so the ioctl includes the production
+ * render-finished boundary before returning.
+ */
+int wc_3d_accum(struct wildcat_device *wc, struct drm_file *file,
+		u32 context_cookie, u32 op, u32 factor_bits,
+		const s32 clear[4], u32 color_write_mask,
+		bool alpha_buffer, u32 x, u32 y, u32 width, u32 height,
+		u64 *out_seq)
+{
+	unsigned long flags;
+	u32 command_words;
+	u64 seq;
+	bool operation_accepted = false;
+	bool command_attempted = false;
+	bool first_use;
+	int ret;
+
+	*out_seq = 0;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+	if (!context_cookie || op > WC3D_ACCUM_ADD || !width || !height)
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto failed;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto failed;
+	}
+	/* The RHEL3 accumulation producer has no multisample-store arm. */
+	if (wc->context3d.msaa_active) {
+		ret = -EBUSY;
+		goto failed;
+	}
+	/*
+	 * The accumulation half is persistent device-global memory, unlike a
+	 * self-contained draw packet.  CLEAR/LOAD establish one file owner and all
+	 * later arithmetic must remain in that same transaction.
+	 */
+	if (wc->context3d.accum_owner &&
+	    wc->context3d.accum_owner != file) {
+		ret = -EBUSY;
+		goto failed;
+	}
+	/*
+	 * DRI contexts on one screen share a drm_file.  A different context may
+	 * replace the whole store with CLEAR/LOAD, but it may never consume or
+	 * incrementally alter the previous context's persistent contents.
+	 */
+	if (wc->context3d.accum_owner == file &&
+	    wc->context3d.accum_cookie != context_cookie &&
+	    op != WC3D_ACCUM_CLEAR && op != WC3D_ACCUM_LOAD) {
+		ret = -EBUSY;
+		goto failed;
+	}
+	if (!wc->context3d.accum_owner && op != WC3D_ACCUM_CLEAR &&
+	    op != WC3D_ACCUM_LOAD) {
+		ret = -EACCES;
+		goto failed;
+	}
+	if (wc->context3d.double_buffered &&
+	    wc->context3d.double_buffer_owner != file) {
+		ret = -EBUSY;
+		goto failed;
+	}
+	/*
+	 * An explicit target is a device-global reservation.  Only the file that
+	 * bound it may alter either its colour or accumulation half.
+	 */
+	if (wc->context3d.target.explicit_base &&
+	    wc->context3d.target_owner != file) {
+		ret = wc->context3d.target_owner ? -EBUSY : -EACCES;
+		goto failed;
+	}
+	if (wc->context3d.draw_image > 1) {
+		ret = -EOPNOTSUPP;
+		goto failed;
+	}
+	operation_accepted = true;
+
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto failed;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_build_accum_locked(wc, wc->dmabuf,
+		WC_DMABUF_SIZE / sizeof(__le32), op, factor_bits, clear,
+		color_write_mask, alpha_buffer, x, y, width, height,
+		&command_words, &first_use);
+	if (ret)
+		goto failed;
+	command_attempted = true;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  command_words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		goto failed;
+	wc->context3d.machine_3d = true;
+	wc_3d_state_queued_locked(wc, first_use, false, 0);
+
+	seq = ++wc->submit_seq_next;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (seq > READ_ONCE(wc->submit_seq_dma_done))
+		WRITE_ONCE(wc->submit_seq_dma_done, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wake_up_all(&wc->submit_wq);
+
+	/*
+	 * ICDAccumHW stops at the operation close and TCProcessRequestBuffer
+	 * submits nothing after it, so the operation DMA above stops there too.
+	 * Neither a generic dynamic-preamble tail in the same DMA nor a separate
+	 * post-finish generic target restore made the RHEL3 MULT form leave the
+	 * Sun engine idle; the Sun MULT/ADD form carries its own exact inline
+	 * restore inside the operation's PassThrough bracket instead.
+	 */
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto failed;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (seq > READ_ONCE(wc->submit_seq_render_done))
+		WRITE_ONCE(wc->submit_seq_render_done, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	*out_seq = seq;
+	wc->accum_ops[op]++;
+	if (op == WC3D_ACCUM_CLEAR || op == WC3D_ACCUM_LOAD) {
+		wc->context3d.accum_owner = file;
+		wc->context3d.accum_cookie = context_cookie;
+	}
+	if (op == WC3D_ACCUM_RETURN)
+		wc->context3d.drawn_since_swap = true;
+	wake_up_all(&wc->submit_wq);
+	drm_dbg(&wc->drm,
+		"ACCUM seq %llu: op %u rect %ux%u+%u+%u factor %08x mask %08x alpha %u%s\n",
+		(unsigned long long)seq, op, width, height, x, y, factor_bits,
+		color_write_mask, alpha_buffer,
+		first_use ? " (context bootstrap)" : "");
+	ret = 0;
+	goto out;
+
+failed:
+	/*
+	 * Once the operation has reached the DMA boundary its store effects are
+	 * unknown on every error path, including a completion timeout.  Do not let
+	 * either the old or replacement context consume a possibly partial mirror.
+	 */
+	if (command_attempted) {
+		wc->context3d.accum_owner = NULL;
+		wc->context3d.accum_cookie = 0;
+	}
+	if (operation_accepted)
+		wc->accum_failures++;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+void wc_3d_accum_release(struct wildcat_device *wc, struct drm_file *file,
+			 u32 context_cookie)
+{
+	if (!context_cookie)
+		return;
+	mutex_lock(&wc->dma_mutex);
+	if (wc->context3d.accum_owner == file &&
+	    wc->context3d.accum_cookie == context_cookie) {
+		wc->context3d.accum_owner = NULL;
+		wc->context3d.accum_cookie = 0;
+	}
+	mutex_unlock(&wc->dma_mutex);
 }
 
 /*
@@ -4126,6 +4315,11 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	if (wc->context3d.accum_owner &&
+	    wc->context3d.accum_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (!wc->context3d.display_target.valid ||
 	    !wc->context3d.private_target.valid) {
 		ret = -EOPNOTSUPP;
@@ -4191,6 +4385,12 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 
 	wc->context3d.target = target;
 	wc->context3d.target_owner = offscreen ? file : NULL;
+	/*
+	 * Accumulation addresses are derived from the target.  The owning Mesa
+	 * context invalidates its mirror on the corresponding framebuffer bind.
+	 */
+	wc->context3d.accum_owner = NULL;
+	wc->context3d.accum_cookie = 0;
 	wc->context3d.double_buffered = false;
 	wc->context3d.display_image = 0;
 	wc->context3d.draw_image = 0;

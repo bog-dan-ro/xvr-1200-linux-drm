@@ -278,6 +278,12 @@ struct wc_3d_context {
 	struct drm_file *double_buffer_owner;
 	/* ABI 1.39 native-window multisample store/resolver ownership. */
 	struct drm_file *msaa_owner;
+	/*
+	 * ABI 1.40 accumulation memory persists across operations.  The first
+	 * CLEAR/LOAD claims it until that DRM file closes or changes target.
+	 */
+	struct drm_file *accum_owner;
+	u32 accum_cookie;
 	/* The explicit offscreen target is one kernel reservation shared by the
 	 * device.  Its binding is therefore exclusive and restored on close. */
 	struct drm_file *target_owner;
@@ -414,6 +420,8 @@ struct wildcat_device {
 	u64 swap_handler_ns;
 	u32 wait_count, wait_sleeps;
 	u64 wait_ns;
+	u32 accum_ops[6];		/* successful CLEAR..ADD typed operations */
+	u32 accum_failures;		/* accepted ioctls that failed in the engine path */
 	/*
 	 * Which physical IMAGE each DRAW went into and each SWAP completed, plus
 	 * how many times the 2D/scanout path wrote IMAGE0 underneath.  Sampling
@@ -636,6 +644,13 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		 u32 buffers, u32 clear_color, u32 clear_depth,
 		 u32 color_write_mask, bool alpha_buffer, u32 stencil_word,
 		 u64 *out_seq);
+int wc_3d_accum(struct wildcat_device *wc, struct drm_file *file,
+		u32 context_cookie, u32 op, u32 factor_bits,
+		const s32 clear[4], u32 color_write_mask,
+		bool alpha_buffer, u32 x, u32 y, u32 width, u32 height,
+		u64 *out_seq);
+void wc_3d_accum_release(struct wildcat_device *wc, struct drm_file *file,
+			 u32 context_cookie);
 int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
 int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc);
 int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
@@ -668,6 +683,12 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 color_write_mask, bool alpha_buffer,
 			     u32 stencil_word,
 			     u32 *out_words, bool *out_first_use);
+int wc_3d_build_accum_locked(struct wildcat_device *wc, __le32 *dst,
+			     u32 capacity_words, u32 op, u32 factor_bits,
+			     const s32 clear[4], u32 color_write_mask,
+			     bool alpha_buffer, u32 x, u32 y, u32 width,
+			     u32 height, u32 *out_words,
+			     bool *out_first_use);
 int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
 int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,

@@ -187,7 +187,7 @@ def canonical_target(
     accum_per_cougar = pitch64 * rows * TILE_BYTES
     pixel_pb = (pitch32 << 16) | (per_cougar_offset >> 14)
     accum_pb = (pitch64 << 16) | (
-        ((per_cougar_offset + (pitch32 // 2) * rows) >> 6) << 8
+        (per_cougar_offset + color_per_cougar) // TILE_BYTES
     )
 
     return {
@@ -211,7 +211,6 @@ def rebase_target(
 ) -> dict[str, int]:
     target = source.copy()
     per_cougar_offset = global_offset // 2
-    accum_delta = (target["pitch32"] // 2) * target["tile_rows"]
 
     target["global_byte_offset"] = global_offset
     target["per_cougar_byte_offset"] = per_cougar_offset
@@ -220,7 +219,10 @@ def rebase_target(
     ) | (per_cougar_offset >> 14)
     target["accum_pitch_base"] = (
         target["pitch64"] << 16
-    ) | (((per_cougar_offset + accum_delta) >> 6) << 8)
+    ) | (
+        (per_cougar_offset + target["color_bytes_per_cougar"])
+        // TILE_BYTES
+    )
     return target
 
 

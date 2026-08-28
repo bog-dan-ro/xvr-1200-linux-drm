@@ -14,7 +14,7 @@
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
 #   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
-#                 glwctexenv, glxnativepbuffer, glwcmsaa
+#                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum
 #                                              hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
@@ -169,7 +169,7 @@ x_up
 # They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
-	     glxnativepbuffer glwcmsaa; do
+	     glxnativepbuffer glwcmsaa glwcaccum; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -226,6 +226,23 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aq 'DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log"; then
 				echo "### GATE FAILED: GLX MSAA pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
+				exit 1
+			fi
+		fi
+		# A10's software shadow is deliberately authoritative, so correct
+		# pixels alone do not prove hardware execution.  The focused probe
+		# brackets the kernel's typed-operation counters and requires context
+		# teardown to release the persistent accumulation owner.
+		if [ "$probe" = glwcaccum ]; then
+			counter_line='counter delta  : clear 5, load 2, accum 1, return 7,'
+			counter_line="$counter_line mult 1, add 3; failures 0"
+			owner_line='destroying the GL context releases accumulation ownership'
+			if ! grep -aq "$counter_line" "$log" ||
+			   ! grep -aq "$owner_line" "$log" ||
+			   ! grep -aq 'cannot steal the persistent accumulation store' "$log"; then
+				echo "### GATE FAILED: GLX accumulation pixels passed " \
+				     "without exact ABI/lifetime evidence -- see $log"
+				grep -aE 'counter delta|accumulation ownership' "$log" || true
 				exit 1
 			fi
 		fi

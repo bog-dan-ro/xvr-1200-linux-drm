@@ -15,11 +15,13 @@
 typedef u8 wc3d_u8;
 typedef u32 wc3d_u32;
 typedef u64 wc3d_u64;
+typedef s32 wc3d_s32;
 #else
 #include <stdint.h>
 typedef uint8_t wc3d_u8;
 typedef uint32_t wc3d_u32;
 typedef uint64_t wc3d_u64;
+typedef int32_t wc3d_s32;
 #endif
 
 #define WC3D_EXEC_FUNCTION_COUNT	5u
@@ -48,6 +50,48 @@ typedef uint64_t wc3d_u64;
 #define WC3D_MSAA_CLEANUP_BODY_WORDS	28u
 #define WC3D_MSAA_CLEANUP_WORDS		(WC3D_MSAA_CLEANUP_BODY_WORDS + 6u)
 #define WC3D_MSAA_DITHER_WORDS		32u
+/*
+ * One accumulation operation: the ogl_ifb_accum stage bracket before and
+ * after, the kernel's base/write-mask bind, the ogl_ifb_eval_scissor frame,
+ * the 41-word operation frame with its 35-word inline restore, and the
+ * write-mask return.
+ */
+#define WC3D_ACCUM_CLEAR_WORDS		26u
+#define WC3D_ACCUM_STAGE_BRACKET_WORDS	11u
+#define WC3D_ACCUM_BIND_WORDS		9u
+#define WC3D_ACCUM_SCISSOR_WORDS	10u
+#define WC3D_ACCUM_OP_WORDS		41u
+#define WC3D_ACCUM_RESTORE_WORDS	35u
+#define WC3D_ACCUM_MASK_RETURN_WORDS	7u
+#define WC3D_ACCUM_WORDS		(2u * WC3D_ACCUM_STAGE_BRACKET_WORDS + \
+					 WC3D_ACCUM_BIND_WORDS + \
+					 WC3D_ACCUM_SCISSOR_WORDS + \
+					 WC3D_ACCUM_OP_WORDS + \
+					 WC3D_ACCUM_RESTORE_WORDS + \
+					 WC3D_ACCUM_MASK_RETURN_WORDS)
+#define WC3D_ACCUM_MAX_WORDS		WC3D_ACCUM_WORDS
+/*
+ * Bootstrap-image values of every register the Sun accumulation envelope
+ * saves around its operation, by wc3d_system_state index.  Solaris restores
+ * them from its context shadow; on this stack the shadow is the first-use
+ * image, because Mesa re-emits CG_GCR/CG_ADTSTCTRL on every submission and
+ * CG_STEN/CG_BLNDCTRL/CG_DLCTRL/the stage words whenever the feature is live,
+ * the kernel preamble re-emits the colour mode, and the 2D machine restore
+ * rewrites CG_DEPTH and the foreground colour.  The colour matrix has no other
+ * producer at all.  check_wc3d_accum verifies each value against the image.
+ */
+#define WC3D_ACCUM_GCR_NORMAL		0x80201000u	/* [0x001] CG_GCR */
+#define WC3D_ACCUM_GCR_SCISSOR		0x00100000u	/* ogl_ifb_eval_scissor */
+#define WC3D_ACCUM_GCR_KEEP_MASK	0x7035d7cfu
+#define WC3D_ACCUM_GCR_RMW		0x0c000010u
+#define WC3D_ACCUM_DEPTH_NORMAL		0x7fffffffu	/* [0x00d] CG_DEPTH */
+#define WC3D_ACCUM_FG_NORMAL		0xffffffffu	/* [0x014] 0x2093 */
+#define WC3D_ACCUM_ADTST_NORMAL		0x00010700u	/* [0x02d] CG_ADTSTCTRL */
+#define WC3D_ACCUM_STEN_NORMAL		0x0000ff00u	/* [0x02f] CG_STEN */
+#define WC3D_ACCUM_BLEND_NORMAL		0x00000011u	/* [0x030] CG_BLNDCTRL */
+#define WC3D_ACCUM_DLCTRL_NORMAL	0x00330000u	/* [0x034] CG_DLCTRL */
+#define WC3D_ACCUM_STAGE01_NORMAL	0x00021021u	/* [0x291], [0x296] */
+#define WC3D_ACCUM_STAGE2_NORMAL	0x00000000u	/* [0x29b] */
 #define WC3D_MSAA_TILE_BYTES		0x4000u
 #define WC3D_MSAA_SAMPLES_4		4u
 #define WC3D_MSAA_MODE_4X		0x800021efu
@@ -74,6 +118,13 @@ typedef uint64_t wc3d_u64;
 #define WC3D_CLEAR_COLOR		0x1u
 #define WC3D_CLEAR_DEPTH		0x2u
 #define WC3D_CLEAR_STENCIL		0x4u
+
+#define WC3D_ACCUM_CLEAR		0u
+#define WC3D_ACCUM_LOAD		1u
+#define WC3D_ACCUM_ACCUM		2u
+#define WC3D_ACCUM_RETURN		3u
+#define WC3D_ACCUM_MULT		4u
+#define WC3D_ACCUM_ADD		5u
 
 /*
  * Colour-mode control words.  Bit 7 (0x80) is the explicit DRAW pixel-buffer
@@ -264,7 +315,7 @@ wc3d_rebase_target(struct wc3d_target *target, wc3d_u64 global_offset,
 		   wc3d_u64 vram_bytes)
 {
 	wc3d_u64 allocation_alignment, per_cougar_offset;
-	wc3d_u64 accum_delta, accum_encoding;
+	wc3d_u64 accum_per_cougar_offset, accum_base_tile;
 
 	if (!target->valid || !target->num_cougars || !target->pitch32 ||
 	    !target->pitch64 || !target->tile_rows || !target->total_bytes)
@@ -280,11 +331,24 @@ wc3d_rebase_target(struct wc3d_target *target, wc3d_u64 global_offset,
 	    global_offset + target->total_bytes > vram_bytes)
 		return -1;
 
-	/* Exact ogl_ifb_eval_pbuffer@0x11a84c..0x11a8c8 expression. */
-	accum_delta = (target->pitch32 / 2) * target->tile_rows;
-	accum_encoding =
-		((per_cougar_offset + accum_delta) >> 6) << 8;
-	if (accum_encoding > 0xffffffffu)
+	/*
+	 * RHEL3 is authoritative for accumulation.  CGFBufMemMap returns a tile
+	 * index, and both ICDAccumHW's global target and
+	 * CGPixelBufferAccumFBufMem's private target encode exactly
+	 *
+	 *     (pitch_in_64_pixel_blocks << 16) | allocation_base_tile
+	 *
+	 * Keep the colour and accumulation allocations contiguous in our one
+	 * kernel-owned reservation, but point ACCUM at the first tile after the
+	 * colour half.  The Solaris pbuffer expression previously used here has
+	 * unresolved units and produced an out-of-range framebuffer address.
+	 */
+	accum_per_cougar_offset = per_cougar_offset +
+		target->color_bytes_per_cougar;
+	if (accum_per_cougar_offset & (WC3D_TILE_BYTES - 1))
+		return -1;
+	accum_base_tile = accum_per_cougar_offset / WC3D_TILE_BYTES;
+	if (accum_base_tile > 0xffff)
 		return -1;
 
 	target->global_byte_offset = (wc3d_u32)global_offset;
@@ -292,7 +356,7 @@ wc3d_rebase_target(struct wc3d_target *target, wc3d_u64 global_offset,
 	target->pixel_pitch_base = (target->pitch32 << 16) |
 		(wc3d_u32)(per_cougar_offset >> 14);
 	target->accum_pitch_base = (target->pitch64 << 16) |
-		(wc3d_u32)accum_encoding;
+		(wc3d_u32)accum_base_tile;
 	return 0;
 }
 
@@ -941,6 +1005,389 @@ wc3d_build_pbuffer_clear(struct wc3d_writer *writer,
 {
 	return wc3d_build_fragment_clear(writer, target, WC3D_CLEAR_COLOR,
 					 clear_color, 0);
+}
+
+static inline int wc3d_accum_mask_valid(wc3d_u32 mask)
+{
+	wc3d_u32 shift;
+
+	for (shift = 0; shift < 32; shift += 8) {
+		wc3d_u32 lane = (mask >> shift) & 0xff;
+
+		if (lane && lane != 0xff)
+			return 0;
+	}
+	return 1;
+}
+
+/* The ogl_ifb_accum@00129f68 bracket: the first register of each 0x6d
+ * texture-combiner stage bank is zeroed around every Solaris accumulation
+ * operation (and around its fast clear) and restored afterwards. */
+static inline int
+wc3d_put_accum_stage_bracket(struct wc3d_writer *writer, int restore)
+{
+	wc3d_u32 stage01 = restore ? WC3D_ACCUM_STAGE01_NORMAL : 0u;
+	wc3d_u32 stage2 = restore ? WC3D_ACCUM_STAGE2_NORMAL : 0u;
+
+	return wc3d_put(writer, 0x0040000a) ||
+	       wc3d_put(writer, 0x5b000002) ||
+	       wc3d_put(writer, 0x5a000000) ||
+	       wc3d_put(writer, 0x6d000001) ||
+	       wc3d_put(writer, stage01) ||
+	       wc3d_put(writer, 0x6d010001) ||
+	       wc3d_put(writer, stage01) ||
+	       wc3d_put(writer, 0x6d020001) ||
+	       wc3d_put(writer, stage2) ||
+	       wc3d_put(writer, 0x5a000001) ||
+	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+}
+
+/*
+ * Exact Solaris accumulation operation for the simple two-Cougar screen
+ * (dwScreenConfigFlags & 3 == 0), from /solaris9/oglSUNWjfb.so.7:
+ * ogl_ifb_load_accum@00111fd0, ogl_ifb_accum_accum@00112868,
+ * ogl_ifb_return_accum@001144e8, ogl_ifb_mult_accum@00113b70 and
+ * ogl_ifb_add_accum@001131e8 (and ogl_ifb_clear_accum@001113f0) all emit this
+ * one envelope -- 41-word operation frame plus 35-word inline normal-state
+ * restore inside one PassThrough bracket -- and differ only in the blend word,
+ * the colour-mode rewrite and the matrix/constant values.  It is bracketed the
+ * way ogl_ifb_accum@00129f68 brackets it.
+ *
+ * Why not RHEL3's ICDAccumHW forms: the Sun engine accepted them, retired the
+ * DMA and answered the fragment finish, but after RETURN, MULT and ADD --
+ * the three RHEL3 forms that leave CG_GCR 0x10 with CG_BLNDCTRL 0 -- it never
+ * reported WC_STATUS.DONE again, so the next 2D transition wedged it.  Every
+ * Solaris form carries CG_GCR 0x0c000010 and a live blend word, the same pair
+ * RHEL3 itself uses for LOAD/ACCUM (the two RHEL3 forms that did not wedge).
+ *
+ * Coordinates: the rectangle is always the whole target.  Solaris scissors
+ * glAccum through the hardware scissor: ogl_ifb_eval_scissor@0012c524 loads
+ * CG_SCISSORLOW/HIGH in the drawable-relative bottom-origin frame that word A
+ * uses and sets CG_GCR bit 0x100000, which the operation's 0x7035d7cf mask
+ * preserves.  Word A is the drawable pixel offset (zero without a pixel
+ * transform); word B is the CG_WNDORG value ogl_ifb_update_drawable@001250d4
+ * caches -- our window_extent.
+ *
+ * Kernel-owned bindings: the accumulation base is not part of any Solaris
+ * operation (it lives in the persistent state image, which our first-use
+ * image sends as zero), and the image write mask is live GL state there
+ * (ogl_ifb_eval_color_mask); the kernel loads both in one record before the
+ * scissor frame and returns the mask to the preamble's 0xffffffff afterwards.
+ *
+ * The restore values are the first-use image words (WC3D_ACCUM_*_NORMAL) and
+ * the target's own colour mode; Solaris's float((double)(uint32)shadow)
+ * conversion of CG_DEPTH (0x4f000000 for the image's 0x7fffffff) is not
+ * copied -- the raw image word is the only shadow this kernel owns and the 2D
+ * machine restore rewrites the register regardless.
+ *
+ * The caller translates the public GLfloat once and supplies its binary32
+ * bits: LOAD/ACCUM use value*0.50194544, RETURN value*1.9922483, MULT value,
+ * and ADD value*127.99609 (the RHEL3 32767 full-scale family, which is the one
+ * under which the hardware mirror equals Mesa's SNORM16 shadow; Solaris's
+ * 0.5 / 2 / 127.5 are the same family at 255*128 = 32640 full scale).  CLEAR
+ * instead supplies the four signed values from round(clamp(c, -1, 1)*32767)
+ * and keeps the RHEL3 fill (see below).  No userspace word can select a bank,
+ * route or address.
+ */
+static inline int
+wc3d_build_accum(struct wc3d_writer *writer,
+		 const struct wc3d_target *target, wc3d_u32 op,
+		 wc3d_u32 factor_bits, const wc3d_s32 clear[4],
+		 wc3d_u32 color_write_mask, wc3d_u32 x, wc3d_u32 y,
+		 wc3d_u32 width, wc3d_u32 height)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 matrix[16] = { 0 };
+	wc3d_u32 constant[4] = { 0 };
+	wc3d_u32 blend = 0x00000011, write_mask = 0xffffffffu;
+	wc3d_u32 color_mode, cougar_mask, gcr_scissor, xy, wh, fill_xy, i;
+
+	if (!target || !clear || !target->valid ||
+	    target->num_cougars != 2 || !target->width || !target->height ||
+	    !target->accum_pitch_base || op > WC3D_ACCUM_ADD ||
+	    !width || !height || x >= target->width || y >= target->height ||
+	    width > target->width - x || height > target->height - y ||
+	    x > 0xffff || y > 0xffff || width > 0xffff || height > 0xffff ||
+	    target->width > 0xffff || target->height > 0xffff)
+		return -1;
+	if (op == WC3D_ACCUM_CLEAR) {
+		if (factor_bits || color_write_mask || clear[0] < -32767 ||
+		    clear[0] > 32767 || clear[1] < -32767 ||
+		    clear[1] > 32767 || clear[2] < -32767 ||
+		    clear[2] > 32767 || clear[3] < -32767 ||
+		    clear[3] > 32767)
+			return -1;
+	} else {
+		if (clear[0] || clear[1] || clear[2] || clear[3])
+			return -1;
+		if (op == WC3D_ACCUM_RETURN) {
+			if (!wc3d_accum_mask_valid(color_write_mask))
+				return -1;
+		} else if (color_write_mask) {
+			return -1;
+		}
+	}
+
+	cougar_mask = (1u << target->num_cougars) - 1u;
+	/*
+	 * The engine's vertical coordinate space is BOTTOM-ORIGIN, and Mesa
+	 * already places the rectangle in it: the proved scissor producer
+	 * converts framebuffer rows to bottom-origin device rows and adds the
+	 * framebuffer's placement (`miny * target_height / map_height +
+	 * map->y_off`, wildcat_vbuf.c) before loading CG_SCISSORLOW/HIGH.  The
+	 * accumulation ioctl carries a rectangle in that same space, so it is
+	 * used verbatim -- no flip here.
+	 *
+	 * Getting this wrong is invisible on a full-target rectangle, where
+	 * `height - y - height` equals `y`, and mirrors everything else: with
+	 * the flip in place a 400x200 window's RETURN wrote rows 0..199 while
+	 * the window's pixels live at rows 568..767, so `clear-accum` and
+	 * `accumwin 400 200` left the destination untouched (2026-08-28).
+	 */
+	gcr_scissor = WC3D_ACCUM_GCR_NORMAL | WC3D_ACCUM_GCR_SCISSOR;
+	xy = (y << 16) | x;
+	wh = (height << 16) | width;
+	color_mode = target->color_mode;
+	if (op == WC3D_ACCUM_CLEAR) {
+		/*
+		 * Exact RHEL3 ICDAccumHW private operation 0x99: the four signed-15
+		 * values are loaded as two packed CG_DEPTH/foreground words and a
+		 * Rectangle2D fill writes them into the accumulation surface.  This
+		 * stays the RHEL3 form because the Sun form clears through the
+		 * float bias path, and on hardware that path returned the ABSOLUTE
+		 * value of a negative component (glwcaccum section A, 2026-08-28);
+		 * the raw fill kept the sign.  It uses the same bottom-origin
+		 * rectangle as the copies above, so both forms agree on where an
+		 * accumulation row lives.
+		 */
+		color_mode = (color_mode & ~0x0000001cu) | 0x00000018u;
+		/*
+		 * Every copy above reaches the accumulation surface with the row
+		 * order inverted relative to the colour surface -- that is what
+		 * makes an accumulate operation update in place while a RETURN
+		 * reads the accumulation for the colour row it writes.  This fill
+		 * is a Rectangle2D PRIMITIVE, not a copy, so it addresses the
+		 * surface directly and has to carry the inversion itself.
+		 *
+		 * Uniform full-target content hides the difference completely, in
+		 * both directions, which is how it survived a full-screen probe,
+		 * a 400x200 probe run after a full-screen one, and a whole Piglit
+		 * profile: `clear-accum` only failed once an earlier client had
+		 * left the store non-uniform, returning that client's colour
+		 * (0.2/0.3/0.4 -> 50,76,102) instead of its own green.
+		 */
+		fill_xy = ((target->height - y - height) << 16) | x;
+		if (wc3d_put(writer, 0x00400019) ||
+		    wc3d_put(writer, 0x5b000002) ||
+		    wc3d_put(writer, 0x5a000000) ||
+		    wc3d_put(writer, 0x54ff00ff) ||
+		    wc3d_put(writer, 0x5c0000ff) ||
+		    wc3d_put(writer, 0x61081001) ||
+		    wc3d_put(writer, 0x00000000) ||
+		    wc3d_put(writer, ((wc3d_u32)clear[3] & 0xffff) << 16 |
+				     ((wc3d_u32)clear[2] & 0xffff)) ||
+		    wc3d_put(writer, ((wc3d_u32)clear[1] & 0xffff) << 16 |
+				     ((wc3d_u32)clear[0] & 0xffff)) ||
+		    wc3d_put(writer, 0x63010000) ||
+		    wc3d_put(writer, 0x00000000) ||
+		    wc3d_put(writer, 0x64000703) ||
+		    wc3d_put(writer, 0x00000000) ||
+		    wc3d_put(writer, 0x00000000) ||
+		    wc3d_put(writer, target->plane_mask_control) ||
+		    wc3d_put(writer, color_mode) ||
+		    wc3d_put(writer, target->accum_pitch_base) ||
+		    wc3d_put(writer, target->route) ||
+		    wc3d_put(writer, 0x5c0000ff) ||
+		    wc3d_put(writer, 0x63004000) ||
+		    wc3d_put(writer, 0x00330000) ||
+		    wc3d_put(writer, 0x11000000) ||
+		    wc3d_put(writer, fill_xy) ||
+		    wc3d_put(writer, wh) ||
+		    wc3d_put(writer, 0x5a000001) ||
+		    wc3d_put(writer, 0x5b000001) ||
+		    writer->count - start != WC3D_ACCUM_CLEAR_WORDS)
+			return -1;
+		return 0;
+	}
+	switch (op) {
+	case WC3D_ACCUM_LOAD:
+	case WC3D_ACCUM_ACCUM:
+		color_mode = (color_mode & ~0x0000001cu) | 0x00000018u;
+		if (op == WC3D_ACCUM_ACCUM)
+			blend = 0x00001111;
+		matrix[0] = factor_bits;
+		matrix[5] = factor_bits;
+		matrix[10] = factor_bits;
+		matrix[15] = factor_bits;
+		break;
+	case WC3D_ACCUM_RETURN:
+		color_mode = (color_mode & ~0x00000700u) | 0x00000600u;
+		matrix[0] = factor_bits;
+		matrix[5] = factor_bits;
+		matrix[10] = factor_bits;
+		/*
+		 * ogl_ifb_return_accum's bFormatFlag39 arm: a drawable without an
+		 * alpha buffer returns opaque alpha (bias 255.0f, zero diagonal)
+		 * instead of the accumulation alpha.
+		 */
+		if (target->alpha_buffer)
+			matrix[15] = factor_bits;
+		else
+			constant[3] = 0x437f0000;
+		write_mask = color_write_mask;
+		break;
+	case WC3D_ACCUM_MULT:
+		color_mode = (color_mode & ~0x0000071cu) | 0x00000618u;
+		matrix[0] = factor_bits;
+		matrix[5] = factor_bits;
+		matrix[10] = factor_bits;
+		matrix[15] = factor_bits;
+		break;
+	case WC3D_ACCUM_ADD:
+		color_mode = (color_mode & ~0x0000071cu) | 0x00000618u;
+		matrix[0] = 0x3f800000;
+		matrix[5] = 0x3f800000;
+		matrix[10] = 0x3f800000;
+		matrix[15] = 0x3f800000;
+		for (i = 0; i < 4; i++)
+			constant[i] = factor_bits;
+		break;
+	default:
+		return -1;
+	}
+
+	if (wc3d_put_accum_stage_bracket(writer, 0))
+		return -1;
+	/* Kernel bindings: CG_ACCUMBUFBASE and CG_IMGWRTMASK. */
+	if (wc3d_put(writer, 0x00400008) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x64000400) ||
+	    wc3d_put(writer, target->accum_pitch_base) ||
+	    wc3d_put(writer, 0x63008000) ||
+	    wc3d_put(writer, write_mask) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001))
+		return -1;
+	/*
+	 * ogl_ifb_eval_scissor@0012c524's frame.  The operation below copies
+	 * the whole drawable, exactly as every Solaris accumulation producer
+	 * does, and this is what bounds it to the requested rectangle.
+	 */
+	if (wc3d_put(writer, 0x00400009) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x61000001) ||
+	    wc3d_put(writer, gcr_scissor) ||
+	    wc3d_put(writer, 0x63000018) ||
+	    wc3d_put(writer, xy) ||
+	    wc3d_put(writer, ((y + height - 1u) << 16) | (x + width - 1u)) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001))
+		return -1;
+	/* Operation frame: words 0..40 of the Solaris stream. */
+	if (wc3d_put(writer, 0x00400028) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, (gcr_scissor & WC3D_ACCUM_GCR_KEEP_MASK) |
+			     WC3D_ACCUM_GCR_RMW) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x63004680) ||
+	    wc3d_put(writer, WC3D_ACCUM_ADTST_NORMAL & 0xfff8ffffu) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, blend) ||
+	    wc3d_put(writer, (WC3D_ACCUM_DLCTRL_NORMAL & 0xff00ffffu) |
+			     0x00330000u) ||
+	    wc3d_put(writer, 0x64000200) ||
+	    wc3d_put(writer, color_mode) ||
+	    wc3d_put(writer, 0x66000001))
+		return -1;
+	for (i = 0; i < 16; i++)
+		if (wc3d_put(writer, matrix[i]))
+			return -1;
+	for (i = 0; i < 4; i++)
+		if (wc3d_put(writer, constant[i]))
+			return -1;
+	/*
+	 * The Solaris whole-drawable copy, bounded by the scissor above.  Its
+	 * `0x33f01008` carries the Y direction our 2D copy calls
+	 * WC_BLT_BACKWARDS_Y, and the operation's effect therefore appears
+	 * mirrored inside the drawable -- the same orientation the proved
+	 * readback path describes with `last_flip_y`.  Mesa mirrors the GL
+	 * rectangle within the framebuffer before placing it with the
+	 * framebuffer's offset, so the rectangle this builder receives is
+	 * already in the engine's space and is used verbatim.
+	 *
+	 * The explicit-rectangle RHEL3 form (`0x33f01000` with dst == src ==
+	 * the rectangle) was measured as an alternative on 2026-08-28: it
+	 * placed correctly but changed the arithmetic of the accumulate ops --
+	 * `glwcaccum`'s five-operation chain came out 70,60,79 where GL wants
+	 * 64,45,83 -- so the vendor's own copy shape is what this emits.
+	 */
+	if (wc3d_put(writer, 0x54ff0000u | (cougar_mask << 8) | cougar_mask) ||
+	    wc3d_put(writer, 0x33f01008) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, (target->height << 16) | target->width) ||
+	    wc3d_put(writer, target->window_extent) ||
+	    wc3d_put(writer, target->route))
+		return -1;
+	/* Inline normal-state restore: words 41..75, closing the bracket. */
+	if (wc3d_put(writer, 0x00400022) ||
+	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, WC3D_ACCUM_GCR_NORMAL) ||
+	    wc3d_put(writer, WC3D_ACCUM_DEPTH_NORMAL) ||
+	    wc3d_put(writer, WC3D_ACCUM_FG_NORMAL) ||
+	    wc3d_put(writer, 0x63004680) ||
+	    wc3d_put(writer, WC3D_ACCUM_ADTST_NORMAL) ||
+	    wc3d_put(writer, WC3D_ACCUM_STEN_NORMAL) ||
+	    wc3d_put(writer, WC3D_ACCUM_BLEND_NORMAL) ||
+	    wc3d_put(writer, WC3D_ACCUM_DLCTRL_NORMAL) ||
+	    wc3d_put(writer, 0x64000200) ||
+	    wc3d_put(writer, target->color_mode) ||
+	    wc3d_put(writer, 0x66000001))
+		return -1;
+	for (i = 0; i < 16; i++)
+		if (wc3d_put(writer, (i % 5u) ? 0u : 0x3f800000u))
+			return -1;
+	for (i = 0; i < 4; i++)
+		if (wc3d_put(writer, 0u))
+			return -1;
+	if (wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put_accum_stage_bracket(writer, 1))
+		return -1;
+	/* Return CG_IMGWRTMASK to the preamble's value. */
+	if (wc3d_put(writer, 0x00400006) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x63008000) ||
+	    wc3d_put(writer, 0xffffffffu) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_ACCUM_WORDS)
+		return -1;
+	return 0;
+}
+
+/*
+ * A standalone kernel submission: the target's dynamic preamble, then the
+ * exact operation with its own inline restore, and nothing after it.  The
+ * synchronous caller sends its ordered fragment finish next.
+ */
+static inline int
+wc3d_build_accum_submission(struct wc3d_writer *writer,
+			    const struct wc3d_target *target, int first_use,
+			    wc3d_u32 op, wc3d_u32 factor_bits,
+			    const wc3d_s32 clear[4],
+			    wc3d_u32 color_write_mask, wc3d_u32 x,
+			    wc3d_u32 y, wc3d_u32 width, wc3d_u32 height)
+{
+	if (wc3d_build_preamble(writer, target, first_use))
+		return -1;
+	return wc3d_build_accum(writer, target, op, factor_bits, clear,
+				   color_write_mask, x, y, width, height);
 }
 
 /*

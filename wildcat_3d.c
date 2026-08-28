@@ -87,6 +87,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.saved_bdu_valid = false;
 	wc->context3d.msaa_active = false;
 	wc->context3d.msaa_owner = NULL;
+	wc->context3d.accum_owner = NULL;
+	wc->context3d.accum_cookie = 0;
 	wc->context3d.msaa_layout = (struct wc3d_msaa_layout) { 0 };
 	wc->context3d.msaa_msctrl = 0;
 	wc->context3d.msaa_saved_resolver = 0;
@@ -264,6 +266,48 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 		   wc3d_build_preamble(&writer, target, false)) {
 		return -E2BIG;
 	}
+	if (emit.index != writer.count)
+		return -EIO;
+	*out_words = writer.count;
+	*out_first_use = first_use;
+	return 0;
+}
+
+int wc_3d_build_accum_locked(struct wildcat_device *wc, __le32 *dst,
+			     u32 capacity_words, u32 op, u32 factor_bits,
+			     const s32 clear[4], u32 color_write_mask,
+			     bool alpha_buffer, u32 x, u32 y, u32 width,
+			     u32 height, u32 *out_words,
+			     bool *out_first_use)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+	bool first_use = !wc->context3d.bootstrap_emitted;
+	struct wc3d_target target_state = wc->context3d.target;
+	const struct wc3d_target *target = &target_state;
+
+	target_state.alpha_buffer = alpha_buffer;
+	if (alpha_buffer)
+		target_state.color_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	else
+		target_state.color_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+
+	*out_words = 0;
+	*out_first_use = false;
+	if (!target->valid || !target->width || !target->height ||
+	    !target->stride || target->num_cougars != wc->num_cougars ||
+	    wc->context3d.msaa_active)
+		return -EOPNOTSUPP;
+	if (wc3d_build_accum_submission(&writer, target, first_use, op,
+					 factor_bits, clear, color_write_mask,
+					 x, y, width, height))
+		return -E2BIG;
 	if (emit.index != writer.count)
 		return -EIO;
 	*out_words = writer.count;

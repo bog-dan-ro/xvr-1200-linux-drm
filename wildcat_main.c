@@ -408,8 +408,10 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
-		    wc->context3d.private_target.valid)
-			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
+		    wc->context3d.private_target.valid) {
+			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
+					  DRM_WILDCAT_FEATURE_ACCUM;
+		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb && wc->context3d.target.valid)
@@ -2733,6 +2735,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		mutex_lock(&wc->dma_mutex);
 		if ((wc->context3d.msaa_active &&
 		     wc->context3d.msaa_owner != file) ||
+		    (wc->context3d.accum_owner &&
+		     wc->context3d.accum_owner != file) ||
 		    (wc->context3d.double_buffer_owner &&
 		     wc->context3d.double_buffer_owner != file)) {
 			mutex_unlock(&wc->dma_mutex);
@@ -2748,10 +2752,19 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_double_buffer(wc, enable);
 		mutex_lock(&wc->dma_mutex);
-		if (!ret)
+		if (!ret) {
 			wc->context3d.double_buffer_owner = enable ? file : NULL;
-		else if (claimed && wc->context3d.double_buffer_owner == file)
+			/*
+			 * A buffering-policy change selects a different colour image;
+			 * Mesa's framebuffer bind invalidates the matching mirror.
+			 */
+			if (wc->context3d.accum_owner == file) {
+				wc->context3d.accum_owner = NULL;
+				wc->context3d.accum_cookie = 0;
+			}
+		} else if (claimed && wc->context3d.double_buffer_owner == file) {
 			wc->context3d.double_buffer_owner = NULL;
+		}
 		mutex_unlock(&wc->dma_mutex);
 		break;
 	}
@@ -2900,6 +2913,72 @@ static int wildcat_clear_ioctl(struct drm_device *dev, void *data,
 		depth = wc_depth_unorm_to_native(a->depth);
 	ret = wc_3d_clear(wc, file, a->buffers, color, depth, color_mask,
 			  alpha_buffer, stencil_word, &seq);
+	if (ret)
+		return ret;
+	a->out_sequence = seq;
+	return 0;
+}
+
+static int wildcat_accum_ioctl(struct drm_device *dev, void *data,
+			       struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_accum *a = data;
+	s32 clear[4] = {
+		a->clear_red, a->clear_green, a->clear_blue, a->clear_alpha,
+	};
+	u32 color_mask = 0;
+	bool alpha_buffer;
+	u64 seq = 0;
+	int i, ret;
+
+	if (a->size != sizeof(*a) || !a->context_cookie ||
+	    (a->flags & ~(DRM_WILDCAT_ACCUM_ALPHA_BUFFER |
+			 DRM_WILDCAT_ACCUM_RELEASE)) ||
+	    a->op > DRM_WILDCAT_ACCUM_ADD)
+		return -EINVAL;
+	if (a->flags & DRM_WILDCAT_ACCUM_RELEASE) {
+		if (a->flags != DRM_WILDCAT_ACCUM_RELEASE || a->op || a->x ||
+		    a->y || a->width || a->height || a->factor_bits ||
+		    a->clear_red || a->clear_green || a->clear_blue ||
+		    a->clear_alpha || a->color_mask || a->out_sequence)
+			return -EINVAL;
+		wc_3d_accum_release(wc, file, a->context_cookie);
+		return 0;
+	}
+	if (!a->width || !a->height || a->out_sequence)
+		return -EINVAL;
+	alpha_buffer = a->flags & DRM_WILDCAT_ACCUM_ALPHA_BUFFER;
+	if (alpha_buffer && !READ_ONCE(param_alpha_buffer))
+		return -EINVAL;
+	if (!wc->truecolor)
+		return -EOPNOTSUPP;
+
+	if (a->op == DRM_WILDCAT_ACCUM_CLEAR) {
+		if (a->factor_bits || a->color_mask)
+			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(clear); i++)
+			if (clear[i] < -32767 || clear[i] > 32767)
+				return -EINVAL;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(clear); i++)
+			if (clear[i])
+				return -EINVAL;
+		if (a->op == DRM_WILDCAT_ACCUM_RETURN) {
+			if (!wc_rgba_byte_mask_valid(a->color_mask))
+				return -EINVAL;
+			color_mask = a->color_mask;
+			if (!alpha_buffer)
+				color_mask |= 0xff000000;
+			color_mask = wc_xrgb_to_rlow(color_mask);
+		} else if (a->color_mask) {
+			return -EINVAL;
+		}
+	}
+
+	ret = wc_3d_accum(wc, file, a->context_cookie, a->op,
+			  a->factor_bits, clear, color_mask, alpha_buffer, a->x, a->y,
+			  a->width, a->height, &seq);
 	if (ret)
 		return ret;
 	a->out_sequence = seq;
@@ -3762,6 +3841,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TARGET, wildcat_target_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_MSAA, wildcat_msaa_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_ACCUM, wildcat_accum_ioctl, DRM_AUTH),
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
@@ -3782,6 +3862,10 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
 	release_target = wc->context3d.target_owner == file;
 	release_msaa = wc->context3d.msaa_owner == file;
+	if (wc->context3d.accum_owner == file)
+		wc->context3d.accum_owner = NULL;
+	if (!wc->context3d.accum_owner)
+		wc->context3d.accum_cookie = 0;
 	mutex_unlock(&wc->dma_mutex);
 
 	/* The resolver/store uses the display target and double-buffer routing, so
@@ -3873,6 +3957,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "msaa_active       %u\n", wc->context3d.msaa_active);
 	seq_printf(m, "msaa_owner        %s\n",
 		   wc->context3d.msaa_owner ? "held" : "none");
+	seq_printf(m, "accum_owner       %s\n",
+		   wc->context3d.accum_owner ? "held" : "none");
+	seq_printf(m, "accum_cookie      0x%08x\n",
+		   wc->context3d.accum_cookie);
 	seq_printf(m, "msaa_msctrl       0x%08x\n",
 		   wc->context3d.msaa_msctrl);
 	seq_printf(m,
@@ -3922,6 +4010,15 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",
 		   wc->wait_count, wc->wait_sleeps);
+	seq_printf(m,
+		   "accum_ops        clear %u, load %u, accum %u, return %u, mult %u, add %u; failures %u\n",
+		   wc->accum_ops[DRM_WILDCAT_ACCUM_CLEAR],
+		   wc->accum_ops[DRM_WILDCAT_ACCUM_LOAD],
+		   wc->accum_ops[DRM_WILDCAT_ACCUM_ACCUM],
+		   wc->accum_ops[DRM_WILDCAT_ACCUM_RETURN],
+		   wc->accum_ops[DRM_WILDCAT_ACCUM_MULT],
+		   wc->accum_ops[DRM_WILDCAT_ACCUM_ADD],
+		   wc->accum_failures);
 	/*
 	 * wait_ns and the swap_*_ns counters were accumulated but never
 	 * printed, which made them useless: a per-draw blocking WAIT is the
