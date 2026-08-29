@@ -12,5 +12,7 @@ modules.order
 tests/__pycache__/
 tests/check_wc3d_client
 tests/check_wc3d_msaa
+tests/check_wc3d_accum
+tests/check_wc_pll
 tests/check_wc_scanout
 tests/wc3d_bootstrap_dump

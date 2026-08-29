@@ -4085,6 +4085,50 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 }
 
 /*
+ * The signature field the vendor keeps.
+ *
+ * jfb_get_misr@0x00123210 (/solaris9/jfb) gates on bit 31 and then copies out
+ * exactly 30 bits:
+ *
+ *   001234c4: sethi %hi(0x80000000),g4   ; g4 = 0x80000000
+ *   001234c8: andcc g5,g4,g0             ; test VALID
+ *   001234cc: bpne,pn %icc,0x001234ec    ; set -> keep going
+ *   001234d0: _sethi %hi(0x3ffffc00),g4  ; (delay slot)
+ *   001234d4: call  mutex_exit           ; clear -> return 4 (EINTR-ish)
+ *   001234ec: add   g4,0x3ff,g4          ; g4 = 0x3fffffff
+ *   001234f0: and   g5,g4,g4             ; sig = v & 0x3fffffff
+ *   0012350c: call  ddi_copyout          ; ...and THAT is what userland sees
+ *
+ * Bit 30 is discarded without comment and its meaning is unknown -- see
+ * findings/phase5_display/sol9_v1b_lifecycle_and_state_2026-08-28.md OG-9.  We
+ * print the raw word as well, because throwing away the only bit that could
+ * explain a mismatch would be the wrong trade for an instrument.
+ */
+#define WC_MISR_VALID	BIT(31)
+#define WC_MISR_SIG	0x3fffffffu
+
+/*
+ * One MISR access: the vendor's ARM (write 0, then its flush read), or the read.
+ */
+static void wc_misr_access(struct wildcat_device *wc, bool arm, u32 *out)
+{
+	if (arm) {
+		writel(0, wc->regs + WC_MISR);
+		/*
+		 * The vendor's flush: after the poke jfb_get_misr reads BAR1
+		 * 0x3040 (PY_DMACSR, our WC_DMA_CTRL) into sc->dwRegisterReadback
+		 * and issues a membar (0x0012338c..0x00123394).  Our next access
+		 * used to be a read of WC_MISR itself, so the ordering held by
+		 * accident of code shape; make it explicit, and use the same
+		 * register the vendor does.
+		 */
+		readl(wc->regs + WC_DMA_CTRL);
+	} else {
+		*out = readl(wc->regs + WC_MISR);
+	}
+}
+
+/*
  * Four consecutive frame signatures of what is actually being SCANNED OUT.
  *
  * This is the only way to see the composed output: a BAR0 grab reads an IMAGE
@@ -4093,6 +4137,62 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
  * register.  With a frozen client (so `display_image` cannot change), four equal
  * signatures mean the hardware is sourcing one plane steadily; alternating
  * values mean it is not, which no memory grab could distinguish.
+ *
+ * ============ WHAT THE VENDOR DOES, AND WHAT SURVIVED HARDWARE ============
+ *
+ * jfb_get_misr@0x00123210 (/solaris9/jfb, read from the disassembly -- Ghidra
+ * loses the body to a wait_piosafe model error) contains no delay and no poll:
+ *
+ *    0x001232b8  jfb_wait_for_vrt(sc, pipe)                          -- edge N
+ *    0x00123358  jfb_set_subsysrouting(sc, aPipes[pipe].dwSubsysRoutingLoad)
+ *    0x00123384  ifb_poke32(0x80c8, 0)                               -- ARM
+ *    0x0012338c  read BAR1 0x3040 -> sc->dwRegisterReadback; membar  -- flush
+ *    0x00123400  jfb_wait_for_vrt(sc, pipe)                        -- edge N+1
+ *    0x00123464  jfb_set_subsysrouting(sc, ...dwSubsysRoutingLoad)    -- again
+ *    0x00123480  ifb_peek32(0x80c8, &v)                              -- READ
+ *    0x001234c4  require v & 0x80000000, else return 4
+ *    0x001234ec  copy out v & 0x3fffffff
+ *
+ * Three of those were candidates for us.  Exactly ONE survived measurement on
+ * this board (2026-08-29, console quieted -- ignore_loglevel=N -- because a
+ * 9600-baud serial console writes every printk with IRQs off and wrecks any
+ * timing A/B):
+ *
+ *  MASK 0x3fffffff -- ADOPTED.  Cited at 0x001234d0/ec/f0, gated on bit 31 at
+ *    0x001234c4, and it is what ddi_copyout hands userland.  Bit 30's meaning
+ *    is unknown (OG-9), so the raw word is printed too: discarding the only bit
+ *    that could explain a mismatch is the wrong trade for an instrument.
+ *
+ *  ROUTING to dwSubsysRoutingLoad -- REJECTED, measured harmful.  Replayed with
+ *    a wc_write_gsr() pair under mutex_trylock(&wc->dma_mutex), it (a) never
+ *    returned VALID, so every sample fell through to the poll and the printed
+ *    value was the unrouted one anyway, and (b) broke frame atomicity: cold
+ *    tests/wcswapmisr.c went 2 -> 3 distinct signatures.  dma_mutex serialises
+ *    the engine PRODUCERS, but the display-select that completes a swap runs in
+ *    the VRT ISR, which does not take it, so a GSR write from a debugfs reader
+ *    can land mid-swap and select under gsr_load (0x010f0101 = Cougar 0 of two).
+ *    No lock available here closes that window.
+ *
+ *  TWO-EDGE VBLANK BRACKET -- REJECTED, measured ineffective AND perturbing.
+ *    With wc_vblank_window_open/close around the arm and the read, every sample
+ *    still reported "not valid at edge N+1" and fell through to the poll below:
+ *    our precise udelay poll returns as soon as CSR bit 24 appears, which is
+ *    earlier in the blanking interval than the vendor's condvar wakeup, and the
+ *    MISR has not latched yet.  Meanwhile open() calls wc_swap_release_hold()
+ *    and masks the subsystem IRQ, which delayed the first swap enough that a
+ *    cold wcswapmisr run reliably sampled the pre-swap CONSOLE frame and called
+ *    it a third signature.  A/B, console quiet, same host binary, same boot:
+ *    pre-change module cold PASS (2 sigs, 193 swaps); bracket cold FAIL (3 sigs,
+ *    193 swaps, third == the console signature); bracket warm PASS (2 sigs).
+ *    The third signature was never a mixed frame -- a blend of two solid colours
+ *    cannot equal the console's signature, and it tracked console content
+ *    (it changed when the fbcon cursor was disabled).
+ *
+ * So this function keeps the vendor's mask and its flush read, and otherwise
+ * arms and polls exactly as it did before 2026-08-29.  Anyone re-adding the
+ * routing or the bracket must first settle why the routed read does not go
+ * VALID and how to exclude the VRT ISR -- and must re-run a COLD wcswapmisr,
+ * which is the only check that caught either problem.
  */
 static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 {
@@ -4106,15 +4206,16 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 		u32 v = 0;
 		int t;
 
-		writel(0, wc->regs + WC_MISR);		/* arm */
+		wc_misr_access(wc, true, NULL);		/* arm */
 		for (t = 0; t < 400; t++) {
-			v = readl(wc->regs + WC_MISR);
-			if (v & BIT(31))
+			wc_misr_access(wc, false, &v);
+			if (v & WC_MISR_VALID)
 				break;
 			usleep_range(200, 400);
 		}
-		seq_printf(m, "misr[%d] %08x%s\n", i, v,
-			   (v & BIT(31)) ? "" : "  (never went valid)");
+		seq_printf(m, "misr[%d] %08x sig=%08x valid=%d%s\n",
+			   i, v, v & WC_MISR_SIG, !!(v & WC_MISR_VALID),
+			   (v & WC_MISR_VALID) ? "" : "  (never went valid)");
 	}
 	return 0;
 }

@@ -96,19 +96,50 @@ static void note_sig(uint32_t v)
 		sigs[nsigs++] = v;
 }
 
+/*
+ * The 30-bit signature field, NOT the raw register.
+ *
+ * jfb_get_misr@0x00123210 in /solaris9/jfb gates on bit 31 (VALID) and copies
+ * out exactly `v & 0x3fffffff` (`sethi %hi(0x3ffffc00),g4; add g4,0x3ff,g4;
+ * and g5,g4,g4` at 0x001234d0/0x001234ec/0x001234f0).  Bit 30 is discarded by
+ * the vendor without comment and its meaning is unknown, so a raw comparison
+ * here could count one frame twice — this test FAILs on a third distinct value,
+ * which is exactly the shape a status/toggle bit would break.  tests/wcreg.c
+ * has always printed the masked field; this file used to compare the raw word.
+ * Both now use the vendor's mask, so they cannot disagree again.
+ */
+#define MISR_SIG_MASK	0x3fffffffu
+#define MISR_VALID	0x80000000u
+
 /* Read the four signatures the debugfs file reports, recording each. */
 static int sample_misr(const char *path)
 {
-	char line[128];
+	char line[192];
 	FILE *f = fopen(path, "r");
 
 	if (!f)
 		return -1;
 	while (fgets(line, sizeof(line), f)) {
-		unsigned int v;
+		unsigned int raw, sig;
+		char *p;
 
-		if (sscanf(line, "misr[%*d] %x", &v) == 1)
-			note_sig(v);
+		if (sscanf(line, "misr[%*d] %x", &raw) != 1)
+			continue;
+		/*
+		 * An unlatched word is not a signature.  The vendor refuses to
+		 * report one at all — jfb_get_misr tests bit 31 at 0x001234c4
+		 * and returns 4 instead of copying anything out — and counting
+		 * it here would be a spurious third distinct value, which is
+		 * exactly what this test FAILs on.
+		 */
+		if (!(raw & MISR_VALID))
+			continue;
+		/* Prefer the kernel's own masked field when it prints one; fall
+		 * back to masking the raw word so an older module still works. */
+		p = strstr(line, "sig=");
+		if (!p || sscanf(p, "sig=%x", &sig) != 1)
+			sig = raw;
+		note_sig(sig & MISR_SIG_MASK);
 	}
 	fclose(f);
 	return 0;

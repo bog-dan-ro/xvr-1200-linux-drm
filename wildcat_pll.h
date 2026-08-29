@@ -69,13 +69,38 @@ static const u8 wc_pll_p1p2[30] = {
 #define WC_PLL_VCO_MAX		800000u	/* inclusive */
 #define WC_PLL_EINVAL		0x16	/* the vendor's failure return */
 
-/* M: an 8-bit window at BIT offset m of a 22-byte stream, 8 bits per byte. */
+/*
+ * M: an 8-bit window at BIT offset m of a 22-byte stream, 8 bits per byte.
+ *
+ * The guard below fires at **m >= 168**, not at m >= 176: `q + 1 >= 22` means
+ * `m >> 3 >= 21`.  168 is the correct bound -- 22 bytes is 176 bits, so bits
+ * m..m+7 still end inside bit 175 exactly when m <= 168.  (An earlier comment
+ * here said "m >= 176"; that was wrong, and the V1b handoff repeated it.  The
+ * arithmetic was always right, only the comment was not.)
+ *
+ * What the guard returns is also the vendor's own answer, not a substitution.
+ * The vendor -- GetPllVideoRegisterValue@0x00115f54, and the opposite-endian
+ * WCGetFSCPllRegisterValue@0x0001d761 in the RHEL3 DDX -- loads Mval[q+1]
+ * UNCONDITIONALLY (`ldub [o0+l0],o0` @0x00115f9c, no compare), so for m in
+ * 169..175 it reads the byte after the table.  That byte is PLL6s2Nval[0] and
+ * it is 0x00, as is Mval[21], in all three instances of the table
+ * (PLL6s2Mval@0x001283ec, WC3PLL7sGMval@0x0012868c, WCPLL7sGMval@0x000632c0).
+ * So the vendor's m_code for m = 168..175 is 0x00 too: it neither rejects nor
+ * clamps.  Asserted in tests/check_wc_pll.c against an independent bit-level
+ * transcription of the stream and its five following bytes.
+ *
+ * From m = 176 the window is wholly inside the N table and the vendor's value
+ * is generally NOT zero -- a real divergence, deliberately not reproduced,
+ * because only the auxiliary board solver WCGetFSCPLLValue@0x00116998 (m start
+ * 200) can reach it and this header implements the video solver, whose m runs
+ * 72..3.  A port of the auxiliary solver must reproduce the overrun exactly.
+ */
 static inline u32 wc_pll_m_code(u32 m)
 {
 	u32 q = m >> 3, r = m & 7;
 
 	if (q + 1 >= sizeof(wc_pll_mval))
-		return 0;	/* m >= 176: the stream does not cover it */
+		return 0;	/* m >= 168; == the vendor's value up to m = 175 */
 	return ((wc_pll_mval[q] >> r) | (wc_pll_mval[q + 1] << (8 - r))) & 0xff;
 }
 

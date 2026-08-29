@@ -93,6 +93,17 @@ static void vblank_ack(void)
 #define RES0 "/sys/bus/pci/devices/0003:00:02.0/resource0"
 #define MISR 0x80c8
 
+/*
+ * The 30-bit signature field the vendor keeps.  jfb_get_misr@0x00123210 in
+ * /solaris9/jfb requires bit 31 (VALID) and copies out `v & 0x3fffffff`
+ * (`sethi %hi(0x3ffffc00),g4; add g4,0x3ff,g4; and g5,g4,g4` at
+ * 0x001234d0/0x001234ec/0x001234f0).  Bit 30 is discarded by the vendor
+ * without comment; its meaning is unknown.  tests/wcswapmisr.c and the kernel's
+ * wildcat_misr debugfs file use this same mask, so the three instruments cannot
+ * disagree about what "the signature" is.
+ */
+#define MISR_SIG_MASK 0x3fffffffu
+
 /* arm MISR, wait, read signature */
 static uint32_t misr_read(void)
 {
@@ -107,7 +118,7 @@ static void misr_sample(int n)
     for (int i = 0; i < n; i++) {
         uint32_t v = misr_read();
         printf("  MISR = 0x%08x  (valid=%d sig=0x%08x)\n",
-               v, (v >> 31) & 1, v & 0x3fffffff);
+               v, (v >> 31) & 1, v & MISR_SIG_MASK);
     }
 }
 

@@ -155,7 +155,31 @@
 #define WC_PY_CLKSRC		0x31c0	/* 0xc70 clock source */
 /* Video PLL bank (pipe 0 == shared bank; per-pipe stride (pipe<<2)*0x100) */
 #define WC_PLL_DATA		0x40b0	/* 0x102c */
-#define WC_PLL_STROBE		0x40c0	/* 0x1030: 0x1000 -> 10us -> 0 */
+/*
+ * 0x1030.  The load sequence is 0x1000 -> 10us -> 0, and 0x1000 is bit 12 of a
+ * per-PLL load-enable mask: the sibling banks strobe 0x44c0 with 0x1000 and
+ * 0x60c0 with 0x111 (bits 0/4/8, one per data word -- which word belongs to
+ * which bit is not determined).
+ *
+ * Do NOT turn wc_pll_load() into a read-modify-write.  Across all four vendor
+ * binaries this register has 38 stores and ZERO reads: wcSetModeForScreen@
+ * 0001c157 (8) and jfb_load_sync_regs@00120d04 (12), every one of them a
+ * literal 0x1000 or a literal 0 -- `stw %g0` on SPARC, `MOV ...,0x0` on x86.
+ * Both vendors write literal 0 to end the strobe, in exactly the place we do.
+ *
+ * It reads back 0x01010005 on this board (bits 0, 2, 16, 24) with bit 12 -- the
+ * only bit we drive -- CLEAR.  Those bits are not software state: our own
+ * writel(0) runs on every modeset and they are set anyway, so a read-modify-
+ * write would OR hardware status back into a load-enable mask, which is
+ * strictly worse than the faithful replay.  What 0x01010005 MEANS is still
+ * open; strap echo, write echo, data echo and any in-binary constant are all
+ * refuted.  See findings/phase8_go_wild/V1b_item13_item1_pll_strobe_and_
+ * inforec_view_2026-08-29.md and V1b_hardware_reads_2026-08-29.md.
+ *
+ * Index trap: DDX pRegisters[0x1030] is 0x40c0, but jfb pCougarRegs[0x1030] is
+ * 0x60c0 -- different bases, same index.
+ */
+#define WC_PLL_STROBE		0x40c0
 /* Board config-header straps (byte reads; DetermineConfiguration3) */
 #define WC_STRAP_NCOUGARS	0x32a4	/* & 0xf = total cougar count */
 #define WC_STRAP_CLKGENC0	0x32b2	/* clkgen C0 MHz; SelectedClkGenCFreqTimes2 = *2 */
