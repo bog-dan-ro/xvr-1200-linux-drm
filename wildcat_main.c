@@ -226,6 +226,64 @@ MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visibl
  * returns.  Keep this separate from the production ABI until the hardware
  * resolve and hidden-tag cleanup have both been witnessed.
  */
+/*
+ * unwedge: a LAB TOOL for the wedge-recovery question, default off.
+ *
+ * Reading /sys/kernel/debug/dri/0/wildcat_recover with this set attempts, in
+ * place, to bring a wedged engine back without a module reload.  It exists
+ * because 2026-08-29 proved the two obvious answers are both wrong:
+ *
+ *   - rmmod + insmod does NOT recover.  It PANICS.  engine_wedged is cleared in
+ *     wc_dma_init(), so a fresh probe has no memory of the wedge and reaches
+ *     wildcat_pipe_enable through fbcon_init, writing the FIFO on the way.  A
+ *     stalled engine never drains it, the writes collect PCI "Excessive
+ *     Retries" at BAR1+0x6000, and the NEXT access -- CG_GSR at BAR1+0x8040 --
+ *     takes an irrecoverable Cheetah bus error.  A bus error here is a kernel
+ *     panic, not an error return.
+ *   - the engine_wedged latch itself is correct and load-bearing: while it held
+ *     the machine stayed up and 2D returned a clean -EIO.
+ *
+ * ⚠ THIS TOOL MUST ONLY BE USED WITH nofbdev=1.  I originally built it on the
+ * premise that "a wedge does not poison the aperture, so a failed attempt
+ * leaves a wedged card rather than a dead machine".  THAT PREMISE IS FALSE and
+ * testing it cost a power cycle:
+ *
+ *   - the poisoning is immediate once geometry microcode is resident (without
+ *     it the same naked 0x61 does nothing at all -- proven by negative control);
+ *   - and fbcon's deferred-io damage worker keeps drawing from a workqueue, so
+ *     it walks into the poisoned aperture on its own, with no user action:
+ *       wc_restore_2d_machine_locked <- wc_flush_rect32_dma <- wildcat_pipe_update
+ *       <- ... <- wildcat_fb_dirty <- drm_fb_helper_damage_work
+ *     and takes an irrecoverable bus error.  The engine_wedged latch cannot help:
+ *     the fault arrives as a register bus error, not a DMA timeout, so the latch
+ *     never even sets.
+ *
+ * nofbdev=1 removes fbcon, the damage worker and the console, which is the only
+ * configuration in which there is a window to attempt anything.  Even then,
+ * treat "the attempt is survivable" as a HYPOTHESIS, not a guarantee -- that is
+ * exactly the error that produced this warning.  Nothing on this path writes
+ * WC_JFB_ENGINE.
+ *
+ * findings/phase8_go_wild/V1b_hardware_reads_2026-08-29.md section 13.
+ */
+/*
+ * lifecycle=1 : run the V1b Phase-A state capture on a read of
+ * wildcat_recover, tier 1 only (every offset has a prior successful read on
+ * this board).  lifecycle=2 : additionally read tier 2 -- offsets the vendor's
+ * save list cites but which this board has never been asked for.  Tier 2 is a
+ * deliberate risk: a bus error on BAR1 is a kernel panic, so each read is
+ * announced first.  Default 0, lab only.
+ */
+int param_lifecycle;
+module_param_named(lifecycle, param_lifecycle, int, 0644);
+MODULE_PARM_DESC(lifecycle,
+	"lab only, default 0: 1=capture V1b Phase-A lifecycle state (proven-safe offsets), 2=also read the vendor-cited offsets never read on this board");
+
+int param_unwedge;
+module_param_named(unwedge, param_unwedge, int, 0644);
+MODULE_PARM_DESC(unwedge,
+	"lab only, default 0: 1=wildcat_recover clears the wedge latch and re-tests (does the silicon actually recover?), 0=report only");
+
 int param_msaa_probe;
 module_param_named(msaa_probe, param_msaa_probe, int, 0444);
 MODULE_PARM_DESC(msaa_probe,
@@ -4223,6 +4281,260 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 	return 0;
 }
 
+/*
+ * V1b Phase A -- the lifecycle state capture.
+ *
+ * "Quiesce and save every state the vendor lifecycle saves" is V1b item 2, and
+ * unlike the re-init leg it is fully derived: every offset below comes from the
+ * vendor's own save/restore code, enumerated in
+ * findings/phase8_go_wild/V1b_item3_5_8_restore_fbsize_ddr_2026-08-29.md
+ * "THE SAVE/RESTORE REGISTER LIST".
+ *
+ * ⚠ TIERED BY EVIDENCE, ON PURPOSE.  On 2026-08-29 two kernel panics came from
+ * reading BAR1 offsets that had never been read on this board -- once from a
+ * blind sweep, once from an offset justified "by symmetry".  A bus error here
+ * is a panic, not an error return, so "the vendor reads it" is NOT sufficient
+ * warrant to read it from our driver.  Tier 1 is every offset with a prior
+ * successful read on this hardware; tier 2 is the rest, and it is opt-in and
+ * logs each offset BEFORE touching it so a fault names its own cause.
+ *
+ * Nothing here writes anything.  Nothing here touches WC_JFB_ENGINE (0x6000).
+ */
+struct wc_lifecycle_state {
+	/* tier 1 -- all read successfully on this board, 2026-08-29 */
+	u32 py_csr, py_sdramcsr, py_dmacsr, py_clksrc;
+	u32 r31d8, r31dc, r31e0, r31e4;
+	u32 pll_40a0, pll_40b0, pll_40c0, pll_44a0, pll_44b0;
+	u32 gsr, cg_csr, ramdac, vtg, refresh, fbmemctl, texmemctl, resolver;
+	u32 mslink[4];
+	u32 hdr[20];
+	bool tier2_valid;
+	/* tier 2 -- cited by the vendor save list, never read here before */
+	u32 r6050, r6080, r4090, r4490, r8140;
+	u32 r3004, r3020, r3028, r3184, r3190, r3198, r31a4, r31a8, r31ac, r80d0;
+};
+
+static void wc_lifecycle_save_tier1(struct wildcat_device *wc,
+				    struct wc_lifecycle_state *st)
+{
+	void __iomem *r = wc->regs;
+	int i;
+
+	st->py_csr      = readl(r + WC_PY_CSR);
+	st->py_sdramcsr = readl(r + 0x3008);
+	st->py_dmacsr   = readl(r + WC_DMA_CTRL);
+	st->py_clksrc   = readl(r + WC_PY_CLKSRC);
+	st->r31d8 = readl(r + 0x31d8);
+	st->r31dc = readl(r + 0x31dc);
+	st->r31e0 = readl(r + 0x31e0);
+	st->r31e4 = readl(r + WC_I2C_SENSOR);
+	st->pll_40a0 = readl(r + 0x40a0);
+	st->pll_40b0 = readl(r + WC_PLL_DATA);
+	st->pll_40c0 = readl(r + WC_PLL_STROBE);
+	st->pll_44a0 = readl(r + 0x44a0);
+	st->pll_44b0 = readl(r + 0x44b0);
+	st->gsr       = readl(r + WC_CG_GSR);
+	st->cg_csr    = readl(r + WC_STATUS);
+	st->ramdac    = readl(r + 0x80c4);
+	st->vtg       = readl(r + WC_CG_VTG_CTRL);
+	st->refresh   = readl(r + 0x80e8);
+	st->fbmemctl  = readl(r + 0x80d8);
+	st->texmemctl = readl(r + 0x8098);
+	st->resolver  = readl(r + WC_CG_RESOLVER);
+	st->mslink[0] = readl(r + 0x8060);
+	st->mslink[1] = readl(r + 0x8064);
+	st->mslink[2] = readl(r + 0x8158);
+	st->mslink[3] = readl(r + 0x815c);
+	for (i = 0; i < 20; i++)
+		st->hdr[i] = readl(r + 0x32a0 + i * 4);
+}
+
+/*
+ * Tier 2.  Each offset is announced with drm_info() BEFORE it is read, so that
+ * if one of them bus-errors the last line on the console names it -- the exact
+ * discipline whose absence made the 2026-08-29 panics unattributable.
+ */
+static void wc_lifecycle_save_tier2(struct wildcat_device *wc,
+				    struct wc_lifecycle_state *st)
+{
+	static const struct { u32 off; const char *name; } tier2[] = {
+		{ 0x6050, "memory-clock 0x1814" }, { 0x6080, "memory-clock 0x1820" },
+		{ 0x4090, "PLL bank0 0x1024"   }, { 0x4490, "PLL bank1 0x1124"   },
+		{ 0x8140, "CG_BUSPLLCTRL"      }, { 0x3004, "PY_DCSR"            },
+		{ 0x3020, "PY_TBUSCTL"         }, { 0x3028, "PY word 0xc0a"      },
+		{ 0x3184, "PY word 0xc61"      }, { 0x3190, "ICS9161 status"     },
+		{ 0x3198, "PY word 0xc66"      }, { 0x31a4, "ICS9161 byte 0"     },
+		{ 0x31a8, "ICS9161 byte 1"     }, { 0x31ac, "ICS9161 byte 2"     },
+		{ 0x80d0, "CG_PIXELFIFODACTRL" },
+	};
+	u32 *slot[] = { &st->r6050, &st->r6080, &st->r4090, &st->r4490, &st->r8140,
+			&st->r3004, &st->r3020, &st->r3028, &st->r3184, &st->r3190,
+			&st->r3198, &st->r31a4, &st->r31a8, &st->r31ac, &st->r80d0 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tier2); i++) {
+		drm_info(&wc->drm, "lifecycle tier2: about to read 0x%04x (%s)\n",
+			 tier2[i].off, tier2[i].name);
+		*slot[i] = readl(wc->regs + tier2[i].off);
+	}
+	st->tier2_valid = true;
+	drm_info(&wc->drm, "lifecycle tier2: all %u reads completed\n",
+		 (unsigned int)ARRAY_SIZE(tier2));
+}
+
+/*
+ * In-place wedge recovery experiment.  READ-ONLY unless wildcat_kms.unwedge=1.
+ *
+ * Step 1 is free and always runs: report what a wedge actually looks like from
+ * the registers, because the existing wildcat_engine instrument CANNOT SEE this
+ * class of fault -- during a real DMA wedge it read "cg_csr 0x00010005 idle, no
+ * request error, reqfifo empty, last_valid_header PassToken", i.e. indis-
+ * tinguishable from health.  That instrument was built for a FIFO wedge; a DMA
+ * wedge shows up as cur == next == head in the DMA control block instead.
+ *
+ * Step 2 runs only with unwedge=1: clear the latch and let the caller re-test.
+ * This answers a question nobody has asked the hardware yet -- after a DMA
+ * timeout, is the ENGINE actually dead, or did we only stop trusting it?  The
+ * latch is one-way today (wc_dma_init clears it, nothing else), so the two
+ * cases have never been distinguished.
+ *
+ * Deliberately NOT here yet: any hardware reset step.  GE_RST (PY_CSR bit 2) is
+ * vendor-named but no binary asserts it, and whether config space can stop a
+ * runaway master is still being closed in the RE.  Writing a reset we cannot
+ * cite would be exactly the guessing this project forbids.
+ */
+static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	u32 csr, intr, ctrl, cur, next;
+	u16 cmd = 0;
+
+	/* Safe reads only.  A wedge does not poison the aperture; FIFO writes
+	 * do, and there are none here. */
+	csr  = readl(wc->regs + WC_STATUS);
+	intr = readl(wc->regs + WC_INTR_STATUS);
+	ctrl = readl(wc->regs + WC_DMA_CTRL);
+	cur  = readl(wc->regs + WC_DMA_CURCB);
+	next = readl(wc->regs + WC_DMA_NEXTCB);
+	pci_read_config_word(to_pci_dev(wc->drm.dev), PCI_COMMAND, &cmd);
+
+	seq_printf(m, "wedged            %s\n",
+		   wc_engine_is_wedged(wc) ? "YES" : "no");
+	seq_printf(m, "cg_csr            0x%08x  (a DMA wedge leaves this reading IDLE)\n",
+		   csr);
+	seq_printf(m, "py_csr            0x%08x\n", intr);
+	seq_printf(m, "dma ctrl/cur/next 0x%08x / 0x%08x / 0x%08x%s\n",
+		   ctrl, cur, next,
+		   cur == next ? "   <-- cur == next: the chain is not advancing" : "");
+	seq_printf(m, "pci command       0x%04x  (mem %s, bus-master %s)\n", cmd,
+		   cmd & PCI_COMMAND_MEMORY ? "on" : "OFF",
+		   cmd & PCI_COMMAND_MASTER ? "on" : "OFF");
+
+	if (param_lifecycle) {
+		struct wc_lifecycle_state a = {}, b = {};
+		int i, diff = 0;
+
+		/*
+		 * Capture twice and diff.  A field that differs between two
+		 * back-to-back reads is either genuinely live (CG_CSR's VRT
+		 * bits, the DMA pointers) or is not state at all -- and either
+		 * way it cannot be "restored" by writing the saved value.  This
+		 * is the cheapest way to find out which rows of the vendor's
+		 * save list are actually restorable, and it costs nothing.
+		 */
+		wc_lifecycle_save_tier1(wc, &a);
+		if (param_lifecycle >= 2)
+			wc_lifecycle_save_tier2(wc, &a);
+		wc_lifecycle_save_tier1(wc, &b);
+		if (param_lifecycle >= 2)
+			wc_lifecycle_save_tier2(wc, &b);
+
+		seq_puts(m, "\n-- V1b Phase A: lifecycle state capture --\n");
+#define WC_LC(f, nm) do {						\
+		seq_printf(m, "  %-20s 0x%08x%s\n", nm, a.f,		\
+			   a.f != b.f ? "   <-- NOT STABLE" : "");	\
+		if (a.f != b.f)						\
+			diff++;						\
+	} while (0)
+		WC_LC(py_csr, "PY_CSR");
+		WC_LC(py_sdramcsr, "PY_SDRAMCSR");
+		WC_LC(py_dmacsr, "PY_DMACSR");
+		WC_LC(py_clksrc, "PY_CLKSRC");
+		WC_LC(r31d8, "0x31d8");
+		WC_LC(r31dc, "0x31dc");
+		WC_LC(r31e0, "0x31e0");
+		WC_LC(r31e4, "0x31e4 LM75");
+		WC_LC(pll_40a0, "PLL 0x40a0");
+		WC_LC(pll_40b0, "PLL data 0x40b0");
+		WC_LC(pll_40c0, "PLL strobe 0x40c0");
+		WC_LC(pll_44a0, "PLL 0x44a0");
+		WC_LC(pll_44b0, "PLL 0x44b0");
+		WC_LC(gsr, "CG_GSR");
+		WC_LC(cg_csr, "CG_CSR");
+		WC_LC(ramdac, "CG_RAMDACCTRL");
+		WC_LC(vtg, "CG_VTGCTRL");
+		WC_LC(refresh, "CG_RFRSHCTRL");
+		WC_LC(fbmemctl, "CG_FRMBUFMEMCTRL");
+		WC_LC(texmemctl, "CG_TXTMEMCTRL");
+		WC_LC(resolver, "CG_RESOLVER");
+		if (a.tier2_valid) {
+			seq_puts(m, "  -- tier 2 (vendor-cited, first read on this board) --\n");
+			WC_LC(r6050, "0x6050 memclk");
+			WC_LC(r6080, "0x6080 memclk");
+			WC_LC(r4090, "0x4090");
+			WC_LC(r4490, "0x4490");
+			WC_LC(r8140, "CG_BUSPLLCTRL");
+			WC_LC(r3004, "PY_DCSR");
+			WC_LC(r3020, "PY_TBUSCTL");
+			WC_LC(r3028, "PY 0xc0a");
+			WC_LC(r3184, "PY 0xc61");
+			WC_LC(r3190, "ICS9161 status");
+			WC_LC(r3198, "PY 0xc66");
+			WC_LC(r31a4, "ICS9161 byte0");
+			WC_LC(r31a8, "ICS9161 byte1");
+			WC_LC(r31ac, "ICS9161 byte2");
+			WC_LC(r80d0, "CG_PIXELFIFODACTRL");
+		}
+#undef WC_LC
+		for (i = 0; i < 4; i++)
+			seq_printf(m, "  %-20s 0x%08x%s\n", "mslink", a.mslink[i],
+				   a.mslink[i] != b.mslink[i] ? "   <-- NOT STABLE" : "");
+		for (i = 0; i < 20; i++)
+			if (a.hdr[i] != b.hdr[i])
+				diff++;
+		seq_printf(m, "  board header 0x32a0..0x32ef: %s\n",
+			   diff ? "see above" : "20 words, stable");
+		seq_printf(m, "  unstable fields: %d%s\n", diff,
+			   diff ? "  (these cannot be restored by writing the saved word)"
+				: "  -- every captured row is restorable state");
+	}
+
+	if (!param_unwedge) {
+		seq_puts(m, "\nreport only.  wildcat_kms.unwedge=1 clears the latch and re-tests.\n");
+		return 0;
+	}
+	if (!wc_engine_is_wedged(wc)) {
+		seq_puts(m, "\nnot wedged; nothing to clear.\n");
+		return 0;
+	}
+
+	/*
+	 * Clear the latch ONLY.  No register write, no reset, no FIFO access.
+	 * If the next 2D/3D op succeeds, the engine was never dead and the latch
+	 * was the whole outage; if it times out again, the silicon really is
+	 * stuck and a hardware reset step is required.  Either answer is worth
+	 * having and neither can hurt more than the wedge already has.
+	 */
+	atomic_set(&wc->engine_wedged, 0);
+	seq_puts(m, "\nlatch cleared, no hardware touched.  Re-run a 2D op now:\n"
+		    "  success  -> the engine was alive; the latch was the outage\n"
+		    "  timeout  -> the silicon is genuinely stuck; a reset step is needed\n"
+		    "  panic    -> the aperture was already poisoned; see nofbdev=1 below\n"
+		    "Do NOT rmmod/insmod while wedged -- that is a guaranteed panic.\n");
+	return 0;
+}
+
 static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
@@ -4527,6 +4839,7 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_msaa_probe", wildcat_debugfs_msaa_probe, 0 },
 	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
 	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
+	{ "wildcat_recover", wildcat_debugfs_recover, 0 },
 };
 
 /* Primary-plane scanout formats (used only here, at pipe init). */
@@ -4562,6 +4875,91 @@ module_param_named(nofbdev, param_nofbdev, int, 0444);
 MODULE_PARM_DESC(nofbdev,
 	"1=skip fbdev/fbcon setup (no /dev/fb0, no monitor console) so the module reloads without reboot; 0=normal fbdev console (default), reboot required between loads");
 
+/*
+ * PCI_INTERRUPT_LINE is free scratch on sun4u: pci_assign_irq()
+ * (drivers/pci/irq.c) returns early unless the host bridge provides ->map_irq,
+ * and only the sparc32 LEON hosts do (arch/sparc/kernel/leon_pci*.c) -- sun4u
+ * never touches it.  The vendor driver writes the same byte itself
+ * (ifb_pm_hw_init: pci_config_put32(0x3c, 0x109) => Interrupt Line 9), which is
+ * what proves the device implements it read/write.  A power cycle clears it via
+ * PCI RST#, and a power cycle is exactly the recovery action, so the lifetime is
+ * right.  See wildcat_kms.h for why config space is the only safe aperture here.
+ */
+static int param_ignore_wedge;
+module_param_named(ignore_wedge, param_ignore_wedge, int, 0444);
+MODULE_PARM_DESC(ignore_wedge,
+	"1=load even when the PCI breadcrumb says the previous run wedged or died (DANGEROUS: the first MMIO access on a wedged board panics the machine); 0=refuse (default)");
+
+void wc_mark_write(struct pci_dev *pdev, u8 mark)
+{
+	/* config space only -- poke-guarded, cannot panic on a dead aperture */
+	pci_write_config_byte(pdev, PCI_INTERRUPT_LINE, mark);
+}
+
+/* Dword read only; see the WC_MARK_* comment in wildcat_kms.h. */
+static u8 wc_mark_read(struct pci_dev *pdev)
+{
+	u32 dw = 0xffffffff;
+
+	if (pci_read_config_dword(pdev, PCI_INTERRUPT_LINE, &dw) ||
+	    dw == 0xffffffff)
+		return WC_MARK_CLEAR;	/* not answering config space at all */
+	return (u8)(dw & 0xff);
+}
+
+/*
+ * Config-space-only preflight.  Must run before pcim_enable_device(), before
+ * the aperture is mapped, and above all before the first writel() -- which on a
+ * wedged board is a guaranteed panic rather than an error return.
+ */
+static int wc_pci_preflight(struct pci_dev *pdev)
+{
+	u32 vid = 0xffffffff, cmdsts = 0xffffffff;
+	u8 mark;
+
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &vid) ||
+	    vid == 0xffffffff) {
+		dev_err(&pdev->dev,
+			"preflight: device does not answer PCI config space; refusing\n");
+		return -ENODEV;
+	}
+	(void)pci_read_config_dword(pdev, PCI_COMMAND, &cmdsts);
+	mark = wc_mark_read(pdev);
+	dev_info(&pdev->dev,
+		 "preflight: id %08x, cmd/status %08x, breadcrumb %02x\n",
+		 vid, cmdsts, mark);
+
+	/* Logged, never gated on: OBP probing can legitimately leave these set,
+	 * and the Schizo PBM's own comment says excessive retries may not be
+	 * visible in config status at all. Diagnosis only. */
+	if (cmdsts & ((u32)(PCI_STATUS_SIG_TARGET_ABORT | PCI_STATUS_REC_TARGET_ABORT |
+			    PCI_STATUS_REC_MASTER_ABORT | PCI_STATUS_SIG_SYSTEM_ERROR |
+			    PCI_STATUS_DETECTED_PARITY) << 16))
+		dev_warn(&pdev->dev,
+			 "preflight: latched PCI error status %04x (informational)\n",
+			 cmdsts >> 16);
+
+	if (mark != WC_MARK_ACTIVE && mark != WC_MARK_WEDGED)
+		return 0;
+
+	dev_err(&pdev->dev,
+		"preflight: previous run %s (breadcrumb %02x).\n"
+		"  A wedged engine poisons the whole BAR1 aperture, and the first MMIO\n"
+		"  access panics this machine (sparc64 deferred error trap -- there is no\n"
+		"  fixup for MMIO and the pci_poke hatch is unexported).  Only a PHYSICAL\n"
+		"  POWER CYCLE recovers.  Refusing to load.\n"
+		"  If you are certain the board is sane:  setpci -s %s INTERRUPT_LINE=00\n"
+		"  or load with wildcat_kms.ignore_wedge=1.\n",
+		mark == WC_MARK_WEDGED ? "wedged the graphics engine"
+				       : "did not shut down cleanly",
+		mark, pci_name(pdev));
+
+	if (!param_ignore_wedge)
+		return -EIO;
+	dev_warn(&pdev->dev, "preflight: ignore_wedge=1, proceeding into MMIO anyway\n");
+	return 0;
+}
+
 static int wildcat_pci_probe(struct pci_dev *pdev,
 			     const struct pci_device_id *id)
 {
@@ -4573,6 +4971,11 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 
 	if (PCI_FUNC(pdev->devfn) != 0)
 		return -ENODEV;		/* head 0 only for now */
+
+	/* Config space only, and BEFORE anything maps or touches the aperture. */
+	ret = wc_pci_preflight(pdev);
+	if (ret)
+		return ret;
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
@@ -4602,6 +5005,15 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * before allocating objects whose addresses a stale CB could corrupt.
 	 * wc_dma_init() explicitly restores PCI MASTER when DMA is requested. */
 	pci_clear_master(pdev);
+	/*
+	 * Arm the breadcrumb immediately before the FIRST MMIO access.  From
+	 * here on, a failure that leaves the aperture poisoned is indistinguish-
+	 * able from a wedge, so the mark stays ACTIVE and the next load refuses
+	 * rather than panicking.  Cleared only by a clean remove/shutdown or by
+	 * a power cycle.  Fail-safe by construction: the risky direction is to
+	 * forget to set it, not to forget to clear it.
+	 */
+	wc_mark_write(pdev, WC_MARK_ACTIVE);
 	writel(0, wc->regs + WC_DMA_CTRL);
 	writel(0, wc->regs + WC_DMA_NEXTCB);
 	writel(0, wc->regs + WC_DMA_CURCB);
@@ -4809,6 +5221,7 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 
 	WRITE_ONCE(wc->dma_stopping, true);
 	wc_thermal_monitor_stop(wc);
+	wc_mark_write(pdev, WC_MARK_CLEAR);	/* clean teardown */
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
 	wc_dma_shutdown(wc, pdev);
@@ -4822,6 +5235,7 @@ static void wildcat_pci_shutdown(struct pci_dev *pdev)
 
 	WRITE_ONCE(wc->dma_stopping, true);
 	wc_thermal_monitor_stop(wc);
+	wc_mark_write(pdev, WC_MARK_CLEAR);	/* clean teardown */
 	drm_atomic_helper_shutdown(dev);
 	wc_dma_shutdown(wc, pdev);
 }

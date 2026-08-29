@@ -628,6 +628,33 @@ static inline u32 wc_xrgb_to_dma(u32 v)
 
 /* ---- module parameters (defined in wildcat_main.c) ---------------------- */
 extern int param_heal, param_truecolor, param_dma, param_dmatest;
+extern int param_unwedge;
+extern int param_lifecycle;
+
+/*
+ * Wedge breadcrumb, persisted in the device's own PCI config space.
+ *
+ * On sparc64 an MMIO bus error is a DEFERRED error trap and
+ * arch/sparc/kernel/traps_64.c:cheetah_deferred_handler() forces
+ * recoverable = 0 whenever the AFAR is not main memory, then panics -- the
+ * exception-table fixup lives inside the is_memory arm, and the only escape
+ * hatch (pci_poke_in_progress, arch/sparc/kernel/pci_impl.h) is arch-private
+ * and never EXPORT_SYMBOL'd, so no module can arm it.  There is also no
+ * pci_error_handlers path in the sparc64 arch code.  Therefore the FIRST
+ * readl() on a wedge-poisoned aperture panics the machine and nothing in this
+ * driver can make it not.  Measured twice on 2026-08-29.
+ *
+ * PCI CONFIG space is a different mechanism and stays safe: sun4u_read_pci_cfg()
+ * pre-sets the caller's variable and pci_config_read32() only writes it back
+ * when the poke did not fault, so a dead device reads 0xffffffff instead of
+ * panicking.  ⚠ DWORD READS ONLY -- the size-1 and size-2 paths launder the
+ * value through an uninitialised local (tmp8/tmp16) and overwrite the safe
+ * preset with stack garbage on a fault.
+ */
+#define WC_MARK_CLEAR	0x00	/* clean shutdown; board believed sane */
+#define WC_MARK_ACTIVE	0x5a	/* driving the engine right now */
+#define WC_MARK_WEDGED	0x5b	/* engine wedged; only a power cycle recovers */
+void wc_mark_write(struct pci_dev *pdev, u8 mark);
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;

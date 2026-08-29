@@ -114,6 +114,13 @@ static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 		unsigned long flags;
 		u32 pos;
 
+		/* Persist the wedge in the device's own PCI config space so a
+		 * later insmod refuses instead of walking into the poisoned
+		 * aperture and panicking.  Config writes are pci_poke-guarded
+		 * and cannot panic even now.  Cleared by a power cycle (PCI
+		 * RST#), which is the only real recovery. */
+		wc_mark_write(to_pci_dev(wc->drm.dev), WC_MARK_WEDGED);
+
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		/* Never leave a held chain parked: its waiters would sleep out
 		 * their full timeouts before seeing the wedge. */
