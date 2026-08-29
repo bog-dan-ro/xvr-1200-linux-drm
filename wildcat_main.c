@@ -268,6 +268,39 @@ int param_dma_irq = 1;
 module_param_named(dma_irq, param_dma_irq, int, 0644);
 MODULE_PARM_DESC(dma_irq, "1=IRQ-signalled DMA completion + poll fallback (default), 0=poll only");
 
+/* thermal_irq=1 (default): deliver the overtemp trip through the board's own
+ * interrupt (PY_CSR WC_INTR_TOMCAT, leaf WC_I2C_SENSOR_OS) the way Solaris jfb
+ * does, instead of polling the LM75 once a second.  0 restores the 1 Hz poll and
+ * is the reference arm.
+ *
+ * This shipped default-off until the one unproved hardware fact was settled on
+ * silicon.  It was settled on 2026-08-29: WC_I2C_SENSOR bit 5 IS a writable
+ * gate (read 0xcf, wrote 0xef, read back 0xef, restored 0xcf, module unloaded so
+ * nothing could race the bus).  That makes the sticky mechanism in
+ * struct wc_i2c_bus mandatory rather than merely harmless -- and it means the
+ * VENDOR driver is defective here, because jfb_thermal_arm sets bit 5 and then
+ * the first jfb_thermal_intr bit-bangs the same register to read the LM75 and
+ * clears its own enable.
+ *
+ * The whole path is then hardware-proven, not just armed: with T_os forced below
+ * ambient the interrupt arrives in 100 ms, leaf discrimination is exact
+ * (spurious 0), and the mask -> defer -> sleeping-I2C read -> re-arm cycle
+ * completes repeatably with the storm latch untouched.  See
+ * findings/phase6_kms/thermal_interrupt_re_2026-08-28.md, "HARDWARE RESULTS".
+ *
+ * Enabling it makes the LM75 T_os/T_hyst driver-owned (70/65 C, the jfb values);
+ * the displaced values are restored on unload.  Telemetry drops from 1 Hz to
+ * 0.1 Hz, measured.
+ *
+ * Two things remain unproven and are the reason the reference arm stays:
+ * whether INT_TOMCAT is level-driven or latched (the mask-and-defer design makes
+ * the difference invisible by construction), and the flat-panel-connect leaf at
+ * 0x31c0 bit 1, which shares the group, has never been exercised -- so the
+ * storm latch that exists for it is untested on hardware. */
+int param_thermal_irq = 1;
+module_param_named(thermal_irq, param_thermal_irq, int, 0444);
+MODULE_PARM_DESC(thermal_irq, "1=interrupt-driven overtemp trip (default), 0=1 Hz poll");
+
 /* dma_ring=1 (default): DMA scanout uses the chained multi-CB ring — the
  * producer appends control blocks to a hardware chain the engine walks
  * continuously, and the ISR reaps completions (WCQueueDmaDescriptor /
@@ -4006,6 +4039,16 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->thermal_samples, wc->thermal_read_errors,
 		   wc->thermal_throttle_events, WC_THERMAL_TRIP_MDEG,
 		   WC_THERMAL_HYST_MDEG);
+	seq_printf(m,
+		   "thermal_irq       %s, OS leaf %s, irqs %u, spurious %u, re-arms %u, pending %s\n",
+		   wc->thermal_irq_stormed ? "GIVEN UP (group held by another leaf)" :
+		   wc->thermal_irq_armed ? "armed" : "off",
+		   wc->thermal_sensor_present && wc->regs &&
+		   (readl(wc->regs + WC_I2C_SENSOR) & WC_I2C_SENSOR_OS) ?
+			"ASSERTED" : "clear",
+		   wc->thermal_irqs, wc->thermal_irq_spurious,
+		   wc->thermal_irq_rearms,
+		   wc->thermal_irq_pending ? "yes" : "no");
 	seq_printf(m, "vblank_irq        %s\n",
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",
@@ -4358,11 +4401,20 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static int wildcat_debugfs_thermal_probe(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+
+	return wc_thermal_probe_run(m, wc);
+}
+
 static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_state", wildcat_debugfs_state, 0 },
 	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
 	{ "wildcat_msaa_probe", wildcat_debugfs_msaa_probe, 0 },
 	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
+	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
 };
 
 /* Primary-plane scanout formats (used only here, at pipe init). */

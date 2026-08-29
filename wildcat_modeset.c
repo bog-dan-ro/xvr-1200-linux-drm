@@ -179,8 +179,10 @@ bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep)
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc->vblank_polling = true;
-	/* Keep DMA completion live, but reserve VRT bit 24 for this poll. */
-	writel(WC_INTR_EN(WC_INTR_DMA_GROUP), wc->regs + WC_INTR_STATUS);
+	/* Keep DMA completion (and the thermal guard, if it owns WC_INTR_TOMCAT)
+	 * live, but reserve VRT bit 24 for this poll: vblank_polling is already
+	 * set, so wc_intr_enable_mask() drops WC_INTR_SUBSYS by itself. */
+	wc_intr_rearm(wc);
 	csr = readl(regs + WC_STATUS);
 	writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN | WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
@@ -205,7 +207,7 @@ void wc_vblank_window_close(struct wildcat_device *wc)
 {
 	void __iomem *regs = wc->regs;
 	unsigned long flags;
-	u32 csr, intr, keep_armed, sources;
+	u32 csr, intr, keep_armed;
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	csr = readl(regs + WC_STATUS);
@@ -217,13 +219,13 @@ void wc_vblank_window_close(struct wildcat_device *wc)
 	writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) | keep_armed |
 	       WC_STATUS_VRT_PEND,
 	       regs + WC_STATUS);
-	sources = WC_INTR_DMA_GROUP;
-	if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
-		sources |= WC_INTR_SUBSYS;
 	/* The leaf was serviced by the poll. Ack its latched top summary before
-	 * exposing the source again, or the ISR can count the same edge twice. */
+	 * exposing the source again, or the ISR can count the same edge twice.
+	 * vblank_polling was cleared above, so wc_intr_enable_mask() restores the
+	 * SUBSYS term this used to rebuild by hand -- and, unlike the old local
+	 * copy, it does not drop a thermal source armed behind our back. */
 	intr = readl(wc->regs + WC_INTR_STATUS);
-	writel((intr & WC_INTR_SUBSYS) | WC_INTR_EN(sources),
+	writel((intr & WC_INTR_SUBSYS) | wc_intr_enable_mask(wc),
 	       wc->regs + WC_INTR_STATUS);
 	readl(regs + WC_STATUS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);

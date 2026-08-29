@@ -21,7 +21,7 @@
  * 0x10f01ff broadcast write: that routing is unsafe around FIFO access on this
  * XVR-1200, and every path which enables VRT has already restored gsr_main. */
 
-static u32 wc_intr_enable_mask(const struct wildcat_device *wc)
+u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 {
 	u32 sources = WC_INTR_DMA_GROUP;
 
@@ -31,7 +31,21 @@ static u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 	 * so the ISR cannot consume the edge first -- and the two never overlap. */
 	if ((wc->vblank_irq_enabled || wc->swap_vrt_armed) && !wc->vblank_polling)
 		sources |= WC_INTR_SUBSYS;
+	/* WC_INTR_TOMCAT is armed only while the thermal guard owns it and no
+	 * masked event is still owed to the worker.  Dropping it while pending
+	 * is what bounds a source the hardirq cannot clear: the LM75 sits
+	 * behind ~237 us of bit-banged I2C and a sleeping mutex. */
+	if (wc->thermal_irq_armed && !wc->thermal_irq_pending &&
+	    !wc->thermal_irq_stormed)
+		sources |= WC_INTR_TOMCAT;
 	return WC_INTR_EN(sources);
+}
+
+void wc_intr_rearm(struct wildcat_device *wc)
+{
+	lockdep_assert_held(&wc->irq_lock);
+	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);	/* posted-write flush */
 }
 
 /*
@@ -356,6 +370,14 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		writel(ack, wc->regs + WC_STATUS);
 		readl(wc->regs + WC_STATUS);
 	}
+
+	/* Shared board-level group.  jfb gates its LM75 OS-pin handling on this
+	 * same bit that the RHEL3 /proc dump names INT_TOMCAT; wc_thermal_irq()
+	 * discriminates on the leaf and masks the source if the read has to be
+	 * deferred.  Must run BEFORE the acknowledging write below, because that
+	 * write is what installs the updated enable byte. */
+	if (status & WC_INTR_TOMCAT)
+		wc_thermal_irq(wc);
 
 	/* W1C-ack every top-level status bit we saw; preserve demand enables. */
 	writel((status & 0x00ffffff) | wc_intr_enable_mask(wc),

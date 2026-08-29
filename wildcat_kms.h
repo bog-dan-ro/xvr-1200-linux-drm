@@ -133,6 +133,16 @@
 #define WC_THERMAL_HYST_MDEG	65000
 #define WC_THERMAL_POLL_MS	1000
 #define WC_THERMAL_RECHECK_MS	20
+/* In interrupt-driven mode the trip is delivered by hardware, so the poll
+ * survives only as telemetry for hwmon and the debugfs sample counter. */
+#define WC_THERMAL_IRQ_POLL_MS	10000
+/* Backoff before re-arming after an I2C failure in the worker.  Re-enabling a
+ * source whose condition may still be asserted is the storm case, so we retry
+ * the read rather than the arm. */
+#define WC_THERMAL_IRQ_RETRY_MS	200
+/* Consecutive OS-leaf-clear WC_INTR_TOMCAT passes tolerated before we conclude
+ * the group is being held by a member we do not own and stop enabling it. */
+#define WC_THERMAL_IRQ_SPURIOUS_MAX	32
 
 /* One bit-banged I2C bus on a Cougar GPIO register (WC_I2C_SENSOR carries
  * the board's LM75 thermal sensor, WC_I2C_DDC the monitor's DDC/EDID; see
@@ -146,6 +156,14 @@ struct wc_i2c_bus {
 	void __iomem *ctl;	/* BAR1 + WC_I2C_* register */
 	int shift;		/* 0 = head0/sensor, 4 = head1 */
 	u32 out;		/* currently driven SDA|SCL state */
+	/* Bits OR'd into every drive write.  The vendor stores a bare 2-bit
+	 * value and so zeroes everything else in the register on every I2C
+	 * edge - including WC_I2C_SENSOR_INT_EN, which its own jfb_thermal_arm
+	 * had just set.  We keep the arm bit here so a transaction cannot
+	 * silently disarm the thermal interrupt.  Written only under the i2c
+	 * core's adapter lock, or before the adapter is registered; the ISR
+	 * never touches it. */
+	u32 sticky;
 };
 
 struct wc_ucode_segment {
@@ -341,6 +359,30 @@ struct wildcat_device {
 	u32 thermal_samples;
 	u32 thermal_read_errors;
 	u32 thermal_throttle_events;
+	/* Interrupt-driven mode (module parameter thermal_irq).  thermal_irq_armed
+	 * is the steady state "WC_INTR_TOMCAT should be enabled" flag;
+	 * thermal_irq_pending is set by the ISR when it has masked the source and
+	 * handed the LM75 read to thermal_irq_work, and cleared by that worker only
+	 * once the OS leaf reads clear again.  Both are read by
+	 * wc_intr_enable_mask() under irq_lock. */
+	struct work_struct thermal_irq_work;
+	bool thermal_irq_armed;
+	bool thermal_irq_pending;
+	u32 thermal_irqs;		/* WC_INTR_TOMCAT passes with the OS leaf set */
+	u32 thermal_irq_spurious;	/* ... with the OS leaf clear */
+	u32 thermal_irq_spurious_run;	/* ... consecutively, right now */
+	u32 thermal_irq_rearms;
+	/* Set when the group has asserted WC_THERMAL_IRQ_SPURIOUS_MAX times in a
+	 * row with our leaf clear.  WC_INTR_TOMCAT has at least one other member
+	 * this driver does not service -- the vendor's flat-panel-connect leaf at
+	 * 0x31c0 bit 1 -- and if the group is level-driven from it, acknowledging
+	 * without masking would livelock the shared line.  Sticky: we give the
+	 * interrupt up for the life of the module and fall back to the poll,
+	 * because re-arming into a still-asserted leaf just re-storms. */
+	bool thermal_irq_stormed;
+	u16 thermal_saved_tos, thermal_saved_thyst;
+	u8 thermal_saved_conf;
+	bool thermal_regs_saved;
 
 	/* mode-set state (config-header straps + pipe-0 routing words) */
 	u32 fb_base32;			/* low 32 bits of BAR0 bus address */
@@ -576,6 +618,13 @@ extern int param_readback_engine;
 extern int param_line_aa_quality;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
+extern int param_thermal_irq;
+/* The single computer of the PY_CSR enable byte.  Every site that writes the
+ * enable byte must go through this, or it will silently drop a demand-armed
+ * source that it does not know about.  Caller holds wc->irq_lock. */
+u32 wc_intr_enable_mask(const struct wildcat_device *wc);
+/* Install the current interrupt enable mask.  Caller holds wc->irq_lock. */
+void wc_intr_rearm(struct wildcat_device *wc);
 extern bool param_double_buffer;
 
 /* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
@@ -599,6 +648,11 @@ int wc_lm75_read16(struct wc_i2c_bus *bus, u8 reg, s32 *mdeg);
 void wc_thermal_monitor_start(struct wildcat_device *wc);
 void wc_thermal_monitor_stop(struct wildcat_device *wc);
 int wc_thermal_guard(struct wildcat_device *wc);
+/* Called from the hardirq with irq_lock held, after WC_INTR_TOMCAT was seen.
+ * Returns true if the source was masked and work was queued. */
+bool wc_thermal_irq(struct wildcat_device *wc);
+struct seq_file;
+int wc_thermal_probe_run(struct seq_file *m, struct wildcat_device *wc);
 
 /* ---- wildcat_modeset.c -------------------------------------------------- */
 enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
