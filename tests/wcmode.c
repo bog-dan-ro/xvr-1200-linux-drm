@@ -36,6 +36,18 @@ int main(int argc, char **argv)
 
 	fd = open("/dev/dri/card0", O_RDWR);
 	if (fd < 0) { perror("open card0"); return 1; }
+	/* SetCrtc needs DRM master.  Over ssh we are not the active VT owner and
+	 * the in-kernel fbdev client holds the device, so an implicit promotion on
+	 * open does not happen and setcrtc returns EACCES.  Ask explicitly, and say
+	 * plainly what to do if it is refused -- silently failing here looked like
+	 * "the modeset did nothing", which is exactly the wrong diagnosis. */
+	if (drmSetMaster(fd)) {
+		perror("drmSetMaster");
+		fprintf(stderr,
+			"cannot become DRM master: stop X, and if fbcon holds it, "
+			"bind the console away or run from the active VT\n");
+		return 1;
+	}
 	res = drmModeGetResources(fd);
 	if (!res || !res->count_connectors) { fprintf(stderr, "no resources\n"); return 1; }
 	conn = drmModeGetConnector(fd, res->connectors[0]);
