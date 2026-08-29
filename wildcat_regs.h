@@ -254,9 +254,35 @@
 #define WC_CMC_CONSOLE2		0x00160792	/* LUT-routed 24-bit image */
 #define WC_CMC_CONSOLE3		0x00160550	/* 8bpp gray overlay */
 
-/* GSR (0x8040) safety: fresh-boot XVR-1200 value is 0x010f0103 — LEAVE IT.
- * NEVER write 0x010f01ff (RHEL3 Wildcat-III routing): on XVR-1200 it makes the
- * 0x6000 FIFO bounce host writes => fatal Cheetah deferred bus-error panic. */
+/* GSR (0x8040) safety.  Fresh-boot XVR-1200 value is 0x010f0103 (measured again
+ * 2026-08-29: 0x8040 reads 0x010f0103) and it is what scanout rests under.
+ *
+ * ⚠ CORRECTED 2026-08-29.  This comment used to read "NEVER write 0x010f01ff …
+ * it makes the 0x6000 FIFO bounce host writes".  The prohibition was too broad
+ * and was contradicted by this very driver: wc_modeset() writes 0x010f01ff and
+ * then writes WC_PY_INTERLACE under it (wildcat_modeset.c), and again writes it
+ * before WC_PY_MVIEW_MODE / WC_CG_MVIEW_ALIGN.  Both have run on every modeset
+ * for months with no fault.  Ordinary displaced register writes in the 0x6000
+ * window under that routing are production-proven on this board.
+ *
+ * The real rule — which wildcat_display.c already implements, and which is what
+ * the July 2026 panic actually showed — is narrower and about the APERTURE, not
+ * the routing:
+ *
+ *     Do not CPU-store to the FIFO command port at BAR1 0x6000 + 0
+ *     (WC_JFB_ENGINE) while 0x010f01ff is installed.  Restore gsr_main first.
+ *
+ * The 2026-07-10 panic was a fast-clear packet pushed word-by-word into
+ * BAR1+0x6000 offset 0 (afar 0x7f700106000, "Bus error response from system
+ * bus").  The vendor never does that: in /solaris9/jfb every Init3 store into
+ * this window is DISPLACED (`stw g4,[o3+0x40]`, `stw i1,[o3+0x10]`) and there
+ * is no `stw ...,[o3]` anywhere, while jfb_flush_one_screen feeds the FIFO by
+ * DMA to TBus target 0x6000 rather than by a CPU store.
+ *
+ * Consequence worth knowing: Init3's 0x6000-window writes are all of the
+ * displaced kind, so the vendor machine-start sequence is NOT excluded by this
+ * rule.  findings/phase5_display/phase5_truecolor_re.md §PANIC and the
+ * 2026-08-29 GSR resolution. */
 #define WC_GSR_BOOT		0x010f0103
 
 /* ---- DMA engine + interrupts ---------------------------------------------
