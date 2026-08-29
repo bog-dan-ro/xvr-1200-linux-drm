@@ -152,7 +152,15 @@
 #define WC_PY_MVIEW_MODE	0x3188	/* 0xc62 multiview/genlock handshake */
 #define WC_PY_MODE_ACK		0x31a0	/* 0xc68 mode-change ack */
 #define WC_PY_INTERLACE		0x31bc	/* 0xc6f interlace control (pipe 0) */
-#define WC_PY_CLKSRC		0x31c0	/* 0xc70 clock source */
+/* 0xc70 clock source.  Bit 3 = head-0 display present, bit 5 = head-1 --
+ * WCdoDDC@000189b2 gates the whole EDID attempt on them (mask 8 / 0x20 by
+ * monitorIndex).  wcSetModeForScreen preserves both across its RMW.  The
+ * separate flat-panel-connect INTERRUPT leaf that jfb_monitor_intr reads is
+ * bit 1 of this same register (see WC_INTR_TOMCAT); the two readings are
+ * compatible -- different bits, different jobs -- and both are cited. */
+#define WC_PY_CLKSRC		0x31c0
+#define WC_PY_CLKSRC_DISP0	0x00000008	/* head-0 display present */
+#define WC_PY_CLKSRC_DISP1	0x00000020	/* head-1 display present */
 /* Video PLL bank (pipe 0 == shared bank; per-pipe stride (pipe<<2)*0x100) */
 #define WC_PLL_DATA		0x40b0	/* 0x102c */
 /*
@@ -359,6 +367,10 @@
 #define WC_INTR_DMA_CONT	0x00040000	/* INT_DMA_END_LINK */
 #define WC_INTR_DMA_GROUP	0x00060000	/* vendor reap-trigger mask */
 #define WC_INTR_SUBSYS		0x00080000	/* INT_COUGAR (routed 0x8044 group) */
+/* Consecutive INT_SUBSYS acks with no reachable leaf before the source is
+ * masked.  1024 is ~700 us of livelock at the measured 2.26 M/s and cannot be
+ * reached with a sane routing, where every edge carries a leaf bit. */
+#define WC_SUBSYS_NOLEAF_MAX	1024u
 #define WC_INTR_IFIFO_OVFL	0x00100000	/* INT_FIFO_OVERFLOW */
 #define WC_INTR_OFIFO_UNFL	0x00200000	/* INT_FIFO_UNDERFLOW */
 #define WC_INTR_DB_MEMERR	0x00400000	/* INT_DB_ERROR */

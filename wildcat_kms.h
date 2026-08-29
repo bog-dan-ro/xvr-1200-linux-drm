@@ -391,6 +391,15 @@ struct wildcat_device {
 	bool vtg_bit18;			/* strap: VTG_CONTROL base 0x40002 not 2 */
 	bool suppress_1c_vcc_bit1;	/* strap bit7 (1-cougar boards only) */
 	u32 gsr_main, gsr_load, gsr_slave;
+	/* Non-zero while a routing that is NOT a superset of gsr_main is
+	 * installed.  WC_INTR_SUBSYS is masked for the duration: the top-level
+	 * source is LEVEL-driven by the OR of the cougar leaves, but a leaf ACK
+	 * only reaches the cougars the routing write-enables, so an armed but
+	 * unreachable leaf is an unbounded livelock -- measured 2026-08-29 at
+	 * roughly 1.5 M interrupts/s.  Depth, not bool, so parks nest.
+	 * Written under irq_lock. */
+	u32 gsr_park_depth;
+	u32 gsr_park_saved;		/* routing to restore at depth 0 */
 
 	/* drm_simple_display_pipe's initialized vtables, extended only with the
 	 * read-only CG_FRMLN scanout callback and DRM's standard precise-vblank
@@ -427,6 +436,14 @@ struct wildcat_device {
 	bool vblank_irq_enabled;	/* DRM has demand for VRT */
 	bool vblank_polling;		/* precise poll temporarily owns bit 24 */
 	bool swap_vrt_armed;		/* an async swap is waiting for VRT */
+	/* Set when the routed subsystem source asserted WC_SUBSYS_NOLEAF_MAX
+	 * times in a row with nothing pending in the leaf we can reach -- the
+	 * signature of a leaf armed on a cougar the current routing does not
+	 * write-enable.  The source is a level, so acking without masking is an
+	 * unbounded livelock (measured 2026-08-29: 11 280 843 interrupts in 5 s,
+	 * 2.26 M/s, from a routing parked at 0x010f0101).  Cleared by any
+	 * deliberate re-arm, so recovery needs no new path. */
+	bool subsys_stormed;
 	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
 	struct mutex dma_mutex;		/* single producer for both paths */
 	struct completion dma_done;
@@ -478,6 +495,8 @@ struct wildcat_device {
 	u32 draw_img[2], swap_img[2], scanout_writes;
 	u32 scanout_writes_suppressed;	/* skipped under a double-buffered client */
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
+	u32 subsys_noleaf;		/* ISR passes: SUBSYS set, leaf showed nothing */
+	u32 subsys_noleaf_run;		/* consecutive such passes */
 	atomic_t engine_wedged;		/* terminal runtime fault; reject new work */
 
 	/* M11/Phase-2: chained DMA ring for scanout and geometry jobs. The
@@ -658,6 +677,11 @@ int wc_thermal_probe_run(struct seq_file *m, struct wildcat_device *wc);
 enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 				   const struct drm_display_mode *mode);
 void wc_write_gsr(struct wildcat_device *wc, u32 val);
+/* Install a routing that may write-enable fewer cougars than gsr_main, with
+ * the routed subsystem interrupt masked for the duration.  Parks nest.  Both
+ * take wc->irq_lock internally; neither may be called with it held. */
+void wc_gsr_park(struct wildcat_device *wc, u32 route);
+void wc_gsr_unpark(struct wildcat_device *wc);
 void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4]);
 bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep);
 void wc_vblank_window_close(struct wildcat_device *wc);

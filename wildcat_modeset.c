@@ -143,11 +143,91 @@ void wc_write_gsr(struct wildcat_device *wc, u32 val)
 	u32 old = readl(wc->regs + WC_CG_GSR);
 	int i;
 
+	/* The routed subsystem source (PY_CSR INT_SUBSYS 0x00080000) is LEVEL-
+	 * driven by the OR of the cougar leaves (CG_CSR 0x8044), but a leaf ack
+	 * only reaches the cougars the GSR low byte write-enables.  So the ack
+	 * routing must write-enable a SUPERSET of the arm routing -- and every
+	 * arm site (wc_enable_vblank, wc_vrt_arm, wc_vblank_window_open) writes
+	 * 0x8044 under the resting gsr_main.  Installing a smaller set with the
+	 * source armed leaves a leaf unreachable and the line re-fires forever:
+	 * measured 2026-08-29, 523 026 -> 30 214 725 interrupts in ~3 minutes,
+	 * cured only by restoring 0x010f0103.
+	 *
+	 * The vendor obeys the same invariant from the other side, which is why
+	 * copying its shape would be wrong here: jfb_clr_pending_vrt_intr does
+	 * re-route per pipe, but dwNumPipes == 1 on the XVR-1200, so the loop
+	 * runs ONCE and installs dwSubsysRoutingLoad = 0x010f0101 -- cougar 0
+	 * only.  It is safe because jfb_arm_vrt arms under that same word.  The
+	 * rule is symmetry, not iteration.  Park through wc_gsr_park() instead.
+	 * findings/phase8_go_wild/V1b_interrupt_ack_routing_2026-08-29.md
+	 */
+	if (!wc->gsr_park_depth &&
+	    (wc_intr_enable_mask(wc) & WC_INTR_EN(WC_INTR_SUBSYS)) &&
+	    ((wc->gsr_main & 0xffu) & ~(val & 0xffu)))
+		drm_WARN_ONCE(&wc->drm, true,
+			      "GSR %08x drops cougar(s) %02x with the routed subsystem IRQ armed\n",
+			      val, (wc->gsr_main & 0xffu) & ~(val & 0xffu));
+
 	writel(val, wc->regs + WC_CG_GSR);
 	if ((old ^ val) & 0xff00)
 		for (i = 0; i < 10; i++)
 			writel(readl(wc->regs + WC_CG_DOG_TRACK),
 			       wc->regs + WC_CG_DOG_TRACK);
+}
+
+/*
+ * Park the subsystem routing on a subset of the cougars.
+ *
+ * Mask the routed subsystem source FIRST, then move the routing: while parked,
+ * wc_irq() cannot reach a deselected cougar's leaf, and INT_SUBSYS is a level
+ * the ISR would otherwise spin on.  Masking goes through wc_intr_enable_mask()
+ * like every other demand source, so a park cannot clobber a thermal or DMA
+ * enable it does not know about.
+ *
+ * Parks nest; only the outermost restores.  The broadcast 0x010f01ff is a
+ * superset of gsr_main and needs no masking, though using the helper there
+ * costs nothing.
+ */
+void wc_gsr_park(struct wildcat_device *wc, u32 route)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (!wc->gsr_park_depth++)
+		wc->gsr_park_saved = readl(wc->regs + WC_CG_GSR);
+	wc_intr_rearm(wc);		/* drops WC_INTR_SUBSYS, keeps the rest */
+	wc_write_gsr(wc, route);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+/*
+ * Restore the entry routing, W1C whatever latched while we were away, then
+ * expose the source again.  The leaf ack has to happen AFTER the routing is
+ * back, or it lands on the wrong cougar -- which is the whole defect.
+ */
+void wc_gsr_unpark(struct wildcat_device *wc)
+{
+	unsigned long flags;
+	u32 csr, ack;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (WARN_ON(!wc->gsr_park_depth))
+		goto out;
+	if (--wc->gsr_park_depth)
+		goto out;
+	wc_write_gsr(wc, wc->gsr_park_saved);
+	csr = readl(wc->regs + WC_STATUS);
+	ack = (csr & WC_STATUS_KEEP) | WC_STATUS_VRT_PEND;
+	if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
+		ack |= WC_STATUS_VRT_EN;
+	if (csr & WC_STATUS_PAUSE_PEND)		/* only W1C what is actually set */
+		ack |= WC_STATUS_PAUSE_PEND;
+	writel(ack, wc->regs + WC_STATUS);
+	readl(wc->regs + WC_STATUS);		/* posted-write flush */
+	wc->subsys_stormed = false;		/* a deliberate re-arm clears the latch */
+	wc_intr_rearm(wc);
+out:
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 
 /*
@@ -346,9 +426,20 @@ int wc_modeset(struct wildcat_device *wc,
 	fc1 = ((ratio * 83 + 0xffff) >> 16) + 6;
 	fc2 = fc1 + fa;
 
-	/* CG_RAMDAC_CONTROL base */
+	/* CG_RAMDAC_CONTROL base.
+	 *
+	 * PY_CLKSRC bit 3 is head-0 DISPLAY PRESENT and bit 5 is head-1, proved
+	 * 2026-08-29 from WCdoDDC@000189b2 in the RHEL3 DDX: it selects mask 8
+	 * for monitorIndex 0 and 0x20 for 1, and returns without even attempting
+	 * EDID when the bit is clear.  wcSetModeForScreen reads the same two bits
+	 * and folds them into what it writes back (bit 3 -> value 5 not 4, bit 5
+	 * -> |0x10), which is the read-modify-write replayed below.  The comment
+	 * here used to call bit 3 "pipe-0 flavour", which was an honest guess;
+	 * this is the citation.  Behaviour is unchanged -- we already matched the
+	 * vendor.  findings/phase8_go_wild/V1b_0x31xx_header_echo_2026-08-29.md
+	 */
 	clksrc = readl(regs + WC_PY_CLKSRC);
-	ramdac = (clksrc & 8) ? 0x300000 : 0;	/* bit3 = pipe-0 flavour */
+	ramdac = (clksrc & 8) ? 0x300000 : 0;	/* head-0 display present */
 	ramdac |= n == 1 ? 0x70000 : n == 2 ? 0x30000 : 0x10000;
 	ramdac |= 0x8000000;	/* internal RAMDAC PLL (WC4 never suppresses) */
 

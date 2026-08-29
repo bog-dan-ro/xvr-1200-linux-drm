@@ -29,7 +29,11 @@ u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 	 * holding the ring until the blanking interval.  vblank_polling is the
 	 * opposite arrangement -- the precise poll deliberately masks the source
 	 * so the ISR cannot consume the edge first -- and the two never overlap. */
-	if ((wc->vblank_irq_enabled || wc->swap_vrt_armed) && !wc->vblank_polling)
+	/* gsr_park_depth: while a routing that write-enables fewer cougars than
+	 * gsr_main is installed, the ISR cannot ack every armed leaf and the
+	 * top-level source is a level -- so it must not be exposed at all. */
+	if ((wc->vblank_irq_enabled || wc->swap_vrt_armed) &&
+	    !wc->vblank_polling && !wc->gsr_park_depth && !wc->subsys_stormed)
 		sources |= WC_INTR_SUBSYS;
 	/* WC_INTR_TOMCAT is armed only while the thermal guard owns it and no
 	 * masked event is still owed to the worker.  Dropping it while pending
@@ -367,6 +371,30 @@ static irqreturn_t wc_irq(int irq, void *arg)
 			ack |= WC_STATUS_PAUSE_PEND;
 			wc->pause_intrs++;
 		}
+		/*
+		 * A level source with nothing pending in the leaf we can reach.
+		 * That is the signature of an armed leaf on a cougar the current
+		 * routing does not write-enable: we ack, the level stays high,
+		 * we re-enter.  Bound it.  It cannot happen while the routing is
+		 * sane, because arm-set == ack-set there and every edge carries
+		 * a leaf bit.  Measured cost of NOT bounding it: 11 280 843
+		 * interrupts in 5 s with the routing parked at 0x010f0101, and
+		 * PY_CSR reading 0x8e080080 -- INT_SUBSYS set, every error bit
+		 * clear.  findings/phase8_go_wild/V1b_interrupt_ack_routing_2026-08-29.md
+		 */
+		if (!(csr & (WC_STATUS_VRT_PEND | WC_STATUS_PAUSE_PEND))) {
+			wc->subsys_noleaf++;
+			if (++wc->subsys_noleaf_run >= WC_SUBSYS_NOLEAF_MAX &&
+			    !wc->subsys_stormed) {
+				wc->subsys_stormed = true;
+				drm_err(&wc->drm,
+					"routed subsystem IRQ masked: %u acks with no leaf, GSR %08x -- a cougar leaf is armed but not write-enabled\n",
+					wc->subsys_noleaf_run,
+					readl(wc->regs + WC_CG_GSR));
+			}
+		} else {
+			wc->subsys_noleaf_run = 0;
+		}
 		writel(ack, wc->regs + WC_STATUS);
 		readl(wc->regs + WC_STATUS);
 	}
@@ -411,6 +439,7 @@ int wc_enable_vblank(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc->vblank_irq_enabled = true;
+	wc->subsys_stormed = false;	/* a deliberate re-arm clears the latch */
 	/* A precise internal poll may already own the same leaf bit. In that
 	 * case record DRM's demand but do not clear the edge out from under it;
 	 * poll close will preserve bit 16 and expose the top-level source. */
@@ -992,6 +1021,7 @@ void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns)
 	wc->vrt_period_ns = period_ns;
 	wc->vrt_last = 0;
 	wc->swap_vrt_armed = true;
+	wc->subsys_stormed = false;	/* a deliberate re-arm clears the latch */
 	if (!wc->vblank_polling) {
 		csr = readl(wc->regs + WC_STATUS);
 		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |

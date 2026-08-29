@@ -4031,6 +4031,9 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   param_swap_vblank);
 	seq_printf(m, "irq_counts        %u total, %u DMA, %u VRT, %u pause\n",
 		   wc->intrs, wc->dma_intrs, wc->vblank_intrs, wc->pause_intrs);
+	seq_printf(m, "irq_subsys        last status 0x%08x, %u ack(s) with no leaf (run %u)%s\n",
+		   wc->last_irq_status, wc->subsys_noleaf, wc->subsys_noleaf_run,
+		   wc->subsys_stormed ? ", SOURCE MASKED" : "");
 	seq_printf(m,
 		   "thermal          %d mC, monitor %s, DRAW %s, samples %u, errors %u, throttle events %u (trip %d / hyst %d mC)\n",
 		   READ_ONCE(wc->thermal_mdeg),
@@ -4493,11 +4496,19 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 	for (i = 0; i < wc->num_cougars; i++) {
 		u32 route = (0x101u << i) | 0x10f0000;
 
-		wc_write_gsr(wc, route);
+		/* Per-cougar routings write-enable ONE cougar; the routed
+		 * subsystem IRQ must be masked while they are installed, or the
+		 * deselected cougar's armed leaf livelocks the ISR.  Park once
+		 * around the whole walk, not per iteration. */
+		if (!i)
+			wc_gsr_park(wc, route);
+		else
+			wc_write_gsr(wc, route);
 		seq_printf(m, "\ncougar %u          routing 0x%08x\n", i, route);
 		wc_dump_cougar_status(m, wc);
 	}
-	wc_write_gsr(wc, wc->gsr_main);
+	if (wc->num_cougars)
+		wc_gsr_unpark(wc);	/* restores the entry routing */
 	mutex_unlock(&wc->dma_mutex);
 	return 0;
 }
