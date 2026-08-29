@@ -192,6 +192,55 @@
 #define WC_I2C_DDC		0x31b0	/* per-head DDC bus (pCougarRegs+0x11b0) */
 #define WC_LM75_ADDR		0x48	/* jfb sends 0x90/0x91 = 0x48<<1 */
 
+/* WC_I2C_SENSOR non-I2C bits, from jfb_thermal_arm@001266b0 /
+ * jfb_thermal_disarm@00126854 / jfb_thermal_intr@0012656c.
+ *
+ * bit 4 (OS) is the LM75 overtemp pin as seen by the GPU.  jfb_thermal_intr
+ * gates on it exactly: 00126588 `lduw`, 0012658c `andcc g4,0x10`.  It is the
+ * leaf that discriminates a thermal event inside the shared WC_INTR_TOMCAT
+ * group, and that is ALL it is.  It is a read-only pin level, set on BOTH the
+ * detect and the clear branch, and the vendor never writes it.  The vendor
+ * derives detect-vs-clear from a SOFTWARE flag instead - softc
+ * bThermalStatusFlags+0x8c8 bit 0x10, tested at 00126618/0012661c, set at
+ * 00126650 `or g4,0x10`, cleared at 00126684 `and g4,0xef`.  Do not build an
+ * edge detector on this bit: one missed or failed edge desynchronises such a
+ * scheme permanently, which is exactly why wc_thermal_irq_worker() derives the
+ * throttle state from the measured temperature instead.
+ *
+ * bit 5 is set by jfb_thermal_arm (0012_67f0..f8 `lduw / or 0x20 / stw`) and
+ * cleared by jfb_thermal_disarm (0012687c..84 `lduw / and -0x21 / stw`), which
+ * is the whole of that function.  ITS DIRECTION IS UNPROVED: every bit-bang
+ * write in the vendor and in this driver is a bare 32-bit store of a 2-bit
+ * value, so it zeroes bit 5, and the vendor never restores it after LM75
+ * traffic - not even inside jfb_thermal_intr, which reads the sensor.  Either
+ * bit 5 is a writable gate and the vendor self-disarms after its first event,
+ * or bit 5 is read-only and the arm/disarm pair is inert.  A read/write/
+ * read-back on the live board decides it; the sticky mechanism in
+ * struct wc_i2c_bus makes us correct either way.
+ * findings/phase6_kms/thermal_interrupt_re_2026-08-28.md */
+#define WC_I2C_SENSOR_OS	0x00000010	/* LM75 OS pin level (read) */
+#define WC_I2C_SENSOR_INT_EN	0x00000020	/* jfb_thermal_arm sets, disarm clears */
+
+/* LM75 register file, as jfb_getthermal@00126254 addresses it. */
+#define WC_LM75_REG_TEMP	0	/* s16, 9 bits used, 0.5 C/LSB in the top bits */
+#define WC_LM75_REG_CONF	1	/* u8 */
+#define WC_LM75_REG_THYST	2	/* s16, same encoding as temp */
+#define WC_LM75_REG_TOS		3	/* s16, same encoding as temp */
+/* jfb_thermal_arm writes exactly these, in this order: T_hyst, T_os, config.
+ * The two raw words are materialised at ifb_attach 00102670..0010267c
+ * (`sethi %hi(0x4400),g4 / add g4,0x200,o1` = 0x4600 and
+ *  `sethi %hi(0x4000),g4 / add g4,0x100,o2` = 0x4100) and decode through the
+ * LM75's >>7 as 140 -> 70.0 C and 130 -> 65.0 C. */
+#define WC_LM75_TOS_RAW		0x4600	/* 70.0 C */
+#define WC_LM75_THYST_RAW	0x4100	/* 65.0 C */
+/* Config byte written by jfb_thermal_arm (stored at 00126774).  Bit 1 selects
+ * the LM75's INTERRUPT mode over comparator mode: OS then LATCHES on a trip and
+ * is released by reading any register, instead of following the temperature.
+ * That is what makes a mask-and-defer ISR safe.  The bit MEANINGS are from the
+ * LM75 datasheet, not from the binary - the binary only proves the value 0x02. */
+#define WC_LM75_CONF_INTR_MODE	0x02
+#define WC_LM75_CONF_ARM	WC_LM75_CONF_INTR_MODE
+
 /* Colour-mode (CMC) descriptors for CG_COLOR_MODE_CTRL0..3 (0x809c/a0/a4/a8).
  * HW-PROVEN 2026-07-10 (findings/phase5_display/phase5_truecolor_impl_spec.md):
  * after the engine fast-clear (wc_fast_clear below) both IMAGE descriptors give
@@ -213,22 +262,69 @@
 /* ---- DMA engine + interrupts ---------------------------------------------
  * RE: findings/phase6_kernel/phase6_dma_ring_irq_spec.md (Linux RHEL3
  * WCInterruptRoutine/WCQueueDmaDescriptor + Solaris jfb ifb_dma_* cross-check).
- * WC_INTR_STATUS: status bits 16..23 are W1C; bits 24..31 are the per-source
- * interrupt ENABLES (enable = status << 8, RW byte); bit 7 = "interrupt
- * asserted" summary — the shared-IRQ "is it ours" gate. */
-#define WC_INTR_STATUS		0x3000
-#define WC_INTR_OURS		0x00000080
+ *
+ * VENDOR NAMES, added 2026-08-28.  CLAUDE.md says register names come from the
+ * binary, and these do: the RHEL3 kernel driver's own /proc dump
+ * WCReadProcRegisters@0002862b (/clean/rhel3_wildcat_kernel_driver) reads word
+ * 0xc00 (= byte 0x3000) and prints it as "PY_CSR:", then names every bit; it
+ * reads word 0xc10 (= byte 0x3040) as "PY_DMACSR" and names its three bits.
+ * The whole Python DMA register file is named there too:
+ *   0xc01 PY_DCSR 0x3004      0xc02 PY_SDRAMCSR 0x3008   0xc05 PY_GRFSTAT 0x3014
+ *   0xc06 PY_GETCNT 0x3018    0xc07 PY_GETPTR 0x301c     0xc08 PY_TBUSCTL 0x3020
+ *   0xc0b PY_PUTPTR 0x302c    0xc10 PY_DMACSR 0x3040     0xc11 PY_DCBA 0x3044
+ *   0xc12 PY_DLA 0x3048       0xc13 PY_DSGTA 0x304c      0xc14 PY_DPA 0x3050
+ *   0xc15 PY_DTC 0x3054       0xc16..0xc1c PY_DRLS/DBRUN/DBROW/DTPTR/DHWM/DTWM/DTTC
+ * PY_DTC's bits (AGP_CYCLE_EN 0x80000000, DMA_TILE_EN, UALIGNED_CYC_TERM,
+ * DMA_RLS_EN, DB_MEM_SEL, CB_INT_EN 0x4000000, TO_MEMORY 0x2000000, count
+ * 0x1ffffff) are exactly our control block word 2 - independent confirmation of
+ * the WC_CB_* layout below.
+ *
+ * PY_CSR: bits 24..31 are the per-source ENABLES (enable = status << 8, RW
+ * byte); bit 7 = "interrupt asserted" summary (vendor INT_ACTIVE) - the
+ * shared-IRQ "is it ours" gate.
+ *
+ * W1C, precisely (corrected 2026-08-28; this comment used to say a flat
+ * "bits 16..23 are W1C" and that is more than the binaries show):
+ *   bits 16..18 and 20..22  - EVIDENCED W1C. ifb_dma_intr@001156f8 acknowledges
+ *     them by writing them back as 1: the mask 0x770000 is built at 00115704
+ *     `sethi %hi(0x770000),o2`, applied at 0011573c, OR'd with 0xff000000 at
+ *     00115744 and stored at 00115748 to pCougarRegs+0x1000 = BAR1 0x3000.
+ *   bit 19 (INT_COUGAR) and bit 23 (INT_TOMCAT) - NOT DECIDABLE. 0x77 is
+ *     0111 0111, so BOTH are deliberately masked OUT of that acknowledgement.
+ *     For both, the vendor services the second-level LEAF instead - the routed
+ *     ControlStatus 0x8044 flags for INT_COUGAR, and 0x31e4 bit 4 / 0x31c0
+ *     bit 1 for INT_TOMCAT. Whether either is W1C in silicon cannot be read off
+ *     these binaries, and an earlier claim that INT_TOMCAT is level-driven was
+ *     withdrawn as unproved (see WC_INTR_TOMCAT below).
+ * We write all of bits 16..23 back in wc_irq(); for a bit that is not W1C that
+ * write is simply inert, and the thermal path does not rely on it either way -
+ * it masks the source and defers instead. */
+#define WC_INTR_STATUS		0x3000	/* vendor PY_CSR */
+#define WC_PY_CSR		WC_INTR_STATUS
+#define WC_INTR_OURS		0x00000080	/* INT_ACTIVE */
+#define WC_INTR_GE_RST		0x00000004	/* GE_RST */
 #define WC_INTR_PCICLK_STOP	0x00000100	/* jfb: "Unexpected PCI clock stop" */
-#define WC_INTR_BUSERR		0x00010000	/* jfb: PCI "Bus Error" */
-#define WC_INTR_DMA_DONE	0x00020000	/* CB with INT_EN completed */
-#define WC_INTR_DMA_CONT	0x00040000	/* engine stopped, chain continues */
+#define WC_INTR_BUSERR		0x00010000	/* INT_BUS_ERROR */
+#define WC_INTR_DMA_DONE	0x00020000	/* INT_DMA_END_CB */
+#define WC_INTR_DMA_CONT	0x00040000	/* INT_DMA_END_LINK */
 #define WC_INTR_DMA_GROUP	0x00060000	/* vendor reap-trigger mask */
-#define WC_INTR_SUBSYS		0x00080000	/* routed 0x8044 group (VRT/pause) */
-#define WC_INTR_IFIFO_OVFL	0x00100000
-#define WC_INTR_OFIFO_UNFL	0x00200000
-#define WC_INTR_DB_MEMERR	0x00400000
-#define WC_INTR_THERMAL		0x00800000	/* LM75 OS pin (0x31e4 bit4) + monitor */
+#define WC_INTR_SUBSYS		0x00080000	/* INT_COUGAR (routed 0x8044 group) */
+#define WC_INTR_IFIFO_OVFL	0x00100000	/* INT_FIFO_OVERFLOW */
+#define WC_INTR_OFIFO_UNFL	0x00200000	/* INT_FIFO_UNDERFLOW */
+#define WC_INTR_DB_MEMERR	0x00400000	/* INT_DB_ERROR */
+/* Bit 23 is vendor-named INT_TOMCAT by the RHEL3 /proc dump.  Solaris jfb
+ * nevertheless gates its board-level second-level sources on this same bit:
+ * ifb_intr@00105334 step 7 tests 0x800000 and then calls jfb_thermal_intr
+ * (LM75 OS pin, WC_I2C_SENSOR bit 4) and jfb_monitor_intr (flat-panel connect,
+ * 0x31c0 bit 1).  Both readings are citable and we do NOT invent a resolution:
+ * the vendor NAME is INT_TOMCAT, the vendor USE on this board includes thermal.
+ * findings/phase6_kms/thermal_interrupt_re_2026-08-28.md. */
+#define WC_INTR_TOMCAT		0x00800000	/* INT_TOMCAT; jfb's thermal/monitor group */
+#define WC_INTR_THERMAL		WC_INTR_TOMCAT	/* historical alias, same bit */
 #define WC_INTR_EN(status)	((u32)(status) << 8)
+/* Init3@0011903c arms PY_CSR = 0x8e000000 (IE_TOMCAT|IE_COUGAR|IE_END_LINK|
+ * IE_END_CB) and RHEL3 WCIrqInstall@0003d42e ORs the identical constant. */
+#define WC_INTR_EN_VENDOR	0x8e000000
 
 #define WC_DMA_CTRL		0x3040	/* write WC_DMA_GO to start; bit2 = busy */
 #define WC_DMA_CURCB		0x3044	/* executing/last CB bus addr (:=0 pre-GO) */
