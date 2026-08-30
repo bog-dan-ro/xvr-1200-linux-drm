@@ -2699,7 +2699,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * 0x12, lit + texture 0x13, and 0x18 / 0x1d under
 				 * culling; the lights, both ambient registers and
 				 * the material must be in the stream and the count
-				 * loaded must be the count register 27 announces.
+				 * loaded must be the count register 27 announces --
+				 * and be ONE: __TC3ValidateFunctions@00139acc moves
+				 * `dwActiveLightCount != 1` to the complex class
+				 * (0x20 / 0x22), so these routines read a single
+				 * light; a longer table would light light 0 only.
 				 * The states this ABI did not measure are refused:
 				 * a second unit, a 3D/cube target, fog,
 				 * multisampling and user clipping.
@@ -2713,6 +2717,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				     validation->texture_vertex_mode != 0x00060000u) ||
 				    !validation->lights_loaded ||
 				    validation->lights_loaded != validation->light_count ||
+				    validation->light_count != 1 ||
 				    !validation->model_ambient_seen ||
 				    !validation->scene_ambient_seen ||
 				    !validation->material_seen)

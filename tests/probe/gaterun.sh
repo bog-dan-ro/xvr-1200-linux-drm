@@ -215,6 +215,24 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
+		# glwclight's opt-in twolights arm: two lights need the vendor's
+		# complex routine class, which this driver cannot drive (A15
+		# section 9), so the draw must FALL BACK and render on the CPU.
+		# The ABI 1.44 Mesa once sent both lights to the single-light
+		# routine and read 153/25/76 for 153/128/77 with a clean native
+		# statistics line -- so this arm requires the fallback counter.
+		if [ "$probe" = glwclight ]; then
+			log2=/tmp/gate_glwclight_twolights_$TAG.log
+			env -C /root/mesa meson devenv -C b-wildcat \
+				env WILDCAT_NATIVE=1 DISPLAY=:1 GLWCLIGHT_ARM=twolights \
+				/root/wildcat/probe/glwclight >"$log2" 2>&1 || true
+			if ! grep -aq "^== PASS" "$log2" ||
+			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log2"; then
+				echo "### GATE FAILED: glwclight twolights must fall back and pass -- see $log2"
+				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log2" || true
+				exit 1
+			fi
+		fi
 		# glwcstencil once passed all 78 pixels while 68/69 draws ran on
 		# softpipe.  Its process-exit counters are the witness that this gate
 		# measured the hardware path rather than a correct CPU fallback.

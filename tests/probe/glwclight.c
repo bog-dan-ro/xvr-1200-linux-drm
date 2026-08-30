@@ -31,6 +31,18 @@
  *             viewer both along +z so the half vector is (0,0,1): N.H = 1,
  *             1^4 = 1 -> adds (1,1,1): white 255/255/255 on top of `facing`
  *   emission  material emission (0,0.5,0), colour black: (0,0.5,0) -> 0/128/0
+ *   textured  colour (1,1,1) under a solid 2x2 GL_MODULATE texel (0.5,1,0.25):
+ *             lit 1.1 clamps to 1 -> the texel: (0.5,1,0.25) -> 128/255/64
+ *             (routine 0x13, selector 0x1d, vertex output 0xbf)
+ *   twolights (opt-in, not in the default run) light 0 diffuse (0.5,0,0) from
+ *             +z, light 1 diffuse (0,0.5,0) ambient (0,0,0.2) from (0.6,0,0.8),
+ *             colour (1,1,1): (0.6, 0.5, 0.3) -> 153/128/77.  Two lights need
+ *             the vendor's complex routine class (0x20), which this driver
+ *             cannot drive yet (A15 section 9), so Mesa keeps such draws on
+ *             the CPU and this arm reads the software rasterizer's value.
+ *             It is the instrument for the bug it found: a driver that sends
+ *             both lights to the single-light routine reads 153/25/76 (light
+ *             0 plus the summed ambient, light 1's diffuse gone).
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwclight glwclight.c -lGL -lX11 -lm
@@ -103,7 +115,7 @@ int main(void)
 	};
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
-		"textured"
+		"textured", "twolights"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -118,19 +130,20 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 7;
+	unsigned arm_index, arm_first = 0, arm_end = 7;	/* twolights is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 7; k++)
+		for (k = 0; k < 8; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 7) {
+		if (k == 8) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
-					"material, specular, emission or textured\n");
+					"material, specular, emission, textured or "
+					"twolights\n");
 			return 2;
 		}
 		arm_first = k;
@@ -254,12 +267,39 @@ int main(void)
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
 				     GL_UNSIGNED_BYTE, texels);
 			glEnable(GL_TEXTURE_2D);
-			/* facing lit colour (0.55, 0.275, 1.0) x texel (0.5, 1, 0.25)
-			 * = (0.275, 0.275, 0.25) -> 70/70/64 */
-			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
-			expect_rgb(70, 70, 64, "lit and textured (GL_MODULATE)");
+			/* colour (1,1,1) lit = (1.1 clamped to 1) x texel (0.5, 1, 0.25)
+			 * = (0.5, 1.0, 0.25) -> 128/255/64 (far from the grey clear) */
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(128, 255, 64, "lit and textured (GL_MODULATE)");
 			glDisable(GL_TEXTURE_2D);
 			glDeleteTextures(1, &tex);
+			break;
+		}
+		case 7: {	/* twolights: opt-in (GLWCLIGHT_ARM=twolights) -- the
+				 * complex routine class draws nothing on this driver
+				 * yet (A15 section 9), so the draw must fall back;
+				 * gaterun.sh asserts that it does. */
+			static const GLfloat red_half[4] = { 0.5f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat green_half[4] = { 0.0f, 0.5f, 0.0f, 1.0f };
+			static const GLfloat blue_amb[4] = { 0.0f, 0.0f, 0.2f, 1.0f };
+			static const GLfloat light1_pos[4] = { 0.6f, 0.0f, 0.8f, 0.0f };
+
+			glLightfv(GL_LIGHT0, GL_DIFFUSE, red_half);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			glLightfv(GL_LIGHT1, GL_POSITION, light1_pos);
+			glLightfv(GL_LIGHT1, GL_DIFFUSE, green_half);
+			glLightfv(GL_LIGHT1, GL_SPECULAR, black);
+			glLightfv(GL_LIGHT1, GL_AMBIENT, blue_amb);
+			glEnable(GL_LIGHT1);
+			/* colour (1,1,1): 0.1 global + 0.2 light-1 ambient (b) +
+			 * 1.0*(0.5,0,0) + 0.8*(0,0.5,0) = (0.6, 0.5, 0.3) -> 153/128/77;
+			 * a routine that added the per-light ambient words on top of
+			 * the summed scene ambient would read 128 in blue. */
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(153, 128, 77, "two lights, one with ambient");
+			glDisable(GL_LIGHT1);
+			glLightfv(GL_LIGHT0, GL_DIFFUSE, getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
 		}
