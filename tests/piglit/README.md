@@ -34,20 +34,28 @@ GLSL" and lets the caller's version check skip the test.
 
 **`tests/gbm/gbm-multi-plane.c`** -- one-line build fix.
 
-**`tests/general/depth-clear-with-copy.c` -- NPOT window (added 2026-08-30, NOT yet
-run on hardware).**  The profile's one `crash` is this test aborting on its own
-`assert(glCheckFramebufferStatus == GL_FRAMEBUFFER_COMPLETE)`: it asks
-`glTexStorage2D` for a `GL_DEPTH_COMPONENT24` texture at piglit's default
-160x160 window size, which is NPOT, and this GL 1.3 host has no
-`ARB_texture_non_power_of_two`, so Mesa raises `GL_INVALID_VALUE` ("invalid
-width, height or depth", captured in `a8_fc_merge`'s results.json) and the FBO is
-incomplete.  The test requires `ARB_copy_image` and `ARB_framebuffer_object` but
-never NPOT, so it is a missing requirement in the test, not a driver defect.  The
-patch sets a 128x128 window so the test runs for real instead of skipping.  It
-`git apply --check`s cleanly against the blade's tree (`eb4814a7`); it was not
-applied there because another session's baseline run was in flight, so its first
-result -- pass or fail, either a real result in place of a crash -- is still to be
-taken.  Depth-only FBO rendering is a softpipe path here.
+**`tests/general/depth-clear-with-copy.c` -- two GL-3-era assumptions (2026-08-30,
+verified: PASS natively with and without `-fbo`, and on the softpipe control arm).**
+The profile's one `crash` was this test aborting on its own
+`assert(glCheckFramebufferStatus == GL_FRAMEBUFFER_COMPLETE)`, for two reasons
+in sequence, both properties of a GL 1.3 host rather than driver defects:
+
+1. it asks `glTexStorage2D` for `GL_DEPTH_COMPONENT24` at piglit's default
+   160x160 window size, which is NPOT, and this host has no
+   `ARB_texture_non_power_of_two` -- Mesa raises `GL_INVALID_VALUE` ("invalid
+   width, height or depth") and the attachment is empty.  The patch sets a
+   128x128 window so the test runs for real instead of skipping;
+2. its framebuffer is depth-only, and without `ARB_ES2_compatibility` Mesa
+   reports `GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER` (0x8cdb) while the draw/read
+   buffer still names `COLOR_ATTACHMENT0` -- measured with a nine-shape probe:
+   every depth-only texture/renderbuffer shape is 0x8cdb, depth+colour is
+   COMPLETE, identically on both arms.  The patch adds `glDrawBuffer(GL_NONE)`
+   and `glReadBuffer(GL_NONE)`, the idiom piglit's own `fbo-depth-*` tests use.
+
+The test requires `ARB_copy_image` and `ARB_framebuffer_object` and never NPOT
+or ES2 compatibility, so both are missing requirements in the test.  The
+depth-only FBO, `glCopyImageSubData` and the depth readback all run through
+softpipe here.
 
 These are piglit bugs on a big-endian, NPOT-less GL 1.3 host, not driver bugs.  Keep them
 separate from driver findings: a result set is only quotable if it records which

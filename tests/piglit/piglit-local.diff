@@ -79,6 +79,7 @@ index b03221053..5e95dd0c2 100644
  	if (es != NULL)
  		*es = es_local;
 diff --git a/tests/general/depth-clear-with-copy.c b/tests/general/depth-clear-with-copy.c
+index db6cbeafa..179d07305 100644
 --- a/tests/general/depth-clear-with-copy.c
 +++ b/tests/general/depth-clear-with-copy.c
 @@ -33,6 +33,12 @@
@@ -94,3 +95,16 @@ diff --git a/tests/general/depth-clear-with-copy.c b/tests/general/depth-clear-w
  	config.window_visual = PIGLIT_GL_VISUAL_RGB | PIGLIT_GL_VISUAL_DOUBLE |
  			       PIGLIT_GL_VISUAL_DEPTH;
  
+@@ -64,6 +70,12 @@ enum piglit_result piglit_display(void)
+ 	glGenFramebuffers(1, &fb);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+ 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth[0], 0);
++	/* Wildcat: without ARB_ES2_compatibility a depth-only framebuffer whose
++	 * draw/read buffer still names COLOR_ATTACHMENT0 is
++	 * GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER; select no colour buffer, as the
++	 * fbo-depth-* tests do. */
++	glDrawBuffer(GL_NONE);
++	glReadBuffer(GL_NONE);
+ 	assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+ 	glClearDepth(0.0);
+ 	glClear(GL_DEPTH_BUFFER_BIT);
