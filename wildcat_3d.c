@@ -165,7 +165,10 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	 */
 	if (execute_function != 0x10 && execute_function != 0x1a &&
 	    execute_function != 0x1b && execute_function != 0x21 &&
-	    execute_function != 0x24)
+	    execute_function != 0x24 &&
+	    /* ABI 1.44: the lit rows */
+	    execute_function != 0x12 && execute_function != 0x13 &&
+	    execute_function != 0x18 && execute_function != 0x1d)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = execute_function;

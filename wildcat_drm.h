@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	43	/* ABI 1.43: polygon mode LINE/POINT */
+#define DRM_WILDCAT_ABI_MINOR	44	/* ABI 1.44: fixed-function lighting */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -326,6 +326,29 @@
  * findings/phase8_go_wild/A13_polygon_mode_re_2026-08-30.md.
  */
 #define DRM_WILDCAT_FEATURE_POLYGON_MODE	(1ULL << 30)
+/*
+ * ABI 1.44.  Fixed-function lighting on the geometry engine, the vendor's
+ * object-space form: directional lights only, no GL_NORMALIZE, no local
+ * viewer, no two-sided lighting, no separate specular, no spot or
+ * attenuation (findings/phase8_go_wild/A15_lighting_re_2026-08-30.md).
+ * The stream carries the normal in the packed vertex (IVA bit 0x800, three
+ * floats between the colour and the position), the light parameters as a
+ * CMD_STATE_LIGHTS load of state-frame registers 192.. (22 words a light:
+ * the object-space unit direction, its half vector, exponent 0, raw ambient,
+ * cutoff cos -2, raw diffuse, pad, raw specular, attenuation 1/0/0), the
+ * model and scene ambient in registers 42..44 / 46..48, the light count in
+ * register 27 bits [15:11], the light function 0x81 in register 50, the
+ * material as the vendor's current-attribute commands in CMD_STATE_MATERIAL
+ * (the 0x51000000 | mask colour-material control, then ambient 0x30005603,
+ * diffuse 0x30006604, specular 0x30007603, emission 0x30008603 and
+ * shininess 0x30009601 -- ids 7 and 8 are GL_SPECULAR 0x1202 and
+ * GL_EMISSION 0x1600, in that order, and the hardware scales id 7 by the
+ * light's specular words and (N.H)^shininess and adds id 8), vertex output
+ * 0xbd (0xbf textured), packed selector 0x1c (0x1d) and routine 0x12 / 0x13
+ * (0x18 / 0x1d with culling).  Triangle lists only, at most one ordinary 2D
+ * unit, no fog, multisampling or user clipping in this ABI.
+ */
+#define DRM_WILDCAT_FEATURE_LIGHTING		(1ULL << 31)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -723,6 +746,40 @@ struct drm_wildcat_2d_upload {
  * at primitive time.
  */
 #define DRM_WILDCAT_CMD_STATE_CLIPPLANES	23
+/*
+ * ABI 1.44.  {0x10860000 | n, n words}: n = 22 * lights, rounded up to an
+ * even multiple of 22 with the padding light all zero, 1..8 lights.  Per
+ * light the fixed words are pinned (w = 0, exponent 0, cutoff cos -2.0, pad
+ * 0, attenuation 1/0/0); the direction, half vector and colours are free.
+ */
+#define DRM_WILDCAT_CMD_STATE_LIGHTS		24
+/*
+ * ABI 1.44.  Exactly 21 words: {0x51000000 | mask, 0} (mask a vendor-
+ * producible colour-material selection: ambient 0x01, diffuse 0x04, both
+ * 0x05, specular 0x10, emission 0x40, << 1 for the back face), then the
+ * five current-attribute material commands for both faces, in the vendor's
+ * id order: 0x30005603 rgb (ambient), 0x30006604 rgba (diffuse), 0x30007603
+ * rgb (specular -- GL_SPECULAR is 0x1202), 0x30008603 rgb (emission --
+ * GL_EMISSION is 0x1600), 0x30009601 f (shininess).
+ */
+#define DRM_WILDCAT_CMD_STATE_MATERIAL		25
+/*
+ * ABI 1.44.  {0x1082a009, 9 floats}: the normal matrix, state-frame registers
+ * 84..92 (__TC3ValidateGeometry's inverse-transpose 3x3, transposed).  The
+ * vendor's frame image DMA-loads it (identity by default) for every lit or
+ * texgen frame; a lit draw sends it explicitly here.
+ */
+#define DRM_WILDCAT_CMD_STATE_NORMALMATRIX	26
+/*
+ * ABI 1.44.  The Cougar lighting stage: __C3ValidateSystem@00102964 emits
+ * {0x6d02000f, dwTcStateWordD0, D4, D8, DC} inside its PassThrough frame on
+ * its lighting-enabled arm and never otherwise, so a driver that never lit
+ * left the stage unconfigured -- every lit routine then read as white.
+ * Exactly 13 words: the PassThrough envelope with the live routing word,
+ * the five-word block (D0 = 0x600, or 0x80000600 for separate specular
+ * under texturing; D4 = 0x8281; D8 = 0x81; DC = 0), and the close.
+ */
+#define DRM_WILDCAT_CMD_STATE_LIGHTSTAGE	27
 
 /*
  * Typed entries one DRAW may carry.

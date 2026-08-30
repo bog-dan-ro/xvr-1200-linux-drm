@@ -568,7 +568,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXTURED_FOG |
 				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS |
 				  DRM_WILDCAT_FEATURE_USER_CLIP |
-				  DRM_WILDCAT_FEATURE_POLYGON_MODE;
+				  DRM_WILDCAT_FEATURE_POLYGON_MODE |
+				  DRM_WILDCAT_FEATURE_LIGHTING;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -817,6 +818,20 @@ struct wc_cmd_validation {
 	 */
 	u32 polygon_front;
 	u32 polygon_back;
+	/*
+	 * ABI 1.44 lighting: register 27's light-count field, the lights the
+	 * last STATE_LIGHTS block loaded (0 = none), the two ambient registers,
+	 * the material block, and whether the primitive's IVA carries a normal.
+	 */
+	u32 light_count;
+	u32 lights_loaded;
+	/* ABI 1.44: the primitive being validated is lit; its routine id goes
+	 * into the execute table like the clip routine does. */
+	bool lit;
+	u32 lit_exec;
+	bool model_ambient_seen;
+	bool scene_ambient_seen;
+	bool material_seen;
 	bool texture_bound;	/* a STATE_TEXTURE enable is in effect */
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
@@ -1011,6 +1026,18 @@ required:
 		    !validation->clip_count)
 			return -EINVAL;
 		function = 0x24u;
+	}
+	/*
+	 * ABI 1.44: a lit draw's table carries its own routine (0x12 / 0x13,
+	 * 0x18 / 0x1d with culling) -- the lit rows are not reached through the
+	 * slots the default 0x10 image installs.  The primitive arm pins the id
+	 * against the texture and cull state.
+	 */
+	if (validation->lit) {
+		if (validation->multisample_enabled ||
+		    validation->clip_mode == 0xe4u)
+			return -EINVAL;
+		function = validation->lit_exec;
 	}
 	if (validation->required_execute_function &&
 	    validation->required_execute_function != function)
@@ -1245,6 +1272,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool scissor_leading = false;
 	bool needs_blend_color = false, blend_color_present = false;
 	bool fog = false, fog_ramp = false;
+	bool has_normal = false, lit = false;	/* ABI 1.44 */
 	bool stencil = false, logicop_present = false;
 	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
@@ -1342,8 +1370,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (hdr == 0x1c01d001) {
 			u32 selector = wc_cmd_word(cmd, off + 1);
 
+			/* ABI 1.44: 0x1c / 0x1d are the lit rows of the table. */
 			if (selector != 0x1a && selector != 0x1b &&
-			    selector != 0x21)
+			    selector != 0x21 && selector != 0x1c &&
+			    selector != 0x1d)
 				return -EINVAL;
 			validation->vertex_selector = selector;
 		} else if (hdr == 0x1c016801) {
@@ -1355,7 +1385,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		} else if (hdr == 0x1c019001) {
 			u32 function = wc_cmd_word(cmd, off + 1);
 
-			if (function != 0 && function != 0x88u)
+			/* ABI 1.44: 0x81 = __TC3LightFunctionsTable[3], infinite
+			 * lights, no GL_NORMALIZE (also [0x13], the same code
+			 * under fog -- but fog with lighting is refused below). */
+			if (function != 0 && function != 0x88u &&
+			    function != 0x81u)
 				return -EINVAL;
 			validation->light_function = function;
 			validation->light_function_seen = true;
@@ -1375,6 +1409,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		} else if (hdr == 0x1c014801) {
 			validation->packed_clip_ids = wc_cmd_word(cmd, off + 1);
 			validation->packed_clip_seen = true;
+		} else if (hdr == 0x1c00d801) {
+			u32 glc = wc_cmd_word(cmd, off + 1);
+
+			/*
+			 * ABI 1.44: register 27 carries the active light count
+			 * in bits [15:11] beside unit 0's wrap nibble [7:4].
+			 * GL_NORMALIZE (bit 0), the local viewer (bit 2), the
+			 * two-sided flag (bit 8) and the multisample line stipple
+			 * (bit 1) are not part of this ABI.
+			 */
+			if (glc & ~0x0000f8f0u)
+				return -EINVAL;
+			validation->light_count = (glc >> 11) & 0x1fu;
+			if (validation->light_count > 8u)
+				return -EINVAL;
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c42/0x1c81 */
@@ -1396,6 +1445,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			validation->clip_output_front = wc_cmd_word(cmd, off + 1);
 			validation->clip_output_back = wc_cmd_word(cmd, off + 2);
 			validation->clip_output_seen = true;
+		} else if (hdr == 0x1c815003) {
+			validation->model_ambient_seen = true;	/* ABI 1.44 */
+		} else if (hdr == 0x1c817003) {
+			validation->scene_ambient_seen = true;	/* ABI 1.44 */
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_VMODES:
@@ -2550,9 +2603,41 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			stride = 11;	/* S0T0S1T1 + RGBA4 + XYZ3 */
 			texcoords = 4;
 			break;
+		/*
+		 * ABI 1.44: bit 11 is the NORMAL, three floats between the
+		 * colour and the position (__TCCheckForIVAModeTransition
+		 * @001b71ac lays a packed vertex out texcoord, colour, normal,
+		 * position).  Only a lit triangle list may carry it.
+		 */
+		case 0x70003c00:
+			stride = 9;	/* RGB3  + N3 + XYZ3 */
+			texcoords = 0;
+			has_normal = true;
+			break;
+		case 0x70004c00:
+			stride = 10;	/* RGBA4 + N3 + XYZ3 */
+			texcoords = 0;
+			has_normal = true;
+			break;
+		case 0x70013c00:
+			stride = 11;	/* ST2 + RGB3  + N3 + XYZ3 */
+			texcoords = 2;
+			has_normal = true;
+			break;
+		case 0x70014c00:
+			stride = 12;	/* ST2 + RGBA4 + N3 + XYZ3 */
+			texcoords = 2;
+			has_normal = true;
+			break;
 		default:
 			return -EINVAL;
 		}
+		lit = validation->light_function_seen &&
+		      validation->light_function == 0x81u;
+		if (has_normal != (lit && e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
+			return -EINVAL;
+		validation->lit = lit;
+		validation->lit_exec = exec_fn;
 		if (wc_cmd_validate_msaa_primitive(validation, &msaa_exec))
 			return -EINVAL;
 		/*
@@ -2608,7 +2693,35 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					return -EINVAL;
 				tri_fn = (packed >> 12) & 0x3fu;
 			}
-			if (validation->msaa_visual &&
+			if (lit) {
+				/*
+				 * ABI 1.44.  __TC3VertexFunctionTable rows: lit
+				 * 0x12, lit + texture 0x13, and 0x18 / 0x1d under
+				 * culling; the lights, both ambient registers and
+				 * the material must be in the stream and the count
+				 * loaded must be the count register 27 announces.
+				 * The states this ABI did not measure are refused:
+				 * a second unit, a 3D/cube target, fog,
+				 * multisampling and user clipping.
+				 */
+				if (!has_normal || validation->fog ||
+				    validation->clip_mode == 0xe4u ||
+				    (validation->msaa_visual &&
+				     validation->multisample_enabled) ||
+				    validation->texture_units == 2 ||
+				    (validation->texture_bound &&
+				     validation->texture_vertex_mode != 0x00060000u) ||
+				    !validation->lights_loaded ||
+				    validation->lights_loaded != validation->light_count ||
+				    !validation->model_ambient_seen ||
+				    !validation->scene_ambient_seen ||
+				    !validation->material_seen)
+					return -EINVAL;
+				if (validation->texture_bound ?
+				    (tri_fn != 0x13 && tri_fn != 0x1d) :
+				    (tri_fn != 0x12 && tri_fn != 0x18))
+					return -EINVAL;
+			} else if (validation->msaa_visual &&
 			    validation->multisample_enabled) {
 				if (tri_fn != msaa_exec)
 					return -EINVAL;
@@ -2769,7 +2882,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (!(validation->msaa_visual &&
 		      validation->multisample_enabled) &&
 		    validation->vertex_selector !=
-		    (texcoords >= 3 ? 0x21 :
+		    (lit ? (texcoords ? 0x1du : 0x1cu) :
+		     texcoords >= 3 ? 0x21 :
 		     (texcoords || validation->fog) ? 0x1b : 0x1a))
 			return -EINVAL;
 		/*
@@ -2780,7 +2894,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * Tomcat and makes the textured-fog proof part of validation.
 		 */
 		if (validation->vertex_output !=
-		    (validation->fog ?
+		    ((validation->fog || lit) ?
 		     (validation->texture_bound ? 0xbfu : 0xbdu) :
 		     (validation->texture_bound ? 0xbeu : 0xbcu)))
 			return -EINVAL;
@@ -2792,13 +2906,14 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * constant without this register (measured).
 		 */
 		if (validation->light_function_seen ?
-		    validation->light_function != (validation->fog ? 0x88u : 0u) :
+		    validation->light_function !=
+			    (lit ? 0x81u : validation->fog ? 0x88u : 0u) :
 		    (validation->fog && validation->texture_bound &&
 		     validation->texture_vertex_mode != 0x00060000u))
 			return -EINVAL;
 
 		if (n != 3 + count * stride ||
-		    stride != validation->vertex_stride)
+		    stride != validation->vertex_stride + (has_normal ? 3u : 0u))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR: {
@@ -2920,6 +3035,110 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			else if (pos_fn != attr_exec_fn)
 				return -EINVAL;
 		}
+		break;
+	}
+	case DRM_WILDCAT_CMD_STATE_LIGHTS: {
+		/*
+		 * ABI 1.44.  __TC3ValidateLightParameters@0013843c: a state-frame
+		 * load of registers 192.., 22 words a light, the count rounded up
+		 * to even with the padding light zeroed.  The fixed words of the
+		 * object-space directional form are pinned; the direction, half
+		 * vector and colours are the client's.
+		 */
+		u32 lights, l, w;
+
+		if (n < 23 || hdr != (0x10860000u | (n - 1)) || (n - 1) % 22 ||
+		    ((n - 1) / 22) & 1)
+			return -EINVAL;
+		lights = (n - 1) / 22;
+		if (lights > 8)
+			return -EINVAL;
+		for (l = 0; l < lights; l++) {
+			u32 base = off + 1 + l * 22;
+			bool pad = false;
+
+			for (w = 0; w < 22 && !pad; w++)
+				if (wc_cmd_word(cmd, base + w))
+					break;
+			pad = w == 22;
+			if (pad) {
+				/* Only the last, even-padding light may be all zero. */
+				if (l != lights - 1)
+					return -EINVAL;
+				lights--;
+				break;
+			}
+			if (wc_cmd_word(cmd, base + 3) != 0 ||
+			    wc_cmd_word(cmd, base + 7) != 0 ||
+			    wc_cmd_word(cmd, base + 11) != 0xc0000000u ||
+			    wc_cmd_word(cmd, base + 15) != 0 ||
+			    wc_cmd_word(cmd, base + 19) != 0x3f800000u ||
+			    wc_cmd_word(cmd, base + 20) != 0 ||
+			    wc_cmd_word(cmd, base + 21) != 0)
+				return -EINVAL;
+		}
+		if (!lights)
+			return -EINVAL;
+		validation->lights_loaded = lights;
+		break;
+	}
+	case DRM_WILDCAT_CMD_STATE_LIGHTSTAGE:
+		/* ABI 1.44: the Cougar lighting stage, see wildcat_drm.h. */
+		if (n != 13 ||
+		    hdr != 0x00400009 ||
+		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
+		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
+		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
+		    wc_cmd_word(cmd, off + 5) != 0x6d02000fu ||
+		    wc_cmd_word(cmd, off + 6) != 0x00000600u ||
+		    wc_cmd_word(cmd, off + 7) != 0x00008281u ||
+		    wc_cmd_word(cmd, off + 8) != 0x00000081u ||
+		    wc_cmd_word(cmd, off + 9) != 0 ||
+		    wc_cmd_word(cmd, off + 10) != 0x00400002 ||
+		    wc_cmd_word(cmd, off + 11) != 0x5a000001 ||
+		    wc_cmd_word(cmd, off + 12) != 0x5b000001)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_NORMALMATRIX:
+		/* ABI 1.44: registers 84..92, nine floats, any values. */
+		if (hdr != 0x1082a009u || n != 10)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_CMD_STATE_MATERIAL: {
+		/*
+		 * ABI 1.44.  __TCColorMaterial@002211f4's control word and the
+		 * five GL_FRONT_AND_BACK current-attribute commands of
+		 * __TCMaterialCmds@00233180 column 2: ambient (id 5, 3 floats),
+		 * diffuse (6, 4), specular (7, 3), emission (8, 3), shininess
+		 * (9, 1).  The ids are the ones GL_SPECULAR (0x1202) and
+		 * GL_EMISSION (0x1600) select in __glMaterialfv_Current@000830ef
+		 * and in Solaris' ogl_ifb_eval_materialfv, and the hardware
+		 * confirmed them (A15 section 7.2: id 7 is scaled by the light's
+		 * specular and (N.H)^shininess, id 8 is added as it is).
+		 */
+		u32 mask, m;
+		static const u32 modes[] = { 0x01, 0x04, 0x05, 0x10, 0x40 };
+		bool ok = false;
+
+		if (n != 21 ||
+		    (wc_cmd_word(cmd, off) & ~0xffu) != 0x51000000u ||
+		    wc_cmd_word(cmd, off + 1) != 0 ||
+		    wc_cmd_word(cmd, off + 2) != 0x30005603u ||
+		    wc_cmd_word(cmd, off + 6) != 0x30006604u ||
+		    wc_cmd_word(cmd, off + 11) != 0x30007603u ||
+		    wc_cmd_word(cmd, off + 15) != 0x30008603u ||
+		    wc_cmd_word(cmd, off + 19) != 0x30009601u)
+			return -EINVAL;
+		mask = wc_cmd_word(cmd, off) & 0xffu;
+		if (!mask)
+			ok = true;
+		for (m = 0; m < ARRAY_SIZE(modes) && !ok; m++)
+			ok = mask == modes[m] || mask == modes[m] << 1 ||
+			     mask == (modes[m] | modes[m] << 1);
+		if (!ok)
+			return -EINVAL;
+		validation->material_seen = true;
 		break;
 	}
 	case DRM_WILDCAT_CMD_FLUSH_TRAILER:		/* 7-word PassThrough trailer */

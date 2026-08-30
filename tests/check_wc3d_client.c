@@ -2551,6 +2551,131 @@ int main(void)
 					praster = k + 1;
 			check(!praster, "FILL/FILL triangles carry no point/line block");
 		}
+
+		/* ABI 1.44: lighting block and lit layouts. */
+		{
+			struct wc3c_lighting_state light;
+			struct wc3c_cull_state cull;
+			uint32_t off, k, floats = 0, iva = 0, lights = 0, mat = 0;
+			uint32_t glc = 0, fn = 0;
+
+			memset(&light, 0, sizeof(light));
+			memset(&cull, 0, sizeof(cull));
+			cull.front_ccw = 1;
+			light.enabled = 1;
+			light.count = 1;
+			light.lights[0].dir[2] = 1.0f;
+			light.lights[0].half[2] = 1.0f;
+			light.lights[0].diffuse[0] = 1.0f;
+			light.lights[0].diffuse[1] = 1.0f;
+			light.lights[0].diffuse[2] = 1.0f;
+			light.lights[0].ambient[0] = 0.25f;
+			light.model_ambient[0] = 0.1f;
+			light.model_ambient[1] = 0.1f;
+			light.model_ambient[2] = 0.1f;
+			light.color_material_mask = 0x0fu;	/* amb+dif both faces */
+			light.ambient[0] = 0.5f;
+			light.diffuse[0] = 0.5f;
+			light.diffuse[3] = 1.0f;
+			light.specular[1] = 0.25f;
+			light.emission[2] = 0.125f;
+			light.shininess = 4.0f;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_lighting_state(&stream, &light, 0x30u, 0, 1);
+			check(!stream.failed &&
+			      stream.entry_count == 11u &&
+			      stream.count == 13 + 4 + 4 + 45 + 17 + 10 + 2 + 2 + 2 + 2 + 21,
+			      "lighting block: eleven entries, one light padded to two (ABI 1.44)");
+			for (k = 0; k < stream.entry_count; k++) {
+				off = stream.entries[k].offset_words;
+				if (stream.entries[k].type == WC3C_CMD_STATE_LIGHTS)
+					lights = k + 1;
+				if (stream.entries[k].type == WC3C_CMD_STATE_MATERIAL)
+					mat = k + 1;
+				if (words[off] == 0x1c00d801u)
+					glc = k + 1;
+				if (words[off] == 0x1c019001u)
+					fn = k + 1;
+			}
+			off = lights ? stream.entries[lights - 1].offset_words : 0;
+			ok = lights && words[off] == (0x10860000u | 44u) &&
+			     words[off + 3] == 0x3f800000u &&	/* dir z */
+			     words[off + 4] == 0 &&		/* w */
+			     words[off + 7] == 0x3f800000u &&	/* half z */
+			     words[off + 8] == 0 &&		/* exponent */
+			     words[off + 9] == 0x3e800000u &&	/* ambient r */
+			     words[off + 12] == 0xc0000000u &&	/* cos cutoff */
+			     words[off + 13] == 0x3f800000u &&	/* diffuse r */
+			     words[off + 16] == 0 &&		/* pad */
+			     words[off + 20] == 0x3f800000u &&	/* constant att */
+			     words[off + 21] == 0 && words[off + 22] == 0;
+			for (k = 23; ok && k < 45; k++)
+				ok = words[off + k] == 0;
+			check(ok, "lights: direction, half vector, raw colours, pinned words, zero pad light");
+			off = stream.entries[2].offset_words;
+			check(words[stream.entries[0].offset_words] == 0x00400009u &&
+			      words[stream.entries[0].offset_words + 5] == 0x6d02000fu &&
+			      words[stream.entries[0].offset_words + 6] == 0x600u &&
+			      words[stream.entries[0].offset_words + 7] == 0x8281u &&
+			      words[stream.entries[0].offset_words + 8] == 0x81u,
+			      "the Cougar lighting stage block leads (0x6d02000f, 0x600/0x8281/0x81/0)");
+			check(words[stream.entries[1].offset_words] == 0x1c815003u &&
+			      words[off] == 0x1c817003u &&
+			      words[off + 1] == wc3c_float_bits(0.35f) &&
+			      words[off + 2] == wc3c_float_bits(0.1f),
+			      "model ambient, and scene ambient = model + light ambient");
+			check(glc && words[stream.entries[glc - 1].offset_words + 1] ==
+				      (0x30u | (1u << 11)),
+			      "register 27 carries the wrap nibble and the light count");
+			check(fn && words[stream.entries[fn - 1].offset_words + 1] == 0x81u,
+			      "light function 0x81");
+			off = mat ? stream.entries[mat - 1].offset_words : 0;
+			check(mat && stream.entries[mat - 1].words == 21 &&
+			      words[off] == 0x5100000fu && words[off + 1] == 0 &&
+			      words[off + 2] == 0x30005603u &&	/* ambient rgb */
+			      words[off + 3] == 0x3f000000u &&
+			      words[off + 6] == 0x30006604u &&	/* diffuse rgba */
+			      words[off + 7] == 0x3f000000u && words[off + 10] == 0x3f800000u &&
+			      words[off + 11] == 0x30007603u &&	/* specular: id 7 */
+			      words[off + 13] == 0x3e800000u &&
+			      words[off + 15] == 0x30008603u &&	/* emission: id 8 */
+			      words[off + 18] == 0x3e000000u &&
+			      words[off + 19] == 0x30009601u && words[off + 20] == 0x40800000u,
+			      "material block: control word, then ambient/diffuse/specular (id 7)/emission (id 8)/shininess");
+			light.enabled = 0;
+			stream.count = 0;
+			stream.entry_count = 0;
+			wc3c_emit_lighting_state(&stream, &light, 0x30u, 0, 1);
+			check(stream.entry_count == 1 &&
+			      words[stream.entries[0].offset_words] == 0x1c00d801u &&
+			      words[stream.entries[0].offset_words + 1] == 0x30u,
+			      "disabling emits register 27 with count 0 once");
+			stream.count = 0;
+			stream.entry_count = 0;
+			wc3c_emit_lighting_state(&stream, &light, 0x30u, 0, 1);
+			check(stream.entry_count == 0, "and nothing while it stays off");
+			light.enabled = 1;
+			light.color_material_mask = 0x06u;
+			stream.failed = 0;
+			wc3c_emit_lighting_state(&stream, &light, 0, 0, 1);
+			check(stream.failed, "an unproducible colour-material mask is refused");
+
+			check(wc3c_vertex_layout_normal(0, 0, &floats, &iva) &&
+			      floats == 9 && iva == 0x70003c00u &&
+			      wc3c_vertex_layout_normal(2, 1, &floats, &iva) &&
+			      floats == 12 && iva == 0x70014c00u &&
+			      !wc3c_vertex_layout_normal(3, 0, &floats, &iva),
+			      "lit layouts: IVA bit 0x800, three more floats, no STR form");
+			check(wc3c_lit_exec_function(&cull, 0) == 0x12u &&
+			      wc3c_lit_exec_function(&cull, 1) == 0x13u,
+			      "lit routines 0x12 / 0x13 without culling");
+			cull.enabled = 1;
+			check(wc3c_lit_exec_function(&cull, 0) == 0x18u &&
+			      wc3c_lit_exec_function(&cull, 1) == 0x1du,
+			      "lit routines 0x18 / 0x1d with culling");
+		}
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

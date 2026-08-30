@@ -55,6 +55,10 @@
 #define WC3C_CMD_STATE_POLYSTIPPLE	21u
 #define WC3C_CMD_STATE_MULTISAMPLE	22u
 #define WC3C_CMD_STATE_CLIPPLANES	23u	/* ABI 1.42: 0x10854018 + 24 floats */
+#define WC3C_CMD_STATE_LIGHTS		24u	/* ABI 1.44: 0x10860000|n + n words */
+#define WC3C_CMD_STATE_MATERIAL		25u	/* ABI 1.44: colour-material + 4 commands */
+#define WC3C_CMD_STATE_NORMALMATRIX	26u	/* ABI 1.44: 0x1082a009 + 9 floats */
+#define WC3C_CMD_STATE_LIGHTSTAGE	27u	/* ABI 1.44: the Cougar lighting stage */
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -154,7 +158,12 @@
  */
 #define WC3C_ST2_FLOATS_PER_VERTEX	10u	/* s0,t0,s1,t1,r,g,b,x,y,z */
 #define WC3C_ST2_RGBA_FLOATS_PER_VERTEX	11u	/* s0,t0,s1,t1,r,g,b,a,x,y,z */
-#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_ST2_RGBA_FLOATS_PER_VERTEX
+/* ABI 1.44 lit layouts: the normal sits between the colour and the position. */
+#define WC3C_N_FLOATS_PER_VERTEX	9u	/* r,g,b,nx,ny,nz,x,y,z */
+#define WC3C_RGBA_N_FLOATS_PER_VERTEX	10u	/* r,g,b,a,nx,ny,nz,x,y,z */
+#define WC3C_ST_N_FLOATS_PER_VERTEX	11u	/* s,t,r,g,b,nx,ny,nz,x,y,z */
+#define WC3C_ST_RGBA_N_FLOATS_PER_VERTEX 12u	/* s,t,r,g,b,a,nx,ny,nz,x,y,z */
+#define WC3C_MAX_FLOATS_PER_VERTEX	WC3C_ST_RGBA_N_FLOATS_PER_VERTEX
 
 /* __CGBlendFactorTable hardware selectors.  Constant factors (10-13) need
  * the separate blend-colour register and are intentionally not exposed yet. */
@@ -358,6 +367,13 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  * disabled form is the mode entry alone. */
 #define WC3C_CLIP_STATE_ENTRIES		4u
 #define WC3C_CLIP_STATE_WORDS		31u
+/* ABI 1.44: model ambient, scene ambient, lights, register 27, light function,
+ * vertex output, packed selector, material; the disabled form is register 27
+ * alone.  Words are the eight-light maximum. */
+#define WC3C_LIGHTING_STATE_ENTRIES	11u
+#define WC3C_LIGHTING_STATE_WORDS	(4u + 4u + 177u + 2u + 2u + 2u + 2u + 17u + \
+					 17u + 10u + 13u + 21u)
+#define WC3C_MAX_LIGHTS			8u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \
@@ -392,7 +408,7 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  * fragment frame, so only the word count moves.  That is the distinction
  * WC3C_FRAGMENT_STATE_ENTRIES_BASE exists to protect -- see its comment.
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	408u
+#define WC3C_MAX_STATE_BLOCK_WORDS	(408u + WC3C_LIGHTING_STATE_WORDS)
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
 					 WC3C_MODELVIEW_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
@@ -400,7 +416,8 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
 					 WC3C_POLYSTIPPLE_STATE_ENTRIES + \
 					 WC3C_FRAGMENT_STATE_ENTRIES + \
 					 WC3C_MULTISAMPLE_STATE_ENTRIES + \
-					 WC3C_CLIP_STATE_ENTRIES)
+					 WC3C_CLIP_STATE_ENTRIES + \
+					 WC3C_LIGHTING_STATE_ENTRIES)
 #define WC3C_TRAILER_WORDS		7u
 
 struct wc3c_entry {
@@ -3725,6 +3742,32 @@ static inline void wc3c_emit_triangles_iva(struct wc3c_stream *s,
  * Resolve the packed IVA word and stride.  `texcoords` is zero, two, or three;
  * 3D and cube targets both consume STR3 while 2D consumes ST2.
  */
+/*
+ * ABI 1.44: the lit layouts add the IVA normal bit (0x800) and three floats
+ * between the colour and the position -- __TCCheckForIVAModeTransition
+ * @001b71ac's packed order texcoord, colour, normal, position.  Lit triangle
+ * lists only; the 3D/cube and two-unit layouts have no lit form in this ABI.
+ */
+static inline int wc3c_vertex_layout_normal(uint32_t texcoords, int rgba,
+					    uint32_t *floats, uint32_t *iva)
+{
+	if (texcoords == 1)
+		texcoords = 2;
+	if (texcoords == 0) {
+		*floats = rgba ? WC3C_RGBA_N_FLOATS_PER_VERTEX :
+				 WC3C_N_FLOATS_PER_VERTEX;
+		*iva = rgba ? 0x70004c00u : 0x70003c00u;
+		return 1;
+	}
+	if (texcoords == 2) {
+		*floats = rgba ? WC3C_ST_RGBA_N_FLOATS_PER_VERTEX :
+				 WC3C_ST_N_FLOATS_PER_VERTEX;
+		*iva = rgba ? 0x70014c00u : 0x70013c00u;
+		return 1;
+	}
+	return 0;
+}
+
 static inline int wc3c_vertex_layout(uint32_t texcoords, int rgba,
 				     uint32_t *floats, uint32_t *iva)
 {
@@ -3771,6 +3814,24 @@ static inline void wc3c_emit_triangles_layout(struct wc3c_stream *s,
 	uint32_t iva, floats;
 
 	if (!wc3c_vertex_layout(texcoords, rgba, &floats, &iva)) {
+		s->failed = 1;
+		return;
+	}
+
+	wc3c_emit_triangles_iva(s, vertices, n_vertices, floats, iva,
+				exec_function);
+}
+
+/* ABI 1.44: the lit form, vertices carrying [.., r,g,b(,a), nx,ny,nz, x,y,z]. */
+static inline void wc3c_emit_triangles_layout_normal(struct wc3c_stream *s,
+						     const float *vertices,
+						     uint32_t n_vertices,
+						     uint32_t texcoords, int rgba,
+						     uint32_t exec_function)
+{
+	uint32_t iva, floats;
+
+	if (!wc3c_vertex_layout_normal(texcoords, rgba, &floats, &iva)) {
 		s->failed = 1;
 		return;
 	}
@@ -4086,6 +4147,271 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
  * Split out of wc3c_build_draw so one state block can be shared by several
  * primitive packets in a single submission; the word sequence is unchanged.
  */
+/*
+ * ABI 1.44: fixed-function lighting, the vendor's object-space directional
+ * form (findings/phase8_go_wild/A15_lighting_re_2026-08-30.md).
+ *
+ * `dir` is the unit vector TOWARDS the light and `half` the unit half vector
+ * normalize(dir + (0,0,1)), both in OBJECT space -- what __CGValidateLighting
+ * derives (aUnitPositionEye / aHalfVectorEye) when GL_NORMALIZE is off, and
+ * what Mesa's own object-space path (`_VP_inf_norm`, `_h_inf_norm` under the
+ * inverse modelview) computes.  Colours are the RAW GL light colours; the
+ * engine forms the products with the material, which travels as the
+ * current-attribute commands below.  `color_material_mask` is
+ * __TCColorMaterial's mask: ambient 1, diffuse 4, emission 0x10, specular
+ * 0x40, ambient-and-diffuse 5, << 1 for the back face, both for
+ * GL_FRONT_AND_BACK.
+ */
+struct wc3c_light {
+	float dir[3];
+	float half[3];
+	float ambient[3];
+	float diffuse[3];
+	float specular[3];
+};
+
+struct wc3c_lighting_state {
+	int enabled;
+	int prev_enabled;		/* register 27's count must be zeroed once */
+	uint32_t count;			/* 1..WC3C_MAX_LIGHTS */
+	struct wc3c_light lights[WC3C_MAX_LIGHTS];
+	float model_ambient[3];		/* GL_LIGHT_MODEL_AMBIENT rgb */
+	/*
+	 * __TCColorMaterial@002211f4's mask: ambient 0x01, diffuse 0x04,
+	 * ambient-and-diffuse 0x05, specular (GL_SPECULAR, 0x1202) 0x10,
+	 * emission (GL_EMISSION, 0x1600) 0x40; << 1 for the back face, both
+	 * bits for GL_FRONT_AND_BACK.  A tracked component comes from the
+	 * vertex colour and its material register is ignored.
+	 */
+	uint32_t color_material_mask;
+	float ambient[3];		/* material, both faces */
+	float diffuse[4];
+	float specular[3];
+	float emission[3];
+	float shininess;
+};
+
+/* Routine ids of the lit rows of __TC3VertexFunctionTable (A15 section 3). */
+#define WC3C_EXEC_FUNCTION_LIT		0x12u
+#define WC3C_EXEC_FUNCTION_LIT_TEX	0x13u
+#define WC3C_EXEC_FUNCTION_LIT_CULL	0x18u
+#define WC3C_EXEC_FUNCTION_LIT_CULL_TEX	0x1du
+
+static inline uint32_t wc3c_lit_exec_function(const struct wc3c_cull_state *cull,
+					      int textured)
+{
+	const int culling = cull && (cull->enabled || wc3c_polygon_two_sided(cull));
+
+	if (culling)
+		return textured ? WC3C_EXEC_FUNCTION_LIT_CULL_TEX :
+				  WC3C_EXEC_FUNCTION_LIT_CULL;
+	return textured ? WC3C_EXEC_FUNCTION_LIT_TEX : WC3C_EXEC_FUNCTION_LIT;
+}
+
+static inline int wc3c_color_material_mask_valid(uint32_t mask)
+{
+	static const uint32_t modes[5] = { 0x01u, 0x04u, 0x05u, 0x10u, 0x40u };
+	unsigned i;
+
+	if (!mask)
+		return 1;
+	for (i = 0; i < 5; i++)
+		if (mask == modes[i] || mask == modes[i] << 1 ||
+		    mask == (modes[i] | modes[i] << 1))
+			return 1;
+	return 0;
+}
+
+/*
+ * The lighting block, after the fragment block (which re-arms register 50 to
+ * 0 or 0x88 every frame and would otherwise undo this) and before the clip
+ * block.  `wrap_nibble` is unit 0's REPEAT nibble the texture block put in
+ * register 27 (bits [7:4]); this register is composed here in full because the
+ * light count shares it.  Disabled: register 27 with count 0, once.
+ */
+/*
+ * The material entry: __TCColorMaterial's control word, then the five
+ * GL_FRONT_AND_BACK current-attribute commands of __TCMaterialCmds@00233180
+ * column 2 -- ambient (id 5, rgb), diffuse (6, rgba), specular (7, rgb),
+ * emission (8, rgb), shininess (9) -- the ids GL_SPECULAR (0x1202) and
+ * GL_EMISSION (0x1600) select in __glMaterialfv_Current@000830ef and Solaris'
+ * ogl_ifb_eval_materialfv.  Measured on hardware (A15 section 7.2): the
+ * ambient register multiplies the scene ambient, the diffuse the N.L term,
+ * the specular the light's specular words scaled by (N.H)^shininess and
+ * gated on N.L, and the emission is added as it is.
+ */
+static inline void wc3c_emit_material_state(struct wc3c_stream *s,
+					    const struct wc3c_lighting_state *light)
+{
+	unsigned i;
+
+	wc3c_begin(s, WC3C_CMD_STATE_MATERIAL);
+	wc3c_put(s, 0x51000000u | light->color_material_mask);
+	wc3c_put(s, 0);
+	wc3c_put(s, 0x30005603u);
+	for (i = 0; i < 3; i++)
+		wc3c_put_f(s, light->ambient[i]);
+	wc3c_put(s, 0x30006604u);
+	for (i = 0; i < 4; i++)
+		wc3c_put_f(s, light->diffuse[i]);
+	wc3c_put(s, 0x30007603u);
+	for (i = 0; i < 3; i++)
+		wc3c_put_f(s, light->specular[i]);
+	wc3c_put(s, 0x30008603u);
+	for (i = 0; i < 3; i++)
+		wc3c_put_f(s, light->emission[i]);
+	wc3c_put(s, 0x30009601u);
+	wc3c_put_f(s, light->shininess);
+	wc3c_end(s);
+}
+
+static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units)
+{
+	wc3c_begin(s, WC3C_CMD_STATE_LIGHTSTAGE);
+	wc3c_put(s, 0x00400009);
+	wc3c_put(s, 0x5b000002);
+	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, 0x53000000);
+	wc3c_put(s, wc3c_route_word(units));
+	wc3c_put(s, 0x6d02000fu);
+	wc3c_put(s, 0x00000600u);
+	wc3c_put(s, 0x00008281u);
+	wc3c_put(s, 0x00000081u);
+	wc3c_put(s, 0x00000000u);
+	wc3c_put(s, 0x00400002);
+	wc3c_put(s, 0x5a000001);
+	wc3c_put(s, 0x5b000001);
+	wc3c_end(s);
+}
+
+static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
+					    struct wc3c_lighting_state *light,
+					    uint32_t wrap_nibble, int textured,
+					    int with_material)
+{
+	unsigned i, l;
+	float scene[3];
+	uint32_t n;
+
+	if (!light->enabled) {
+		if (light->prev_enabled) {
+			wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+			wc3c_put(s, 0x1c00d801);
+			wc3c_put(s, wrap_nibble & 0xf0u);
+			wc3c_end(s);
+		}
+		light->prev_enabled = 0;
+		return;
+	}
+	if (!light->count || light->count > WC3C_MAX_LIGHTS ||
+	    !wc3c_color_material_mask_valid(light->color_material_mask)) {
+		s->failed = 1;
+		return;
+	}
+
+	wc3c_emit_light_stage(s, textured ? 1u : 0u);
+
+	/* Registers 42..44: the model ambient; 46..48: model + sum of the
+	 * active lights' ambient (__TC3ValidateLighting@0013814c). */
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c815003);
+	for (i = 0; i < 3; i++)
+		wc3c_put_f(s, light->model_ambient[i]);
+	wc3c_end(s);
+	for (i = 0; i < 3; i++) {
+		scene[i] = light->model_ambient[i];
+		for (l = 0; l < light->count; l++)
+			scene[i] += light->lights[l].ambient[i];
+	}
+	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
+	wc3c_put(s, 0x1c817003);
+	for (i = 0; i < 3; i++)
+		wc3c_put_f(s, scene[i]);
+	wc3c_end(s);
+
+	/* Registers 192..: __TC3ValidateLightParameters@0013843c, 22 words a
+	 * light, the count rounded up to even with a zero light. */
+	n = light->count * 22u;
+	if (light->count & 1u)
+		n += 22u;
+	wc3c_begin(s, WC3C_CMD_STATE_LIGHTS);
+	wc3c_put(s, 0x10860000u | n);
+	for (l = 0; l < light->count; l++) {
+		const struct wc3c_light *lt = &light->lights[l];
+
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, lt->dir[i]);
+		wc3c_put(s, 0);				/* w: directional */
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, lt->half[i]);
+		wc3c_put(s, 0);				/* spot exponent */
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, lt->ambient[i]);
+		wc3c_put(s, 0xc0000000u);		/* cos cutoff: -2.0 */
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, lt->diffuse[i]);
+		wc3c_put(s, 0);				/* pad */
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, lt->specular[i]);
+		wc3c_put(s, 0x3f800000u);		/* constant attenuation 1 */
+		wc3c_put(s, 0);
+		wc3c_put(s, 0);
+	}
+	if (light->count & 1u)
+		for (i = 0; i < 22; i++)
+			wc3c_put(s, 0);
+	wc3c_end(s);
+
+	/*
+	 * Registers 68..83 and 84..92: the modelview and the normal matrix.  The
+	 * vendor never writes them for object-space lighting -- its frame image
+	 * DMA-loads them (identity by default) whenever lighting is on
+	 * (wStateFrameModeFlags bit 2 -> the 0x1080005e frame header), so the
+	 * lit routines may read them; this client has no frame image and sends
+	 * the identities explicitly.
+	 */
+	wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
+	wc3c_put(s, 0x1d022010);
+	for (i = 0; i < 16; i++)
+		wc3c_put_f(s, (i % 5u) ? 0.0f : 1.0f);
+	wc3c_end(s);
+	wc3c_begin(s, WC3C_CMD_STATE_NORMALMATRIX);
+	wc3c_put(s, 0x1082a009);
+	for (i = 0; i < 9; i++)
+		wc3c_put_f(s, (i % 4u) ? 0.0f : 1.0f);
+	wc3c_end(s);
+
+	/* Register 27: the count in bits [15:11] beside the wrap nibble. */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+	wc3c_put(s, 0x1c00d801);
+	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11));
+	wc3c_end(s);
+
+	/* Register 50: __TC3LightFunctionsTable[3] = 0x81, infinite lights. */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+	wc3c_put(s, 0x1c019001);
+	wc3c_put(s, 0x00000081u);
+	wc3c_end(s);
+
+	/* Register 45: lit is 0xbd, textured lit 0xbf (A5/A7 rule, lit term). */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+	wc3c_put(s, 0x1c016801);
+	wc3c_put(s, textured ? 0x000000bfu : 0x000000bdu);
+	wc3c_end(s);
+
+	/* Register 58: __TC3VertexFunctionTable[mask | 0x40], lit rows. */
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
+	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, textured ? 0x0000001du : 0x0000001cu);
+	wc3c_end(s);
+
+	/* The material: __TCColorMaterial's control then the both-face
+	 * current-attribute commands of __TCSetCurrentInVertex. */
+	if (with_material)
+		wc3c_emit_material_state(s, light);
+	light->prev_enabled = 1;
+}
+
 static inline int wc3c_append_state_block_hw_primitive_live_mv(
 	struct wc3c_stream *s, uint32_t width, uint32_t height,
 	const float *mvp, const float *modelview,

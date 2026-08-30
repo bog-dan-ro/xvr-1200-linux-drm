@@ -170,7 +170,7 @@ x_up
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
-	     glwctexgen; do
+	     glwctexgen glwclight; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -203,8 +203,10 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		# also draws correct hardware lines.
 		# glwctexgen: object/eye-linear texgen and the texture matrix
 		# must stay on the engine (the reader's two-input texcoord map).
+		# glwclight (ABI 1.44): one directional light, colour material,
+		# glMaterial, specular and emission, all on the lit routines.
 		if [ "$probe" = glwcclip ] || [ "$probe" = glwcpoly ] ||
-		   [ "$probe" = glwctexgen ]; then
+		   [ "$probe" = glwctexgen ] || [ "$probe" = glwclight ]; then
 			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
 			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
 			   ! grep -aqE 'geometry engine, 0 fell back to the draw module' "$log"; then

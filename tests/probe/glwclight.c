@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT
+/*
+ * glwclight -- fixed-function lighting: which path runs it, and are the pixels
+ * GL's arithmetic?
+ *
+ * The vendor lights on the geometry engine (light parameters in state-frame
+ * registers 192.., scene/model ambient in 42..48, the light function code in
+ * 50, the normal as a 0x30001003 vertex attribute, the material as
+ * 0x3000{5,6,7,8,9}x0n current-attribute commands --
+ * findings/phase8_go_wild/A15_lighting_re_2026-08-30.md).  Mesa compiles
+ * lighting into the vertex program, which is not an affine map, so this driver
+ * interprets those draws on the CPU today.  Each arm draws one quad under
+ * glOrtho with a known normal and light, and reads its centre; the expectation
+ * is the GL 1.x lighting equation worked in the arm comment.  Pixels prove
+ * correctness; Mesa's exit statistics say which path drew them.
+ *
+ * Light 0 is directional at eye (0,0,1,0) with diffuse (1,1,1), specular
+ * (1,1,1), ambient 0; the global ambient is (0.1,0.1,0.1); the material comes
+ * from glColor through GL_COLOR_MATERIAL (GL_AMBIENT_AND_DIFFUSE) unless an
+ * arm says otherwise.
+ *
+ * Arms (GLWCLIGHT_ARM=, default all):
+ *   facing    normal (0,0,1), colour (0.5,0.25,1): N.L = 1
+ *             -> 0.1*c + 1.0*c = 1.1c clamped: (0.55, 0.275, 1.0) -> 140/70/255
+ *   tilted    normal (0.6,0,0.8): N.L = 0.8 -> 0.9c: (0.45,0.225,0.9) -> 115/57/230
+ *   away      normal (0,0,-1): N.L clamps to 0 -> 0.1c: (0.05,0.025,0.1) -> 13/6/26
+ *   material  GL_COLOR_MATERIAL off, glMaterial diffuse (0.2,0.8,0.4) ambient
+ *             (0.5,0.5,0.5), normal (0,0,1): 0.1*(0.5) + 0.2/0.8/0.4 ->
+ *             (0.25,0.85,0.45) -> 64/217/115
+ *   specular  material specular (1,1,1) shininess 4, normal (0,0,1), light and
+ *             viewer both along +z so the half vector is (0,0,1): N.H = 1,
+ *             1^4 = 1 -> adds (1,1,1): white 255/255/255 on top of `facing`
+ *   emission  material emission (0,0.5,0), colour black: (0,0.5,0) -> 0/128/0
+ *
+ * Build and run on the blade (X must be UP):
+ *   gcc -O2 -Wall -Wextra -std=c99 -o glwclight glwclight.c -lGL -lX11 -lm
+ *   cd /root/mesa && meson devenv -C b-wildcat \
+ *      env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwclight
+ */
+#include <GL/gl.h>
+#include <GL/glx.h>
+#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TOL		8
+
+static int failures;
+static unsigned W, H;
+
+static void check(int ok, const char *what)
+{
+	printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		failures++;
+}
+
+static void expect_rgb(unsigned r, unsigned g, unsigned b, const char *what)
+{
+	unsigned char px[4];
+	char label[200];
+
+	glReadPixels((GLint)(W / 2), (GLint)(H / 2), 1, 1, GL_RGBA,
+		     GL_UNSIGNED_BYTE, px);
+	snprintf(label, sizeof(label), "%s: centre %u/%u/%u, GL says %u/%u/%u",
+		 what, px[0], px[1], px[2], r, g, b);
+	check(abs((int)px[0] - (int)r) <= TOL &&
+	      abs((int)px[1] - (int)g) <= TOL &&
+	      abs((int)px[2] - (int)b) <= TOL, label);
+}
+
+static void draw_quad(float nx, float ny, float nz, float r, float g, float b)
+{
+	/* GLWCLIGHT_GREY=1 clears to 64/64/64 so "drawn black" and "not
+	 * drawn" read differently at the centre pixel. */
+	glClearColor(getenv("GLWCLIGHT_GREY") ? 0.25f : 0.0f,
+		     getenv("GLWCLIGHT_GREY") ? 0.25f : 0.0f,
+		     getenv("GLWCLIGHT_GREY") ? 0.25f : 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	if (getenv("GLWCLIGHT_NOCM")) {
+		const GLfloat m[4] = { r, g, b, 1.0f };
+
+		glDisable(GL_COLOR_MATERIAL);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, m);
+	}
+	glColor3f(r, g, b);
+	glBegin(GL_QUADS);
+	glNormal3f(nx, ny, nz);
+	glVertex3f(-1.0f, -1.0f, -1.0f);
+	glVertex3f( 1.0f, -1.0f, -1.0f);
+	glVertex3f( 1.0f,  1.0f, -1.0f);
+	glVertex3f(-1.0f,  1.0f, -1.0f);
+	glEnd();
+	glFinish();
+}
+
+int main(void)
+{
+	static int attribs[] = {
+		GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 16,
+		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
+	};
+	static const char *const names[] = {
+		"facing", "tilted", "away", "material", "specular", "emission"
+	};
+	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	static const GLfloat black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	static const GLfloat global_ambient[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+	static const GLfloat mat_diffuse[4] = { 0.2f, 0.8f, 0.4f, 1.0f };
+	static const GLfloat mat_ambient[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+	static const GLfloat mat_emission[4] = { 0.0f, 0.5f, 0.0f, 1.0f };
+	Display *dpy;
+	XVisualInfo *vi;
+	GLXContext ctx;
+	XSetWindowAttributes swa;
+	Window win;
+	const char *renderer, *arm;
+	unsigned arm_index, arm_first = 0, arm_end = 6;
+	int native;
+
+	arm = getenv("GLWCLIGHT_ARM");
+	if (arm && *arm) {
+		unsigned k;
+
+		for (k = 0; k < 6; k++)
+			if (!strcmp(arm, names[k]))
+				break;
+		if (k == 6) {
+			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
+					"material, specular or emission\n");
+			return 2;
+		}
+		arm_first = k;
+		arm_end = k + 1;
+	}
+
+	dpy = XOpenDisplay(NULL);
+	if (!dpy) {
+		fprintf(stderr, "glwclight: cannot open DISPLAY (X must be up)\n");
+		return 1;
+	}
+	W = (unsigned)DisplayWidth(dpy, DefaultScreen(dpy));
+	H = (unsigned)DisplayHeight(dpy, DefaultScreen(dpy));
+	vi = glXChooseVisual(dpy, DefaultScreen(dpy), attribs);
+	if (!vi) {
+		fprintf(stderr, "glwclight: no double-buffered RGBA visual\n");
+		return 1;
+	}
+	ctx = glXCreateContext(dpy, vi, NULL, True);
+	memset(&swa, 0, sizeof(swa));
+	swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen),
+				       vi->visual, AllocNone);
+	swa.event_mask = ExposureMask | StructureNotifyMask;
+	win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 0, 0, W, H, 0,
+			    vi->depth, InputOutput, vi->visual,
+			    CWColormap | CWEventMask, &swa);
+	XStoreName(dpy, win, "glwclight");
+	XMapWindow(dpy, win);
+	XSync(dpy, False);
+	if (!ctx || !glXMakeCurrent(dpy, win, ctx)) {
+		fprintf(stderr, "glwclight: context/make-current failed\n");
+		return 1;
+	}
+	renderer = (const char *)glGetString(GL_RENDERER);
+	printf("GL_RENDERER: %s\nwindow     : %ux%u\n",
+	       renderer ? renderer : "(null)", W, H);
+	native = renderer && strstr(renderer, "native draw submission") != NULL;
+	check(native, "the native draw path is installed");
+	if (!native) {
+		printf("== FAIL: not measuring the hardware ==\n");
+		return 1;
+	}
+
+	glViewport(0, 0, (GLsizei)W, (GLsizei)H);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrtho(-2.0, 2.0, -2.0, 2.0, 0.0, 20.0);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_TEXTURE_2D);
+	glShadeModel(GL_SMOOTH);
+
+	glEnable(GL_LIGHTING);
+	glEnable(GL_LIGHT0);
+	glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+	/* Diagnostics: GLWCLIGHT_DARK=1 makes the light black (only the global
+	 * ambient survives); GLWCLIGHT_NOCM=1 replaces GL_COLOR_MATERIAL with
+	 * glMaterial of the same values in the tracked arms; GLWCLIGHT_GREY=1
+	 * clears to 64/64/64 so "drawn black" and "not drawn" differ. */
+	glLightfv(GL_LIGHT0, GL_DIFFUSE, getenv("GLWCLIGHT_DARK") ? black : white);
+	glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+	glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+	glLightModelfv(GL_LIGHT_MODEL_AMBIENT, global_ambient);
+	glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, 0);
+	glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, 0);
+
+	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
+		printf("\n-- %s arm --\n", names[arm_index]);
+		glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+		glEnable(GL_COLOR_MATERIAL);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, black);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, black);
+		glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+
+		switch (arm_index) {
+		case 0:	/* facing */
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(140, 70, 255, "N.L = 1, ambient 0.1");
+			break;
+		case 1:	/* tilted */
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(115, 57, 230, "N.L = 0.8, ambient 0.1");
+			break;
+		case 2:	/* away */
+			draw_quad(0.0f, 0.0f, -1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(13, 6, 26, "N.L clamped to 0, ambient 0.1");
+			break;
+		case 3:	/* material */
+			glDisable(GL_COLOR_MATERIAL);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mat_diffuse);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mat_ambient);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(64, 217, 115, "glMaterial diffuse/ambient");
+			break;
+		case 4:	/* specular */
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 4.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(255, 255, 255, "N.H = 1 specular saturates");
+			break;
+		case 5:	/* emission */
+			glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, mat_emission);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+			expect_rgb(0, 128, 0, "emission alone");
+			break;
+		}
+		glXSwapBuffers(dpy, win);
+	}
+
+	printf(failures ? "== FAIL: %d failure(s) ==\n"
+			: "== PASS: %d failure(s) ==\n", failures);
+	glXMakeCurrent(dpy, None, NULL);
+	glXDestroyContext(dpy, ctx);
+	XDestroyWindow(dpy, win);
+	XFree(vi);
+	XCloseDisplay(dpy);
+	return failures ? 1 : 0;
+}
