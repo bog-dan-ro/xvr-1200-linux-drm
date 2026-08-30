@@ -14,7 +14,7 @@ or nearly lost once:
 | `piglit_triage.py` | groups a result set's failures by cause |
 | `*.txt` | iteration subsets: small named test lists for fast loops |
 
-## piglit-local.diff -- three fixes to piglit, not to the driver
+## piglit-local.diff -- four fixes to piglit, not to the driver
 
 **`tests/texturing/streaming-texture-leak.c` -- big-endian.**  The texture is
 filled by storing the host int `0x0000ff00` and uploaded as
@@ -34,7 +34,22 @@ GLSL" and lets the caller's version check skip the test.
 
 **`tests/gbm/gbm-multi-plane.c`** -- one-line build fix.
 
-These are piglit bugs on a big-endian GL 1.3 host, not driver bugs.  Keep them
+**`tests/general/depth-clear-with-copy.c` -- NPOT window (added 2026-08-30, NOT yet
+run on hardware).**  The profile's one `crash` is this test aborting on its own
+`assert(glCheckFramebufferStatus == GL_FRAMEBUFFER_COMPLETE)`: it asks
+`glTexStorage2D` for a `GL_DEPTH_COMPONENT24` texture at piglit's default
+160x160 window size, which is NPOT, and this GL 1.3 host has no
+`ARB_texture_non_power_of_two`, so Mesa raises `GL_INVALID_VALUE` ("invalid
+width, height or depth", captured in `a8_fc_merge`'s results.json) and the FBO is
+incomplete.  The test requires `ARB_copy_image` and `ARB_framebuffer_object` but
+never NPOT, so it is a missing requirement in the test, not a driver defect.  The
+patch sets a 128x128 window so the test runs for real instead of skipping.  It
+`git apply --check`s cleanly against the blade's tree (`eb4814a7`); it was not
+applied there because another session's baseline run was in flight, so its first
+result -- pass or fail, either a real result in place of a crash -- is still to be
+taken.  Depth-only FBO rendering is a softpipe path here.
+
+These are piglit bugs on a big-endian, NPOT-less GL 1.3 host, not driver bugs.  Keep them
 separate from driver findings: a result set is only quotable if it records which
 of them were applied.
 
