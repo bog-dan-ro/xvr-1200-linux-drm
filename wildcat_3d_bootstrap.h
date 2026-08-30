@@ -987,6 +987,363 @@ wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
 	return 0;
 }
 
+/* ---- A8: hardware fast clear (tag-plane clear) --------------------------
+ *
+ * Three frames, all kernel-built.  The ARM frame is the ordinary clear above
+ * with three insertions: the 0x6407c000 fast-clear register group, the
+ * 0x6e00007f gradient block, and a 0x13 ControlPlanesFill in place of the
+ * 0x11000000 RectangleFill.  Words 03..18 are byte-identical to the ordinary
+ * clear, which is already hardware-proved on this board.
+ *
+ * Evidence.  RHEL3 ICDClear@00010dd4 emits 0x6407c000 with exactly these five
+ * payloads in this order; CGClearFC@00011eb8 emits the 0x13 triple per rect.
+ * Solaris ogl_ifb_fast_clear@0011c684 computes the same operation word rather
+ * than using a literal, which is what pins the selector arithmetic below.
+ * The vendor register names are in /solaris9/jfb itself: ifb_save_fastclear@0011b25c
+ * passes "cougar->FastClearEnable" .. "cougar->FastClearStencil" (strings at
+ * 0x00129dc0..0x00129e28) against display-register offsets 0x358..0x368, i.e.
+ * exactly CG_FASTCLREN..CG_FASTCLRSTEN.
+ *
+ * The FILL and QUIESCE frames take only a `struct wc3d_fastclear_tag` and never
+ * a `struct wc3d_target`, deliberately: they must remain emittable at teardown,
+ * modeset and file-close time, when the target that armed the tag may already
+ * be gone.  A tag that cannot be retired is the failure this whole feature is
+ * built to avoid.
+ *
+ * What is NOT copied from either vendor, and why:
+ *  - Solaris's tag-expansion self-blits (0x33f01002 / 0x39001002 / 0x3b001002).
+ *    They depend on an inferred "tag expands on read" semantic that no
+ *    instruction in any binary states.  We materialize by re-emitting the fill
+ *    we deferred, which is correct by construction.
+ *  - the 0x6d texture-stage bracket, which is raster-copy hygiene around those
+ *    blits, not part of arming.
+ *  - Solaris's 0x130E0000 (its PM replay's control-plane reset): it enables
+ *    planes 1..3 with data 0, and nothing explains why it resets plane 1.
+ */
+
+#define WC3D_FASTCLEAR_ARM_WORDS	38u
+#define WC3D_FASTCLEAR_FILL_WORDS	45u
+#define WC3D_FASTCLEAR_QUIESCE_WORDS	12u
+
+/*
+ * CG_FASTCLREN.  Bit 31 is a base/global enable the vendor seeds once and every
+ * later mask preserves (Solaris ogl_ifb_init_default_state seeds ctx+0x9c =
+ * 0x80000000 under a run-once sentinel); bit 8 is the depth enable; bits 0..7
+ * are the stencil plane mask.  RHEL3 CGLoadFastClearStructure@000118a8 builds
+ * the same word.  v1 never arms stencil, so bits 0..7 are always zero here.
+ */
+#define WC3D_FASTCLEAR_EN_BASE		0x80000000u
+#define WC3D_FASTCLEAR_EN_DEPTH		0x00000100u
+
+struct wc3d_fastclear_tag {
+	wc3d_u32 armed;			/* 0 = nothing outstanding */
+	wc3d_u32 buffers;		/* WC3D_CLEAR_* actually armed */
+	wc3d_u32 clear_color;
+	wc3d_u32 clear_depth;
+	wc3d_u32 color_write_mask;
+	wc3d_u32 stencil_word;
+	wc3d_u32 color_mode;		/* the ColorMode the tag was armed with */
+	wc3d_u32 op_word;		/* the exact 0x13 word emitted */
+	wc3d_u32 rect_origin;
+	wc3d_u32 rect_extent;
+	wc3d_u32 plane_mask_control;
+	/*
+	 * What CG_FASTCLREN is left holding after the untag.  RHEL3 writes a
+	 * literal 0 at all five of its cleanup sites, but this board RESTS at
+	 * 0x80000000 (measured 2026-08-29: BAR1 0x8358 reads 0x80000000 twice
+	 * running on an idle board, with 0x835c = 0xffffffff and 0x8360 =
+	 * 0xffffffdf).  Nothing in our driver ever writes 0x20d6, so a literal 0
+	 * would PERSISTENTLY change a register we did not set -- exactly the
+	 * cross-process register-leak class this project has already been bitten
+	 * by.  Default therefore restores the observed resting value, keeping
+	 * only the base enable and clearing the depth/stencil pending bits;
+	 * WC3D_FASTCLEAR_EN_BASE and RHEL3's 0 are both selectable.
+	 */
+	wc3d_u32 disarm_value;
+	/* The exact CG_FASTCLREN the ARM emitted; the materialize re-arms with
+	 * it so the fill expands tags instead of repainting the surface. */
+	wc3d_u32 fastclr_en;
+};
+
+/*
+ * The operation word.  Solaris builds it arithmetically at 0011d520-0011d558 /
+ * 0011d690 / 0011d6b8 / 0011d718: imageBit = (ColorMode & 0x01000000) >> 24;
+ * sel = 0; if (ColorMode & 4) sel = imageBit + 1; if (ColorMode & 8)
+ * sel += ((imageBit + 1) & 1) + 1.  Bits 23:16 of a ControlPlanesFill are a
+ * per-plane write-enable mask and bits 15:8 the per-plane data byte, so this is
+ * the data == enable special case (__CGControlPlanesFillRequestHeaders at
+ * /clean/rhel3_wildcat_kernel_driver 0x00049760 is the general form).
+ *
+ * For our targets: WC3D_CLEAR_MODE_DISPLAY (bit 2, no bit 24) -> sel 1 ->
+ * 0x13040400, and with WC3D_COLOR_MODE_IMAGE1 -> sel 2 -> 0x13080800.  Those
+ * are exactly the two literals RHEL3 CGClearFC selects between on its drawable
+ * flag bit 0, which is what closes the formula.  Never hard-code them: the
+ * selector must follow whatever ColorMode the fill itself uses, or the tag
+ * lands in an image the fill does not write.
+ */
+static inline wc3d_u32 wc3d_fastclear_op_word(wc3d_u32 color_mode)
+{
+	wc3d_u32 image_bit = (color_mode >> 24) & 1u;
+	wc3d_u32 sel = 0u;
+
+	if (color_mode & 4u)
+		sel = image_bit + 1u;
+	if (color_mode & 8u)
+		sel += ((image_bit + 1u) & 1u) + 1u;
+	return 0x13000000u | (sel << 10) | (sel << 18);
+}
+
+/*
+ * Fill in the tag a later FILL/QUIESCE will replay.  Returns -1 for every shape
+ * v1 refuses; the caller then emits the ordinary clear and nothing is armed.
+ *
+ * The refusals are the intersection of what both vendors accept, plus our own:
+ * colour is mandatory (RHEL3 CGLoadFastClearStructure requires the colour bit,
+ * and without it the emitted ColorMode is masked with 0xffffffe3 so the
+ * selector collapses to 0 and the operation enables no plane at all); stencil is
+ * refused because Solaris refuses it outright at 0011dfd4; pbuffer/explicit-base
+ * is refused because RHEL3 requires !(dwFlags & 0x100000) and Solaris requires
+ * nDrawableType != 2; a masked colour write is refused because neither vendor
+ * arms one outside its multisample path.
+ */
+static inline int
+wc3d_fastclear_tag_init(struct wc3d_fastclear_tag *tag,
+			const struct wc3d_target *target,
+			wc3d_u32 buffers, wc3d_u32 clear_color,
+			wc3d_u32 clear_depth, wc3d_u32 color_write_mask,
+			wc3d_u32 stencil_word)
+{
+	wc3d_u32 op;
+
+	tag->armed = 0;
+	if (!target->valid || target->num_cougars != 2 ||
+	    !target->width || !target->height ||
+	    target->width > 0xffffu || target->height > 0xffffu ||
+	    target->explicit_base ||
+	    !(buffers & WC3D_CLEAR_COLOR) ||
+	    (buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)) ||
+	    color_write_mask != 0xffffffffu ||
+	    stencil_word)
+		return -1;
+	op = wc3d_fastclear_op_word(target->clear_mode);
+	/* Selector 0 enables no control plane; there would be nothing to untag. */
+	if (!(op & 0x00ff0000u))
+		return -1;
+	tag->buffers = buffers;
+	tag->clear_color = clear_color;
+	tag->clear_depth = (buffers & WC3D_CLEAR_DEPTH) ? clear_depth : 0u;
+	tag->color_write_mask = color_write_mask;
+	tag->stencil_word = stencil_word;
+	tag->color_mode = target->clear_mode;
+	tag->op_word = op;
+	tag->rect_origin = 0u;
+	tag->rect_extent = (target->height << 16) | target->width;
+	tag->plane_mask_control = target->plane_mask_control;
+	tag->disarm_value = WC3D_FASTCLEAR_EN_BASE;
+	tag->fastclr_en = WC3D_FASTCLEAR_EN_BASE |
+			  ((buffers & WC3D_CLEAR_DEPTH) ?
+			   WC3D_FASTCLEAR_EN_DEPTH : 0u);
+	return 0;
+}
+
+/* ARM: 38 words.  Emits the state, arms the five fast-clear registers, and
+ * tags the control planes.  Nothing is drawn. */
+static inline int
+wc3d_build_fastclear_arm(struct wc3d_writer *writer,
+			 const struct wc3d_fastclear_tag *tag)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 depth = tag->clear_depth;
+	wc3d_u32 color = tag->clear_color;
+	wc3d_u32 enable = tag->fastclr_en;
+
+	if (!tag->rect_extent ||
+	    wc3d_put(writer, 0x00400025) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    /* bank 0x61 bits 0,12,19: CG_GCR, CG_DEPTH, CG_PCI_FG_COLOR */
+	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, depth) ||
+	    wc3d_put(writer, color) ||
+	    /* bank 0x63 bits 7,9,14,15 */
+	    wc3d_put(writer, 0x6300c280) ||
+	    wc3d_put(writer, (tag->buffers & WC3D_CLEAR_DEPTH) ?
+		      0x80000000 : 0x00000000) ||
+	    wc3d_put(writer, tag->stencil_word) ||
+	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, tag->color_write_mask) ||
+	    /* bank 0x64 bits 0,1,8,9 */
+	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, tag->plane_mask_control) ||
+	    wc3d_put(writer, tag->color_mode) ||
+	    /* bank 0x64 bits 14..18: the five fast-clear registers.  Byte-for-byte
+	     * RHEL3 ICDClear@000113db, and kept a SEPARATE group from 0x64000303
+	     * for exactly that reason. */
+	    wc3d_put(writer, 0x6407c000) ||
+	    wc3d_put(writer, enable) ||
+	    wc3d_put(writer, tag->color_write_mask) ||
+	    wc3d_put(writer, color) ||
+	    wc3d_put(writer, depth) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    /* bank 0x6e "LoadFastClearGradiengRegs" (the vendor's own spelling).
+	     * REQUIRED on this silicon: RHEL3 gates the whole block on
+	     * hwConfig.dwFscPllType > 2 and the XVR-1200 is 3.  The seven register
+	     * indices behind mask 0x7f are UNKNOWN in every binary we have read,
+	     * so emit this exact mask with these exact flat words or nothing --
+	     * any other mask writes registers we cannot name. */
+	    wc3d_put(writer, 0x6e00007f) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, (color & 0x000000ffu) << 12) ||
+	    wc3d_put(writer, ((color >> 8) & 0xffu) << 12) ||
+	    wc3d_put(writer, ((color >> 16) & 0xffu) << 12) ||
+	    wc3d_put(writer, (color & 0x000000ffu) << 12) ||
+	    wc3d_put(writer, ((color >> 8) & 0xffu) << 12) ||
+	    wc3d_put(writer, ((color >> 16) & 0xffu) << 12) ||
+	    wc3d_put(writer, tag->op_word) ||
+	    wc3d_put(writer, tag->rect_origin) ||
+	    wc3d_put(writer, tag->rect_extent) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_FASTCLEAR_ARM_WORDS)
+		return -1;
+	return 0;
+}
+
+/* FILL: 26 words.  The deferred ordinary clear.  Disarms CG_FASTCLREN FIRST so
+ * the fill below cannot be intercepted or re-tagged, then performs exactly the
+ * RectangleFill the ARM deferred, with the values captured at arm time. */
+static inline int
+wc3d_build_fastclear_fill(struct wc3d_writer *writer,
+			  const struct wc3d_fastclear_tag *tag)
+{
+	wc3d_u32 start = writer->count;
+
+	wc3d_u32 image1 = tag->color_mode & WC3D_COLOR_MODE_IMAGE1;
+	wc3d_u32 no_alpha = tag->color_mode & WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	/*
+	 * The two passes RHEL3 uses, mirrored: its `dwFlags & 4` selects which
+	 * image is current and swaps the pair, which for us is the IMAGE1 bit of
+	 * the ColorMode the tag was armed with.
+	 */
+	wc3d_u32 mode1 = no_alpha | (image1 ? 0x02000208u : 0x02000104u);
+	wc3d_u32 mode2 = no_alpha | (image1 ? 0x00000104u : 0x00000208u);
+
+	if (!tag->rect_extent ||
+	    wc3d_put(writer, 0x0040002c) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    /*
+	     * CG_GCR = 0x00200000, then bank 0x63 bits 7/9/15/16 all ZERO --
+	     * crucially CG_IMGWRTMASK = 0.  With no colour write mask the
+	     * RectangleFill below writes NOTHING directly; the only pixels it can
+	     * reach are the ones the fast-clear tag expands, which is what leaves
+	     * drawn geometry untouched.  This is the whole mechanism, and getting
+	     * it wrong (a full 0xffffffff write mask) is what repainted the frame
+	     * and took most of the GL suite red.
+	     */
+	    wc3d_put(writer, 0x61000001) ||
+	    wc3d_put(writer, 0x00200000) ||
+	    wc3d_put(writer, 0x63018280) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    /* CG_WNDORG / CG_DSKTPCLPCTRL / CG_MSKCTRL, exactly as RHEL3 frames
+	     * it: the window origin carries (bottom - 1) << 16 | left. */
+	    wc3d_put(writer, 0x64000103) ||
+	    wc3d_put(writer, ((tag->rect_extent >> 16) - 1u) << 16) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00030000) ||
+	    /* pass 1: current image, with the tag's ARMED enable */
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x64004200) ||
+	    wc3d_put(writer, mode1) ||
+	    wc3d_put(writer, tag->fastclr_en) ||
+	    wc3d_put(writer, 0x11000000) ||
+	    wc3d_put(writer, tag->rect_origin) ||
+	    wc3d_put(writer, tag->rect_extent) ||
+	    /* pass 2: the other image, with nothing pending */
+	    wc3d_put(writer, 0x64004200) ||
+	    wc3d_put(writer, mode2) ||
+	    wc3d_put(writer, WC3D_FASTCLEAR_EN_BASE) ||
+	    wc3d_put(writer, 0x11000000) ||
+	    wc3d_put(writer, tag->rect_origin) ||
+	    wc3d_put(writer, tag->rect_extent) ||
+	    /* epilogue: RHEL3's disarm, with the residual (here always none) */
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x64004000) ||
+	    wc3d_put(writer, tag->disarm_value) ||
+	    /*
+	     * Put back the fragment state this frame changed.  RHEL3 can leave it
+	     * dirty because its cleanup is spliced into a stream whose caller
+	     * re-establishes state immediately; ours is a standalone submission,
+	     * so CG_GCR 0x00200000 and CG_IMGWRTMASK 0 would persist into the next
+	     * draw.  Measured: without this, glnativetexborder renders wrong
+	     * texels while fastclear=0 passes.  These are the same resting values
+	     * the ordinary clear emits.
+	     */
+	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x6300c280) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, 0xffffffff) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_FASTCLEAR_FILL_WORDS)
+		return -1;
+	return 0;
+}
+
+/* QUIESCE: 12 words.  Untag the control planes with a data byte of 0, then
+ * disarm CG_FASTCLREN.  Always emitted in the SAME submission as the fill, and
+ * unconditionally before modeset, suspend, file close and teardown.
+ *
+ * Disarming the enable does not by itself untag the planes, which is why the
+ * untag comes first; RHEL3 orders its cleanup the same way (materialize, zero
+ * the screen record, then 0x64004000 with the now-zero flags).  The untag's
+ * FORM is proved by __CGControlPlanesFillRequestHeaders, and data-0 fills are
+ * attested at three vendor sites (ddx ifbClearScreen 0x130F0000 / 0x13100000,
+ * jfb 0x130E0000) -- but this exact value is not a literal in any binary.  See
+ * the open risks in the findings before trusting it on hardware.
+ */
+static inline int
+wc3d_build_fastclear_quiesce(struct wc3d_writer *writer,
+			     const struct wc3d_fastclear_tag *tag)
+{
+	wc3d_u32 start = writer->count;
+
+	if (!tag->rect_extent || !(tag->op_word & 0x00ff0000u) ||
+	    wc3d_put(writer, 0x0040000b) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    /* same enable byte as the arm, data byte 0 */
+	    wc3d_put(writer, 0x13000000u | (tag->op_word & 0x00ff0000u)) ||
+	    wc3d_put(writer, tag->rect_origin) ||
+	    wc3d_put(writer, tag->rect_extent) ||
+	    wc3d_put(writer, 0x64004000) ||
+	    wc3d_put(writer, tag->disarm_value) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_FASTCLEAR_QUIESCE_WORDS)
+		return -1;
+	return 0;
+}
+
 static inline int
 wc3d_build_fragment_clear(struct wc3d_writer *writer,
 			  const struct wc3d_target *target,

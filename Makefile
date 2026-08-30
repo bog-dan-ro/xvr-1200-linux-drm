@@ -33,6 +33,7 @@ SCANOUT_ORACLE := tests/check_wc_scanout
 MSAA_ORACLE   := tests/check_wc3d_msaa
 ACCUM_ORACLE  := tests/check_wc3d_accum
 PLL_ORACLE    := tests/check_wc_pll
+FASTCLR_ORACLE := tests/check_wc3d_fastclear
 # The Mesa Gallium driver carries byte-identical copies of the client emitter
 # and of the Cougar register map it includes.
 MESA_CLIENT   := ../mesa/src/gallium/drivers/wildcat/wildcat_3d_client.h
@@ -51,7 +52,7 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
 	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE) \
-		$(ACCUM_ORACLE)
+		$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE)
 
 $(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
@@ -72,17 +73,21 @@ $(ACCUM_ORACLE): tests/check_wc3d_accum.c wildcat_3d_bootstrap.h
 $(PLL_ORACLE): tests/check_wc_pll.c wildcat_pll.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
+$(FASTCLR_ORACLE): tests/check_wc3d_fastclear.c wildcat_3d_bootstrap.h
+	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
+
 # The kernel-prefix oracle, client-emitter oracle, pure scanout-position oracle,
 # and a check that none of Mesa's FOUR vendored copies -- the client emitter,
 # the Cougar register map and the two copies of the ABI header -- has drifted.
 oracle: $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE) \
-	$(ACCUM_ORACLE) $(PLL_ORACLE)
+	$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE)
 	python3 tests/check_wc3d_bootstrap.py ./$(ORACLE_BIN)
 	./$(CLIENT_ORACLE)
 	./$(SCANOUT_ORACLE)
 	./$(MSAA_ORACLE)
 	./$(ACCUM_ORACLE)
 	./$(PLL_ORACLE)
+	./$(FASTCLR_ORACLE)
 	@if [ -f $(MESA_CLIENT) ]; then \
 		cmp wildcat_3d_client.h $(MESA_CLIENT) && \
 		echo "PASS: Mesa's vendored client emitter matches"; \

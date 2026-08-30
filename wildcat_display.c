@@ -292,6 +292,18 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 		 * proven), so it stays at gsr_main from here on. */
 		wc_write_gsr(wc, wc->gsr_main);
 
+		/*
+		 * A8: retire any outstanding GL fast-clear TAG before this
+		 * modeset.  The modeset fast-clear below reinitialises the very
+		 * control planes a tag lives in, so a tag left armed across it
+		 * describes planes that no longer mean what it assumed.  This is
+		 * the boundary rank 4 crossed with state outstanding: its next
+		 * insmod took an unrecoverable bus error in this function.
+		 * Distinct mechanism from wc_fast_clear() below -- do not merge.
+		 */
+		if (wc->context3d.fastclear.armed)
+			wc_3d_fastclear_retire(wc);
+
 		/* Engine FAST-CLEAR: reinitialise the hidden per-pixel
 		 * sample/WID/buffer tags — REQUIRED after every modeset,
 		 * else the IMAGE plane scans out as tile garbage. */

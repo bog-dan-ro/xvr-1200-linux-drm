@@ -648,4 +648,21 @@ static_assert((WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_MSBUFWRTBASE) |
 	       WC_CG_LOAD(0x64, CG_PIXELBUFRDBASE)) == 0x64083fffu,
 	      "0x64083fff = the bootstrap's whole fragment-system load");
 
+/* A8 hardware fast clear.  The five dedicated registers are a contiguous run
+ * 0x20d6..0x20da = bank-0x64 bits 14..18, so the group word is 0x6407c000 --
+ * byte-identical to what RHEL3 ICDClear@00010dd4 emits.  Solaris
+ * ogl_ifb_fast_clear@0011c684 and the jfb PM replay ifb_restore_fastclear@0011b3e4
+ * both prepend CG_PLSCTRL (bit 9) to the same run, giving 0x6407c200; because
+ * 9 < 14 the colour mode is the FIRST payload.  The single-register disarm
+ * 0x64004000 is RHEL3's, emitted at five cleanup sites.  All three are asserted
+ * here so a wrong window base is a build failure, not a wedged board. */
+static_assert(WC_CG_LOAD_RANGE(0x64, CG_FASTCLREN, CG_FASTCLRSTEN) ==
+	      0x6407c000u, "0x6407c000 = the five fast-clear registers");
+static_assert(WC_CG_LOAD(0x64, CG_FASTCLREN) == 0x64004000u,
+	      "0x64004000 = the fast-clear enable alone (RHEL3's disarm)");
+static_assert((WC_CG_LOAD(0x64, CG_PLSCTRL) |
+	       WC_CG_LOAD_RANGE(0x64, CG_FASTCLREN, CG_FASTCLRSTEN)) ==
+	      0x6407c200u,
+	      "0x6407c200 = colour mode then the five fast-clear registers");
+
 #endif /* _WILDCAT_COUGAR_REGS_H_ */

@@ -305,6 +305,23 @@ struct wc_3d_context {
 	/* The explicit offscreen target is one kernel reservation shared by the
 	 * device.  Its binding is therefore exclusive and restored on close. */
 	struct drm_file *target_owner;
+	/*
+	 * A8 hardware fast clear.  An armed tag means the colour (and optionally
+	 * depth) of the whole target exists ONLY as control-plane tags -- nothing
+	 * wrote the colour planes.  Measured 2026-08-29: engine readback and
+	 * SCANOUT both resolve a tag, so neither needs materializing; the CPU
+	 * BAR0 aperture does NOT, so every CPU-visible consumer must retire the
+	 * tag first.  `owner` exists so a file that dies mid-tag cannot leave one
+	 * outstanding: wildcat_postclose() retires unconditionally, which is the
+	 * leak the Solaris kernel has by design (its release is conditional on the
+	 * CLOSING thread's ktid matching the ACQUIRING thread's).
+	 */
+	struct wc3d_fastclear_tag fastclear;
+	struct drm_file *fastclear_owner;
+	u64 fastclear_generation;
+	/* Quotability: a run only counts if these say the path was taken. */
+	u64 fastclear_armed_count;
+	u64 fastclear_retired_count;
 	/* Set by DRAW and CLEAR, cleared by SWAP: a swap with this false has no
 	 * new frame to present, so it keeps showing the current one. */
 	bool drawn_since_swap;
@@ -658,6 +675,8 @@ void wc_mark_write(struct pci_dev *pdev, u8 mark);
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;
 extern int param_readback_probe, param_present_probe, param_display_target;
+extern int param_fastclear_probe;
+extern int param_fastclear;
 extern int param_pbuffer_bar0_probe;
 extern int param_msaa_probe;
 extern int param_readback_engine;
@@ -782,6 +801,24 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 *out_words,
 			      bool *out_first_use,
 			      bool *out_execute_table);
+int wc_3d_build_fastclear_arm_locked(struct wildcat_device *wc, __le32 *dst,
+				     u32 capacity_words,
+				     const struct wc3d_target *target,
+				     const struct wc3d_fastclear_tag *tag,
+				     bool first_use, u32 *out_words);
+int wc_3d_build_fastclear_retire_locked(struct wildcat_device *wc, __le32 *dst,
+					u32 capacity_words,
+					const struct wc3d_target *target,
+					const struct wc3d_fastclear_tag *tag,
+					u32 *out_words);
+int wc_3d_fastclear_retire_locked(struct wildcat_device *wc);
+int wc_3d_fastclear_retire(struct wildcat_device *wc);
+int wc_3d_build_fastclear_probe_locked(struct wildcat_device *wc, __le32 *dst,
+			     u32 capacity_words, u32 mode, u32 buffers,
+			     u32 clear_color, u32 clear_depth,
+			     u32 color_write_mask, bool alpha_buffer,
+			     u32 stencil_word,
+			     u32 *out_words, bool *out_first_use);
 int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 capacity_words, u32 buffers,
 			     u32 clear_color, u32 clear_depth,

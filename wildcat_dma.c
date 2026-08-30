@@ -1278,6 +1278,12 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 		return -EIO;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * A8: this consumer can expose the colour planes to a reader that does
+	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
+	 * tag belongs to.  Materialize first.
+	 */
+	wc_3d_fastclear_retire_locked(wc);
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
@@ -3007,6 +3013,12 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * A8: this consumer can expose the colour planes to a reader that does
+	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
+	 * tag belongs to.  Materialize first.
+	 */
+	wc_3d_fastclear_retire_locked(wc);
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
@@ -3032,6 +3044,12 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc)
 	int ret;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * A8: this consumer can expose the colour planes to a reader that does
+	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
+	 * tag belongs to.  Materialize first.
+	 */
+	wc_3d_fastclear_retire_locked(wc);
 	ret = wc_msaa_disable_locked(wc);
 	if (ret && wc->context3d.msaa_active) {
 		/* A failed cleanup whose routing/base restore nevertheless completed
@@ -3081,6 +3099,12 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 		return -E2BIG;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * A8: this consumer can expose the colour planes to a reader that does
+	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
+	 * tag belongs to.  Materialize first.
+	 */
+	wc_3d_fastclear_retire_locked(wc);
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
@@ -3144,6 +3168,95 @@ out:
  * case the builder installs the context/target bootstrap but deliberately
  * leaves the primitive execute table for the first DRAW.
  */
+/*
+ * Materialize an outstanding fast-clear tag and disarm it, then leave the
+ * device in the state it would have been in had the clear been an ordinary
+ * fill.  Caller holds dma_mutex.
+ *
+ * WHO MUST CALL THIS, and who deliberately must NOT.  Measured 2026-08-29:
+ *
+ *   engine readback  - NO.  Proven to resolve a tag (an arm-only clear with no
+ *                      fill reads back as the clear colour, every pixel).
+ *   swap / present   - NO.  SCANOUT is proven to resolve a tag: with the colour
+ *                      existing only as a tag, the display produced MISR
+ *                      signatures bit-identical to an ordinary fill's, against a
+ *                      passing positive control.  Retiring here would cost
+ *                      arm+fill on every frame and make A8 a net regression.
+ *   a later full-target clear - NO.  v1 arms the whole target, so a new clear
+ *                      supersedes the old tag completely; re-arming is correct
+ *                      and skips the fill entirely.  This is where the win comes
+ *                      from in a clear-every-frame workload.
+ *   anything CPU-visible - YES.  A raw BAR0 aperture read does NOT resolve a
+ *                      tag (`2048/2048 differ`), so 2D operations, uploads, CPU
+ *                      mappings and the fbdev flush must see real planes.
+ *   target / MSAA / double-buffer change, modeset, suspend, file close,
+ *   teardown             - YES.  A tag must never outlive the target that armed
+ *                      it or the file that owns it; the vendor's own leak is
+ *                      exactly this, and rank 4 died with state outstanding
+ *                      across a module reload.
+ */
+int wc_3d_fastclear_retire_locked(struct wildcat_device *wc)
+{
+	u32 command_words;
+	int ret;
+
+	lockdep_assert_held(&wc->dma_mutex);
+	if (!wc->context3d.fastclear.armed)
+		return 0;
+	/*
+	 * If the engine is gone we cannot materialize.  Drop the tag rather than
+	 * spin: the planes are already unreachable, and keeping it armed would
+	 * only make every later consumer retry a submission that cannot work.
+	 */
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping) ||
+	    wc_engine_is_wedged(wc) ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY) {
+		wc->context3d.fastclear.armed = 0;
+		wc->context3d.fastclear_owner = NULL;
+		return -EIO;
+	}
+
+	wc_ring_drain(wc);
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_build_fastclear_retire_locked(
+		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+		&wc->context3d.target, &wc->context3d.fastclear,
+		&command_words);
+	if (ret) {
+		/* Never leave a half-built frame: drop the tag and say so. */
+		wc->context3d.fastclear.armed = 0;
+		wc->context3d.fastclear_owner = NULL;
+		return ret;
+	}
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  command_words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	/*
+	 * Retire the bookkeeping whatever the submission did.  A tag we believe
+	 * is armed but cannot materialize is strictly worse than one we have
+	 * forgotten: every later consumer would retry the same failing frame.
+	 */
+	wc->context3d.fastclear.armed = 0;
+	wc->context3d.fastclear_owner = NULL;
+	if (ret)
+		return ret;
+	wc->context3d.machine_3d = true;
+	wc->context3d.drawn_since_swap = true;
+	wc->context3d.fastclear_retired_count++;
+	drm_dbg(&wc->drm, "FASTCLEAR retired: %u words\n", command_words);
+	return 0;
+}
+
+int wc_3d_fastclear_retire(struct wildcat_device *wc)
+{
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	ret = wc_3d_fastclear_retire_locked(wc);
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		u32 buffers, u32 clear_color, u32 clear_depth,
 		u32 color_write_mask, bool alpha_buffer, u32 stencil_word,
@@ -3153,6 +3266,9 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	u32 command_words;
 	u64 seq;
 	bool first_use;
+	struct wc3d_fastclear_tag fc_tag = { 0 };
+	struct wc3d_target fc_target;
+	bool armed_tag = false;
 	int ret;
 
 	*out_seq = 0;
@@ -3193,10 +3309,67 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	wc_write_gsr(wc, wc->gsr_main);
-	ret = wc_3d_build_clear_locked(
-		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
-		buffers, clear_color, clear_depth, color_write_mask, alpha_buffer,
-		stencil_word, &command_words, &first_use);
+	first_use = !wc->context3d.bootstrap_emitted;
+	fc_target = wc->context3d.target;
+	fc_target.alpha_buffer = alpha_buffer;
+	if (alpha_buffer) {
+		fc_target.color_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+		fc_target.clear_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	} else {
+		fc_target.color_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+		fc_target.clear_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	}
+	/*
+	 * A8 ladder steps 3-5.  Default off.  Every probe mode is self-retiring
+	 * (it always ends with the untag + CG_FASTCLREN disarm), so a tag can
+	 * never outlive this ioctl; a mode that cannot be built falls straight
+	 * back to the ordinary clear rather than emitting a partial frame.
+	 */
+	/*
+	 * A8 production path.  An eligible clear arms a tag instead of filling.
+	 * A previously armed tag is NOT retired first: v1 arms the whole target,
+	 * so this clear supersedes it completely.  That is where the win lives --
+	 * a clear-every-frame workload never pays a fill at all.
+	 */
+	ret = -EOPNOTSUPP;
+	if (param_fastclear && !param_fastclear_probe &&
+	    !wc->context3d.msaa_active &&
+	    (!wc->context3d.fastclear_owner ||
+	     wc->context3d.fastclear_owner == file) &&
+	    !wc3d_fastclear_tag_init(&fc_tag, &fc_target, buffers, clear_color,
+				     clear_depth, color_write_mask,
+				     stencil_word)) {
+		if (!wc_3d_build_fastclear_arm_locked(
+			    wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+			    &fc_target, &fc_tag, first_use, &command_words)) {
+			armed_tag = true;
+			ret = 0;
+		}
+	}
+	if (ret && param_fastclear_probe)
+		ret = wc_3d_build_fastclear_probe_locked(
+			wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+			param_fastclear_probe, buffers, clear_color, clear_depth,
+			color_write_mask, alpha_buffer, stencil_word,
+			&command_words, &first_use);
+	/*
+	 * Say out loud which path built the stream.  Without this a probe that
+	 * silently fell back to the ordinary fill is indistinguishable from a
+	 * working tag clear -- both leave the right pixels in the framebuffer,
+	 * and the fast-clear registers can carry a stale value from an earlier
+	 * run, so neither the pixels nor the registers are a discriminator.
+	 */
+	if (param_fastclear_probe)
+		drm_info(&wc->drm,
+			 "FASTCLEAR probe mode %d: %s (%u words, colour %08x)\n",
+			 param_fastclear_probe,
+			 ret ? "REFUSED -> ordinary clear" : "built",
+			 ret ? 0 : command_words, clear_color);
+	if (ret)
+		ret = wc_3d_build_clear_locked(
+			wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+			buffers, clear_color, clear_depth, color_write_mask,
+			alpha_buffer, stencil_word, &command_words, &first_use);
 	if (ret)
 		goto out;
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
@@ -3205,6 +3378,20 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	if (ret)
 		goto out;
 	wc->context3d.machine_3d = true;
+	/*
+	 * Publish ownership only AFTER the arm frame has actually been
+	 * submitted.  The vendor does the same (Solaris sets its owner word
+	 * downstream of ogl_ifb_fast_clear's success return); publishing first
+	 * would let a consumer retire a tag the engine never saw.
+	 */
+	if (armed_tag) {
+		wc->context3d.fastclear = fc_tag;
+		wc->context3d.fastclear.armed = 1;
+		wc->context3d.fastclear_armed_count++;
+		wc->context3d.fastclear_owner = file;
+		wc->context3d.fastclear_generation =
+			wc->context3d.target_generation;
+	}
 
 	wc_3d_state_queued_locked(wc, first_use, false, 0);
 	seq = ++wc->submit_seq_next;
@@ -4264,6 +4451,12 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * A8: this consumer can expose the colour planes to a reader that does
+	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
+	 * tag belongs to.  Materialize first.
+	 */
+	wc_3d_fastclear_retire_locked(wc);
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
@@ -4357,6 +4550,12 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * A8: this consumer can expose the colour planes to a reader that does
+	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
+	 * tag belongs to.  Materialize first.
+	 */
+	wc_3d_fastclear_retire_locked(wc);
 	if (READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;

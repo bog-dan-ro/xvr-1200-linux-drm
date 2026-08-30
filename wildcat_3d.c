@@ -273,6 +273,206 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 	return 0;
 }
 
+/*
+ * A8 ladder steps 3-5.  Builds ONE self-retiring submission on the live display
+ * target: preamble, then the selected fast-clear frames, then the preamble
+ * again to restore the dynamic state the frames changed (exactly as the
+ * ordinary clear does).  Every mode ends with the QUIESCE frame, so the tag is
+ * always retired before the ioctl returns and can never be inherited by the
+ * next context, the next modeset or the next insmod.
+ *
+ * The RHEL3 area floor (ICDClear requires the selected area to be at least
+ * 90,000 pixels before choosing the fast variant) is deliberately NOT applied
+ * here: these are correctness probes, not a performance policy, and a small
+ * target is exactly what a focused test wants.  The floor belongs in the
+ * production path when it is built.
+ */
+/* Build the ARM frame for a production fast clear: preamble, arm, preamble. */
+int wc_3d_build_fastclear_arm_locked(struct wildcat_device *wc, __le32 *dst,
+				     u32 capacity_words,
+				     const struct wc3d_target *target,
+				     const struct wc3d_fastclear_tag *tag,
+				     bool first_use, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = { .dst = dst };
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (wc3d_build_preamble(&writer, target, first_use) ||
+	    wc3d_build_fastclear_arm(&writer, tag) ||
+	    wc3d_build_preamble(&writer, target, false))
+		return -E2BIG;
+	if (emit.index != writer.count)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+/*
+ * Build the RETIRE frame: preamble, the deferred fill, the untag + disarm,
+ * preamble.  The tag is passed separately from the target so this stays
+ * buildable when the target that armed it has already changed.
+ */
+int wc_3d_build_fastclear_retire_locked(struct wildcat_device *wc, __le32 *dst,
+					u32 capacity_words,
+					const struct wc3d_target *target,
+					const struct wc3d_fastclear_tag *tag,
+					u32 *out_words)
+{
+	struct wc_3d_emit_state emit = { .dst = dst };
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	/*
+	 * A dead or changed target still has to be able to DISARM.  The quiesce
+	 * frame is self-contained -- header, bracket, routing, untag, disarm --
+	 * so when the target cannot carry a preamble (modeset, teardown, a
+	 * target change already in flight) fall back to emitting the quiesce
+	 * alone.  Losing the deferred pixels there is correct; leaving the tag
+	 * planes armed across a modeset is what killed rank 4.
+	 */
+	/*
+	 * The fill is a tag EXPANSION (it runs with CG_FASTCLREN still armed), so
+	 * a TAG EXPANSION (CG_IMGWRTMASK is zero, so it writes only what the tag
+	 * expands), so it is safe whether or not anything has drawn.  The only
+	 * case that skips it is a target we cannot build a preamble through, and
+	 * even there the tag must still be disarmed.
+	 */
+	if (!target->valid || target->num_cougars != 2) {
+		if (wc3d_build_fastclear_quiesce(&writer, tag))
+			return -E2BIG;
+		if (emit.index != writer.count)
+			return -EIO;
+		*out_words = writer.count;
+		return 0;
+	}
+	if (wc3d_build_preamble(&writer, target, false) ||
+	    wc3d_build_fastclear_fill(&writer, tag) ||
+	    wc3d_build_fastclear_quiesce(&writer, tag) ||
+	    wc3d_build_preamble(&writer, target, false))
+		return -E2BIG;
+	if (emit.index != writer.count)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+int wc_3d_build_fastclear_probe_locked(struct wildcat_device *wc, __le32 *dst,
+			     u32 capacity_words, u32 mode, u32 buffers,
+			     u32 clear_color, u32 clear_depth,
+			     u32 color_write_mask, bool alpha_buffer,
+			     u32 stencil_word,
+			     u32 *out_words, bool *out_first_use)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+	bool first_use = !wc->context3d.bootstrap_emitted;
+	struct wc3d_target target_state = wc->context3d.target;
+	const struct wc3d_target *target = &target_state;
+	struct wc3d_fastclear_tag tag;
+
+	target_state.alpha_buffer = alpha_buffer;
+	if (alpha_buffer) {
+		target_state.color_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+		target_state.clear_mode &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	} else {
+		target_state.color_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+		target_state.clear_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
+	}
+
+	*out_words = 0;
+	*out_first_use = false;
+	if (mode < 1 || mode > 4)
+		return -EINVAL;
+	if (!target->valid || !target->width || !target->height ||
+	    !target->stride || target->num_cougars != wc->num_cougars)
+		return -EOPNOTSUPP;
+	/* Never mix the tag path with multisample or an offscreen target: the
+	 * vendor's MS fast clear is a different frame shape (RHEL3 CGClearMSFC)
+	 * and neither vendor arms a pbuffer. */
+	if (wc->context3d.msaa_active || target->explicit_base)
+		return -EOPNOTSUPP;
+	if (wc3d_fastclear_tag_init(&tag, target, buffers, clear_color,
+				    clear_depth, color_write_mask, stencil_word))
+		return -EOPNOTSUPP;
+
+	if (wc3d_build_preamble(&writer, target, first_use))
+		return -E2BIG;
+	switch (mode) {
+	case 1:
+		/* Nothing was ever armed; prove the untag+disarm alone is safe,
+		 * then leave the screen in a known state with the ordinary clear. */
+		if (wc3d_build_fastclear_quiesce(&writer, &tag) ||
+		    wc3d_build_fragment_clear_masked(&writer, target, buffers,
+						     clear_color, clear_depth,
+						     color_write_mask,
+						     stencil_word))
+			return -E2BIG;
+		break;
+	case 2:
+		if (wc3d_build_fastclear_arm(&writer, &tag) ||
+		    wc3d_build_fastclear_fill(&writer, &tag) ||
+		    wc3d_build_fastclear_quiesce(&writer, &tag))
+			return -E2BIG;
+		break;
+	case 3:
+		/*
+		 * Arm then immediately untag, with no fill.  This is a SAFETY
+		 * probe, not the tag-semantics experiment: because the untag
+		 * writes a data byte of 0 into the same control planes the arm
+		 * set to `sel`, the tag is gone before the ioctl returns, so a
+		 * readback afterwards cannot distinguish "the tag mechanism is
+		 * inert" from "the untag correctly reverted it".  What it does
+		 * prove is that arm-followed-by-untag leaves the device in the
+		 * resting state, which is the precondition for mode 4.
+		 */
+		if (wc3d_build_fastclear_arm(&writer, &tag) ||
+		    wc3d_build_fastclear_quiesce(&writer, &tag))
+			return -E2BIG;
+		break;
+	case 4:
+		/*
+		 * THE experiment (ladder step 5), and the only shape that can
+		 * answer it: arm and DO NOT retire.  The tag deliberately
+		 * survives this ioctl so the next readback can observe whether
+		 * the hardware resolves it.  If the plane then reads as the
+		 * clear colour without any fill having run, the tag mechanism
+		 * is real on this silicon and A8 is worth building; if it reads
+		 * as the previous contents, the tag is inert and A8 costs an
+		 * extra frame for nothing.
+		 *
+		 * This is the ONLY mode that leaves state behind, so it must be
+		 * retired explicitly by a following mode-1 clear.  Never enable
+		 * it as a production path and never leave it set across a
+		 * modeset, a module unload or a reboot.
+		 */
+		if (wc3d_build_fastclear_arm(&writer, &tag))
+			return -E2BIG;
+		break;
+	}
+	if (wc3d_build_preamble(&writer, target, false))
+		return -E2BIG;
+	if (emit.index != writer.count)
+		return -EIO;
+	*out_words = writer.count;
+	*out_first_use = first_use;
+	return 0;
+}
+
 int wc_3d_build_accum_locked(struct wildcat_device *wc, __le32 *dst,
 			     u32 capacity_words, u32 op, u32 factor_bits,
 			     const s32 clear[4], u32 color_write_mask,

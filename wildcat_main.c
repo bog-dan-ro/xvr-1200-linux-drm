@@ -186,6 +186,75 @@ module_param_named(present_probe, param_present_probe, int, 0644);
 MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy full pbuffer to IMAGE0 (debug)");
 
 /*
+ * A8 hardware fast clear, ladder steps 3-5.  DEFAULT OFF, and deliberately not
+ * a production feature gate: every mode here is self-retiring, so no tag can
+ * outlive the ioctl that armed it.  That property is what makes these steps
+ * recoverable, because on this platform a wedged engine is a PHYSICAL POWER
+ * CYCLE -- an MMIO bus error on sparc64/Cheetah+ is an unconditional panic and
+ * there is no software recovery path (findings/PCI_recovery.md).
+ *
+ *   1 = QUIESCE ONLY.  Emit the 12-word untag+disarm on a board where nothing
+ *       has ever been armed, then the ordinary clear.  This is the cheapest
+ *       possible probe of the two words every later step depends on.
+ *   2 = ARM + FILL + QUIESCE in one submission.  Proves the 38-word arm frame
+ *       is accepted and that nothing persists past the call.
+ *   3 = ARM + QUIESCE, no fill.  A safety probe: proves arm-then-untag returns
+ *       the device to rest.  It CANNOT answer whether tags resolve, because the
+ *       untag removes the tag before the ioctl returns.
+ *   4 = ARM ONLY, nothing retired.  THE experiment: the tag survives the ioctl
+ *       so the next readback can see whether the hardware resolves it.  This is
+ *       the only mode that leaves state behind; retire it with a mode-1 clear
+ *       immediately afterwards and never leave it set across a modeset, an
+ *       unload or a reboot.
+ *
+ * Modes 2 and 3 emit an operation word whose semantics are proved on paper only
+ * (RHEL3 CGClearFC + Solaris ogl_ifb_fast_clear); mode 1 emits none.  Run them
+ * one per boot, in order, with `sync` before every rmmod and insmod.
+ */
+int param_fastclear_probe;
+module_param_named(fastclear_probe, param_fastclear_probe, int, 0644);
+MODULE_PARM_DESC(fastclear_probe, "A8 ladder: 1=quiesce only, 2=arm+fill+quiesce, 3=arm+quiesce, 4=arm only/NOT retired (debug, default 0=off)");
+
+/*
+ * A8 production hardware fast clear.  An eligible full-target colour clear is
+ * turned into a control-plane TAG instead of a full-surface fill: 0.233 ms
+ * against 2.176 ms at 1920x1080, measured interleaved on 2026-08-29.
+ *
+ * This is only safe because two things were measured, not assumed: an engine
+ * readback resolves a tag, and so does SCANOUT (tests/wcfcscanout.c, against a
+ * passing positive control -- an ordinary fill of two colours must produce two
+ * distinct MISR signatures before the tag arm proves anything).  So neither
+ * readback nor swap has to materialize, which is exactly what keeps this a win;
+ * retiring at every present would cost arm+fill and be a net regression.
+ *
+ * What the CPU sees is the exception: a raw BAR0 aperture read does NOT resolve
+ * a tag, so every CPU-visible consumer retires first.  See
+ * wc_3d_fastclear_retire_locked() for the list and the evidence.
+ *
+ * WILDCAT_FASTCLEAR=0 (or fastclear=0) is the reference arm for an A/B.
+ *
+ * Default ON (2026-08-30, findings A8_fast_clear_re_closed_2026-08-30.md).  The
+ * RE gate is closed and the correctness case is proven on hardware: with the
+ * tag armed, any draw wipes the WHOLE tag plane on this silicon, so we
+ * materialize before EVERY draw (see the DRAW dispatch).  Under that rule
+ * fastclear=1 is mesa 12/0 and the 26-test regression suite 26/26, and Quake III
+ * is neutral within noise (28.7-29.2 fps either way) -- so ON never costs a
+ * drawing workload, and clear-then-present frames with no draw get a genuine
+ * win (scanout resolves the tag, no fill).
+ *
+ * KNOWN REGRESSION carried by the default: the full Piglit profile at
+ * fastclear=1 is the fastclear=0 baseline minus exactly one test,
+ * spec/!opengl 1.1/draw-pixels (0 dmesg warnings, everything else identical).
+ * Every draw/2D-upload/2D-copy/readback path already materializes, so this is a
+ * subtle multi-format tag-lifetime edge, not a missing hook; it is tracked in
+ * session_handoff_2026-08-28_post_A10.md and must be root-caused.  fastclear=0
+ * is the escape hatch and the clean-conformance reference.
+ */
+int param_fastclear = 1;
+module_param_named(fastclear, param_fastclear, int, 0644);
+MODULE_PARM_DESC(fastclear, "1=hardware tag fast clear (default), 0=ordinary full-surface fill");
+
+/*
  * display_target=1 binds the 3D render target to the live display buffer
  * instead of the kernel-owned private tiled pbuffer, by clearing the two
  * explicit-base enables in the colour-mode control word and emitting no
@@ -722,6 +791,16 @@ struct wc_cmd_validation {
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
 	bool texcoord_seen;	/* ABI 1.24: the two-unit CMD_STATE_TEXCOORD block */
+	/*
+	 * A8: this submission carries a live polygon stipple.  A stippled draw
+	 * over an armed fast-clear tag reads back with every pixel lit --
+	 * measured, wc3dstipple 10/10 red -- because the draw untags pixels the
+	 * stipple then masks off, so they lose the clear colour instead of
+	 * keeping it.  Every other draw shape tested coexists with a tag
+	 * (wc3dtest, wc3dfog, wc3dlogicop, wc3dscene_fill, wc3dbatch), so the
+	 * tag is materialized for exactly this case rather than for all draws.
+	 */
+	bool poly_stipple;
 	/*
 	 * ABI 1.31: the last STATE_FRAGMENT frame armed fog.  Read by the
 	 * PRIMITIVE checks, which always follow it -- NOT by VMODES, where the
@@ -2147,6 +2226,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_POLYSTIPPLE:
+		if (n > 10)
+			validation->poly_stipple = true;
 		/*
 		 * ABI 1.33.  The polygon stipple, framed exactly like
 		 * STATE_POLYOFFSET above because it is the same producer and the
@@ -2757,6 +2838,28 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		goto free_cmd;
 	}
 
+	/*
+	 * A8: materialize an armed fast-clear tag before ANY draw.
+	 *
+	 * On this silicon a single primitive submitted while CG_FASTCLREN is armed
+	 * destroys the WHOLE tag plane, not just the pixels it covers -- measured
+	 * 2026-08-30: with fastclear=1 every offscreen probe that leaves an undrawn
+	 * background (glnativetriangle, glnativescissor, glnativepolyoffset) reads
+	 * that background back BLACK, because the draw wiped the tag and the deferred
+	 * fill then finds nothing left to expand.  (The textured probes passed only
+	 * because their quad covers the whole surface, so there is no background to
+	 * check.)  The vendor never hits this: ogl_ifb_eval_cougar_headers drains the
+	 * tag on its own per-primitive path before geometry reaches the engine.  This
+	 * submit path has no per-primitive hook, so the safe equivalent is to
+	 * materialize before the draw ioctl runs.
+	 *
+	 * The materialize fill runs with CG_IMGWRTMASK=0, so it expands only the
+	 * still-tagged (undrawn) pixels; nothing that drew earlier in the frame is
+	 * touched.  A no-op when nothing is armed.  The one case that still avoids a
+	 * fill entirely -- and is the only real win left -- is a clear followed by a
+	 * present with NO draw, where scanout resolves the tag (wcfcscanout).
+	 */
+	wc_3d_fastclear_retire(wc);
 	ret = wc_3d_submit(wc, file, cmd, words, target_generation,
 			   validation.msaa_visual,
 			   validation.required_execute_function ?: 0x10,
@@ -3749,6 +3852,17 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
+	/*
+	 * A8.  An engine readback resolves a tag by itself, so this is not for
+	 * the readback's own correctness -- it is for the CPU.  A client that
+	 * reads back is about to look at this surface, and a raw BAR0 aperture
+	 * read does NOT resolve a tag (measured: 2048/2048 pixels differ).
+	 *
+	 * Safe whether or not anything has drawn: the materialize expands tags
+	 * with a zero colour write mask, so drawn geometry is left alone.
+	 */
+	wc_3d_fastclear_retire(to_wildcat(dev));
+
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_readback *a = data;
 	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
@@ -3945,6 +4059,17 @@ DEFINE_DRM_GEM_FOPS(wildcat_fops);
  */
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
+	/*
+	 * A8: a tag must never outlive the file that armed it.  Retire
+	 * UNCONDITIONALLY -- do not gate on task identity.  Gating is exactly how
+	 * the Solaris kernel leaks its own fast-clear ownership
+	 * (ifb_cleanup_minordev@0010cea0 releases only when the CLOSING thread's
+	 * ktid equals the ACQUIRING thread's), and rank 4 died with device state
+	 * outstanding across a module reload.
+	 */
+	if (to_wildcat(dev)->context3d.fastclear.armed)
+		wc_3d_fastclear_retire(to_wildcat(dev));
+
 	struct wildcat_device *wc = to_wildcat(dev);
 	bool release_double_buffer, release_target, release_msaa;
 
@@ -4040,6 +4165,13 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	struct drm_debugfs_entry *ent = m->private;
 	struct wildcat_device *wc = to_wildcat(ent->dev);
 
+	seq_printf(m,
+		   "fastclear      %s armed=%llu retired=%llu outstanding=%u owner=%p\n",
+		   param_fastclear ? "on" : "off",
+		   (unsigned long long)wc->context3d.fastclear_armed_count,
+		   (unsigned long long)wc->context3d.fastclear_retired_count,
+		   wc->context3d.fastclear.armed,
+		   wc->context3d.fastclear_owner);
 	seq_printf(m, "double_buffered   %u\n", wc->context3d.double_buffered);
 	seq_printf(m, "display_image     %u\n", wc->context3d.display_image);
 	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
