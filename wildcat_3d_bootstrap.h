@@ -1146,6 +1146,58 @@ wc3d_fastclear_tag_init(struct wc3d_fastclear_tag *tag,
 	return 0;
 }
 
+/*
+ * A CLEAR that arrives while a tag is armed.
+ *
+ * Measured 2026-08-30 (tests/probe/glwcfcalpha, both images, fastclear=1
+ * against fastclear=0 on the same build):
+ *
+ *   - an ORDINARY fill run under an armed colour tag -- a depth-only or
+ *     stencil-only clear, which v1 cannot tag -- leaves the tag's later
+ *     expansion restoring RGB but NOT the alpha plane; the readback carries
+ *     the alpha the previous draw wrote.  That is Piglit draw-pixels' one
+ *     fastclear=1 failure (its depth and stencil arms clear colour, then
+ *     depth or stencil, then read).
+ *   - a colour-only tag that "supersedes" a colour+depth tag drops the
+ *     deferred depth clear: depth read back 1.0 where 0.25 was cleared.
+ *
+ * The vendor never runs either shape.  RHEL3 ICDClear@00010dd4 emits
+ * CGFastClearBufferedCleanupWindow@0001241e -- the materialize -- BEFORE any
+ * clear that CGLoadFastClearStructure@000118a8 refused while a fast clear was
+ * pending on the drawable, and CGLoadFastClearStructure refuses every clear
+ * without the colour bit (ushClearMask & 0x4000).
+ *
+ * So a new clear may re-arm only with the UNION of the buffers, carrying the
+ * armed values for the buffers it does not itself clear; a union arm is
+ * byte-identical to the combined clear the hardware has already proved.
+ * Everything else must materialize first.  Returns 0 when the request may be
+ * armed as (possibly) merged, -1 when the caller must retire the tag before
+ * the ordinary clear.
+ */
+static inline int
+wc3d_fastclear_merge(const struct wc3d_fastclear_tag *armed,
+		     wc3d_u32 *buffers, wc3d_u32 *clear_color,
+		     wc3d_u32 *clear_depth, wc3d_u32 *color_write_mask,
+		     wc3d_u32 *alpha_buffer, wc3d_u32 stencil_word)
+{
+	if (!armed->armed)
+		return 0;
+	if (stencil_word ||
+	    (*buffers & ~(WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)) ||
+	    ((*buffers & WC3D_CLEAR_COLOR) && *color_write_mask != 0xffffffffu))
+		return -1;
+	if (!(*buffers & WC3D_CLEAR_COLOR)) {
+		*clear_color = armed->clear_color;
+		*color_write_mask = armed->color_write_mask;
+		*alpha_buffer =
+			!(armed->color_mode & WC3D_FRAMEBUFFER_MODE_NO_ALPHA);
+	}
+	if (!(*buffers & WC3D_CLEAR_DEPTH) && (armed->buffers & WC3D_CLEAR_DEPTH))
+		*clear_depth = armed->clear_depth;
+	*buffers |= armed->buffers;
+	return 0;
+}
+
 /* ARM: 38 words.  Emits the state, arms the five fast-clear registers, and
  * tags the control planes.  Nothing is drawn. */
 static inline int

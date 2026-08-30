@@ -268,8 +268,10 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # verifies edge pixels, sample coverage, alpha-to-coverage, the kernel-owned
 # store/MSCTRL state, contender exclusion, swaps and context teardown.
 # Needs X UP, unlike the EGL probes above.
+# glwcfcalpha is the A8 clear-under-tag gate: a colour tag followed by a
+# depth-only clear, and a colour+depth tag superseded by a colour-only one.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
-	      glxnativepbuffer glwcmsaa glwcaccum
+	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

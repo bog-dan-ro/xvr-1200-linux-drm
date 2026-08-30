@@ -3182,10 +3182,18 @@ out:
  *                      signatures bit-identical to an ordinary fill's, against a
  *                      passing positive control.  Retiring here would cost
  *                      arm+fill on every frame and make A8 a net regression.
- *   a later full-target clear - NO.  v1 arms the whole target, so a new clear
- *                      supersedes the old tag completely; re-arming is correct
- *                      and skips the fill entirely.  This is where the win comes
- *                      from in a clear-every-frame workload.
+ *   a later full-target clear - only when it cannot RE-ARM.  v1 arms the
+ *                      whole target, so a clear that arms the union of the
+ *                      buffers supersedes the old tag completely and skips the
+ *                      fill; this is where the win comes from in a
+ *                      clear-every-frame workload.  A clear that cannot carry
+ *                      the armed buffers (stencil, a masked colour, another
+ *                      file, fastclear turned off) materializes FIRST --
+ *                      measured 2026-08-30: an ordinary fill under an armed
+ *                      tag leaves the expansion restoring RGB but not alpha,
+ *                      and a narrower re-arm drops the deferred depth.
+ *                      wc3d_fastclear_merge() is the rule; RHEL3
+ *                      ICDClear@00010dd4 is the precedent.
  *   anything CPU-visible - YES.  A raw BAR0 aperture read does NOT resolve a
  *                      tag (`2048/2048 differ`), so 2D operations, uploads, CPU
  *                      mappings and the fbdev flush must see real planes.
@@ -3309,6 +3317,32 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	wc_write_gsr(wc, wc->gsr_main);
+	/*
+	 * A8: a clear under an ARMED tag.  Either this clear re-arms with the
+	 * union of the buffers (carrying the armed values for the ones it does
+	 * not clear itself -- byte-identical to the combined clear the hardware
+	 * has proved), or the tag is materialized FIRST, the way RHEL3
+	 * ICDClear@00010dd4 orders CGFastClearBufferedCleanupWindow before any
+	 * clear CGLoadFastClearStructure refused.  An ordinary fill run under
+	 * an armed tag corrupts the alpha plane of the later expansion, and a
+	 * narrower re-arm drops the deferred buffers it no longer carries; both
+	 * measured 2026-08-30 (tests/probe/glwcfcalpha).  The rule itself lives
+	 * in wc3d_fastclear_merge().
+	 */
+	if (wc->context3d.fastclear.armed) {
+		u32 merged_alpha = alpha_buffer;
+
+		if (param_fastclear && !param_fastclear_probe &&
+		    !wc->context3d.msaa_active &&
+		    wc->context3d.fastclear_owner == file &&
+		    !wc3d_fastclear_merge(&wc->context3d.fastclear, &buffers,
+					  &clear_color, &clear_depth,
+					  &color_write_mask, &merged_alpha,
+					  stencil_word))
+			alpha_buffer = merged_alpha != 0;
+		else
+			wc_3d_fastclear_retire_locked(wc);
+	}
 	first_use = !wc->context3d.bootstrap_emitted;
 	fc_target = wc->context3d.target;
 	fc_target.alpha_buffer = alpha_buffer;
@@ -3327,9 +3361,10 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	 */
 	/*
 	 * A8 production path.  An eligible clear arms a tag instead of filling.
-	 * A previously armed tag is NOT retired first: v1 arms the whole target,
-	 * so this clear supersedes it completely.  That is where the win lives --
-	 * a clear-every-frame workload never pays a fill at all.
+	 * A previously armed tag is not retired when this clear re-arms: v1 arms
+	 * the whole target, and after the merge above the new tag carries every
+	 * buffer the old one did, so it supersedes it completely.  That is where
+	 * the win lives -- a clear-every-frame workload never pays a fill at all.
 	 */
 	ret = -EOPNOTSUPP;
 	if (param_fastclear && !param_fastclear_probe &&
@@ -3346,6 +3381,13 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 			ret = 0;
 		}
 	}
+	/*
+	 * Not re-armed after all (the merge was accepted but the tag or the arm
+	 * frame was refused): the ordinary fill below must not run under the
+	 * tag.  A no-op unless one is still armed.
+	 */
+	if (ret && wc->context3d.fastclear.armed)
+		wc_3d_fastclear_retire_locked(wc);
 	if (ret && param_fastclear_probe)
 		ret = wc_3d_build_fastclear_probe_locked(
 			wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),

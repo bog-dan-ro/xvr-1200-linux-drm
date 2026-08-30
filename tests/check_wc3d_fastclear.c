@@ -250,6 +250,130 @@ static int check_refusals(const struct wc3d_target *display,
 	return bad;
 }
 
+/*
+ * A clear arriving while a tag is armed (wc3d_fastclear_merge).  The merged
+ * request must be exactly the combined clear: the same tag_init result and
+ * the same ARM words as one clear that named every buffer -- that identity is
+ * what lets the kernel re-arm instead of materializing.  Measured 2026-08-30
+ * (tests/probe/glwcfcalpha): a depth-only fill under an armed colour tag
+ * corrupts the later expansion's alpha, and a narrower re-arm drops the
+ * deferred depth.
+ */
+static int check_merge(const struct wc3d_target *display,
+		       struct wc3d_writer *writer, struct emit_state *state)
+{
+	struct wc3d_fastclear_tag armed, merged, combined;
+	struct emit_state merged_words;
+	wc3d_u32 buffers, color, depth, mask, alpha;
+	/* the armed colour's alpha mode follows the target, not the request */
+	const wc3d_u32 target_alpha =
+		!(display->clear_mode & WC3D_FRAMEBUFFER_MODE_NO_ALPHA);
+	int bad = 0;
+
+	/* armed: colour only, alpha buffer */
+	if (wc3d_fastclear_tag_init(&armed, display, WC3D_CLEAR_COLOR,
+				    0xff204060u, 0, 0xffffffffu, 0)) {
+		fprintf(stderr, "FAIL: merge: cannot arm the colour tag\n");
+		return 1;
+	}
+	armed.armed = 1;
+
+	/* 1. depth-only request under a colour tag -> colour|depth, armed colour */
+	buffers = WC3D_CLEAR_DEPTH; color = 0; depth = 0x40000000u;
+	mask = 0xffffffffu; alpha = 0;
+	if (wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				 &alpha, 0) ||
+	    buffers != (WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH) ||
+	    color != 0xff204060u || depth != 0x40000000u ||
+	    mask != 0xffffffffu || alpha != target_alpha) {
+		fprintf(stderr, "FAIL: merge: depth under colour -> %#x %08x %08x %08x alpha %u\n",
+			buffers, color, depth, mask, alpha);
+		bad = 1;
+	}
+	/* ...and it is byte-identical to the combined clear's ARM */
+	if (wc3d_fastclear_tag_init(&merged, display, buffers, color, depth,
+				    mask, 0) ||
+	    wc3d_fastclear_tag_init(&combined, display,
+				    WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH,
+				    0xff204060u, 0x40000000u, 0xffffffffu, 0)) {
+		fprintf(stderr, "FAIL: merge: the merged request does not arm\n");
+		bad = 1;
+	} else {
+		reset_frame(writer, state);
+		if (wc3d_build_fastclear_arm(writer, &merged)) {
+			fprintf(stderr, "FAIL: merge: merged arm build\n");
+			bad = 1;
+		}
+		merged_words = *state;
+		reset_frame(writer, state);
+		if (wc3d_build_fastclear_arm(writer, &combined) ||
+		    check_words("merged arm == combined arm", &merged_words,
+				state->words, state->count))
+			bad = 1;
+	}
+
+	/* 2. colour-only request under a colour|depth tag keeps the depth */
+	armed = combined;
+	armed.armed = 1;
+	buffers = WC3D_CLEAR_COLOR; color = 0xff112233u; depth = 0;
+	mask = 0xffffffffu; alpha = 1;
+	if (wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				 &alpha, 0) ||
+	    buffers != (WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH) ||
+	    color != 0xff112233u || depth != 0x40000000u || alpha != 1) {
+		fprintf(stderr, "FAIL: merge: colour under colour|depth -> %#x %08x %08x alpha %u\n",
+			buffers, color, depth, alpha);
+		bad = 1;
+	}
+
+	/* 3. colour|depth request supersedes with its own values */
+	buffers = WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH; color = 0xff112233u;
+	depth = 0x80000000u; mask = 0xffffffffu; alpha = 0;
+	if (wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				 &alpha, 0) ||
+	    buffers != (WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH) ||
+	    color != 0xff112233u || depth != 0x80000000u || alpha != 0) {
+		fprintf(stderr, "FAIL: merge: colour|depth supersede\n");
+		bad = 1;
+	}
+
+	/* 4. stencil, a masked colour: must retire first */
+	buffers = WC3D_CLEAR_STENCIL; mask = 0xffffffffu;
+	if (!wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				  &alpha, 0x0000ff00u)) {
+		fprintf(stderr, "FAIL: merge: a stencil clear merged\n");
+		bad = 1;
+	}
+	buffers = WC3D_CLEAR_COLOR | WC3D_CLEAR_STENCIL; mask = 0xffffffffu;
+	if (!wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				  &alpha, 0x0000ff00u)) {
+		fprintf(stderr, "FAIL: merge: a colour+stencil clear merged\n");
+		bad = 1;
+	}
+	buffers = WC3D_CLEAR_COLOR; mask = 0x00ffffffu;
+	if (!wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				  &alpha, 0)) {
+		fprintf(stderr, "FAIL: merge: a masked colour clear merged\n");
+		bad = 1;
+	}
+
+	/* 5. nothing armed: the request is untouched */
+	armed.armed = 0;
+	buffers = WC3D_CLEAR_DEPTH; color = 0; depth = 0x12345678u;
+	mask = 0xffffffffu; alpha = 0;
+	if (wc3d_fastclear_merge(&armed, &buffers, &color, &depth, &mask,
+				 &alpha, 0) ||
+	    buffers != WC3D_CLEAR_DEPTH || color || depth != 0x12345678u ||
+	    alpha) {
+		fprintf(stderr, "FAIL: merge: touched a request with no tag armed\n");
+		bad = 1;
+	}
+
+	if (!bad)
+		printf("PASS: clear-under-tag merge (5 shapes, merged ARM == combined ARM)\n");
+	return bad;
+}
+
 int main(void)
 {
 	struct wc3d_target display, pbuffer;
@@ -445,6 +569,7 @@ int main(void)
 	}
 
 	failures += check_refusals(&display, &pbuffer);
+	failures += check_merge(&display, &writer, &state);
 
 	/*
 	 * The quiesce must remain buildable from the tag alone, with no target:

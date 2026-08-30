@@ -242,13 +242,14 @@ MODULE_PARM_DESC(fastclear_probe, "A8 ladder: 1=quiesce only, 2=arm+fill+quiesce
  * drawing workload, and clear-then-present frames with no draw get a genuine
  * win (scanout resolves the tag, no fill).
  *
- * KNOWN REGRESSION carried by the default: the full Piglit profile at
- * fastclear=1 is the fastclear=0 baseline minus exactly one test,
- * spec/!opengl 1.1/draw-pixels (0 dmesg warnings, everything else identical).
- * Every draw/2D-upload/2D-copy/readback path already materializes, so this is a
- * subtle multi-format tag-lifetime edge, not a missing hook; it is tracked in
- * session_handoff_2026-08-28_post_A10.md and must be root-caused.  fastclear=0
- * is the escape hatch and the clean-conformance reference.
+ * The one Piglit regression the default first shipped with, spec/!opengl
+ * 1.1/draw-pixels, was a CLEAR arriving while a tag was armed: an ordinary
+ * depth- or stencil-only fill run under an armed colour tag left the later
+ * expansion restoring RGB but not alpha, and a narrower re-arm dropped the
+ * deferred depth (both measured 2026-08-30, tests/probe/glwcfcalpha).
+ * wc_3d_clear() now re-arms with the union of the buffers or materializes
+ * first -- RHEL3 ICDClear's own order.  fastclear=0 stays the escape hatch and
+ * the reference arm.
  */
 int param_fastclear = 1;
 module_param_named(fastclear, param_fastclear, int, 0644);
