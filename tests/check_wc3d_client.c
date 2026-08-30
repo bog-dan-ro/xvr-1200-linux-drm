@@ -2385,6 +2385,54 @@ int main(void)
 		frag.light_function_emit = 0;
 		frag.fog = 1;
 
+		/* ABI 1.42: the clip block, enabled and disabled forms. */
+		{
+			struct wc3c_clip_state clip;
+			uint32_t off, k;
+
+			memset(&clip, 0, sizeof(clip));
+			clip.enabled = 1;
+			clip.enable_mask = 0x5u;	/* planes 0 and 2 */
+			clip.planes[0][0] = 1.0f; clip.planes[0][3] = -2.5f;
+			clip.planes[2][1] = -1.0f; clip.planes[2][3] = 0.25f;
+			stream.failed = 0;
+			entry_start = stream.entry_count;
+			wc3c_emit_clip_state(&stream, &clip,
+					     wc3c_clip_packed_ids(0x10u, 0x10u, 0x1bu));
+			off = stream.entries[entry_start].offset_words;
+			ok = !stream.failed &&
+			     stream.entry_count == entry_start + WC3C_CLIP_STATE_ENTRIES &&
+			     stream.entries[entry_start].type == WC3C_CMD_STATE_CLIPPLANES &&
+			     stream.entries[entry_start].words == 25 &&
+			     words[off] == 0x10854018u &&
+			     words[off + 1] == 0x3f800000u && words[off + 4] == 0xc0200000u &&
+			     words[off + 6] == 0xbf800000u && words[off + 8] == 0x3e800000u;
+			for (k = 9; ok && k < 25; k++)
+				ok = words[off + k] == 0;
+			check(ok, "clip block loads the enabled planes first, "
+				  "zero after (ABI 1.42)");
+			off = stream.entries[entry_start + 1].offset_words;
+			check(!stream.failed &&
+			      words[off] == 0x1c010001u && words[off + 1] == 0xe4u &&
+			      words[stream.entries[entry_start + 2].offset_words] ==
+				      0x1c010801u &&
+			      words[stream.entries[entry_start + 2].offset_words + 1] == 2 &&
+			      words[stream.entries[entry_start + 3].offset_words] ==
+				      0x1c014801u &&
+			      words[stream.entries[entry_start + 3].offset_words + 1] ==
+				      (0x10u | 0x10u << 6 | 0x1bu << 12 | 0x1bu << 18 |
+				       0x1bu << 24),
+			      "clip block sets mode 0xe4, count 2 and the packed ids");
+			clip.enabled = 0;
+			entry_start = stream.entry_count;
+			wc3c_emit_clip_state(&stream, &clip, 0);
+			off = stream.entries[entry_start].offset_words;
+			check(!stream.failed &&
+			      stream.entry_count == entry_start + 1 &&
+			      words[off] == 0x1c010001u && words[off + 1] == 0xdau,
+			      "disabled clip block is the 0xda mode register alone");
+		}
+
 		frag.texture = 0x00060000u;
 		frag.texture_units = 2;
 		stream.failed = 0;

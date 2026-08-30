@@ -54,6 +54,7 @@
 #define WC3C_CMD_PRIM_TRIANGLES_ATTR	19u
 #define WC3C_CMD_STATE_POLYSTIPPLE	21u
 #define WC3C_CMD_STATE_MULTISAMPLE	22u
+#define WC3C_CMD_STATE_CLIPPLANES	23u	/* ABI 1.42: 0x10854018 + 24 floats */
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -96,6 +97,11 @@
 #define WC3C_EXEC_FUNCTION_STR		0x20u
 #define WC3C_EXEC_FUNCTION_STR_POINT	0x21u
 #define WC3C_EXEC_FUNCTION_CULL_STR	0x22u
+/* ABI 1.42: every primitive class while a user clip plane is enabled
+ * (__TC3ValidateFunctions@00139acc overwrites all five exec addresses with
+ * 0x79000401 = 0x24 << 22 | 0x70000401 and publishes the per-class ids it
+ * displaced through register 41, 0x1c014801). */
+#define WC3C_EXEC_FUNCTION_CLIP		0x24u
 
 /* RHEL3 WCRendInitializeContext + __C3ValidateRasterizationRegisters. */
 #define WC3C_MSAA_MODE_DISABLED		0x800021edu
@@ -348,6 +354,10 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
 /* ABI 1.39: final raster/clip/vertex selectors plus the exact MSCTRL frame. */
 #define WC3C_MULTISAMPLE_STATE_ENTRIES	4u
 #define WC3C_MULTISAMPLE_STATE_WORDS	51u
+/* ABI 1.42: the 24-float plane load plus clip mode, count and packed ids; the
+ * disabled form is the mode entry alone. */
+#define WC3C_CLIP_STATE_ENTRIES		4u
+#define WC3C_CLIP_STATE_WORDS		31u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \
@@ -374,21 +384,23 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  *   fog colour 2, 32-word ramp 33, two geometry register pairs 6 and the
  *   fog output-function and selector packets 4, plus ABI 1.34's stencil
  *   control and write-mask pairs 4 and the logic-op pair 2, plus ABI 1.41's
- *   light-function pair 2)  = 318
- * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 7   = 39
+ *   light-function pair 2)  = 318, ABI 1.42 clip 31  = 349 (plus the 51-word
+ *   multisample block the macro below already carried: 408)
+ * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 7 + 4 = 43
  *
  * ABI 1.34 adds no ENTRY: its three register pairs go inside the existing
  * fragment frame, so only the word count moves.  That is the distinction
  * WC3C_FRAGMENT_STATE_ENTRIES_BASE exists to protect -- see its comment.
  */
-#define WC3C_MAX_STATE_BLOCK_WORDS	377u
+#define WC3C_MAX_STATE_BLOCK_WORDS	408u
 #define WC3C_MAX_STATE_BLOCK_ENTRIES	(WC3C_MAX_STATE_ENTRIES + \
 					 WC3C_MODELVIEW_STATE_ENTRIES + \
 					 WC3C_TEXTURE_STATE_ENTRIES + \
 					 WC3C_POLYOFFSET_STATE_ENTRIES + \
 					 WC3C_POLYSTIPPLE_STATE_ENTRIES + \
 					 WC3C_FRAGMENT_STATE_ENTRIES + \
-					 WC3C_MULTISAMPLE_STATE_ENTRIES)
+					 WC3C_MULTISAMPLE_STATE_ENTRIES + \
+					 WC3C_CLIP_STATE_ENTRIES)
 #define WC3C_TRAILER_WORDS		7u
 
 struct wc3c_entry {
@@ -1579,6 +1591,85 @@ static inline void wc3c_emit_multisample_control(struct wc3c_stream *s,
  * polygon-offset frames write the same Tomcat registers.  `offset_routines`
  * is the producer's derived polygon-offset flag (armed and factor != 1.0).
  */
+/*
+ * ABI 1.42: user clip planes on the geometry engine.
+ *
+ * GL semantics live in the CALLER: `planes` are the planes Tomcat dots the RAW
+ * VERTEX with -- object space, MVP^T * clip_plane -- because routine 0x24
+ * ignores the modelview register (measured, glwcclip 2026-08-30; see
+ * findings/phase8_go_wild/A12_user_clip_planes_re_2026-08-30.md section 2).
+ * The words are the vendor's: __TC3ValidateGeometry@001375b6 loads state-frame
+ * registers 168..191 (`aEyeClipPlanes[6]`, 0x10854000 | 4n) and sets register 32,
+ * dwClipModeFunction, to 0xe4 (0xda when the enable mask is zero) with register
+ * 33 carrying the plane count; __TC3ValidateFunctions@00139acc then publishes
+ * the per-class routine ids the 0x24 override displaced through register 41
+ * (0x1c014801: points | lines << 6 | triangles << 12 | quads << 18 |
+ * polygon << 24).  The flat 24-float load is Solaris' form
+ * (ogl_ifb_eval_clip_planes: enabled planes first, the rest zero, count = the
+ * number enabled); a zero plane keeps every vertex, so it is a no-op either way.
+ */
+struct wc3c_clip_state {
+	int enabled;
+	uint32_t enable_mask;	/* bit i = GL_CLIP_PLANEi, six planes */
+	float planes[6][4];	/* x, y, z, w per plane, indexed by GL plane */
+};
+
+static inline uint32_t wc3c_clip_packed_ids(uint32_t points, uint32_t lines,
+					    uint32_t triangles)
+{
+	return (points & 0x3fu) | (lines & 0x3fu) << 6 |
+	       (triangles & 0x3fu) << 12 | (triangles & 0x3fu) << 18 |
+	       (triangles & 0x3fu) << 24;
+}
+
+static inline void wc3c_emit_clip_state(struct wc3c_stream *s,
+					const struct wc3c_clip_state *clip,
+					uint32_t packed_ids)
+{
+	uint32_t i, n = 0;
+
+	if (!clip || !clip->enabled || !(clip->enable_mask & 0x3fu)) {
+		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode: off */
+		wc3c_put(s, 0x1c010001);
+		wc3c_put(s, 0x000000da);
+		wc3c_end(s);
+		return;
+	}
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPPLANES);	/* registers 168..191 */
+	wc3c_put(s, 0x10854018);
+	for (i = 0; i < 6; i++) {
+		if (!(clip->enable_mask & (1u << i)))
+			continue;
+		wc3c_put_f(s, clip->planes[i][0]);
+		wc3c_put_f(s, clip->planes[i][1]);
+		wc3c_put_f(s, clip->planes[i][2]);
+		wc3c_put_f(s, clip->planes[i][3]);
+		n++;
+	}
+	for (i = n; i < 6; i++) {
+		wc3c_put_f(s, 0.0f);
+		wc3c_put_f(s, 0.0f);
+		wc3c_put_f(s, 0.0f);
+		wc3c_put_f(s, 0.0f);
+	}
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode: user planes */
+	wc3c_put(s, 0x1c010001);
+	wc3c_put(s, 0x000000e4);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* plane count */
+	wc3c_put(s, 0x1c010801);
+	wc3c_put(s, n);
+	wc3c_end(s);
+
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* displaced per-class ids */
+	wc3c_put(s, 0x1c014801);
+	wc3c_put(s, packed_ids);
+	wc3c_end(s);
+}
+
 static inline void wc3c_emit_multisample_functions(
 	struct wc3c_stream *s,
 	const struct wc3c_primitive_raster_state *raster,

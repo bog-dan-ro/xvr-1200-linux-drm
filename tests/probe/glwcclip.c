@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT
+/*
+ * glwcclip -- do user clip planes clip the right half of the world on the
+ * geometry engine?
+ *
+ * The vendor selects a dedicated Tomcat routine (0x24) whenever a user clip
+ * plane is enabled and hands the planes over in EYE space
+ * (findings/phase8_go_wild/A12_user_clip_planes_re_2026-08-30.md).  What that
+ * routine dots the planes with is the open question the probe exists for: it
+ * draws one full-screen quad at a known eye distance with ONE plane enabled and
+ * reads pixels on both sides of the plane.  A plane is chosen so that the three
+ * candidate spaces (object, eye, clip) disagree about which side survives:
+ *
+ *   - the modelview carries a translation along x, so an object-space plane
+ *     "x = 0" and an eye-space plane "x = 0" cut the quad at different columns;
+ *   - the projection is perspective, so a clip-space plane is different again.
+ *
+ * GL semantics: glClipPlane(GL_CLIP_PLANE0, eq) stores eq * inverse(modelview
+ * at call time) as an eye-space plane; a vertex is kept iff dot(eye, plane) >= 0.
+ * With modelview = translate(TX, 0, -D) and eq = {1, 0, 0, 0} at that moment,
+ * the eye plane is x_eye - TX >= 0, i.e. the kept half starts at eye x = TX,
+ * which projects to window column W/2 * (1 + TX/D)   (frustum -1..1 at the
+ * near plane, distance D, near 1).  A routine that wrongly dotted those same
+ * four numbers with OBJECT coordinates would cut at x_eye = 2*TX, column
+ * W/2 * (1 + 2*TX/D); one dotting them with CLIP coordinates cuts somewhere
+ * else again.  The probe reads: well left of every cut (must be the clear
+ * colour), well right (must be the quad colour), the eye cut's two neighbours
+ * at +/- 8 px, and the column half way to the object-space cut, which must be
+ * drawn.
+ *
+ * Arms (GLWCCLIP_ARM=, the gate runs all):
+ *   plain     one plane, untextured, no fog
+ *   fogged    the same with GL_LINEAR fog on (the modelview is then also
+ *             carried for fog, ABI 1.32; the plane and fog must agree)
+ *   twoplane  two planes, x >= TX and y <= 0 -- only the lower-right quadrant
+ *             of the cut survives
+ *
+ * Refuses to report unless GL_RENDERER says the native path is installed, and
+ * the gate additionally forbids the clip-plane divert counter, so a correct
+ * picture from the CPU draw module cannot pass as hardware clipping.
+ *
+ * Build and run on the blade (X must be UP):
+ *   gcc -O2 -Wall -Wextra -std=c99 -o glwcclip glwcclip.c -lGL -lX11 -lm
+ *   cd /root/mesa && meson devenv -C b-wildcat \
+ *      env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwcclip
+ */
+#include <GL/gl.h>
+#include <GL/glx.h>
+#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define Z_NEAR		1.0f
+#define Z_FAR		200.0f
+#define D		10.0f		/* eye distance of the quad */
+#define TX		2.5f		/* modelview x translation */
+#define FOG_START	5.0f
+#define FOG_END		15.0f
+#define TOL		8
+
+static int failures;
+
+static void check(int ok, const char *what)
+{
+	printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		failures++;
+}
+
+static void read_px(unsigned x, unsigned y, unsigned char px[4])
+{
+	glReadPixels((GLint)x, (GLint)y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+}
+
+static int near_rgb(const unsigned char px[4], unsigned r, unsigned g,
+		    unsigned b)
+{
+	return abs((int)px[0] - (int)r) <= TOL &&
+	       abs((int)px[1] - (int)g) <= TOL &&
+	       abs((int)px[2] - (int)b) <= TOL;
+}
+
+int main(void)
+{
+	static int attribs[] = {
+		GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 16,
+		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
+	};
+	const GLfloat fog_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	const GLdouble plane_x[4] = { 1.0, 0.0, 0.0, 0.0 };
+	const GLdouble plane_y[4] = { 0.0, -1.0, 0.0, 0.0 };
+	Display *dpy;
+	XVisualInfo *vi;
+	GLXContext ctx;
+	XSetWindowAttributes swa;
+	Window win;
+	const char *renderer, *arm;
+	unsigned W, H, arm_index, arm_first = 0, arm_end = 3, cut, i;
+	int native;
+
+	arm = getenv("GLWCCLIP_ARM");
+	if (arm && *arm) {
+		if (!strcmp(arm, "plain"))
+			arm_end = 1;
+		else if (!strcmp(arm, "fogged")) {
+			arm_first = 1;
+			arm_end = 2;
+		} else if (!strcmp(arm, "twoplane"))
+			arm_first = 2;
+		else {
+			fprintf(stderr, "GLWCCLIP_ARM must be plain, fogged or "
+					"twoplane\n");
+			return 2;
+		}
+	}
+
+	dpy = XOpenDisplay(NULL);
+	if (!dpy) {
+		fprintf(stderr, "glwcclip: cannot open DISPLAY (X must be up)\n");
+		return 1;
+	}
+	W = (unsigned)DisplayWidth(dpy, DefaultScreen(dpy));
+	H = (unsigned)DisplayHeight(dpy, DefaultScreen(dpy));
+	vi = glXChooseVisual(dpy, DefaultScreen(dpy), attribs);
+	if (!vi) {
+		fprintf(stderr, "glwcclip: no double-buffered RGBA visual\n");
+		return 1;
+	}
+	ctx = glXCreateContext(dpy, vi, NULL, True);
+	memset(&swa, 0, sizeof(swa));
+	swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen),
+				       vi->visual, AllocNone);
+	swa.event_mask = ExposureMask | StructureNotifyMask;
+	win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 0, 0, W, H, 0,
+			    vi->depth, InputOutput, vi->visual,
+			    CWColormap | CWEventMask, &swa);
+	XStoreName(dpy, win, "glwcclip");
+	XMapWindow(dpy, win);
+	XSync(dpy, False);
+	if (!ctx || !glXMakeCurrent(dpy, win, ctx)) {
+		fprintf(stderr, "glwcclip: context/make-current failed\n");
+		return 1;
+	}
+	renderer = (const char *)glGetString(GL_RENDERER);
+	printf("GL_RENDERER: %s\nwindow     : %ux%u\n",
+	       renderer ? renderer : "(null)", W, H);
+	native = renderer && strstr(renderer, "native draw submission") != NULL;
+	check(native, "the native draw path is installed");
+	if (!native) {
+		printf("== FAIL: not measuring the hardware ==\n");
+		return 1;
+	}
+
+	/*
+	 * The eye-space cut column.  Window x = W/2 * (1 + x_eye / (D * tan))
+	 * with tan = 1 for glFrustum(-1, 1, ...) at near 1 -- but the aspect
+	 * ratio is not 1, so use the true horizontal half-extent at distance D:
+	 * the frustum is symmetric, x_ndc = x_eye / D, window x = W/2 (1 + x_ndc).
+	 */
+	cut = (unsigned)((float)W / 2.0f * (1.0f + TX / D) + 0.5f);
+	printf("eye-space cut column %u (a wrong object-space cut would be %u)\n",
+	       cut, (unsigned)((float)W / 2.0f * (1.0f + 2.0f * TX / D) + 0.5f));
+
+	glViewport(0, 0, (GLsizei)W, (GLsizei)H);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glFrustum(-1.0, 1.0, -1.0, 1.0, Z_NEAR, Z_FAR);
+	glMatrixMode(GL_MODELVIEW);
+	glDisable(GL_DEPTH_TEST);
+	glShadeModel(GL_FLAT);
+	glFogi(GL_FOG_MODE, GL_LINEAR);
+	glFogf(GL_FOG_START, FOG_START);
+	glFogf(GL_FOG_END, FOG_END);
+	glFogfv(GL_FOG_COLOR, fog_color);
+
+	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
+		const int fogged = arm_index == 1;
+		const int twoplane = arm_index == 2;
+		const float e = 1.2f * D / Z_NEAR;
+		/* fog factor at distance D: (END - D)/(END - START) = 0.5 */
+		const unsigned base = fogged ? 128u : 255u;
+		unsigned char px[4];
+		char label[160];
+
+		printf("\n-- %s arm --\n",
+		       twoplane ? "two planes (x >= TX, y <= 0)" :
+		       fogged ? "one plane, fogged" : "one plane, plain");
+		if (fogged)
+			glEnable(GL_FOG);
+		else
+			glDisable(GL_FOG);
+
+		glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		glLoadIdentity();
+		glTranslatef(TX, 0.0f, -D);
+		/* Planes are transformed by the CURRENT modelview when set. */
+		glClipPlane(GL_CLIP_PLANE0, plane_x);
+		glEnable(GL_CLIP_PLANE0);
+		if (twoplane) {
+			glClipPlane(GL_CLIP_PLANE1, plane_y);
+			glEnable(GL_CLIP_PLANE1);
+		} else {
+			glDisable(GL_CLIP_PLANE1);
+		}
+		glColor3f(1.0f, 1.0f, 1.0f);
+		glBegin(GL_QUADS);
+		glVertex3f(-e - TX, -e, 0.0f);
+		glVertex3f( e - TX, -e, 0.0f);
+		glVertex3f( e - TX,  e, 0.0f);
+		glVertex3f(-e - TX,  e, 0.0f);
+		glEnd();
+		glFinish();
+
+		/* Far left: clipped away, the clear shows. */
+		read_px(W / 8, H / 2, px);
+		snprintf(label, sizeof(label),
+			 "x=%u (left of both cuts) is the clear colour: %u/%u/%u",
+			 W / 8, px[0], px[1], px[2]);
+		check(near_rgb(px, 0, 0, 255), label);
+		/* Far right: drawn. */
+		read_px(W - W / 8, twoplane ? H / 4 : H / 2, px);
+		snprintf(label, sizeof(label),
+			 "x=%u (right of both cuts) is the quad: %u/%u/%u want %u",
+			 W - W / 8, px[0], px[1], px[2], base);
+		check(near_rgb(px, base, base, base), label);
+		/* The eye-space cut: 8 px either side. */
+		read_px(cut - 8, twoplane ? H / 4 : H / 2, px);
+		snprintf(label, sizeof(label),
+			 "x=%u (8 px left of the EYE-space cut) is clipped: %u/%u/%u",
+			 cut - 8, px[0], px[1], px[2]);
+		check(near_rgb(px, 0, 0, 255), label);
+		read_px(cut + 8, twoplane ? H / 4 : H / 2, px);
+		snprintf(label, sizeof(label),
+			 "x=%u (8 px right of the EYE-space cut) is drawn: %u/%u/%u",
+			 cut + 8, px[0], px[1], px[2]);
+		check(near_rgb(px, base, base, base), label);
+		/* Half way to where a wrong object-space reading would cut: drawn. */
+		{
+			const unsigned mid = (unsigned)((float)W / 2.0f *
+						 (1.0f + 1.5f * TX / D) + 0.5f);
+
+			read_px(mid, twoplane ? H / 4 : H / 2, px);
+			snprintf(label, sizeof(label),
+				 "x=%u (between the eye cut and a wrong object cut) is "
+				 "drawn: %u/%u/%u", mid, px[0], px[1], px[2]);
+			check(near_rgb(px, base, base, base), label);
+		}
+		if (twoplane) {
+			/* Upper half is clipped by plane 1 (y <= 0 kept). */
+			read_px(W - W / 8, H - H / 4, px);
+			snprintf(label, sizeof(label),
+				 "upper right (y > 0) is clipped by plane 1: %u/%u/%u",
+				 px[0], px[1], px[2]);
+			check(near_rgb(px, 0, 0, 255), label);
+		}
+		for (i = 0; i < 2; i++)
+			glDisable(GL_CLIP_PLANE0 + i);
+		glXSwapBuffers(dpy, win);
+	}
+
+	printf(failures ? "== FAIL: %d failure(s) ==\n"
+			: "== PASS: %d failure(s) ==\n", failures);
+	glXMakeCurrent(dpy, None, NULL);
+	glXDestroyContext(dpy, ctx);
+	XDestroyWindow(dpy, win);
+	XFree(vi);
+	XCloseDisplay(dpy);
+	return failures ? 1 : 0;
+}

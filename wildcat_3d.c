@@ -159,8 +159,13 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	*out_words = 0;
 	*out_first_use = false;
 	*out_execute_table = false;
+	/*
+	 * ABI 1.42 adds 0x24, the user-clip routine __TC3ValidateFunctions
+	 * installs in all five slots (0x79000401) while a plane is enabled.
+	 */
 	if (execute_function != 0x10 && execute_function != 0x1a &&
-	    execute_function != 0x1b && execute_function != 0x21)
+	    execute_function != 0x1b && execute_function != 0x21 &&
+	    execute_function != 0x24)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = execute_function;

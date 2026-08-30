@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	41	/* ABI 1.41: fog with a 3D/cube texture */
+#define DRM_WILDCAT_ABI_MINOR	42	/* ABI 1.42: user clip planes */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -294,6 +294,21 @@
  * a two-unit stream in that mode has not been measured.
  */
 #define DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS	(1ULL << 28)
+/*
+ * ABI 1.42.  User clip planes on the geometry engine: CMD_STATE_CLIPPLANES
+ * (state-frame registers 168..191, the vendor's aEyeClipPlanes[6]), clip mode
+ * register 32 = 0xe4 with the plane count in register 33, the per-class routine
+ * ids in register 41, and execution routine 0x24 for every primitive of a
+ * clipped draw -- exactly what __TC3ValidateGeometry/__TC3ValidateFunctions
+ * emit for dwClipPlaneEnableMask != 0.  Triangles only, no multisampling, no
+ * point/line smoothing in the displaced ids.  Routine 0x24 dots the planes
+ * with the RAW VERTEX and ignores the modelview register (measured with
+ * glwcclip on 2026-08-30: identity modelview + object-space planes cut at the
+ * exact eye-space column; the real modelview + eye-space planes cut where those
+ * numbers read as an object plane), so a client sends object-space planes,
+ * MVP^T * clip_plane, whatever else the frame carries.
+ */
+#define DRM_WILDCAT_FEATURE_USER_CLIP		(1ULL << 29)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -684,6 +699,13 @@ struct drm_wildcat_2d_upload {
  * validates its live enable against the primitive selector/output functions.
  */
 #define DRM_WILDCAT_CMD_STATE_MULTISAMPLE	22
+/*
+ * ABI 1.42: {0x10854018, 24 floats} -- six user clip planes into state-frame
+ * registers 168..191.  Free-valued floats; the clip mode/count/packed-id
+ * registers that make them live travel in the CLIPCULL class and are pinned
+ * at primitive time.
+ */
+#define DRM_WILDCAT_CMD_STATE_CLIPPLANES	23
 
 /*
  * Typed entries one DRAW may carry.

@@ -566,7 +566,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_STENCIL |
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR |
 				  DRM_WILDCAT_FEATURE_TEXTURED_FOG |
-				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS;
+				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS |
+				  DRM_WILDCAT_FEATURE_USER_CLIP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -798,6 +799,16 @@ struct wc_cmd_validation {
 	 */
 	u32 light_function;
 	bool light_function_seen;
+	/*
+	 * ABI 1.42: user clipping.  Register 32 (0xe4 on / 0xda off, 0 = never
+	 * seen), register 33 (planes live), register 41 (the per-class ids the
+	 * 0x24 override displaced), and whether the plane load itself was seen.
+	 */
+	u32 clip_mode;
+	u32 clip_count;
+	u32 packed_clip_ids;
+	bool clip_planes_seen;
+	bool packed_clip_seen;
 	bool texture_bound;	/* a STATE_TEXTURE enable is in effect */
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
@@ -941,7 +952,7 @@ static int wc_cmd_validate_msaa_primitive(
 	bool alpha_to_coverage;
 
 	if (!validation->msaa_visual)
-		return 0;
+		goto required;
 	if (!validation->msaa_state_seen)
 		return -EINVAL;
 	alpha_to_coverage = validation->multisample_enabled &&
@@ -975,6 +986,23 @@ static int wc_cmd_validate_msaa_primitive(
 		    validation->clip_output_front !=
 			(validation->raster_output_front == 0xb9 ? 0x9f : 0x9e))
 			return -EINVAL;
+	}
+required:
+	/*
+	 * ABI 1.42: while a user clip plane is enabled the vendor overwrites
+	 * every exec address with routine 0x24 and never combines that with
+	 * multisampling in this driver's states.  The primitive arms check the
+	 * plane load and the displaced ids; this is where the table image is
+	 * decided -- for every visual, which is why the non-MSAA path lands
+	 * here too instead of returning with the table left at 0x10.
+	 */
+	if (validation->clip_mode == 0xe4u) {
+		if (validation->multisample_enabled ||
+		    !validation->clip_planes_seen ||
+		    !validation->packed_clip_seen ||
+		    !validation->clip_count)
+			return -EINVAL;
+		function = 0x24u;
 	}
 	if (validation->required_execute_function &&
 	    validation->required_execute_function != function)
@@ -1323,6 +1351,22 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			validation->light_function = function;
 			validation->light_function_seen = true;
+		} else if (hdr == 0x1c010001) {
+			u32 mode = wc_cmd_word(cmd, off + 1);
+
+			/* ABI 1.42: register 32, dwClipModeFunction. */
+			if (mode != 0xdau && mode != 0xe4u)
+				return -EINVAL;
+			validation->clip_mode = mode;
+		} else if (hdr == 0x1c010801) {
+			u32 planes = wc_cmd_word(cmd, off + 1);
+
+			if (planes > 6u)
+				return -EINVAL;
+			validation->clip_count = planes;
+		} else if (hdr == 0x1c014801) {
+			validation->packed_clip_ids = wc_cmd_word(cmd, off + 1);
+			validation->packed_clip_seen = true;
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c42/0x1c81 */
@@ -2299,6 +2343,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    (WC_CG_OP_LOAD_POLYGON_STIPPLE << 24))
 			return -EINVAL;
 		break;
+	case DRM_WILDCAT_CMD_STATE_CLIPPLANES:		/* ABI 1.42 */
+		if (hdr != 0x10854018 || n != 25)
+			return -EINVAL;
+		validation->clip_planes_seen = true;
+		break;
 	case DRM_WILDCAT_CMD_STATE_MULTISAMPLE: {
 		u32 variable = BIT(1) | GENMASK(26, 16) | BIT(30);
 		u32 msctrl;
@@ -2499,9 +2548,39 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * and RASTER classes above already carry.
 		 */
 		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES) {
+			u32 tri_fn = exec_fn;
+
+			/*
+			 * ABI 1.42: a clipped draw runs routine 0x24 and carries
+			 * the ids it displaced in register 41; those must be the
+			 * ids this state would otherwise select, which is exactly
+			 * the chain below -- so run it on the triangle field.
+			 * Points and lines take the non-smooth table entries
+			 * (table[mask & 0xc7]): 0x20 beside a three-coordinate or
+			 * two-unit layout, 0x10 otherwise.
+			 */
+			if (validation->clip_mode == 0xe4u) {
+				u32 packed = validation->packed_clip_ids;
+				u32 pl = (validation->texture_units == 2 ||
+					  validation->texture_vertex_mode ==
+						  0x00070000 ||
+					  validation->texture_vertex_mode ==
+						  0x00030000) ? 0x20u : 0x10u;
+
+				if (exec_fn != 0x24u ||
+				    (packed & 0x3fu) != pl ||
+				    ((packed >> 6) & 0x3fu) != pl ||
+				    ((packed >> 18) & 0x3fu) !=
+					    ((packed >> 12) & 0x3fu) ||
+				    ((packed >> 24) & 0x3fu) !=
+					    ((packed >> 12) & 0x3fu) ||
+				    (packed & 0xc0000000u))
+					return -EINVAL;
+				tri_fn = (packed >> 12) & 0x3fu;
+			}
 			if (validation->msaa_visual &&
 			    validation->multisample_enabled) {
-				if (exec_fn != msaa_exec)
+				if (tri_fn != msaa_exec)
 					return -EINVAL;
 			} else if (validation->texture_units == 2) {
 				/*
@@ -2512,18 +2591,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * SAME microcode routine the STR path already
 				 * proves on hardware, and [0x8c] = 0x22 with cull.
 				 */
-				if (exec_fn != 0x20 && exec_fn != 0x22)
+				if (tri_fn != 0x20 && tri_fn != 0x22)
 					return -EINVAL;
 			} else if (validation->texture_vertex_mode == 0x00070000 ||
 			    validation->texture_vertex_mode == 0x00030000) {
-				if (exec_fn != 0x20 && exec_fn != 0x22)
+				if (tri_fn != 0x20 && tri_fn != 0x22)
 					return -EINVAL;
 			} else if (validation->texture_vertex_mode == 0x00060000) {
-				if (exec_fn != 0x10 && exec_fn != 0x1b)
+				if (tri_fn != 0x10 && tri_fn != 0x1b)
 					return -EINVAL;
-			} else if (exec_fn != 0x10 &&
-				   exec_fn != (validation->fog ? 0x1bu :
-							        0x1au)) {
+			} else if (tri_fn != 0x10 &&
+				   tri_fn != (validation->fog ? 0x1bu :
+							       0x1au)) {
 				/*
 				 * ABI 1.31.  Untextured: table[0] = table[4] =
 				 * 0x10 without culling, so fog does not move the
@@ -2535,6 +2614,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			}
 			if (!count || count % 3 || count > 510)
 				return -EINVAL;
+		} else if (validation->clip_mode == 0xe4u) {
+			/* ABI 1.42 clips triangles only. */
+			return -EINVAL;
 		} else if (e->type == DRM_WILDCAT_CMD_PRIM_POINTS) {
 			u32 plain_exec = texcoords == 3 ? 0x20 : 0x10;
 			u32 smooth_exec = texcoords == 3 ? 0x21 :
@@ -2742,10 +2824,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, g + 6) !=
 				    (color_n == 4 ? 0x30004004 : 0x30004003) ||
 			    (pos & ~0x0fc00000u) != 0x70000401u ||
-			    ((validation->msaa_visual &&
-			      validation->multisample_enabled) ?
-			     pos_fn != msaa_exec :
-			     (pos_fn != 0x20 && pos_fn != 0x22)))
+			    (validation->clip_mode == 0xe4u ?
+			     /* ABI 1.42: routine 0x24, displaced ids 0x20/0x22 */
+			     (pos_fn != 0x24u ||
+			      (validation->packed_clip_ids & 0x3fu) != 0x20u ||
+			      ((validation->packed_clip_ids >> 6) & 0x3fu) != 0x20u ||
+			      (((validation->packed_clip_ids >> 12) & 0x3fu) != 0x20u &&
+			       ((validation->packed_clip_ids >> 12) & 0x3fu) != 0x22u) ||
+			      ((validation->packed_clip_ids >> 18) & 0x3fu) !=
+				      ((validation->packed_clip_ids >> 12) & 0x3fu) ||
+			      ((validation->packed_clip_ids >> 24) & 0x3fu) !=
+				      ((validation->packed_clip_ids >> 12) & 0x3fu)) :
+			     ((validation->msaa_visual &&
+			       validation->multisample_enabled) ?
+			      pos_fn != msaa_exec :
+			      (pos_fn != 0x20 && pos_fn != 0x22))))
 				return -EINVAL;
 			if (v == 0)
 				attr_exec_fn = pos_fn;
