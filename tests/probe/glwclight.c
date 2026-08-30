@@ -43,6 +43,16 @@
  *             It is the instrument for the bug it found: a driver that sends
  *             both lights to the single-light routine reads 153/25/76 (light
  *             0 plus the summed ambient, light 1's diffuse gone).
+ *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
+ *             (0.6,0,0.8) normalized, N.L = 0.8 -> 115/57/230 as `tilted`,
+ *             and (0,0,0.5) is (0,0,1), N.L = 1 -> 140/70/255 as `facing`.
+ *             The lit routines dot the normal exactly as sent and the
+ *             vendor's normalizing routine pair is not in ABI 1.44, so Mesa
+ *             must keep these draws on the CPU; gaterun.sh requires the
+ *             fallback counter as well as the pixels.  A reader that cannot
+ *             see GL_NORMALIZE (it leaves no state slot) sends the raw
+ *             normal and reads 255/255/255 and 77/38/153 -- which is how
+ *             piglit's draw-elements-vs-inputs failed on the first 1.44 Mesa.
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwclight glwclight.c -lGL -lX11 -lm
@@ -115,7 +125,7 @@ int main(void)
 	};
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
-		"textured", "twolights"
+		"textured", "twolights", "normalize"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -130,20 +140,20 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 7;	/* twolights is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 7;	/* twolights, normalize opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 8; k++)
+		for (k = 0; k < 9; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 8) {
+		if (k == 9) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
-					"material, specular, emission, textured or "
-					"twolights\n");
+					"material, specular, emission, textured, "
+					"twolights or normalize\n");
 			return 2;
 		}
 		arm_first = k;
@@ -302,6 +312,20 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
+		case 8:	/* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the lit
+			 * routines take the normal as sent, so a GL_NORMALIZE draw
+			 * must fall back; gaterun.sh asserts that it does. */
+			glEnable(GL_NORMALIZE);
+			/* (3,0,4) -> (0.6,0,0.8): N.L = 0.8, 0.9c -> 115/57/230; the raw
+			 * normal gives N.L = 4, 4.1c, saturated white 255/255/255. */
+			draw_quad(3.0f, 0.0f, 4.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(115, 57, 230, "GL_NORMALIZE, long normal (3,0,4)");
+			/* (0,0,0.5) -> (0,0,1): N.L = 1, 1.1c clamped -> 140/70/255; the
+			 * raw normal gives N.L = 0.5, 0.6c -> 77/38/153. */
+			draw_quad(0.0f, 0.0f, 0.5f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(140, 70, 255, "GL_NORMALIZE, short normal (0,0,0.5)");
+			glDisable(GL_NORMALIZE);
+			break;
 		}
 		glXSwapBuffers(dpy, win);
 	}

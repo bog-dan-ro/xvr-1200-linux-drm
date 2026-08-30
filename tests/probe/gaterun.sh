@@ -233,6 +233,25 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
+		# glwclight's opt-in normalize arm: GL_NORMALIZE with non-unit
+		# normals.  The lit routines dot the normal exactly as sent and
+		# the vendor's normalizing routine pair is not in ABI 1.44, so
+		# Mesa must keep such draws on the CPU.  The first 1.44 reader
+		# could not see GL_NORMALIZE (it leaves no state slot) and lit
+		# piglit's draw-elements-vs-inputs with a raw (1,1,1); this arm
+		# requires the pass AND the fallback counter.
+		if [ "$probe" = glwclight ]; then
+			log3=/tmp/gate_glwclight_normalize_$TAG.log
+			env -C /root/mesa meson devenv -C b-wildcat \
+				env WILDCAT_NATIVE=1 DISPLAY=:1 GLWCLIGHT_ARM=normalize \
+				/root/wildcat/probe/glwclight >"$log3" 2>&1 || true
+			if ! grep -aq "^== PASS" "$log3" ||
+			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log3"; then
+				echo "### GATE FAILED: glwclight normalize must fall back and pass -- see $log3"
+				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log3" || true
+				exit 1
+			fi
+		fi
 		# glwcstencil once passed all 78 pixels while 68/69 draws ran on
 		# softpipe.  Its process-exit counters are the witness that this gate
 		# measured the hardware path rather than a correct CPU fallback.
