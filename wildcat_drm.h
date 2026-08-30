@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	42	/* ABI 1.42: user clip planes */
+#define DRM_WILDCAT_ABI_MINOR	43	/* ABI 1.43: polygon mode LINE/POINT */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -309,6 +309,23 @@
  * MVP^T * clip_plane, whatever else the frame carries.
  */
 #define DRM_WILDCAT_FEATURE_USER_CLIP		(1ULL << 29)
+/*
+ * ABI 1.43.  glPolygonMode GL_LINE / GL_POINT on the geometry engine.  The
+ * vendor never leaves Tomcat for it: the five CMD_STATE_VMODES words carry a
+ * per-face term (__TC3ValidateFunctions@00139acc: FILL 0x2, LINE 0x800001,
+ * POINT 0x800000 in words 1/2, word 3/4 = word 1/2 & ~0x800000, word 5 = word
+ * 1 & 0xff7ffffc), differing faces select the culling routine class
+ * (__TC3VertexFunctionTable rows 0x20..0x3f equal the cull rows) and send the
+ * facing form of the cull-control register even with GL_CULL_FACE off, and
+ * the generated edges rasterize with the ordinary Cougar line/point state --
+ * so a triangle draw with a LINE face must carry CMD_STATE_PRIM_RASTER's line
+ * block and a POINT face the point block plus the Tomcat point state.
+ * Triangle lists only (quads and polygons keep the draw module; the vendor's
+ * GL_POLYGON routine 0x25 and native quad begin words are not in this ABI),
+ * not beside two units, a 3D/cube target, multisampling or user clipping.
+ * findings/phase8_go_wild/A13_polygon_mode_re_2026-08-30.md.
+ */
+#define DRM_WILDCAT_FEATURE_POLYGON_MODE	(1ULL << 30)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

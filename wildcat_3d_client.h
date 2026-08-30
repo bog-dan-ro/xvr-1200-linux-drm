@@ -501,6 +501,14 @@ struct wc3c_fragment_state {
 	 */
 	int light_function_emit;
 	/*
+	 * ABI 1.43: the per-face polygon modes (WC3C_POLYGON_*), the same values
+	 * the wc3c_cull_state of the frame carries.  They only shape the five
+	 * vertex-mode words this block emits (wc3c_put_vertex_modes); zero is
+	 * FILL, so an unaware caller keeps the pre-1.43 words.
+	 */
+	uint32_t polygon_front;
+	uint32_t polygon_back;
+	/*
 	 * ABI 1.34 colour logic operations.  `logicop_rop` is the 4-bit X11 GX ROP
 	 * code, which is also the low nibble of the GL enum -- use
 	 * wc3c_logicop_from_gl() or the WC3C_ROP_* names below.
@@ -605,24 +613,64 @@ struct wc3c_fragment_state {
  * it does for GL_FRONT_AND_BACK was not traced.  A caller that means "cull
  * everything" must drop the draw itself.
  */
+/*
+ * ABI 1.43: glPolygonMode per face.  The same facing convention as culling
+ * (front_ccw above), because the hardware classifies the face once for both.
+ * Zero is FILL so a zero-initialised state is the pre-1.43 stream.
+ */
+#define WC3C_POLYGON_FILL		0u
+#define WC3C_POLYGON_LINE		1u
+#define WC3C_POLYGON_POINT		2u
+
 struct wc3c_cull_state {
 	int enabled;		/* GL_CULL_FACE */
 	int cull_front;		/* glCullFace(GL_FRONT); otherwise GL_BACK */
 	int front_ccw;		/* glFrontFace(GL_CCW) in hardware device space */
+	uint32_t polygon_front;	/* WC3C_POLYGON_* for front-facing polygons */
+	uint32_t polygon_back;	/* WC3C_POLYGON_* for back-facing polygons */
 };
+
+static inline int wc3c_polygon_two_sided(const struct wc3c_cull_state *cull)
+{
+	return cull && cull->polygon_front != cull->polygon_back;
+}
+
+/* Either face draws edges / vertices instead of filling. */
+static inline int wc3c_polygon_has(const struct wc3c_cull_state *cull,
+				   uint32_t mode)
+{
+	return cull && (cull->polygon_front == mode ||
+			cull->polygon_back == mode);
+}
+
+/*
+ * The per-face vertex-mode term, __TC3ValidateFunctions@00139acc after the
+ * texture/fog terms: GL_FILL 0x1b02 ORs 2, GL_LINE 0x1b01 ORs 0x800001,
+ * GL_POINT 0x1b00 ORs 0x800000.
+ */
+static inline uint32_t wc3c_polygon_term(uint32_t mode)
+{
+	return mode == WC3C_POLYGON_LINE ? 0x00800001u :
+	       mode == WC3C_POLYGON_POINT ? 0x00800000u : 0x00000002u;
+}
 
 static inline uint32_t wc3c_cull_control(const struct wc3c_cull_state *cull)
 {
 	uint32_t base;
 
 	/*
-	 * The vendor also leaves this non-zero for two-sided lighting and for
-	 * differing front/back polygon modes; this client has neither, so the
-	 * disabled case is exactly its dwCullControl = 0 branch.
+	 * __TC3ValidateGeometry@001375b6 (00137de4..): dwCullControl is 0 only
+	 * with culling off, no two-sided lighting AND equal polygon modes.
+	 * Otherwise the front-face base, then the cull selector, or 0x100 when
+	 * culling is off (0x300 with two-sided lighting, which this client has
+	 * not) -- differing polygon modes need the facing computed even though
+	 * nothing is culled.
 	 */
-	if (!cull || !cull->enabled)
+	if (!cull || (!cull->enabled && !wc3c_polygon_two_sided(cull)))
 		return 0;
 	base = cull->front_ccw ? 0x408000f8u : 0xc00000f8u;
+	if (!cull->enabled)
+		return base | 0x100u;
 	return base | (cull->cull_front ? 0x4000u : 0x15000u);
 }
 
@@ -712,7 +760,13 @@ static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
 static inline uint32_t wc3c_cull_exec_function(const struct wc3c_cull_state *c,
 					       int textured)
 {
-	if (!c || !c->enabled)
+	/*
+	 * ABI 1.43: differing polygon modes set vertex-state mask bit 0x20,
+	 * and __TC3VertexFunctionTable's rows 0x20..0x3f are its cull rows
+	 * (bytes read: 1a 1a 1c 1e 1b 1b 1d 1f) -- the routine that classifies
+	 * the face is the one that can apply a per-face mode.
+	 */
+	if (!c || (!c->enabled && !wc3c_polygon_two_sided(c)))
 		return WC3C_EXEC_FUNCTION;
 	return textured ? WC3C_EXEC_FUNCTION_CULL_TEX : WC3C_EXEC_FUNCTION_CULL;
 }
@@ -1557,6 +1611,36 @@ static inline void wc3c_end(struct wc3c_stream *s)
 }
 
 /*
+ * The five-word vertex-mode packet, frame registers 22..26, exactly the five
+ * stores of __TC3ValidateFunctions@00139acc (ABI 1.43 names the polygon terms
+ * that were always in it):
+ *
+ *   dwFrontVertexMode       = base | term(front)
+ *   dwBackVertexMode        = base | term(back)
+ *   dwFrontVertexModeNoLine = front & 0xff7fffff
+ *   dwBackVertexModeNoLine  = back  & 0xff7fffff
+ *   dwFrontVertexModeFill   = front & 0xff7ffffc     (= base)
+ *
+ * With FILL on both faces this is the historical `base | 2` x4, `base`.
+ */
+static inline void wc3c_put_vertex_modes(struct wc3c_stream *s, uint32_t base,
+					 uint32_t polygon_front,
+					 uint32_t polygon_back)
+{
+	uint32_t front = base | wc3c_polygon_term(polygon_front);
+	uint32_t back = base | wc3c_polygon_term(polygon_back);
+
+	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
+	wc3c_put(s, 0x1080b005);
+	wc3c_put(s, front);
+	wc3c_put(s, back);
+	wc3c_put(s, front & 0xff7fffffu);
+	wc3c_put(s, back & 0xff7fffffu);
+	wc3c_put(s, front & 0xff7ffffcu);
+	wc3c_end(s);
+}
+
+/*
  * Exact RHEL3 multisample-control frame.  The visual's store and resolver are
  * owned by DRM_IOCTL_WILDCAT_MSAA; this entry carries only live GL sample
  * state.  The transparency-dither image is fixed to zero for the bounded 4x
@@ -1764,15 +1848,35 @@ static inline void wc3c_emit_modelview(struct wc3c_stream *s, const float *m)
  * Tomcat state.  The 0x61 records travel inside the exact dynamically sized
  * PassThrough/routing envelope built by __C3ValidateSystem@00102964.
  */
-static inline void wc3c_emit_primitive_raster_state(
-	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster)
+static inline void wc3c_emit_primitive_raster_state_cull(
+	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster,
+	const struct wc3c_cull_state *cull)
 {
 	uint32_t mode;
+	uint32_t primitive;
 
-	if (!raster || raster->primitive == WC3C_PRIMITIVE_TRIANGLES)
+	if (!raster)
 		return;
+	/*
+	 * ABI 1.43: a triangle draw whose polygon mode draws edges or vertices
+	 * rasterizes them with the very same Cougar line / point registers, which
+	 * persist across submissions -- so it carries the block a lines / points
+	 * draw would.  A LINE face wins over a POINT face here because a
+	 * two-sided LINE/POINT draw needs both blocks; the point block is then
+	 * emitted by the caller's second pass (wc3c_emit_primitive_raster_state
+	 * is not two-pass: such a state is refused above this layer).
+	 */
+	primitive = raster->primitive;
+	if (primitive == WC3C_PRIMITIVE_TRIANGLES) {
+		if (wc3c_polygon_has(cull, WC3C_POLYGON_LINE))
+			primitive = WC3C_PRIMITIVE_LINES;
+		else if (wc3c_polygon_has(cull, WC3C_POLYGON_POINT))
+			primitive = WC3C_PRIMITIVE_POINTS;
+		else
+			return;
+	}
 
-	if (raster->primitive == WC3C_PRIMITIVE_POINTS) {
+	if (primitive == WC3C_PRIMITIVE_POINTS) {
 		mode = raster->point_smooth ? 0u :
 			wc3c_point_integer(wc3c_point_size(raster)) - 1u;
 		wc3c_begin(s, WC3C_CMD_STATE_PRIM_RASTER);
@@ -1790,7 +1894,7 @@ static inline void wc3c_emit_primitive_raster_state(
 		return;
 	}
 
-	if (raster->primitive != WC3C_PRIMITIVE_LINES) {
+	if (primitive != WC3C_PRIMITIVE_LINES) {
 		s->failed = 1;
 		return;
 	}
@@ -1850,6 +1954,14 @@ static inline void wc3c_emit_primitive_raster_state(
 	wc3c_put(s, 0x5a000001);
 	wc3c_put(s, 0x5b000001);
 	wc3c_end(s);
+}
+
+/* The pre-1.43 form: no polygon mode, so nothing for a triangle stream. */
+static inline void wc3c_emit_primitive_raster_state(
+	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster)
+{
+	wc3c_emit_primitive_raster_state_cull(
+		s, raster, (const struct wc3c_cull_state *)0);
 }
 
 /*
@@ -1961,6 +2073,19 @@ static inline void wc3c_emit_default_state_cull_live(
 		point_diameter = size * 0.5f;
 		if (raster->point_smooth)
 			raster_output = 0xb6u;
+	} else if (raster && raster->primitive == WC3C_PRIMITIVE_TRIANGLES &&
+		   wc3c_polygon_has(cull, WC3C_POLYGON_POINT)) {
+		/*
+		 * ABI 1.43: a POINT face draws the vertices at the Tomcat
+		 * point diameter (__TC3ValidateRasterization's non-smooth
+		 * arm, mode 0xc).  Point smoothing here would move the raster
+		 * output to 0xb5 -- not implemented; the caller refuses it.
+		 */
+		float size = wc3c_point_size(raster);
+
+		if (size > 256.0f)
+			size = 256.0f;
+		point_diameter = size * 0.5f;
 	}
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode disabled */
@@ -2002,14 +2127,10 @@ static inline void wc3c_emit_default_state_cull_live(
 	wc3c_put(s, 0x0000000c);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_VMODES);	/* vertex modes */
-	wc3c_put(s, 0x1080b005);
-	wc3c_put(s, default_vertex_mode | 2u);
-	wc3c_put(s, default_vertex_mode | 2u);
-	wc3c_put(s, default_vertex_mode | 2u);
-	wc3c_put(s, default_vertex_mode | 2u);
-	wc3c_put(s, default_vertex_mode);
-	wc3c_end(s);
+	/* vertex modes */
+	wc3c_put_vertex_modes(s, default_vertex_mode,
+			      cull ? cull->polygon_front : 0u,
+			      cull ? cull->polygon_back : 0u);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output fn */
 	wc3c_put(s, 0x1c016801);
@@ -2129,14 +2250,9 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x5b000001);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
-	wc3c_put(s, 0x1080b005);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode);
-	wc3c_end(s);
+	/* The pre-1.6 depth-only path: polygon mode needs FEATURE_BLEND anyway. */
+	wc3c_put_vertex_modes(s, vertex_mode, WC3C_POLYGON_FILL,
+			      WC3C_POLYGON_FILL);
 }
 
 static inline int wc3c_blend_factor_valid(uint32_t factor)
@@ -2667,14 +2783,8 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x5b000001);
 	wc3c_end(s);
 
-	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
-	wc3c_put(s, 0x1080b005);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode);
-	wc3c_end(s);
+	wc3c_put_vertex_modes(s, vertex_mode, state->polygon_front,
+			      state->polygon_back);
 	if (!state->fog) {
 		wc3c_emit_light_function(s, state, 0u);
 		return;
@@ -3266,14 +3376,8 @@ wc3c_emit_texture_state_units(
 		wc3c_end(s);
 	}
 
-	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
-	wc3c_put(s, 0x1080b005);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode | 2);
-	wc3c_put(s, vertex_mode);
-	wc3c_end(s);
+	wc3c_put_vertex_modes(s, vertex_mode, frag ? frag->polygon_front : 0u,
+			      frag ? frag->polygon_back : 0u);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
 	wc3c_put(s, 0x1c016801);
@@ -4004,7 +4108,7 @@ static inline int wc3c_append_state_block_hw_primitive_live_mv(
 	if (modelview)
 		wc3c_emit_modelview(s, modelview);
 	wc3c_emit_viewport(s, width, height);
-	wc3c_emit_primitive_raster_state(s, raster);
+	wc3c_emit_primitive_raster_state_cull(s, raster, cull);
 	wc3c_emit_default_state_cull_live(s, cull, raster, live_texture_bits);
 	return s->failed ? -1 : 0;
 }

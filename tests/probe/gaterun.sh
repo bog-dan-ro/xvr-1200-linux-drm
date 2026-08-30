@@ -169,7 +169,7 @@ x_up
 # They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
-	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip; do
+	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -197,12 +197,14 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		fi
 		# ABI 1.42: user clip planes run on the geometry engine.  Correct
 		# pixels alone could be the draw module's clipper; require geometry
-		# draws and forbid the draw-module fallback.
-		if [ "$probe" = glwcclip ]; then
+		# draws and forbid the draw-module fallback.  ABI 1.43: the same for
+		# polygon mode, whose fallback (the draw module's unfilled stage)
+		# also draws correct hardware lines.
+		if [ "$probe" = glwcclip ] || [ "$probe" = glwcpoly ]; then
 			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
 			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
 			   ! grep -aqE 'geometry engine, 0 fell back to the draw module' "$log"; then
-				echo "### GATE FAILED: glwcclip pixels passed without clean native statistics -- see $log"
+				echo "### GATE FAILED: $probe pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|wildcat: diverted to softpipe:' "$log" || true
 				exit 1
 			fi

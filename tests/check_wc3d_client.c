@@ -1870,7 +1870,7 @@ int main(void)
 			0, 0, 4, 0,
 			0, 0, 0, 1,
 		};
-		struct wc3c_cull_state cull = { 0, 0, 1 };
+		struct wc3c_cull_state cull = { 0, 0, 1, 0, 0 };
 		float st[3 * WC3C_ST_FLOATS_PER_VERTEX];
 		uint32_t trifn[3], start;
 
@@ -2439,6 +2439,118 @@ int main(void)
 		wc3c_emit_fragment_state(&stream, &frag);
 		check(stream.failed,
 		      "fog with two texture units remains refused");
+
+		/* ABI 1.43: polygon mode GL_LINE / GL_POINT. */
+		{
+			struct wc3c_cull_state cull;
+			struct wc3c_primitive_raster_state raster;
+			uint32_t off, vm, k, vmodes = 0, praster = 0, pstate = 0;
+
+			memset(&cull, 0, sizeof(cull));
+			cull.front_ccw = 1;
+			cull.polygon_front = WC3C_POLYGON_LINE;
+			check(wc3c_cull_control(&cull) == 0x408001f8u &&
+			      wc3c_cull_exec_function(&cull, 0) == WC3C_EXEC_FUNCTION_CULL &&
+			      wc3c_cull_exec_function(&cull, 1) == WC3C_EXEC_FUNCTION_CULL_TEX,
+			      "two-sided polygon mode sends the facing cull control "
+			      "| 0x100 and selects the cull routine class (ABI 1.43)");
+			cull.polygon_back = WC3C_POLYGON_LINE;
+			check(wc3c_cull_control(&cull) == 0 &&
+			      wc3c_cull_exec_function(&cull, 0) == WC3C_EXEC_FUNCTION,
+			      "equal LINE faces keep cull control 0 and routine 0x10");
+			cull.enabled = 1;
+			cull.cull_front = 0;
+			check(wc3c_cull_control(&cull) == 0x408150f8u,
+			      "culling under a polygon mode keeps the cull selector");
+			cull.enabled = 0;
+
+			/* The fragment block's five words. */
+			memset(&frag, 0, sizeof(frag));
+			frag.depth_func = 1;
+			frag.alpha_func = 7;
+			frag.polygon_front = WC3C_POLYGON_LINE;
+			frag.polygon_back = WC3C_POLYGON_POINT;
+			stream.failed = 0;
+			entry_start = stream.entry_count;
+			wc3c_emit_fragment_state(&stream, &frag);
+			for (k = entry_start; k < stream.entry_count; k++)
+				if (stream.entries[k].type == WC3C_CMD_STATE_VMODES)
+					vmodes = k;
+			off = vmodes ? stream.entries[vmodes].offset_words : 0;
+			vm = 0x20004300u;
+			check(!stream.failed && vmodes &&
+			      words[off] == 0x1080b005u &&
+			      words[off + 1] == (vm | 0x00800001u) &&
+			      words[off + 2] == (vm | 0x00800000u) &&
+			      words[off + 3] == (vm | 0x00000001u) &&
+			      words[off + 4] == vm &&
+			      words[off + 5] == vm,
+			      "LINE/POINT faces: words 1/2 carry 0x800001/0x800000, "
+			      "3/4 drop bit 23, 5 is the base (ABI 1.43)");
+
+			/* The state block: line registers for a LINE face, point
+			 * registers plus the Tomcat point state for a POINT face. */
+			memset(&raster, 0, sizeof(raster));
+			raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
+			raster.line_width = 3.0f;
+			raster.point_size = 4.0f;
+			raster.line_stipple_factor = 1u;
+			raster.line_stipple_pattern = 0xffffu;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			cull.polygon_front = WC3C_POLYGON_LINE;
+			cull.polygon_back = WC3C_POLYGON_LINE;
+			check(wc3c_append_state_block_hw_primitive_live_mv(
+				      &stream, 640, 480, NULL, NULL, &cull, &raster, 0) == 0,
+			      "a LINE-mode triangle state block builds");
+			praster = 0;
+			for (k = 0; k < stream.entry_count; k++)
+				if (stream.entries[k].type == WC3C_CMD_STATE_PRIM_RASTER)
+					praster = k + 1;
+			off = praster ? stream.entries[praster - 1].offset_words : 0;
+			check(praster && stream.entries[praster - 1].words == 13 &&
+			      words[off] == 0x00400009u && words[off + 6] == 2u &&
+			      words[off + 7] == 0xffffu,
+			      "a LINE face carries the Cougar line block (width 3)");
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			cull.polygon_front = WC3C_POLYGON_POINT;
+			cull.polygon_back = WC3C_POLYGON_FILL;
+			check(wc3c_append_state_block_hw_primitive_live_mv(
+				      &stream, 640, 480, NULL, NULL, &cull, &raster, 0) == 0,
+			      "a POINT-mode triangle state block builds");
+			praster = 0;
+			pstate = 0;
+			for (k = 0; k < stream.entry_count; k++) {
+				off = stream.entries[k].offset_words;
+				if (stream.entries[k].type == WC3C_CMD_STATE_PRIM_RASTER)
+					praster = k + 1;
+				if (words[off] == 0x1c421002u)
+					pstate = k + 1;
+			}
+			off = praster ? stream.entries[praster - 1].offset_words : 0;
+			check(praster && stream.entries[praster - 1].words == 10 &&
+			      words[off] == 0x00400006u && words[off + 6] == 3u,
+			      "a POINT face carries the Cougar point block (size 4)");
+			off = pstate ? stream.entries[pstate - 1].offset_words : 0;
+			check(pstate && words[off + 1] == 0x40000000u &&
+			      words[off + 2] == 0xcu,
+			      "a POINT face sets the Tomcat point half-diameter 2.0, mode 0xc");
+			cull.polygon_front = WC3C_POLYGON_FILL;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			check(wc3c_append_state_block_hw_primitive_live_mv(
+				      &stream, 640, 480, NULL, NULL, &cull, &raster, 0) == 0,
+			      "a FILL/FILL triangle state block builds");
+			praster = 0;
+			for (k = 0; k < stream.entry_count; k++)
+				if (stream.entries[k].type == WC3C_CMD_STATE_PRIM_RASTER)
+					praster = k + 1;
+			check(!praster, "FILL/FILL triangles carry no point/line block");
+		}
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

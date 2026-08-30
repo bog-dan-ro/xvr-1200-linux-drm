@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MIT
+/*
+ * glwcpoly -- does glPolygonMode GL_LINE / GL_POINT run on the geometry engine?
+ *
+ * The vendor never leaves Tomcat for polygon mode: the five vertex-mode words
+ * carry a per-face term (FILL 0x2, LINE 0x800001, POINT 0x800000), differing
+ * faces select the culling routine class, and the generated edges / vertices
+ * rasterize with the ordinary Cougar line / point registers
+ * (findings/phase8_go_wild/A13_polygon_mode_re_2026-08-30.md).  Mesa used to
+ * divert every such draw to the CPU draw module.  This probe draws ONE
+ * triangle whose vertices sit on pixel centres under an orthographic
+ * projection, so every edge midpoint and vertex is a known pixel:
+ *
+ *      C = (500.5, 700.5)
+ *     / \            left edge midpoint  (300, 400)
+ *    /   \           right edge midpoint (700, 400)
+ *   A-----B          bottom edge         y = 100, x in 100..900
+ *  (100.5,100.5) (900.5,100.5)
+ *
+ * and reads: the interior (must be the clear colour unless FILL), the three
+ * edge midpoints (lit under LINE), the three vertices (lit under POINT), and
+ * rows next to the bottom edge (line width).
+ *
+ * Arms (GLWCPOLY_ARM=, the gate runs all):
+ *   fill      FILL/FILL sanity: interior lit (boundary pixels are not owned
+ *             by a filled triangle -- measured on both paths)
+ *   line      LINE/LINE, width 1: edges lit, interior and row 102 clear
+ *   wide      LINE/LINE, glLineWidth(3): rows 99 and 101 lit, 103 clear
+ *   point     POINT/POINT, size 1: vertices lit, edges and interior clear
+ *   twosided  front LINE + back FILL, then front FILL + back LINE, each drawn
+ *             CCW (front-facing) and CW (back-facing); then GL_CULL_FACE on a
+ *             CW triangle under LINE draws nothing
+ *
+ * Refuses to report unless GL_RENDERER says the native path is installed, and
+ * the gate additionally forbids the draw-module fallback counter, so a correct
+ * picture from the draw module's unfilled stage cannot pass as hardware.
+ *
+ * Build and run on the blade (X must be UP):
+ *   gcc -O2 -Wall -Wextra -std=c99 -o glwcpoly glwcpoly.c -lGL -lX11 -lm
+ *   cd /root/mesa && meson devenv -C b-wildcat \
+ *      env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwcpoly
+ */
+#include <GL/gl.h>
+#include <GL/glx.h>
+#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TOL		8
+
+/* Vertex pixels; the vertices are drawn at these + 0.5. */
+#define AX 100
+#define AY 100
+#define BX 900
+#define BY 100
+#define CX 500
+#define CY 700
+
+static int failures;
+
+static void check(int ok, const char *what)
+{
+	printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		failures++;
+}
+
+static void read_px(unsigned x, unsigned y, unsigned char px[4])
+{
+	glReadPixels((GLint)x, (GLint)y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+}
+
+static int near_rgb(const unsigned char px[4], unsigned r, unsigned g,
+		    unsigned b)
+{
+	return abs((int)px[0] - (int)r) <= TOL &&
+	       abs((int)px[1] - (int)g) <= TOL &&
+	       abs((int)px[2] - (int)b) <= TOL;
+}
+
+/* `lit` = the triangle colour (white); otherwise the clear colour (blue). */
+static void expect(unsigned x, unsigned y, int lit, const char *what)
+{
+	unsigned char px[4];
+	char label[200];
+
+	read_px(x, y, px);
+	snprintf(label, sizeof(label), "(%u,%u) %s is %s: %u/%u/%u", x, y, what,
+		 lit ? "drawn" : "clear", px[0], px[1], px[2]);
+	check(lit ? near_rgb(px, 255, 255, 255) : near_rgb(px, 0, 0, 255),
+	      label);
+}
+
+static void draw_triangle(int ccw)
+{
+	glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor3f(1.0f, 1.0f, 1.0f);
+	glBegin(GL_TRIANGLES);
+	if (ccw) {
+		glVertex2f(AX + 0.5f, AY + 0.5f);
+		glVertex2f(BX + 0.5f, BY + 0.5f);
+		glVertex2f(CX + 0.5f, CY + 0.5f);
+	} else {
+		glVertex2f(AX + 0.5f, AY + 0.5f);
+		glVertex2f(CX + 0.5f, CY + 0.5f);
+		glVertex2f(BX + 0.5f, BY + 0.5f);
+	}
+	glEnd();
+	glFinish();
+}
+
+static void expect_edges(int lit)
+{
+	expect((AX + CX) / 2, (AY + CY) / 2, lit, "left edge midpoint");
+	expect((BX + CX) / 2, (BY + CY) / 2, lit, "right edge midpoint");
+	expect((AX + BX) / 2, AY, lit, "bottom edge midpoint");
+	expect(AX + 200, AY, lit, "bottom edge, left of centre");
+}
+
+static void expect_vertices(int lit)
+{
+	expect(AX, AY, lit, "vertex A");
+	expect(BX, BY, lit, "vertex B");
+	expect(CX, CY, lit, "vertex C");
+}
+
+static void expect_interior(int lit)
+{
+	expect(CX, 300, lit, "interior");
+	expect(400, 200, lit, "interior, lower left");
+	expect(CX, AY + 2, lit, "interior, 2 rows above the bottom edge");
+}
+
+int main(void)
+{
+	static int attribs[] = {
+		GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 16,
+		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
+	};
+	static const char *const names[] = {
+		"fill", "line", "wide", "point", "twosided"
+	};
+	Display *dpy;
+	XVisualInfo *vi;
+	GLXContext ctx;
+	XSetWindowAttributes swa;
+	Window win;
+	const char *renderer, *arm;
+	unsigned W, H, arm_index, arm_first = 0, arm_end = 5;
+	int native;
+
+	arm = getenv("GLWCPOLY_ARM");
+	if (arm && *arm) {
+		unsigned k;
+
+		for (k = 0; k < 5; k++)
+			if (!strcmp(arm, names[k]))
+				break;
+		if (k == 5) {
+			fprintf(stderr, "GLWCPOLY_ARM must be fill, line, wide, "
+					"point or twosided\n");
+			return 2;
+		}
+		arm_first = k;
+		arm_end = k + 1;
+	}
+
+	dpy = XOpenDisplay(NULL);
+	if (!dpy) {
+		fprintf(stderr, "glwcpoly: cannot open DISPLAY (X must be up)\n");
+		return 1;
+	}
+	W = (unsigned)DisplayWidth(dpy, DefaultScreen(dpy));
+	H = (unsigned)DisplayHeight(dpy, DefaultScreen(dpy));
+	if (W < 1000 || H < 720) {
+		fprintf(stderr, "glwcpoly: needs a display of at least 1000x720\n");
+		return 1;
+	}
+	vi = glXChooseVisual(dpy, DefaultScreen(dpy), attribs);
+	if (!vi) {
+		fprintf(stderr, "glwcpoly: no double-buffered RGBA visual\n");
+		return 1;
+	}
+	ctx = glXCreateContext(dpy, vi, NULL, True);
+	memset(&swa, 0, sizeof(swa));
+	swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen),
+				       vi->visual, AllocNone);
+	swa.event_mask = ExposureMask | StructureNotifyMask;
+	win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 0, 0, W, H, 0,
+			    vi->depth, InputOutput, vi->visual,
+			    CWColormap | CWEventMask, &swa);
+	XStoreName(dpy, win, "glwcpoly");
+	XMapWindow(dpy, win);
+	XSync(dpy, False);
+	if (!ctx || !glXMakeCurrent(dpy, win, ctx)) {
+		fprintf(stderr, "glwcpoly: context/make-current failed\n");
+		return 1;
+	}
+	renderer = (const char *)glGetString(GL_RENDERER);
+	printf("GL_RENDERER: %s\nwindow     : %ux%u\n",
+	       renderer ? renderer : "(null)", W, H);
+	native = renderer && strstr(renderer, "native draw submission") != NULL;
+	check(native, "the native draw path is installed");
+	if (!native) {
+		printf("== FAIL: not measuring the hardware ==\n");
+		return 1;
+	}
+
+	glViewport(0, 0, (GLsizei)W, (GLsizei)H);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrtho(0.0, (double)W, 0.0, (double)H, -1.0, 1.0);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_CULL_FACE);
+	glShadeModel(GL_FLAT);
+
+	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
+		printf("\n-- %s arm --\n", names[arm_index]);
+		glLineWidth(1.0f);
+		glPointSize(1.0f);
+		glDisable(GL_CULL_FACE);
+		glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+		switch (arm_index) {
+		case 0:	/* fill */
+			/* A filled triangle does not own the pixels whose centres
+			 * sit exactly on its boundary (measured: the draw module
+			 * and the engine agree), so FILL is judged by the interior
+			 * and the first row inside the bottom edge. */
+			draw_triangle(1);
+			expect_interior(1);
+			expect(CX, AY + 1, 1, "first row inside the bottom edge");
+			break;
+		case 1:	/* line */
+			glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(1);
+			expect_vertices(1);
+			expect(CX, AY + 1, 0, "row above the bottom edge (width 1)");
+			expect(CX, AY - 1, 0, "row below the bottom edge (width 1)");
+			break;
+		case 2:	/* wide */
+			glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			glLineWidth(3.0f);
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(1);
+			expect(CX, AY + 1, 1, "row above the bottom edge (width 3)");
+			expect(CX, AY - 1, 1, "row below the bottom edge (width 3)");
+			expect(CX, AY + 3, 0, "three rows above the bottom edge (width 3)");
+			expect(CX, AY - 3, 0, "three rows below the bottom edge (width 3)");
+			break;
+		case 3:	/* point */
+			glPolygonMode(GL_FRONT_AND_BACK, GL_POINT);
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(0);
+			expect_vertices(1);
+			expect(AX + 1, AY, 0, "one pixel right of vertex A (size 1)");
+			expect(AX, AY + 1, 0, "one pixel above vertex A (size 1)");
+			break;
+		case 4:	/* twosided */
+			glPolygonMode(GL_FRONT, GL_LINE);
+			glPolygonMode(GL_BACK, GL_FILL);
+			printf("   front LINE, back FILL; CCW (front-facing) triangle\n");
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(1);
+			printf("   front LINE, back FILL; CW (back-facing) triangle\n");
+			draw_triangle(0);
+			expect_interior(1);
+			expect(CX, AY + 1, 1, "first row inside the bottom edge");
+			glPolygonMode(GL_FRONT, GL_FILL);
+			glPolygonMode(GL_BACK, GL_LINE);
+			printf("   front FILL, back LINE; CCW (front-facing) triangle\n");
+			draw_triangle(1);
+			expect_interior(1);
+			expect(CX, AY + 1, 1, "first row inside the bottom edge");
+			printf("   front FILL, back LINE; CW (back-facing) triangle\n");
+			draw_triangle(0);
+			expect_interior(0);
+			expect_edges(1);
+			printf("   GL_CULL_FACE GL_BACK under LINE/LINE; CW triangle\n");
+			glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			glEnable(GL_CULL_FACE);
+			glCullFace(GL_BACK);
+			draw_triangle(0);
+			expect_interior(0);
+			expect_edges(0);
+			expect_vertices(0);
+			printf("   the same, CCW triangle\n");
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(1);
+			glDisable(GL_CULL_FACE);
+			break;
+		}
+		glXSwapBuffers(dpy, win);
+	}
+
+	printf(failures ? "== FAIL: %d failure(s) ==\n"
+			: "== PASS: %d failure(s) ==\n", failures);
+	glXMakeCurrent(dpy, None, NULL);
+	glXDestroyContext(dpy, ctx);
+	XDestroyWindow(dpy, win);
+	XFree(vi);
+	XCloseDisplay(dpy);
+	return failures ? 1 : 0;
+}

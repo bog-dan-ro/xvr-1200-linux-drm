@@ -567,7 +567,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR |
 				  DRM_WILDCAT_FEATURE_TEXTURED_FOG |
 				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS |
-				  DRM_WILDCAT_FEATURE_USER_CLIP;
+				  DRM_WILDCAT_FEATURE_USER_CLIP |
+				  DRM_WILDCAT_FEATURE_POLYGON_MODE;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -809,6 +810,13 @@ struct wc_cmd_validation {
 	u32 packed_clip_ids;
 	bool clip_planes_seen;
 	bool packed_clip_seen;
+	/*
+	 * ABI 1.43: the per-face polygon-mode terms of the last VMODES entry
+	 * (word 1 / word 2 & 0x00800003): 0x2 FILL, 0x800001 LINE, 0x800000
+	 * POINT.  Zero until the first VMODES entry.
+	 */
+	u32 polygon_front;
+	u32 polygon_back;
 	bool texture_bound;	/* a STATE_TEXTURE enable is in effect */
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
@@ -1426,9 +1434,31 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/* ABI 1.24: bit 0x20 is set exactly when unit 1 is bound. */
 		if (!!(vertex_mode & 0x20) != (validation->texture_units == 2))
 			return -EINVAL;
-		for (i = 1; i < 5; i++)
-			if (wc_cmd_word(cmd, off + i) != (vertex_mode | 2))
+		/*
+		 * ABI 1.43.  Words 1 and 2 are the front and back modes,
+		 * base | term with term 0x2 FILL, 0x800001 LINE, 0x800000
+		 * POINT; words 3 and 4 are those with bit 23 stripped; word 5
+		 * is word 1 & 0xff7ffffc, i.e. the base every check above and
+		 * below reads (__TC3ValidateFunctions@00139acc, the five
+		 * dwFront/BackVertexMode* stores).  Pre-1.43 clients send FILL
+		 * in both, which is the old "vertex_mode | 2" rule exactly.
+		 */
+		{
+			u32 front = wc_cmd_word(cmd, off + 1);
+			u32 back = wc_cmd_word(cmd, off + 2);
+			u32 tf = front & 0x00800003u;
+			u32 tb = back & 0x00800003u;
+
+			if ((tf != 0x2u && tf != 0x00800001u && tf != 0x00800000u) ||
+			    (tb != 0x2u && tb != 0x00800001u && tb != 0x00800000u) ||
+			    (front & ~0x00800003u) != vertex_mode ||
+			    (back & ~0x00800003u) != vertex_mode ||
+			    wc_cmd_word(cmd, off + 3) != (front & ~0x00800000u) ||
+			    wc_cmd_word(cmd, off + 4) != (back & ~0x00800000u))
 				return -EINVAL;
+			validation->polygon_front = tf;
+			validation->polygon_back = tb;
+		}
 		if (validation->expected_vertex_mode &&
 		    validation->expected_vertex_mode != vertex_mode)
 			return -EINVAL;
@@ -2614,6 +2644,51 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			}
 			if (!count || count % 3 || count > 510)
 				return -EINVAL;
+			/*
+			 * ABI 1.43 polygon mode.  A LINE face draws the triangle's
+			 * edges with the Cougar line registers and a POINT face its
+			 * vertices at the Tomcat point diameter, so the state those
+			 * registers come from must be in the stream (the vendor
+			 * keeps it current for every draw; this client sends it
+			 * only when needed).  Differing faces run the culling
+			 * routine class (__TC3VertexFunctionTable rows 0x20..0x3f)
+			 * and are held to the states glwcpoly measured: one 2D unit
+			 * at most, no multisampling, no user clipping.  Point
+			 * smoothing under a POINT face would move the raster
+			 * output to 0xb5 -- not implemented, so 0xb6 is refused.
+			 */
+			if (validation->polygon_front != 0x2u ||
+			    validation->polygon_back != 0x2u) {
+				bool line = validation->polygon_front == 0x00800001u ||
+					    validation->polygon_back == 0x00800001u;
+				bool point = validation->polygon_front == 0x00800000u ||
+					     validation->polygon_back == 0x00800000u;
+
+				if ((validation->msaa_visual &&
+				     validation->multisample_enabled) ||
+				    validation->clip_mode == 0xe4u)
+					return -EINVAL;
+				if (line && (!validation->line_raster_seen ||
+					     !validation->line_quality_seen))
+					return -EINVAL;
+				if (point && (!validation->point_raster_seen ||
+					      !validation->point_tomcat_seen ||
+					      validation->point_tomcat_mode != 0x0c ||
+					      !validation->raster_output_seen ||
+					      validation->raster_output_front == 0xb6 ||
+					      validation->raster_output_back == 0xb6 ||
+					      !wc_positive_float_le(
+						      validation->point_diameter,
+						      0x43000000u)))
+					return -EINVAL;
+				if (validation->polygon_front !=
+				    validation->polygon_back &&
+				    (validation->texture_units == 2 ||
+				     validation->texture_vertex_mode == 0x00070000 ||
+				     validation->texture_vertex_mode == 0x00030000 ||
+				     tri_fn == 0x10 || tri_fn == 0x20))
+					return -EINVAL;
+			}
 		} else if (validation->clip_mode == 0xe4u) {
 			/* ABI 1.42 clips triangles only. */
 			return -EINVAL;
