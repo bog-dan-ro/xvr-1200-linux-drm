@@ -327,7 +327,7 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  * ABI 1.31: the fragment frame, its vertex modes, the two geometry-side fog
  * register pairs and the fog vertex output function and packed selector.
  */
-#define WC3C_FRAGMENT_STATE_ENTRIES	6u
+#define WC3C_FRAGMENT_STATE_ENTRIES	7u
 /*
  * The EXACT count with fog off: the fragment frame and its vertex modes, which
  * is every stream this driver emitted before ABI 1.31.  The constant above
@@ -373,8 +373,9 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
  *   + scissor + destination alpha, plus its vertex modes, plus ABI 1.31's
  *   fog colour 2, 32-word ramp 33, two geometry register pairs 6 and the
  *   fog output-function and selector packets 4, plus ABI 1.34's stencil
- *   control and write-mask pairs 4 and the logic-op pair 2)  = 316
- * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 6   = 38
+ *   control and write-mask pairs 4 and the logic-op pair 2, plus ABI 1.41's
+ *   light-function pair 2)  = 318
+ * Entries: 1 + 1 (modelview) + 1 + 1 + 13 + 9 + 4 + 2 + 7   = 39
  *
  * ABI 1.34 adds no ENTRY: its three register pairs go inside the existing
  * fragment frame, so only the word count moves.  That is the distinction
@@ -454,8 +455,8 @@ struct wc3c_fragment_state {
 	int alpha_buffer;
 	/*
 	 * ABI 1.31 fog.  The closed pre-lit path accepts no texture or exactly one
-	 * ordinary 2D texture; its vertex output is 0xbd or 0xbf respectively.
-	 * Multitexture and 3D/cube texture combinations remain refused.
+	 * texture -- 2D, or 3D/cube since ABI 1.41; its vertex output is 0xbd or
+	 * 0xbf respectively.  Two-unit fog remains refused.
 	 * `fog_ramp_reload` asks for the 32-word ramp to go out with this frame;
 	 * the vendor sends it only when the mode changes, and the register keeps
 	 * its contents otherwise.
@@ -473,6 +474,20 @@ struct wc3c_fragment_state {
 	 * straight through, so there is one emitter path either way.
 	 */
 	float fog_scale, fog_bias;
+	/*
+	 * ABI 1.41: emit register 50, the geometry LIGHT FUNCTION, as
+	 * {0x1c019001, fog ? 0x88 : 0}.  __TC3ValidateSystem@001370a8 loads it
+	 * from __TC3LightFunctionsTable[bLightFunctionSelector], and
+	 * __TC3ValidateFragment@00139894 sets selector bit 0x10 while fog is on
+	 * -- table[0x10] = 0x88, table[0] = 0 (bytes at 002339d0).  The simple
+	 * routine (exec 0x10) computes fog without it, which is why ABI 1.31/1.37
+	 * never needed it; the complex routines a 3D or cube target selects
+	 * (exec 0x20/0x22) take their fog coordinate through this function and
+	 * fog at a constant without it (measured 2026-08-30: every distance
+	 * read 0.76 x base).  Mesa sets this on every frame; the self-test's
+	 * hardware-proved streams leave it clear so their word counts hold.
+	 */
+	int light_function_emit;
 	/*
 	 * ABI 1.34 colour logic operations.  `logicop_rop` is the 4-bit X11 GX ROP
 	 * code, which is also the low nibble of the GL enum -- use
@@ -2269,6 +2284,19 @@ static inline uint32_t wc3c_pack_fog_color(const float rgb[3])
  * hardware factor selectors in their low nibbles.
  */
 static inline void
+wc3c_emit_light_function(struct wc3c_stream *s,
+			 const struct wc3c_fragment_state *state,
+			 uint32_t function)
+{
+	if (!state->light_function_emit)
+		return;
+	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* register 50: light function */
+	wc3c_put(s, 0x1c019001);
+	wc3c_put(s, function);
+	wc3c_end(s);
+}
+
+static inline void
 wc3c_emit_fragment_state(struct wc3c_stream *s,
 			 const struct wc3c_fragment_state *state)
 {
@@ -2306,15 +2334,17 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	      state->stencil_fail || state->stencil_zfail ||
 	      state->stencil_zpass)) ||
 	    /*
-	     * Pass R1 closes one textured fog state: the pre-lit, single-unit 2D
-	     * path selects vertex output 0xbf.  Keep every wider combination
-	     * fail-closed rather than extending that proof by analogy.
+	     * Fog with ONE texture of any target (2D since Pass R1; 3D and cube
+	     * since ABI 1.41 -- __TC3ValidateFunctions@00139acc's fog arms do
+	     * not read the target, and the Solaris device libraries encode the
+	     * same 0xbc + 2*textured + (lit||fog) rule).  Two units stay
+	     * fail-closed: the vendor rewrites a depth-tested two-unit fogged
+	     * draw's vertex-mode target to 0x70000 when unit 0 is single-level
+	     * with equal min/mag filters, and that stream is unmeasured.
 	     */
 	    (state->fog &&
 	     (!wc3c_fog_ramp(state->fog_mode) ||
-	      (state->texture &&
-	       (((state->texture == 1u ? 0x00060000u : state->texture) !=
-		 0x00060000u) || state->texture_units > 1u)))) ||
+	      (state->texture && state->texture_units > 1u))) ||
 	    (state->fog_ramp_reload && !state->fog) ||
 	    /* Two units are 2D-only: the vertex mode's target term is idempotent
 	     * only for equal targets, and wc_vertex_mode_stride returns 0 -- an
@@ -2554,8 +2584,10 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, vertex_mode | 2);
 	wc3c_put(s, vertex_mode);
 	wc3c_end(s);
-	if (!state->fog)
+	if (!state->fog) {
+		wc3c_emit_light_function(s, state, 0u);
 		return;
+	}
 
 	/*
 	 * The geometry-side producer, __TC3ValidateFragment@00139894.  This is
@@ -2592,7 +2624,10 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * 0xbd is the untextured fog vertex output function.  Pass R1 closes 0xbf
 	 * for this driver's pre-lit, one-2D-texture state: unit 0 is enabled, unit
 	 * 1 is disabled, dwTexCoordFunction is 0xa0, no complex-light flag is set,
-	 * and the lighting-selector low nibble is zero.  0x1b remains
+	 * and the lighting-selector low nibble is zero.  ABI 1.41 extends 0xbf to
+	 * one 3D or cube texture on the same producer: its arm tests only
+	 * (ef & 0x300) and, for the 0xbd exception, unit 1, the texcoord function
+	 * and a lighting-selector nibble above 5 -- never the target.  0x1b remains
 	 * __TC3VertexFunctionTable[0x44]: selector bit value 4 is "texture OR
 	 * fog", so either fog form asks for the same packed-vertex selector.
 	 */
@@ -2601,10 +2636,21 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	wc3c_put(s, state->texture ? 0x000000bfu : 0x000000bdu);
 	wc3c_end(s);
 
+	/*
+	 * Register 58 again: the same value the texture block chose.  Fog adds
+	 * nothing to the vertex-state mask a texture already set (bit 4 is
+	 * "texture OR fog"), so a 3D/cube target keeps table[mask|0x40] = 0x21
+	 * and a 2D one (or no texture) 0x1b.  Re-emitting 0x1b over a 3D/cube
+	 * state was the one thing the ABI 1.41 hardware run caught: the kernel's
+	 * selector pin rejected the draw.
+	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
 	wc3c_put(s, 0x1c01d001);
-	wc3c_put(s, 0x0000001b);
+	wc3c_put(s, (state->texture == 0x00070000u ||
+		     state->texture == 0x00030000u) ? 0x00000021u : 0x0000001bu);
 	wc3c_end(s);
+
+	wc3c_emit_light_function(s, state, 0x88u);
 }
 
 /*

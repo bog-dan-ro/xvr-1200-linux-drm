@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	40	/* ABI 1.40: typed accumulation ops */
+#define DRM_WILDCAT_ABI_MINOR	41	/* ABI 1.41: fog with a 3D/cube texture */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -278,6 +278,22 @@
  * and typed scalar data; it never supplies an address or command word.
  */
 #define DRM_WILDCAT_FEATURE_ACCUM		(1ULL << 27)
+/*
+ * ABI 1.41.  Fog plus exactly one 3D or cube-map texture, on top of
+ * FEATURE_TEXTURED_FOG's single 2D texture.  No new register or command is
+ * transported: this bit says the validator accepts the fog frame beside a
+ * texture block whose vertex-mode target field is 0x70000 (3D) or 0x30000
+ * (cube).  The vertex output stays 0xbf -- RHEL3 __TC3ValidateFunctions@00139acc
+ * selects 0xbf for every textured, fogged, pre-lit state regardless of target,
+ * and the two Solaris device libraries encode the same rule
+ * (0xbc + 2*textured + (lit||fog); findings/phase8_go_wild/
+ * A5_A7_vertex_output_selector_proved_2026-08-30.md).  Two units stay refused
+ * with fog: the vendor forces the vertex-mode target to 0x70000 for a
+ * depth-tested two-unit fogged draw whose unit-0 texture is single-level with
+ * equal min/mag filters (the common case here), and what the firmware makes of
+ * a two-unit stream in that mode has not been measured.
+ */
+#define DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS	(1ULL << 28)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

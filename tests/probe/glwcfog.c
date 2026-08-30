@@ -31,9 +31,20 @@
  * reproduce the old untextured 0xbd pixels.
  *
  * Run it BOTH ways -- WILDCAT_FOG=1 is the hardware, WILDCAT_FOG=0 diverts to
- * softpipe and is the reference arm.  GLWCFOG_ARM=untextured, textured or
- * textured-varying selects one diagnostic arm; the gate leaves it unset and
- * always covers all three.
+ * softpipe and is the reference arm.  GLWCFOG_ARM=untextured, textured,
+ * textured-varying, tex3d or texcube selects one diagnostic arm; the gate
+ * leaves it unset and always covers all five.
+ *
+ * The tex3d and texcube arms are the 2026-08-30 widening of A7: fog with one
+ * 3D or one cube-map texture.  __TC3ValidateFunctions@00139acc selects vertex
+ * output 0xbf for every textured fogged pre-lit state -- the target only
+ * changes the vertex-mode target field (0x70000 / 0x30000), exactly as it does
+ * unfogged -- and the Solaris device libraries agree
+ * (findings/phase8_go_wild/A5_A7_vertex_output_selector_proved_2026-08-30.md).
+ * Both arms use a solid single-level texture so the expected pixel is the same
+ * fogged colour as the 2D arm; what they test is that the draw runs NATIVELY
+ * with fog (the gate forbids the fog divert counters) and lands the right
+ * pixels.
  * It refuses to report anything unless
  * GL_RENDERER says the native path is installed, because a probe that silently
  * measured softpipe is exactly how this project has fooled itself before -- and
@@ -125,8 +136,11 @@ int main(void)
 	const char *renderer;
 	GLuint texture;
 	const char *arm;
-	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 3;
-	int native;
+	GLuint texture3d, texturecube;
+	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 5;
+	int native, nofog;
+	void (*tex_image_3d)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei,
+			     GLint, GLenum, GLenum, const void *);
 
 	arm = getenv("GLWCFOG_ARM");
 	if (arm && *arm) {
@@ -135,12 +149,18 @@ int main(void)
 		else if (!strcmp(arm, "textured")) {
 			arm_first = 1;
 			arm_end = 2;
-		} else if (!strcmp(arm, "textured-varying"))
+		} else if (!strcmp(arm, "textured-varying")) {
 			arm_first = 2;
+			arm_end = 3;
+		} else if (!strcmp(arm, "tex3d")) {
+			arm_first = 3;
+			arm_end = 4;
+		} else if (!strcmp(arm, "texcube"))
+			arm_first = 4;
 		else {
 			fprintf(stderr,
-				"GLWCFOG_ARM must be untextured, textured or "
-				"textured-varying\n");
+				"GLWCFOG_ARM must be untextured, textured, "
+				"textured-varying, tex3d or texcube\n");
 			return 2;
 		}
 	}
@@ -207,7 +227,15 @@ int main(void)
 	glFogf(GL_FOG_START, FOG_START);
 	glFogf(GL_FOG_END, FOG_END);
 	glFogfv(GL_FOG_COLOR, fog_color);
-	glEnable(GL_FOG);
+	/*
+	 * GLWCFOG_NOFOG=1 is a diagnostic: the same arms with fog OFF, so a
+	 * failing textured arm can be told apart from a failing texture target.
+	 */
+	nofog = getenv("GLWCFOG_NOFOG") && *getenv("GLWCFOG_NOFOG") == '1';
+	if (nofog)
+		printf("GLWCFOG_NOFOG: fog disabled, expecting f = 1 everywhere\n");
+	else
+		glEnable(GL_FOG);
 	glGenTextures(1, &texture);
 	glBindTexture(GL_TEXTURE_2D, texture);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -218,9 +246,47 @@ int main(void)
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
 		     GL_UNSIGNED_BYTE, texels);
 
+	/*
+	 * One solid 2x2x2 3D texture and one solid 2x2 cube map, both a single
+	 * level, both the same colour as the 2D texture.  glTexImage3D is GL 1.2
+	 * core but fetched through GLX so the probe builds against any header.
+	 */
+	tex_image_3d = (void (*)(GLenum, GLint, GLint, GLsizei, GLsizei,
+				 GLsizei, GLint, GLenum, GLenum, const void *))
+		glXGetProcAddressARB((const GLubyte *)"glTexImage3D");
+	check(tex_image_3d != NULL, "glTexImage3D is available");
+	glGenTextures(1, &texture3d);
+	glBindTexture(GL_TEXTURE_3D, texture3d);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP);
+	if (tex_image_3d) {
+		static GLubyte texels3d[2 * 2 * 2 * 4];
+
+		for (i = 0; i < sizeof(texels3d); i++)
+			texels3d[i] = texels[i % 4];
+		tex_image_3d(GL_TEXTURE_3D, 0, GL_RGBA, 2, 2, 2, 0, GL_RGBA,
+			     GL_UNSIGNED_BYTE, texels3d);
+	}
+	glGenTextures(1, &texturecube);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, texturecube);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	for (i = 0; i < 6; i++)
+		glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA, 2, 2,
+			     0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	check(glGetError() == GL_NO_ERROR, "3D and cube textures created");
+
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
 		const int textured = arm_index != 0;
 		const int varying_color = arm_index == 2;
+		const int tex3d = arm_index == 3;
+		const int texcube = arm_index == 4;
 		const unsigned base[3] = {
 			textured ? 224u : 255u,
 			textured ? 128u : 255u,
@@ -228,15 +294,33 @@ int main(void)
 		};
 
 		printf("\n-- %s fog arm --\n",
+		       texcube ?
+			"single CUBE textured, constant colour (expect output 0xbf)" :
+		       tex3d ?
+			"single 3D textured, constant colour (expect output 0xbf)" :
 		       varying_color ?
 			"single 2D textured, vertex colour (expect output 0xbf)" :
 		       textured ?
 			"single 2D textured, constant colour (expect output 0xbf)" :
 			"untextured (output 0xbd control)");
-		if (textured)
+		/* Exactly one target enabled at a time; GL samples the highest
+		 * enabled one, so the others must be OFF, not merely unbound. */
+		if (textured && !tex3d && !texcube)
 			glEnable(GL_TEXTURE_2D);
 		else
 			glDisable(GL_TEXTURE_2D);
+		if (tex3d)
+			glEnable(GL_TEXTURE_3D);
+		else
+			glDisable(GL_TEXTURE_3D);
+		if (texcube)
+			glEnable(GL_TEXTURE_CUBE_MAP);
+		else
+			glDisable(GL_TEXTURE_CUBE_MAP);
+		if (tex3d && !tex_image_3d) {
+			check(0, "3D arm skipped: no glTexImage3D");
+			continue;
+		}
 
 		for (i = 0; i < NPROBE; i++) {
 			const float d = probe_distance[i];
@@ -258,19 +342,31 @@ int main(void)
 			glTranslatef(0.0f, 0.0f, -d);
 			glColor3f(1.0f, 1.0f, 1.0f);
 			glBegin(GL_QUADS);
-			glTexCoord2f(0.0f, 0.0f);
+			if (texcube)
+				glTexCoord3f(0.0f, 0.0f, 1.0f);
+			else
+				glTexCoord3f(0.0f, 0.0f, 0.5f);
 			if (varying_color)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f(-e, -e, 0.0f);
-			glTexCoord2f(1.0f, 0.0f);
+			if (texcube)
+				glTexCoord3f(0.0f, 0.0f, 1.0f);
+			else
+				glTexCoord3f(1.0f, 0.0f, 0.5f);
 			if (varying_color)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f( e, -e, 0.0f);
-			glTexCoord2f(1.0f, 1.0f);
+			if (texcube)
+				glTexCoord3f(0.0f, 0.0f, 1.0f);
+			else
+				glTexCoord3f(1.0f, 1.0f, 0.5f);
 			if (varying_color)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f( e,  e, 0.0f);
-			glTexCoord2f(0.0f, 1.0f);
+			if (texcube)
+				glTexCoord3f(0.0f, 0.0f, 1.0f);
+			else
+				glTexCoord3f(0.0f, 1.0f, 0.5f);
 			if (varying_color)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f(-e,  e, 0.0f);
@@ -281,7 +377,7 @@ int main(void)
 				     GL_RGBA, GL_UNSIGNED_BYTE, px);
 			glXSwapBuffers(dpy, win);
 
-			factor = expected_factor(d);
+			factor = nofog ? 1.0f : expected_factor(d);
 			for (c = 0; c < 3; c++)
 				want[c] =
 					(unsigned)(factor * (float)base[c] + 0.5f);
@@ -302,6 +398,8 @@ int main(void)
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
 			: "== PASS: %d failure(s) ==\n", failures);
 	glDeleteTextures(1, &texture);
+	glDeleteTextures(1, &texture3d);
+	glDeleteTextures(1, &texturecube);
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);
 	XDestroyWindow(dpy, win);

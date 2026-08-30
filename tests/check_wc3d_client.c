@@ -2327,12 +2327,63 @@ int main(void)
 		check(!stream.failed && output == 0xbdu,
 		      "untextured fog retains vertex output 0xbd");
 
+		/*
+		 * ABI 1.41: one 3D or cube texture plus fog is the same producer
+		 * arm as the 2D case -- __TC3ValidateFunctions@00139acc never
+		 * reads the target in its fog arms -- so it builds and keeps
+		 * vertex output 0xbf.
+		 */
+		for (j = 0; j < 2; j++) {
+			uint32_t selector = 0, light_fn = ~0u;
+
+			frag.texture = j ? 0x00030000u : 0x00070000u;
+			frag.texture_units = 1;
+			frag.light_function_emit = 1;
+			stream.failed = 0;
+			entry_start = stream.entry_count;
+			output = 0;
+			wc3c_emit_fragment_state(&stream, &frag);
+			for (unsigned k = entry_start; k < stream.entry_count;
+			     k++) {
+				uint32_t off = stream.entries[k].offset_words;
+
+				if (words[off] == 0x1c016801u)
+					output = words[off + 1];
+				else if (words[off] == 0x1c01d001u)
+					selector = words[off + 1];
+				else if (words[off] == 0x1c019001u)
+					light_fn = words[off + 1];
+			}
+			check(!stream.failed && output == 0xbfu &&
+			      selector == 0x21u && light_fn == 0x88u,
+			      j ? "fog with a cube texture builds with vertex "
+				  "output 0xbf, selector 0x21 and light "
+				  "function 0x88 (ABI 1.41)" :
+				  "fog with a 3D texture builds with vertex "
+				  "output 0xbf, selector 0x21 and light "
+				  "function 0x88 (ABI 1.41)");
+		}
+		/* Unfogged, the light function is re-armed to 0 on request. */
+		frag.fog = 0;
 		frag.texture = 0x00070000u;
-		frag.texture_units = 1;
 		stream.failed = 0;
+		entry_start = stream.entry_count;
 		wc3c_emit_fragment_state(&stream, &frag);
-		check(stream.failed,
-		      "fog with a 3D texture remains refused");
+		{
+			uint32_t light_fn = ~0u;
+
+			for (unsigned k = entry_start; k < stream.entry_count;
+			     k++) {
+				uint32_t off = stream.entries[k].offset_words;
+
+				if (words[off] == 0x1c019001u)
+					light_fn = words[off + 1];
+			}
+			check(!stream.failed && light_fn == 0,
+			      "unfogged frame re-arms light function 0 (ABI 1.41)");
+		}
+		frag.light_function_emit = 0;
+		frag.fog = 1;
 
 		frag.texture = 0x00060000u;
 		frag.texture_units = 2;

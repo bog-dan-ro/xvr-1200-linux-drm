@@ -565,7 +565,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LOGICOP |
 				  DRM_WILDCAT_FEATURE_STENCIL |
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR |
-				  DRM_WILDCAT_FEATURE_TEXTURED_FOG;
+				  DRM_WILDCAT_FEATURE_TEXTURED_FOG |
+				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -788,6 +789,15 @@ struct wc_cmd_validation {
 	u32 vertex_mode;	/* last mode a VMODES entry established; 0 = none */
 	u32 vertex_selector;	/* register 58 / table[vertex-state mask | 0x40] */
 	u32 vertex_output;	/* register 45 / 0xbc..0xbf state function */
+	/*
+	 * ABI 1.41: register 50, the geometry light function
+	 * (__TC3LightFunctionsTable[bLightFunctionSelector]; 0x88 = fog only,
+	 * 0 = neither).  The complex vertex routines take the fog coordinate
+	 * through it.  A client that never sends it (pre-1.41) is held to the
+	 * states those routines were proved in without it.
+	 */
+	u32 light_function;
+	bool light_function_seen;
 	bool texture_bound;	/* a STATE_TEXTURE enable is in effect */
 	u32 texture_vertex_mode; /* target contribution: 2D/3D/cube or zero */
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
@@ -1306,6 +1316,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			if (output < 0xbcu || output > 0xbfu)
 				return -EINVAL;
 			validation->vertex_output = output;
+		} else if (hdr == 0x1c019001) {
+			u32 function = wc_cmd_word(cmd, off + 1);
+
+			if (function != 0 && function != 0x88u)
+				return -EINVAL;
+			validation->light_function = function;
+			validation->light_function_seen = true;
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c42/0x1c81 */
@@ -2149,13 +2166,23 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     */
 		    (geometry_mode & 0x00080000) != (fog ? 0x00080000u : 0) ||
 		    /*
-		     * Pass R1 closes textured fog only for this driver's pre-lit,
-		     * single-unit 2D state.  Multitexture and 3D/cube targets keep
-		     * the old fail-closed boundary.
+		     * ABI 1.37 closed textured fog for the pre-lit single-unit 2D
+		     * state; ABI 1.41 adds the 3D and cube targets.  The vendor's
+		     * fog arms in __TC3ValidateFunctions@00139acc are
+		     * target-independent for one unit: the target only sets the
+		     * vertex-mode field (0x60000/0x70000/0x30000) exactly as it
+		     * does unfogged, the exec ids and packed selector already carry
+		     * the "texture or fog" bit, and the output function is 0xbf
+		     * (pinned below).  Two units stay fail-closed: with fog, depth
+		     * test and a single-level equal-filter unit-0 texture the
+		     * vendor rewrites the target field to 0x70000, and that stream
+		     * has not been measured on hardware.
 		     */
 		    (fog && validation->texture_bound &&
 		     (validation->texture_units != 1u ||
-		      validation->texture_vertex_mode != 0x00060000u)))
+		      (validation->texture_vertex_mode != 0x00060000u &&
+		       validation->texture_vertex_mode != 0x00070000u &&
+		       validation->texture_vertex_mode != 0x00030000u))))
 			return -EINVAL;
 		if (validation->msaa_visual && (stencil || destination_alpha))
 			return -EOPNOTSUPP;
@@ -2600,6 +2627,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     (validation->texture_bound ? 0xbfu : 0xbdu) :
 		     (validation->texture_bound ? 0xbeu : 0xbcu)))
 			return -EINVAL;
+		/*
+		 * ABI 1.41: register 50 follows fog exactly (0x88 with, 0 without)
+		 * when the client sent it.  A client that did not is a pre-1.41
+		 * emitter, which may fog only through the simple routine -- never
+		 * beside a 3D/cube target, where the complex routine fogs at a
+		 * constant without this register (measured).
+		 */
+		if (validation->light_function_seen ?
+		    validation->light_function != (validation->fog ? 0x88u : 0u) :
+		    (validation->fog && validation->texture_bound &&
+		     validation->texture_vertex_mode != 0x00060000u))
+			return -EINVAL;
 
 		if (n != 3 + count * stride ||
 		    stride != validation->vertex_stride)
@@ -2668,6 +2707,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    !validation->texcoord_seen ||
 		    validation->vertex_selector != 0x21 ||
 		    validation->vertex_output != 0xbe ||
+		    (validation->light_function_seen &&
+		     validation->light_function != 0) ||
 		    validation->vertex_stride != vstride - 4)
 			return -EINVAL;
 		/*
