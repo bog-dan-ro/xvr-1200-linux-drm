@@ -87,10 +87,10 @@ static void draw_quad(float nx, float ny, float nz, float r, float g, float b)
 	glColor3f(r, g, b);
 	glBegin(GL_QUADS);
 	glNormal3f(nx, ny, nz);
-	glVertex3f(-1.0f, -1.0f, -1.0f);
-	glVertex3f( 1.0f, -1.0f, -1.0f);
-	glVertex3f( 1.0f,  1.0f, -1.0f);
-	glVertex3f(-1.0f,  1.0f, -1.0f);
+	glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
+	glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
+	glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
+	glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f,  1.0f, -1.0f);
 	glEnd();
 	glFinish();
 }
@@ -102,7 +102,8 @@ int main(void)
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
 	};
 	static const char *const names[] = {
-		"facing", "tilted", "away", "material", "specular", "emission"
+		"facing", "tilted", "away", "material", "specular", "emission",
+		"textured"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -117,19 +118,19 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 6;
+	unsigned arm_index, arm_first = 0, arm_end = 7;
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 6; k++)
+		for (k = 0; k < 7; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 6) {
+		if (k == 7) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
-					"material, specular or emission\n");
+					"material, specular, emission or textured\n");
 			return 2;
 		}
 		arm_first = k;
@@ -236,6 +237,31 @@ int main(void)
 			draw_quad(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
 			expect_rgb(0, 128, 0, "emission alone");
 			break;
+		case 6: {	/* textured: the lit colour modulated by a solid texel */
+			static const GLubyte texels[4 * 4] = {
+				128, 255, 64, 255, 128, 255, 64, 255,
+				128, 255, 64, 255, 128, 255, 64, 255
+			};
+			GLuint tex;
+
+			glGenTextures(1, &tex);
+			glBindTexture(GL_TEXTURE_2D, tex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
+				     GL_UNSIGNED_BYTE, texels);
+			glEnable(GL_TEXTURE_2D);
+			/* facing lit colour (0.55, 0.275, 1.0) x texel (0.5, 1, 0.25)
+			 * = (0.275, 0.275, 0.25) -> 70/70/64 */
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(70, 70, 64, "lit and textured (GL_MODULATE)");
+			glDisable(GL_TEXTURE_2D);
+			glDeleteTextures(1, &tex);
+			break;
+		}
 		}
 		glXSwapBuffers(dpy, win);
 	}
