@@ -119,6 +119,13 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 	else
 		wc->swap_async_forced++;
 
+	/* AFTER the GO on purpose -- see "GO FIRST" above. */
+	drm_dbg(&wc->drm,
+		"hold released (%s): cb %08x pos %u tail %u head %u fresh %u seq %llu\n",
+		from_vrt ? "VRT" : "forced", cb_bus, wc->ring_held_pos,
+		wc->ring_tail, wc->ring_head, wc->ring_held_fresh,
+		(unsigned long long)seq);
+
 	/*
 	 * VRT stays armed.  It is what keeps the edge history one period apart,
 	 * which is the only way a late interrupt can be recognised (see
@@ -400,7 +407,10 @@ static irqreturn_t wc_irq(int irq, void *arg)
 					!(readl(wc->regs + WC_DMA_CTRL) &
 					  WC_DMA_BUSY) &&
 					(readl(wc->regs + WC_STATUS) &
-					 WC_STATUS_DONE);
+					 WC_STATUS_DONE) &&
+					(readl(wc->regs + WC_PY_GRFSTAT) &
+					 WC_GRFSTAT_IN_MASK) ==
+					WC_GRFSTAT_IN_EMPTY;
 				if (late || !ready) {
 					/* Hold for the next edge.  A dropped
 					 * frame is invisible; a torn one is the
@@ -1113,7 +1123,9 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 			ready = wc->ring_tail == wc->ring_held_pos &&
 				!readl(wc->regs + WC_DMA_NEXTCB) &&
 				!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
-				(readl(wc->regs + WC_STATUS) & WC_STATUS_DONE);
+				(readl(wc->regs + WC_STATUS) & WC_STATUS_DONE) &&
+				(readl(wc->regs + WC_PY_GRFSTAT) &
+				 WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY;
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 			if (ready || wc_engine_is_wedged(wc))
 				break;
@@ -1135,7 +1147,9 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 			    wc->ring_tail == wc->ring_held_pos &&
 			    !readl(wc->regs + WC_DMA_NEXTCB) &&
 			    !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
-			    (readl(wc->regs + WC_STATUS) & WC_STATUS_DONE))
+			    (readl(wc->regs + WC_STATUS) & WC_STATUS_DONE) &&
+			    (readl(wc->regs + WC_PY_GRFSTAT) &
+			     WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY)
 				wc_ring_release_held(wc, false);
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
@@ -4582,16 +4596,23 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		wc_write_gsr(wc, wc->gsr_main);	/* as wc_3d_submit does */
 
 		/*
-		 * swap_queue=2: the VENDOR-FAITHFUL form.  No flush frame and
-		 * no DB read -- the vendor's own swap waits with register
-		 * polls, never with chained engine work, and the chained form
-		 * (=1) wedged the engine and panicked the box on 2026-08-31.
-		 * Only the FILL is queued; the VRT release's readiness check
-		 * (ring consumed to the boundary, DMA parked, WC_STATUS_DONE)
-		 * is those same polls, done by the interrupt instead of a
-		 * blocked client.
+		 * swap_queue=2: the CACHE-FLUSH FRAME is chained, the DB READ
+		 * is not.  The flush frame (ogl_ifb_flush_cache_sync's
+		 * one-pixel read request) actively pushes the Cougar span
+		 * caches to the framebuffer -- without it the frame's
+		 * last-written rows sit in cache and the display-select FILL
+		 * disturbs them (eglgbmswap frame 2 lost its top rows even
+		 * with the engine register-idle at release, 2026-08-31).  It
+		 * is plain FIFO words, chainable like any submission.  The DB
+		 * READ is what must never chain: it BLOCKS the DMA engine
+		 * until fragments drain (the =1 wedge), and its only purpose
+		 * -- proving completion -- is served by the VRT release's
+		 * register ladder instead (ring consumed to the boundary, DMA
+		 * parked, WC_STATUS_DONE, GRFSTAT input FIFO empty: the
+		 * vendor's own drain polls, run by the interrupt instead of a
+		 * blocked client).
 		 */
-		if (seq && READ_ONCE(param_swap_queue) != 2) {
+		if (seq) {
 			ret = wc_ring_reserve_locked(wc, &slot);
 			if (ret)
 				goto out;
@@ -4610,7 +4631,12 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			/* The ordered read: it can only complete after the
 			 * flush ahead of it, exactly the dedicated finish
 			 * chain's cb0->cb1 ordering, now expressed in the
-			 * ring.  Its payload buffer is its own slot's. */
+			 * ring.  Its payload buffer is its own slot's.
+			 * =2 SKIPS IT: this read BLOCKS the DMA engine until
+			 * fragments drain, which is the =1 wedge; the VRT
+			 * release's register ladder is =2's completion proof. */
+			if (READ_ONCE(param_swap_queue) == 2)
+				goto fill;
 			ret = wc_ring_reserve_locked(wc, &slot);
 			if (ret)
 				goto out;
@@ -4622,6 +4648,7 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
 
+fill:
 		ret = wc_ring_reserve_locked(wc, &slot);
 		if (ret)
 			goto out;

@@ -388,6 +388,21 @@
  * IE_END_CB) and RHEL3 WCIrqInstall@0003d42e ORs the identical constant. */
 #define WC_INTR_EN_VENDOR	0x8e000000
 
+/*
+ * PY_GRFSTAT (register index 0xc05): low 10 bits = the graphics input-FIFO
+ * word count, where 0x100 is the EMPTY baseline -- the vendor's ubiquitous
+ * `(v & 0x3ff) != 0x100` idle spin (findings/registers.md), and one rung of
+ * the drain ladder TCProcessRequestBuffer runs before touching engine state
+ * (all-DMAs-complete -> FIFO empty -> status 0x8000 -> reg[0x1004]&4).  The
+ * queued swap's release check needs it: a reaped ring only says the DMA
+ * engine consumed the source; command words can still sit in this FIFO, and
+ * a display-select FILL entering behind them clobbers the in-flight raster
+ * state (eglgbmswap frame 2 lost its top rows, 2026-08-31).
+ */
+#define WC_PY_GRFSTAT		0x3014
+#define WC_GRFSTAT_IN_MASK	0x3ffu
+#define WC_GRFSTAT_IN_EMPTY	0x100u
+
 #define WC_DMA_CTRL		0x3040	/* write WC_DMA_GO to start; bit2 = busy */
 #define WC_DMA_CURCB		0x3044	/* executing/last CB bus addr (:=0 pre-GO) */
 #define WC_DMA_NEXTCB		0x3048	/* head/next CB bus addr; 0 = chain done */

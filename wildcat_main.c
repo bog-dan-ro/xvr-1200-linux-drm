@@ -4727,11 +4727,11 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->hold_waiters ?
 		   div_u64(wc->hold_wait_ns / 1000, wc->hold_waiters) : 0ull);
 	seq_printf(m,
-		   "swap_isr          %llu ns avg, %u ns worst (IRQ entry -> display-select GO); %u edge(s) skipped as late, period %u ns\n",
+		   "swap_isr          %llu ns avg, %u ns worst (IRQ entry -> display-select GO); %u edge(s) skipped as late, %u as not-ready, period %u ns\n",
 		   wc->swap_async_vrt ?
 		   div_u64(wc->swap_isr_ns, wc->swap_async_vrt) : 0ull,
 		   wc->swap_isr_max_ns, wc->swap_async_late,
-		   wc->vrt_period_ns);
+		   wc->swap_async_notready, wc->vrt_period_ns);
 	seq_printf(m, "swap_vblank       %u in-window, %u missed (param %d)\n",
 		   wc->swap_vblank_hits, wc->swap_vblank_misses,
 		   param_swap_vblank);

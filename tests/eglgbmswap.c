@@ -523,6 +523,20 @@ int main(int argc, char **argv)
 			failures++;
 			break;
 		}
+		/*
+		 * FENCE before sampling.  This test reads BOTH physical IMAGE
+		 * planes through a raw BAR0 mapping -- an out-of-band read no
+		 * ordered consumer performs -- and eglSwapBuffers has never
+		 * promised completion at return.  The synchronous kernel swap
+		 * happened to block until the flip landed, which was this
+		 * test's accidental fence; the ABI 1.47 queued swap returns
+		 * immediately and exposed the omission (frame 2 sampled
+		 * mid-render, 2026-08-31).  glFinish reaches the kernel's
+		 * render-finished boundary, which waits any queued flip out
+		 * first, so the snapshots below see the presented frame under
+		 * either swap arm.
+		 */
+		glFinish();
 		check(glGetError() == GL_NO_ERROR,
 		      "the EGL window frame raised no GL error");
 		if (!trace_only)
