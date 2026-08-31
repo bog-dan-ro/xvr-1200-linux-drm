@@ -561,6 +561,22 @@ struct wildcat_device {
 	bool ring_held;
 	u32 ring_held_cb;
 	ktime_t ring_held_at;
+	/*
+	 * The ASYNC swap generalizes the hold to a mid-chain BOUNDARY: the FILL
+	 * may be appended while earlier CBs are still executing.  It is then
+	 * appended UNLINKED (its predecessor's linkAddress stays 0), so the
+	 * engine executes everything before it and parks; the VRT interrupt
+	 * restarts the chain AT the FILL once the reaper has retired everything
+	 * before it.  ring_held_pos is the FILL's free-running ring position
+	 * (compare against ring_tail); ring_held_fresh says the ring was empty
+	 * at the hold (the original fresh-chain release form applies);
+	 * ring_held_seq is the swap's sequence, published when the FILL is
+	 * actually issued -- the ioctl no longer publishes it.
+	 */
+	u32 ring_held_pos;
+	bool ring_held_fresh;
+	u64 ring_held_seq;
+	u32 swap_async_notready;	/* edges skipped: work before the FILL */
 	u32 swap_async_vrt;		/* holds released by the VRT interrupt */
 	u32 swap_async_forced;		/* holds released by a blocked producer */
 	u64 swap_async_hold_ns;
@@ -688,6 +704,7 @@ extern int param_readback_engine;
 extern int param_line_aa_quality;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
+extern int param_swap_queue;
 extern int param_thermal_irq;
 /* The single computer of the PY_CSR enable byte.  Every site that writes the
  * enable byte must go through this, or it will silently drop a demand-armed

@@ -66,12 +66,14 @@ static void wc_swap_wait_release(struct wildcat_device *wc,
 static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 {
 	u32 cb_bus = wc->ring_held_cb;
+	u64 seq = wc->ring_held_seq;
 
 	if (!wc->ring_held)
 		return false;
 
 	wc->ring_held = false;
 	wc->ring_held_cb = 0;
+	wc->ring_held_seq = 0;
 
 	/*
 	 * GO FIRST.  Everything below is bookkeeping, and every register access
@@ -79,16 +81,35 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 	 * outside the window it has to land in.  One mixed frame in ~2400 swaps
 	 * was observed with the disarm ahead of it; it is ahead of nothing now.
 	 *
-	 * Fresh chain: the swap is always the first CB, because wc_3d_swap
-	 * drained the ring before appending it.
+	 * Two restart forms.  A FRESH hold (the ring was empty when the FILL
+	 * was appended) starts a new chain: CURCB/STATUS1 zeroed, the vendor
+	 * ring bring-up form.  A MID-CHAIN hold parked the engine at the
+	 * FILL's predecessor (NEXTCB 0, payload done -- the caller checked);
+	 * the restart is then exactly the reaper's proven parked-chain kick:
+	 * NEXTCB := the FILL, GO, nothing zeroed.
 	 */
 	if (cb_bus && wc->ring_head != wc->ring_tail) {
-		writel(0, wc->regs + WC_DMA_CURCB);
-		writel(0, wc->regs + WC_DMA_STATUS1);
+		if (wc->ring_held_fresh) {
+			writel(0, wc->regs + WC_DMA_CURCB);
+			writel(0, wc->regs + WC_DMA_STATUS1);
+		}
 		writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
 		readl(wc->regs + WC_DMA_CTRL);	/* posted-write flush */
 		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 		readl(wc->regs + WC_DMA_CTRL);
+	}
+
+	/*
+	 * The swap's sequence publishes when the FILL is actually issued -- the
+	 * present is now real (it lands within this blanking interval), and the
+	 * asynchronous SUBMIT_SWAP ioctl deliberately did not publish it.
+	 */
+	if (seq) {
+		if (seq > READ_ONCE(wc->submit_seq_render_done))
+			WRITE_ONCE(wc->submit_seq_render_done, seq);
+		if (seq > READ_ONCE(wc->submit_seq_dma_done))
+			WRITE_ONCE(wc->submit_seq_dma_done, seq);
+		wake_up_all(&wc->submit_wq);
 	}
 
 	wc->swap_async_hold_ns +=
@@ -126,6 +147,7 @@ static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 		 * their full timeouts before seeing the wedge. */
 		wc->ring_held = false;
 		wc->ring_held_cb = 0;
+		wc->ring_held_seq = 0;
 		wc->swap_vrt_armed = false;
 		for (pos = wc->ring_tail; pos != wc->ring_head; pos++) {
 			struct wc_job *job = &wc->ring_job[pos & WC_RING_MASK];
@@ -162,15 +184,15 @@ static void wc_ring_reap(struct wildcat_device *wc)
 	bool submit_advanced = false;
 
 	/*
-	 * A HELD chain has not been started, so NEXTCB does not point at any of
-	 * its control blocks and the tests below would read "the engine has
-	 * advanced past this slot" for every one of them and retire the whole
-	 * frame unexecuted.  Nothing can have completed; say so.
+	 * The held segment has not been started: NEXTCB does not point at the
+	 * FILL or anything linked behind it, so the tests below would read
+	 * "the engine has advanced past this slot" for every one of them and
+	 * retire the whole parked segment unexecuted.  Stop at the boundary;
+	 * everything BEFORE it is ordinary in-flight work and retires
+	 * normally.
 	 */
-	if (wc->ring_held)
-		return;
-
-	while (wc->ring_tail != wc->ring_head) {
+	while (wc->ring_tail != wc->ring_head &&
+	       !(wc->ring_held && wc->ring_tail == wc->ring_held_pos)) {
 		unsigned int slot = wc->ring_tail & WC_RING_MASK;
 		struct wc_job *job = &wc->ring_job[slot];
 		u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
@@ -272,11 +294,15 @@ static int wc_ring_reserve_locked(struct wildcat_device *wc,
 		 * yet.  Waiting for the edge is right and normally short, but it
 		 * must not be able to reach the wedge below, so give it a
 		 * bounded wait of its own and then force.
+		 *
+		 * DO NOT `continue` past the deadline check: a hold that can
+		 * never release (an engine stalled before the boundary) would
+		 * otherwise loop here forever under dma_mutex -- a livelock
+		 * that starves the whole box while ping still answers.  Fall
+		 * through so the 500 ms deadline wedges it loudly instead.
 		 */
-		if (READ_ONCE(wc->ring_held)) {
+		if (READ_ONCE(wc->ring_held))
 			wc_swap_wait_release(wc, 30000);
-			continue;
-		}
 		if (time_after_eq(jiffies, deadline)) {
 			wc->ring_timeouts++;
 			drm_err_ratelimited(&wc->drm,
@@ -355,13 +381,33 @@ static irqreturn_t wc_irq(int irq, void *arg)
 				 * that state, so this cannot normally be hit. */
 				bool late = !since || !wc->vrt_period_ns ||
 					since > wc->vrt_period_ns + 150000u;
+				bool ready;
 
-				if (late) {
+				/*
+				 * A mid-chain hold is only releasable once
+				 * everything BEFORE the boundary has retired
+				 * and the DMA engine is parked: the fragment
+				 * flush and its ordered drain-read run as ring
+				 * jobs ahead of the FILL, so "the read's CB is
+				 * reaped" IS the render-finished condition the
+				 * synchronous swap used to poll for.  Not
+				 * ready means the frame is still rendering --
+				 * take the next edge, exactly like a late one.
+				 */
+				wc_ring_reap(wc);
+				ready = wc->ring_tail == wc->ring_held_pos &&
+					!readl(wc->regs + WC_DMA_NEXTCB) &&
+					!(readl(wc->regs + WC_DMA_CTRL) &
+					  WC_DMA_BUSY);
+				if (late || !ready) {
 					/* Hold for the next edge.  A dropped
 					 * frame is invisible; a torn one is the
 					 * bug this whole mechanism exists to
 					 * prevent. */
-					wc->swap_async_late++;
+					if (late)
+						wc->swap_async_late++;
+					else
+						wc->swap_async_notready++;
 				} else {
 					u32 took;
 
@@ -776,8 +822,9 @@ static u32 wc_build_image_write(void *buf, int x, int y, int w, int h,
  * previous slot's CB linkAddress to this CB, then re-check the race: if the
  * engine already drained (NEXTCB==0 and CURCB==prev CB) our link landed too
  * late, so restart at this CB; otherwise the engine follows the patched link. */
-static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
-				  enum wc_job_type type, u64 sequence)
+static void wc_ring_append_ctrl_locked(struct wildcat_device *wc, u32 len,
+				       u32 tbus, enum wc_job_type type,
+				       u64 sequence, u32 cb_ctrl)
 {
 	unsigned int slot = wc->ring_head & WC_RING_MASK;
 	struct wc_job *job = &wc->ring_job[slot];
@@ -790,7 +837,7 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
 	};
 	cb[0] = 0;					/* no scatter-gather table */
 	cb[1] = cpu_to_le32((u32)wc->slot_bus[slot]);	/* source (payload) */
-	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) | WC_CB_INT_EN);
+	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) | WC_CB_INT_EN | cb_ctrl);
 	cb[3] = 0;
 	cb[4] = 0;
 	cb[5] = 0;
@@ -800,21 +847,19 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
 
 	if (wc->ring_held) {
 		/*
-		 * An asynchronous swap owns the chain until the blanking
-		 * interval.  Link this CB on and leave the engine alone; the
-		 * VRT interrupt starts everything at once, in order.  The
-		 * link-race re-check below is meaningless here for the same
-		 * reason -- the engine cannot have drained a chain it was
-		 * never given.
+		 * An asynchronous swap owns the chain from its held FILL
+		 * onward.  Link this CB on and leave the engine alone; the VRT
+		 * interrupt starts the FILL and the engine then walks into
+		 * everything linked behind it, in order.  The ring cannot be
+		 * empty here -- the held FILL itself occupies a slot -- so
+		 * there is always a predecessor to link from.  CBs BEFORE the
+		 * boundary keep executing on their own; only the segment from
+		 * the FILL on is parked.
 		 */
-		if (wc->ring_head != wc->ring_tail) {
-			unsigned int prev = (wc->ring_head - 1) & WC_RING_MASK;
+		unsigned int prev = (wc->ring_head - 1) & WC_RING_MASK;
 
-			wc->cbring[prev * WC_CB_WORDS + 7] = cpu_to_le32(cb_bus);
-			wmb();
-		} else {
-			wc->ring_held_cb = cb_bus;
-		}
+		wc->cbring[prev * WC_CB_WORDS + 7] = cpu_to_le32(cb_bus);
+		wmb();
 	} else if (wc->ring_head == wc->ring_tail) {
 		writel(0, wc->regs + WC_DMA_CURCB);
 		writel(0, wc->regs + WC_DMA_STATUS1);
@@ -841,6 +886,53 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
 			readl(wc->regs + WC_DMA_CTRL);
 		}
 	}
+	wc->ring_head++;
+	wc->ring_submitted++;
+}
+
+static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
+				  enum wc_job_type type, u64 sequence)
+{
+	wc_ring_append_ctrl_locked(wc, len, tbus, type, sequence, 0);
+}
+
+/*
+ * Append the asynchronous swap's display-select FILL as a HELD BOUNDARY: the
+ * control block is built but deliberately NOT linked from its predecessor and
+ * the engine is not touched, so the chain executes up to the predecessor and
+ * parks.  wc_ring_release_held() -- from the VRT interrupt once everything
+ * before the boundary has retired, or forced -- writes NEXTCB and GO, which is
+ * the reaper's own proven parked-chain restart.  Everything appended after
+ * this links normally and therefore executes after the flip.
+ */
+static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
+				       u64 sequence)
+{
+	unsigned int slot = wc->ring_head & WC_RING_MASK;
+	struct wc_job *job = &wc->ring_job[slot];
+	u32 *cb = (u32 *)&wc->cbring[slot * WC_CB_WORDS];
+	u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
+
+	*job = (struct wc_job) {
+		.type = WC_JOB_SCANOUT,
+		.sequence = 0,
+	};
+	cb[0] = 0;
+	cb[1] = cpu_to_le32((u32)wc->slot_bus[slot]);
+	cb[2] = cpu_to_le32((len & WC_CB_COUNT_MASK) | WC_CB_INT_EN);
+	cb[3] = 0;
+	cb[4] = 0;
+	cb[5] = 0;
+	cb[6] = cpu_to_le32(WC_TBUS_FIFO);
+	cb[7] = 0;
+	wmb();
+
+	wc->ring_held = true;
+	wc->ring_held_cb = cb_bus;
+	wc->ring_held_pos = wc->ring_head;
+	wc->ring_held_fresh = wc->ring_head == wc->ring_tail;
+	wc->ring_held_seq = sequence;
+	wc->ring_held_at = ktime_get();
 	wc->ring_head++;
 	wc->ring_submitted++;
 }
@@ -995,25 +1087,55 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 		waited += 100;
 	}
 	/*
-	 * Still held: the edge never reached us -- an interrupt-masking path owns
-	 * the source, or the CRTC is not scanning out.  Do not simply let go
-	 * mid-frame; find the interval the precise way the synchronous path
-	 * does, so a forced release is atomic too and only a poll timeout tears.
+	 * Still held: either the edge never reached us (an interrupt-masking
+	 * path owns the source, or the CRTC is not scanning out), or the ISR
+	 * kept skipping edges because the boundary was NOT READY -- work
+	 * before the FILL still executing.  A forced release must respect the
+	 * same readiness the ISR does: writing NEXTCB/GO while the engine is
+	 * walking the pre-boundary chain overlaps engines, the corruption the
+	 * reaper's BUSY guard exists for.  So first wait for readiness (a
+	 * healthy engine always gets there), then find the blanking interval
+	 * the precise way the synchronous path does, so a forced release is
+	 * atomic too and only a poll timeout tears.  If readiness never
+	 * comes, the engine is stuck and the caller's drain will wedge it
+	 * properly -- releasing blind would only corrupt on the way down.
 	 */
-	if (READ_ONCE(wc->ring_held) && !wc_engine_is_wedged(wc) &&
-	    !READ_ONCE(wc->dma_stopping)) {
+	if (READ_ONCE(wc->ring_held) && !wc_engine_is_wedged(wc)) {
+		bool ready = false;
+		unsigned int r;
 		int i;
 
-		for (i = 40000; i && READ_ONCE(wc->ring_held); i--) {
-			if (readl(wc->regs + WC_STATUS) & WC_STATUS_VRT_PEND)
+		for (r = 0; r < 5000 && READ_ONCE(wc->ring_held); r++) {
+			spin_lock_irqsave(&wc->irq_lock, flags);
+			wc_ring_reap(wc);
+			ready = wc->ring_tail == wc->ring_held_pos &&
+				!readl(wc->regs + WC_DMA_NEXTCB) &&
+				!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY);
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			if (ready || wc_engine_is_wedged(wc))
 				break;
-			udelay(1);
+			usleep_range(100, 200);
+		}
+		if (ready) {
+			/* Tearing stops mattering at teardown; land the FILL
+			 * in the blanking interval only while scanning out. */
+			if (!READ_ONCE(wc->dma_stopping))
+				for (i = 40000;
+				     i && READ_ONCE(wc->ring_held); i--) {
+					if (readl(wc->regs + WC_STATUS) &
+					    WC_STATUS_VRT_PEND)
+						break;
+					udelay(1);
+				}
+			spin_lock_irqsave(&wc->irq_lock, flags);
+			if (wc->ring_held &&
+			    wc->ring_tail == wc->ring_held_pos &&
+			    !readl(wc->regs + WC_DMA_NEXTCB) &&
+			    !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY))
+				wc_ring_release_held(wc, false);
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
 	}
-	spin_lock_irqsave(&wc->irq_lock, flags);
-	if (wc->ring_held)
-		wc_ring_release_held(wc, false);
-	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	wc->hold_wait_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
 }
 
@@ -4324,6 +4446,7 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	unsigned long flags;
 	u32 completed_image, next_image, swap_words;
 	ktime_t tenter, tlock, t0, t1, t2;
+	bool queued_async = false;
 	u64 seq;
 	int ret;
 
@@ -4390,23 +4513,6 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	wc->swap_img[completed_image & 1]++;
 	seq = wc->submit_seq_next;
 
-	/* Three phases, timed apart: whether 122 ms per swap is the fragment
-	 * pipeline draining or this driver sleeping was never checked. */
-	t0 = ktime_get();
-	wc_ring_drain(wc);
-	t1 = ktime_get();
-	if (wc_engine_is_wedged(wc)) {
-		ret = -EIO;
-		goto out;
-	}
-	wc_write_gsr(wc, wc->gsr_main);
-	if (seq) {
-		ret = wc_3d_render_finish_locked(wc);
-		if (ret)
-			goto out;
-	}
-	t2 = ktime_get();
-
 	/*
 	 * Land the display-select FILL inside vertical blanking.
 	 *
@@ -4443,8 +4549,64 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	 */
 	if (param_swap_vblank && param_swap_async && wc->ring_ok &&
 	    READ_ONCE(wc->irq_requested) && wc->swap_vrt_armed &&
-	    wc->vrt_period_ns && wc->vrt_last) {
+	    wc->vrt_period_ns && wc->vrt_last &&
+	    READ_ONCE(param_swap_queue)) {
 		unsigned int slot;
+		u32 flush_words;
+
+		/*
+		 * FULLY ASYNCHRONOUS (swap_queue=1, ABI 1.47, OPT-IN): the
+		 * ioctl queues everything and returns.  The default arm below
+		 * drains the ring and runs the dedicated render-finish here
+		 * first -- 3.2 ms of every Quake III frame spent waiting for
+		 * the engine to chew the frame's tail batches (swap_ns drain,
+		 * 2026-08-31).  Instead the fragment flush and its ordered
+		 * drain-read become RING jobs ahead of the FILL: the read's CB
+		 * retiring IS the render-finished condition, checked by the
+		 * VRT interrupt before it starts the held FILL.
+		 *
+		 * One presented frame in flight: a previous hold still pending
+		 * means the client swaps faster than the refresh; wait it out
+		 * (the ≤ refresh-rate throttle).  At game frame rates the
+		 * previous FILL landed long ago and this returns immediately.
+		 */
+		wc_swap_wait_release(wc, 30000);
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		wc_write_gsr(wc, wc->gsr_main);	/* as wc_3d_submit does */
+
+		if (seq) {
+			ret = wc_ring_reserve_locked(wc, &slot);
+			if (ret)
+				goto out;
+			ret = wc_3d_build_fragment_flush(
+				(__le32 *)wc->slot_buf[slot],
+				WC_RING_SLOT_BYTES / sizeof(__le32),
+				wc->num_cougars, &flush_words);
+			if (ret)
+				goto out;
+			spin_lock_irqsave(&wc->irq_lock, flags);
+			wc_ring_append_locked(wc,
+					      flush_words * sizeof(__le32),
+					      WC_TBUS_FIFO, WC_JOB_SCANOUT, 0);
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+
+			/* The ordered read: it can only complete after the
+			 * flush ahead of it, exactly the dedicated finish
+			 * chain's cb0->cb1 ordering, now expressed in the
+			 * ring.  Its payload buffer is its own slot's. */
+			ret = wc_ring_reserve_locked(wc, &slot);
+			if (ret)
+				goto out;
+			spin_lock_irqsave(&wc->irq_lock, flags);
+			wc_ring_append_ctrl_locked(wc, sizeof(u32),
+						   WC_TBUS_DB_READ,
+						   WC_JOB_SCANOUT, 0,
+						   WC_CB_READ);
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+		}
 
 		ret = wc_ring_reserve_locked(wc, &slot);
 		if (ret)
@@ -4455,25 +4617,71 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 				       &swap_words);
 		if (ret)
 			goto out;
-
 		spin_lock_irqsave(&wc->irq_lock, flags);
-		/*
-		 * Hold the chain and queue the FILL into it.  Setting ring_held
-		 * BEFORE the append is what makes wc_ring_append_locked link the
-		 * control block without starting the engine, and what makes
-		 * every later append link behind it.  wc_ring_release_held() --
-		 * from the interrupt, or forced by a producer that cannot wait
-		 * -- is the only thing that starts it.  VRT is armed already;
-		 * it has been since the modeset.
-		 */
-		wc->ring_held = true;
-		wc->ring_held_cb = 0;
-		wc->ring_held_at = ktime_get();
-		wc_ring_append_locked(wc, swap_words * sizeof(__le32),
-				      WC_TBUS_FIFO, WC_JOB_SCANOUT, 0);
+		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32),
+					   seq);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		wc->swap_vblank_hits++;
+		queued_async = true;
+	} else if (param_swap_vblank && param_swap_async && wc->ring_ok &&
+		   READ_ONCE(wc->irq_requested) && wc->swap_vrt_armed &&
+		   wc->vrt_period_ns && wc->vrt_last) {
+		unsigned int slot;
+
+		/*
+		 * The PROVEN default: drain and render-finish synchronously,
+		 * then hold the FILL as a fresh chain for the VRT interrupt --
+		 * exactly the pre-1.47 behaviour (gate b2 green).  The
+		 * sequence still publishes below in this ioctl.
+		 */
+		t0 = ktime_get();
+		wc_ring_drain(wc);
+		t1 = ktime_get();
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		wc_write_gsr(wc, wc->gsr_main);
+		if (seq) {
+			ret = wc_3d_render_finish_locked(wc);
+			if (ret)
+				goto out;
+		}
+		t2 = ktime_get();
+		ret = wc_ring_reserve_locked(wc, &slot);
+		if (ret)
+			goto out;
+		ret = wc_3d_build_swap((__le32 *)wc->slot_buf[slot],
+				       WC_RING_SLOT_BYTES / sizeof(__le32),
+				       completed_image, wc->width, wc->height,
+				       &swap_words);
+		if (ret)
+			goto out;
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		/* Publishing here means the hold carries no sequence. */
+		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32), 0);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc->swap_vblank_hits++;
+		wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
+		wc->swap_finish_ns += ktime_to_ns(ktime_sub(t2, t1));
 	} else {
+		/* Three phases, timed apart: whether 122 ms per swap was the
+		 * fragment pipeline draining or this driver sleeping was once
+		 * never checked. */
+		t0 = ktime_get();
+		wc_ring_drain(wc);
+		t1 = ktime_get();
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		wc_write_gsr(wc, wc->gsr_main);
+		if (seq) {
+			ret = wc_3d_render_finish_locked(wc);
+			if (ret)
+				goto out;
+		}
+		t2 = ktime_get();
 		ret = wc_3d_build_swap(wc->dmabuf,
 				       WC_DMABUF_SIZE / sizeof(__le32),
 				       completed_image, wc->width, wc->height,
@@ -4497,11 +4705,11 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			wc_vblank_window_close(wc);
 		if (ret)
 			goto out;
+		wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
+		wc->swap_finish_ns += ktime_to_ns(ktime_sub(t2, t1));
+		wc->swap_packet_ns += ktime_to_ns(ktime_sub(ktime_get(), t2));
 	}
 	wc->swap_count++;
-	wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
-	wc->swap_finish_ns += ktime_to_ns(ktime_sub(t2, t1));
-	wc->swap_packet_ns += ktime_to_ns(ktime_sub(ktime_get(), t2));
 	wc->swap_lock_ns += ktime_to_ns(ktime_sub(tlock, tenter));
 	wc->swap_ioctl_ns += ktime_to_ns(ktime_sub(ktime_get(), tenter));
 
@@ -4515,6 +4723,24 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	}
 
 	wc->context3d.drawn_since_swap = false;
+
+	/*
+	 * A swap_queue swap does NOT publish: its sequence publishes from
+	 * wc_ring_release_held when the FILL is actually issued.  A client
+	 * that waits the returned sequence blocks until the present -- the
+	 * ABI 1.47 contract -- and one that does not is free immediately.
+	 * The default arm falls through to the publication below, exactly as
+	 * before.
+	 */
+	if (queued_async) {
+		*out_seq = seq;
+		drm_dbg(&wc->drm,
+			"SWAP seq %llu queued: display IMAGE%u at the edge, next DRAW IMAGE%u (%08x)\n",
+			(unsigned long long)seq, completed_image, next_image,
+			wc->context3d.target.color_mode);
+		ret = 0;
+		goto out;
+	}
 
 publish:
 	/* Reached both by a real swap and by the undrawn short-circuit above; the

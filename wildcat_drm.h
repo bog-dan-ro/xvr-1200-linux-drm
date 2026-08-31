@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	46	/* ABI 1.46: 2D writes leave the alpha
+#define DRM_WILDCAT_ABI_MINOR	47	/* ABI 1.47: the asynchronous SUBMIT_SWAP
+					 * (DRM_WILDCAT_FEATURE_ASYNC_SWAP);
+					 * out_sequence publishes at the
+					 * present, not at ioctl return. */
+					/* ABI 1.46: 2D writes leave the alpha
 					 * plane alone -- the KMS damage flush,
 					 * the 2D upload and the 2D fill/copy
 					 * write RGB only; alpha belongs to GL
@@ -366,6 +370,18 @@
  * findings/phase7_dri/copypixels_frame_re_2026-08-21.md.
  */
 #define DRM_WILDCAT_FEATURE_COPYPIXELS		(1ULL << 32)
+/*
+ * ABI 1.47: SUBMIT_SWAP is fully asynchronous on the double-buffered path.
+ * The ioctl queues the fragment flush, an ordered drain-read and the
+ * display-select FILL as ring jobs -- the FILL as a held boundary the VRT
+ * interrupt starts inside vertical blanking once everything before it has
+ * retired -- and returns without draining.  out_sequence therefore publishes
+ * when the FILL is issued (the present), not when the ioctl returns: a client
+ * that WAITs it blocks until the flip lands, and a client that skips the wait
+ * gets the frame's tail time back (~3.2 ms/frame measured on Quake III).
+ * The synchronous poll arm (swap_async=0, or no armed VRT) is unchanged.
+ */
+#define DRM_WILDCAT_FEATURE_ASYNC_SWAP		(1ULL << 33)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

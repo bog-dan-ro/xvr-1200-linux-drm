@@ -125,6 +125,15 @@ MODULE_PARM_DESC(swap_vblank, "1=issue the SWAP display-select inside vblank (de
 int param_swap_async = 1;
 module_param_named(swap_async, param_swap_async, int, 0644);
 MODULE_PARM_DESC(swap_async, "1=queue SWAP's display-select and let the VRT interrupt issue it (default), 0=block in the ioctl polling for vblank");
+/* swap_queue=1: the ABI 1.47 FULLY asynchronous swap -- the fragment flush and
+ * its ordered drain-read become ring jobs and the ioctl returns without
+ * draining; the VRT interrupt starts the FILL once everything before it has
+ * retired.  OPT-IN while it is being hardware-proven: its first full gate run
+ * starved the box (2026-08-31) and the root cause on silicon is not yet
+ * pinned, so the default is the proven drain-then-hold arm. */
+int param_swap_queue;
+module_param_named(swap_queue, param_swap_queue, int, 0644);
+MODULE_PARM_DESC(swap_queue, "1=fully asynchronous SUBMIT_SWAP (flush+drain-read as ring jobs, no drain in the ioctl); 0=drain and render-finish in the ioctl, then hold the FILL (default)");
 
 /* occlusion_probe=1: reset and read the geometry depth-visibility bits through
  * Solaris' ordered DMA path.  This is a debug measurement of whether any
@@ -581,7 +590,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS |
 				  DRM_WILDCAT_FEATURE_USER_CLIP |
 				  DRM_WILDCAT_FEATURE_POLYGON_MODE |
-				  DRM_WILDCAT_FEATURE_LIGHTING;
+				  DRM_WILDCAT_FEATURE_LIGHTING |
+				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
