@@ -184,6 +184,7 @@ struct Options {
     int cube_reflect;
     int fog;
     int disable_vsync;
+    int positional_light;
     float sample_coverage;
 };
 
@@ -201,6 +202,7 @@ static struct Options opt = {
     0,  /* cube_reflect */
     1,  /* fog */
     1,  /* disable_vsync */
+    0,  /* positional_light */
     1.0f /* sample_coverage */
 };
 
@@ -224,6 +226,8 @@ static void print_usage(const char *argv0)
     printf("  --cube-reflect          GL 1.3 cube-map reflection texgen on asteroids\n");
     printf("  --nicest                Set applicable fixed-function hints to GL_NICEST\n");
     printf("  --no-fog                Disable distance fog\n");
+    printf("  --positional-light      Positional (w=1) light instead of the directional\n");
+    printf("                          default -- the form headed for hardware next\n");
     printf("  --vsync                 Do not force swap interval 0\n");
     printf("  --quality               Good-looking preset (4x MSAA + all visual features)\n");
     printf("  --max                   Heavier preset (8x MSAA + all visual features)\n");
@@ -304,6 +308,8 @@ static int parse_options(int argc, char **argv)
             opt.nicest = 1;
         } else if (!strcmp(a, "--no-fog")) {
             opt.fog = 0;
+        } else if (!strcmp(a, "--positional-light")) {
+            opt.positional_light = 1;
         } else if (!strcmp(a, "--vsync")) {
             opt.disable_vsync = 0;
         } else if (!strcmp(a, "--coverage")) {
@@ -1130,9 +1136,20 @@ static void draw_asteroids(void)
 
 static void draw_scene(void)
 {
-    GLfloat light_pos[4] = {-90.0f, 85.0f, 45.0f, 1.0f};
+    /*
+     * DIRECTIONAL by default (w = 0): a positional light is the one lighting
+     * form this hardware's single-light routine cannot take, so w = 1 turned
+     * the whole scene into a software-lighting benchmark.  The direction is
+     * the old lamp position's bearing, so the look barely changes.
+     * --positional-light restores the old scene as an opt-in arm, ready for
+     * the planned hardware positional-light work.
+     */
+    GLfloat light_pos[4] = {-90.0f, 85.0f, 45.0f, 0.0f};
     GLfloat light_amb[4] = {0.08f, 0.08f, 0.10f, 1.0f};
     GLfloat light_diff[4] = {1.00f, 0.94f, 0.82f, 1.0f};
+
+    if (opt.positional_light)
+        light_pos[3] = 1.0f;
 
     glClearColor(0.002f, 0.003f, 0.008f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1141,7 +1158,7 @@ static void draw_scene(void)
     glLoadIdentity();
     apply_camera();
 
-    /* Positional light in world space: transformed by the active camera matrix. */
+    /* In world space either way: transformed by the active camera matrix. */
     glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
     glLightfv(GL_LIGHT0, GL_AMBIENT, light_amb);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, light_diff);
@@ -1270,7 +1287,8 @@ int main(int argc, char **argv)
     printf("Dither      : %s | point AA: %s | alpha-to-coverage: %s\n",
            opt.dither ? "ON" : "OFF", opt.point_smooth ? "ON" : "OFF",
            (opt.alpha_to_coverage && actual_msaa_samples > 0) ? "ON" : "OFF");
-    printf("Lighting    : local viewer %s | separate specular %s\n",
+    printf("Lighting    : %s light | local viewer %s | separate specular %s\n",
+           opt.positional_light ? "POSITIONAL" : "directional",
            opt.local_viewer ? "ON" : "OFF", opt.separate_specular ? "ON" : "OFF");
     printf("Fog         : %s | hints: %s | sample coverage: %.2f\n\n",
            opt.fog ? "ON" : "OFF", opt.nicest ? "NICEST" : "default",
