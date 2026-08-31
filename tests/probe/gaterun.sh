@@ -196,6 +196,18 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
+		# C5: the three UNREAD texture environments (GL_ADD, GL_DECAL,
+		# GL_COMBINE) must DIVERT -- the silent modulate fall-through is
+		# how they rendered wrong with zero counters -- while the
+		# recognized modes stay native in the same run.
+		if [ "$probe" = glwctexenv ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'diverted to softpipe:.*texture-program=[1-9]' "$log"; then
+				echo "### GATE FAILED: glwctexenv passed without the divert/native split -- see $log"
+				grep -aE 'wildcat: .*batches submitted|diverted to softpipe' "$log" || true
+				exit 1
+			fi
+		fi
 		# The C4 windowed-read gate: reads of a window at (0,0) -- where
 		# piglit puts every window, on the render band -- must be THIS
 		# frame's, not one behind (the window-system copy used to paint

@@ -50,6 +50,18 @@
 #ifndef GL_INTENSITY
 #define GL_INTENSITY 0x8049
 #endif
+#ifndef GL_COMBINE
+#define GL_COMBINE		0x8570
+#define GL_COMBINE_RGB		0x8571
+#define GL_COMBINE_ALPHA	0x8572
+#define GL_SOURCE0_RGB		0x8580
+#define GL_SOURCE1_RGB		0x8581
+#define GL_SOURCE0_ALPHA	0x8588
+#define GL_OPERAND0_RGB		0x8590
+#define GL_OPERAND0_ALPHA	0x8598
+#define GL_CONSTANT		0x8576
+#define GL_PRIMARY_COLOR	0x8577
+#endif
 
 #define TEX_W 8
 #define TEX_H 8
@@ -100,6 +112,17 @@ static const struct mode modes[] = {
 	{ GL_MODULATE,	"GL_MODULATE",	1 },
 	{ GL_REPLACE,	"GL_REPLACE",	1 },
 	{ GL_BLEND,	"GL_BLEND",	0 },
+	/* The three UNREAD environments (C5).  Their programs are not among
+	 * the recognized shapes, so the driver must DIVERT them -- correct
+	 * and slow -- rather than render them as GL_MODULATE, which is
+	 * exactly what it silently did until 2026-08-31 (gl-1.3-texture-env's
+	 * ADD/DECAL rows, all of texture-env-combine).  gaterun.sh requires
+	 * this probe's run to show `texture-program=` diverts, so a future
+	 * native GL_ADD/GL_DECAL must come with its shapes read and this
+	 * comment retired, not by the fall-through growing back. */
+	{ GL_ADD,	"GL_ADD",	0 },
+	{ GL_DECAL,	"GL_DECAL",	0 },
+	{ GL_COMBINE,	"GL_COMBINE",	0 },
 };
 #define NMODES ((int)(sizeof(modes) / sizeof(modes[0])))
 
@@ -147,6 +170,35 @@ static void expected(GLenum mode, const char *fmt, float rgb[3], float *a)
 		for (i = 0; i < 3; i++)
 			rgb[i] = is_alpha ? Cf[i] : Cf[i] * src[i];
 		*a = (is_lum || is_rgb) ? Cf[3] : Cf[3] * src_a;
+		break;
+	case GL_ADD:
+		/* Table 3.22: Cv = Cf + Cs (clamped by q()); alpha multiplies
+		 * where the format has one, adds for INTENSITY. */
+		for (i = 0; i < 3; i++)
+			rgb[i] = is_alpha ? Cf[i] : Cf[i] + src[i];
+		*a = is_int ? Cf[3] + src_a :
+		     (is_lum || is_rgb) ? Cf[3] : Cf[3] * src_a;
+		break;
+	case GL_DECAL:
+		/* Defined only over RGB/RGBA; the caller skips the rest. */
+		for (i = 0; i < 3; i++)
+			rgb[i] = is_rgb ? src[i] :
+				 Cf[i] * (1.0f - src_a) + src[i] * src_a;
+		*a = Cf[3];
+		break;
+	case GL_COMBINE:
+		/* The probe's combine: RGB MODULATE(TEXTURE, CONSTANT), alpha
+		 * REPLACE from GL_PRIMARY_COLOR -- an answer no plain mode
+		 * produces, and the program KEEPS its sampler, which is what
+		 * routes it through the C5 texture-program divert.  (An
+		 * all-constant combine compiles to an UNTEXTURED program and
+		 * exposes a different, pre-existing hole -- the flat-colour
+		 * lone-vec4 rule picking among multiple constants -- recorded
+		 * open in GL13_C5_texenv_divert_2026-08-31.md, not probed
+		 * here.)  RGB/RGBA only. */
+		for (i = 0; i < 3; i++)
+			rgb[i] = src[i] * Cc[i];
+		*a = Cf[3];
 		break;
 	default:	/* GL_BLEND */
 		for (i = 0; i < 3; i++)
@@ -309,12 +361,31 @@ int main(int argc, char **argv)
 	for (m = 0; m < NMODES; m++) {
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
 			  (GLint)modes[m].gl);
+		if (modes[m].gl == GL_COMBINE) {
+			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB,
+				  GL_SRC_COLOR);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_CONSTANT);
+			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA,
+				  GL_REPLACE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA,
+				  GL_PRIMARY_COLOR);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA,
+				  GL_SRC_ALPHA);
+		}
 		for (f = 0; f < NFORMATS; f++) {
 			unsigned char px[4] = { 0, 0, 0, 0 };
 			float want[3], want_a;
 			char label[192];
 			int ok;
 
+			/* GL leaves DECAL undefined off RGB/RGBA; one
+			 * format is enough for the combine canary. */
+			if ((modes[m].gl == GL_DECAL || modes[m].gl == GL_COMBINE) &&
+			    formats[f].internal != GL_RGB &&
+			    formats[f].internal != GL_RGBA)
+				continue;
 			upload(&formats[f]);
 			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 			glClear(GL_COLOR_BUFFER_BIT);
