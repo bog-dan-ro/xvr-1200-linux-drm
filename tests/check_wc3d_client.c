@@ -1113,13 +1113,13 @@ int main(void)
 		      words[start] == 0x00400020 &&
 		      words[start + 17] == 0x10001050 &&
 		      words[start + 18] == 0x44 &&
-		      words[start + 23] == 0x62888888 &&
+		      words[start + 23] == 0x620001f8 &&
 		      words[start + 24] == 0x100 && words[start + 25] == 0x200 &&
 		      words[start + 26] == 0x300 && words[start + 27] == 0x400 &&
 		      words[start + 28] == 0x500 && words[start + 29] == 0x600,
-		      "cube bind carries the four-slot face header and six "
-		      "faces in order (0,4,8,12,16,20 -- NOT the vendors' "
-		      "consecutive 0..5; see enablement/D2_cubemap_face_slots.md)");
+		      "cube bind carries the vendors' consecutive face slots "
+		      "0..5 (0x620001f8; the old 0x62888888 sent faces 4 and 5 "
+		      "to the colour key and setup control -- D2, fixed in C3)");
 		check(words[vmode] == 0x1080b005 &&
 		      words[vmode + 5] == 0x20034300,
 		      "cube vertex modes carry the 0x30000 target field");

@@ -460,29 +460,28 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
 	 WC_CG_LOAD_RANGE(0x62, 0x20ab, 0x20ad))
 
 /*
- * The six-face cube address header.  Bits 3,7,11,15,19,23 of bank 0x62 -- which,
- * through the map, is CG_TXTMAP0/4/8/12BASEADD and then the COLOUR KEY (0x20ab)
- * and CG_TXTSETUPCTRL (0x20af).  Two of the six face addresses therefore do not
- * land on map base registers at all.
- *
- * ⚠ SUSPECTED WRONG, and it is NOT a Solaris capture -- that attribution (here
- * and in findings/profile/mipmap_lod_re_2026-08-19.md) is a misreading.  The
- * trace it came from is our OWN driver's WILDCAT_DUMP_STREAM output, and a scan
- * of all three Solaris GL drivers finds no `sethi` that builds this word.  Both
- * vendors put the six faces at CONSECUTIVE map slots 0..5:
- *   RHEL3   __CGValidateTexture cube arm -> frame mask 0x3f -> 0x620001f8
- *   Solaris ogl_ifb_bind_texture_obj cube arm -> 0x622001ff
- * Left BYTE-IDENTICAL for now on purpose: changing it is a behaviour change and
- * belongs to its own brief with its own hardware gate, not to the register-map
- * batch.  See findings/phase8_go_wild/enablement/D2_cubemap_face_slots.md.
+ * The six-face cube address header: consecutive map slots 0..5, one face per
+ * slot, the layout BOTH vendors produce (D2, fixed 2026-08-31 in C3):
+ *   RHEL3   __CGValidateTexture cube arm -> frame mask 0x3f, and
+ *           C3FillTextureFrame turns it into 0x62000000 | (8 << slot) per
+ *           face -> 0x620001f8;
+ *   Solaris ogl_ifb_bind_texture_obj cube arm -> 0x622001ff (the same six
+ *           slots plus the three sampler registers and the border colour in
+ *           one record).
+ * The old value here, 0x62888888 (bits 3,7,11,15,19,23), was NOT a Solaris
+ * capture -- it came from our own WILDCAT_DUMP_STREAM output, no vendor binary
+ * builds it, and its bits 19/23 sent faces 4 and 5 to the texture COLOUR KEY
+ * (0x20ab) and CG_TXTSETUPCTRL instead of map bases.
+ * findings/phase8_go_wild/enablement/D2_cubemap_face_slots.md and
+ * GL13_C3_cubemap_2026-08-31.md.
  */
 #define WC_CG_TEX_CUBE_ADDR_HEADER \
 	(WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD) | \
+	 WC_CG_LOAD(0x62, CG_TXTMAP1BASEADD) | \
+	 WC_CG_LOAD(0x62, CG_TXTMAP2BASEADD) | \
+	 WC_CG_LOAD(0x62, CG_TXTMAP3BASEADD) | \
 	 WC_CG_LOAD(0x62, CG_TXTMAP4BASEADD) | \
-	 WC_CG_LOAD(0x62, CG_TXTMAP8BASEADD) | \
-	 WC_CG_LOAD(0x62, CG_TXTMAP12BASEADD) | \
-	 WC_CG_LOAD(0x62, 0x20ab) | \
-	 WC_CG_LOAD(0x62, CG_TXTSETUPCTRL))
+	 WC_CG_LOAD(0x62, CG_TXTMAP5BASEADD))
 
 /*
  * ---------------------------------------------------------------------------
@@ -575,8 +574,8 @@ static_assert((WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTBDRCLR) |
 	      "0x6200000b = texture cfg + border colour + map base");
 static_assert(WC_CG_TEX_SAMPLER_GROUP == 0x62380007u,
 	      "0x62380007 = the six-register sampler group");
-static_assert(WC_CG_TEX_CUBE_ADDR_HEADER == 0x62888888u,
-	      "0x62888888 = the captured cube-map address header");
+static_assert(WC_CG_TEX_CUBE_ADDR_HEADER == 0x620001f8u,
+	      "0x620001f8 = the vendors' cube faces at map slots 0..5");
 static_assert((WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTBDRCLR) |
 	       WC_CG_LOAD(0x62, 0x20ac)) == 0x62100003u,
 	      "0x62100003 = the bootstrap's texture group");

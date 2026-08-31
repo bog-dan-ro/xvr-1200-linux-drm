@@ -170,7 +170,7 @@ x_up
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
-	     glwctexgen glwclight glwccopy glwcla; do
+	     glwctexgen glwclight glwccopy glwcla glwccube; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -273,6 +273,21 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log"; then
 				echo "### GATE FAILED: glwcla pixels passed without native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
+				exit 1
+			fi
+		fi
+		# C3: cube maps.  The faces arm must run natively (the D2
+		# face-slot header on silicon) and the mipmap arm must DIVERT
+		# -- cubes are single-level on this hardware, so correct
+		# mipmapped pixels can only come from softpipe, and a driver
+		# that quietly samples level 0 natively passes pixels while
+		# rendering real apps wrong.  Both counters from one log.
+		if [ "$probe" = glwccube ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
+			   ! grep -aqE 'diverted to softpipe:.*cube-mipmap=[1-9]' "$log"; then
+				echo "### GATE FAILED: glwccube needs native faces AND a mipmap divert -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|diverted to softpipe' "$log" || true
 				exit 1
 			fi
 		fi

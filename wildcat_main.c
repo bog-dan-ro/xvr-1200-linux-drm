@@ -1551,7 +1551,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * ABI 1.21.  Texture unit 0 bind, transcribed from
 		 * C3FillTextureFrame@00026220 and __C3ValidateTexturing.  A 2D or
 		 * native-3D target carries one level-0 address (31 words); a cube
-		 * carries the vendor's 0x62888888 map record and six ordinary 2D
+		 * carries the vendors' consecutive-slot map record (0x620001f8,
+		 * faces at slots 0..5 since C3 fixed D2) and six ordinary 2D
 		 * addresses (36 words).  Every address must resolve to a live
 		 * allocation owned by this file with the exact declared shape.
 		 *

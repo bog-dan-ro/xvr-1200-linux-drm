@@ -3213,17 +3213,18 @@ wc3c_emit_texture_state_units(
 		 *
 		 *   single level      0x62000008          slot 0
 		 *   N levels          0x62000000 | sum(8 << lod)
-		 *   cube, 6 faces     0x62888888          slots 0,4,8,12,16,20
+		 *   cube, 6 faces     0x620001f8          slots 0..5
 		 *
-		 * ⚠ The cube constant is NOT a Solaris capture, despite what this
-		 * comment used to say.  The trace behind it is our own
-		 * WILDCAT_DUMP_STREAM output, and no Solaris GL driver builds the
-		 * word at all; both vendors put the six faces at consecutive map
-		 * slots 0..5 (RHEL3 0x620001f8, Solaris 0x622001ff).  So the
-		 * four-slot spacing -- and the "reserves level room per face"
-		 * story for it -- has no vendor evidence.  Unchanged here because
-		 * changing it is a behaviour change with its own hardware gate:
-		 * findings/phase8_go_wild/enablement/D2_cubemap_face_slots.md.
+		 * The cube header is the vendors' consecutive layout (RHEL3
+		 * frame mask 0x3f -> 0x620001f8; Solaris 0x622001ff), faces in
+		 * +X,-X,+Y,-Y,+Z,-Z order, one per slot.  Until 2026-08-31 it
+		 * was 0x62888888 -- our own dump misread as a Solaris capture --
+		 * whose bits 19/23 sent faces 4 and 5 to the colour key and
+		 * CG_TXTSETUPCTRL (D2); hardware-gated fix in C3
+		 * (GL13_C3_cubemap_2026-08-31.md).  Cubes are single-level on
+		 * this silicon -- Solaris forces the cube's max-level field to 0
+		 * and allocates texel*W*H*6 -- so the slots carry faces, never a
+		 * chain, and Mesa diverts mipmapped-cube draws.
 		 */
 		if (map_count == 6) {
 			wc3c_put(s, WC_CG_TEX_CUBE_ADDR_HEADER);
