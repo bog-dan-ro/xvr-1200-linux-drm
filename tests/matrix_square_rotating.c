@@ -58,6 +58,42 @@ struct Pillar {
     float x, z;
 } pillars[NUM_PILLARS];
 
+/*
+ * The per-glyph flicker sine, table-driven.  perf (2026-08-31) put 15.3% of
+ * this benchmark's cycles in glibc sinf32 and another 10.8% in the kernel's
+ * FPU-emulation trap path under it -- 26% of a benchmark that exists to
+ * measure the DRIVER's textured-quad throughput, spent on a cosmetic
+ * brightness wobble.  A 256-entry table with linear interpolation keeps the
+ * look and is deterministic across runs.  The camera's three sinf calls per
+ * frame stay libm.  NOTE: this changes the flicker's exact values, so fps
+ * history from before 2026-08-31 is not frame-comparable.
+ */
+#ifndef M_PI			/* -std=c99 hides it */
+#define M_PI 3.14159265358979323846
+#endif
+
+static float sin_lut[257];
+
+static void sin_lut_init(void)
+{
+    int i;
+
+    for (i = 0; i <= 256; i++)
+        sin_lut[i] = sinf((float)i * (float)(2.0 * M_PI / 256.0));
+}
+
+static float fast_sin(float phase)
+{
+    /* 65536 keeps the fixed-point argument positive for every phase this
+     * benchmark produces; the table index wraps at 256 entries. */
+    float t = phase * (256.0f / (2.0f * (float)M_PI)) + 65536.0f;
+    int i = (int)t;
+    float f = t - (float)i;
+
+    return sin_lut[i & 255] +
+           (sin_lut[(i & 255) + 1] - sin_lut[i & 255]) * f;
+}
+
 /* Drops strictly constrained to the flat face of a pillar */
 struct Drop {
     int pillar_idx;
@@ -306,7 +342,8 @@ static void draw_matrix(void)
 
         for (j = 0; j < CHARS_PER_DROP; j++) {
             float py = drops[i].y + (float)j * char_step;
-            float flicker = sinf(anim_time * 14.0f + py * 2.1f + drops[i].seed);
+            float flicker = fast_sin(anim_time * 14.0f + py * 2.1f +
+                                     drops[i].seed);
             float alpha;
             int glyph;
             float u0, u1;
@@ -367,6 +404,8 @@ int main(int argc, char **argv)
     unsigned long target_frames = 0;
     double duration = BENCHMARK_DURATION;
     int a;
+
+    sin_lut_init();
 
     for (a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "-f") && a + 1 < argc)
