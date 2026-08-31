@@ -157,10 +157,17 @@ meson devenv -C "$BUILD" $ENVPREFIX sh -c '
 	echo "=== piglit run"
 	rm -rf "$OUT/results"
 	./piglit run -1 -p glx -s --dmesg --timeout "$TMOUT" "$@" "$PROFILE" "$OUT/results"
-	echo "piglit run exit: $?"
+	rc=$?
+	echo "piglit run exit: $rc"
 	echo
 	echo "=== summary"
 	./piglit summary console "$OUT/results" | tee "$OUT/summary.txt" | tail -20
+	# The RUN'\''s failure must be this script'\''s failure: on 2026-08-31 a
+	# profile that crashed at load produced no results, the summary then
+	# died on the empty directory, and the pipeline'\''s masked exit let the
+	# chain print DONE rc=0 over a run that never happened -- the
+	# gate-harness-rot failure mode exactly.
+	exit "$rc"
 ' sh "$PIGLIT" "$OUT" "$TIMEOUT" "$PROFILE" "$@"
 rc=$?
 

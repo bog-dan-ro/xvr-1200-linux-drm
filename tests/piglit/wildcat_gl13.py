@@ -122,6 +122,10 @@ for _name in list(profile.test_list):
 # in 5 s -- strictly MORE coverage than any prior run of this profile, where
 # it never got past its first probe.
 from framework.test.piglit_test import PiglitGLTest
-profile.test_list[grouptools.join(
-    'spec', 'ext_texture_env_combine', 'texture-env-combine')] = \
+_combine = grouptools.join('spec', 'ext_texture_env_combine',
+                           'texture-env-combine')
+# TestDict refuses to overwrite an existing name with a different command
+# ("Two tests have the same name!"), so replace, don't assign over.
+del profile.test_list[_combine]
+profile.test_list[_combine] = \
     PiglitGLTest(['ext_texture_env_combine-combine', '--quick'])
