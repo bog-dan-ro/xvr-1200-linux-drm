@@ -701,7 +701,29 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
 /* Emit ROP=copy + planemask=all + the image-write header for a w*h rect at
  * (x,y). Returns the word index where pixel data begins (== WC_IMGWR_HDR_WORDS);
  * the caller writes w*h LE pixel words then the 2 trailer words. */
-static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h)
+/*
+ * The 2D planemask doctrine (ABI 1.46): THE ALPHA PLANE BELONGS TO GL.
+ *
+ * Every window on this server is a depth-24 visual, so X, the console and
+ * every DirtyFB damage flush own the RGB bytes only -- while the GL stack
+ * reads real destination alpha back from the glass (alpha_buffer=1; the
+ * windowed fbconfigs carry alpha 8).  A full-word 2D write therefore
+ * destroys GL state it has no claim to: gl-1.0-polygon-line-aa was the
+ * last red test of the whole GL 1.3 profile because the loader's
+ * window-system copy landed as a DirtyFB write that zeroed the glass
+ * alpha under a client that had just drawn it (2026-08-31,
+ * findings/phase8_go_wild/GL13_C4_window_fix_2026-08-31.md).
+ *
+ * So the X-facing writers -- the KMS damage flush, the EXA upload, the 2D
+ * fill and copy ioctls -- carry WC_2D_PLANEMASK and leave bits 31:24
+ * alone (the stored word is R,G,B,A ascending = A in the top LE byte).
+ * Diagnostic and internal writers (dmatest fills, benchmarks, the tag
+ * machinery) keep writing full words, and the 3D paths are untouched.
+ */
+#define WC_2D_PLANEMASK	0x00ffffffu
+
+static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h,
+				       u32 planemask)
 {
 	unsigned int i = 0, n = (unsigned int)w * h;
 
@@ -713,12 +735,12 @@ static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h)
 	b[i++] = cpu_to_le32(WC_ROP_COPY);
 	b[i++] = cpu_to_le32(0x5a000001);
 	b[i++] = cpu_to_le32(0x5b000001);
-	/* planemask = all */
+	/* planemask (see WC_2D_PLANEMASK) */
 	b[i++] = cpu_to_le32(0x00400006);
 	b[i++] = cpu_to_le32(0x5b000002);
 	b[i++] = cpu_to_le32(0x5a000000);
 	b[i++] = cpu_to_le32(WC_CG_LOAD(0x63, CG_IMGWRTMASK));
-	b[i++] = cpu_to_le32(0xffffffff);
+	b[i++] = cpu_to_le32(planemask);
 	b[i++] = cpu_to_le32(0x5a000001);
 	b[i++] = cpu_to_le32(0x5b000001);
 	/* image-write primitive + dest rect */
@@ -735,7 +757,7 @@ static u32 wc_build_image_write(void *buf, int x, int y, int w, int h,
 				const u32 *src, u32 fill)
 {
 	u32 *b = buf;
-	unsigned int i = wc_image_write_hdr(b, x, y, w, h);
+	unsigned int i = wc_image_write_hdr(b, x, y, w, h, 0xffffffff);
 	unsigned int n = (unsigned int)w * h, p;
 
 	for (p = 0; p < n; p++)
@@ -899,7 +921,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 
 		/* 2. build the strip's image-write into the slot bounce (CPU) */
 		b = wc->slot_buf[slot];
-		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr);
+		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
 		for (r = 0; r < sr; r++) {
 			const u32 *s = (const u32 *)((const u8 *)
 				shadow->data[0].vaddr +
@@ -1201,7 +1223,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 		unsigned int i;
 		int ret;
 
-		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr);
+		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
 		for (r = 0; r < sr; r++) {
 			const u32 *s = (const u32 *)((const u8 *)
 				shadow->data[0].vaddr +
@@ -1307,10 +1329,10 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 	if (ret)
 		goto out;
 	if (is_copy)
-		wc_copy_jfb(wc->regs, sx, sy, dx, dy, w, h);
+		wc_copy_jfb(wc->regs, sx, sy, dx, dy, w, h, WC_2D_PLANEMASK);
 	else
 		wc_fill_jfb(wc->regs, dx, dy, w, h, rlow_color,
-			    WC_ROP_COPY, 0xffffffff);
+			    WC_ROP_COPY, WC_2D_PLANEMASK);
 	if (!wc_rop_wait(wc->regs)) {		/* op retired */
 		ret = -ETIMEDOUT;
 		wc_engine_wedge(wc, "2D completion timeout");
@@ -3133,7 +3155,8 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 		unsigned int i, row, column;
 		u32 *bounce = wc->dmabuf;
 
-		i = wc_image_write_hdr(bounce, dx, dy + ry, w, strip_rows);
+		i = wc_image_write_hdr(bounce, dx, dy + ry, w, strip_rows,
+				       WC_2D_PLANEMASK);
 		for (row = 0; row < strip_rows; row++) {
 			const u32 *source = pixels + (size_t)(ry + row) * w;
 
@@ -5461,7 +5484,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 			u32 *b = wc->dmabuf;
 
 			t1 = ktime_get();
-			i = wc_image_write_hdr(b, 0, ry, w, sr);
+			i = wc_image_write_hdr(b, 0, ry, w, sr, 0xffffffff);
 			for (r = 0; r < sr; r++) {
 				const u32 *s = src + (size_t)(ry + r) * w;
 
@@ -5664,7 +5687,7 @@ void wc_dma_wide_test(struct wildcat_device *wc)
 	if (!wc_rop_wait(wc->regs))
 		return;
 
-	i = wc_image_write_hdr(b, 0, y0, w, h);
+	i = wc_image_write_hdr(b, 0, y0, w, h, 0xffffffff);
 	for (r = 0; r < h; r++)
 		for (c = 0; c < w; c++)
 			b[i++] = cpu_to_le32((r << 16) | c);
@@ -5691,7 +5714,7 @@ void wc_dma_wide_test(struct wildcat_device *wc)
 	}
 
 	/* restore region to 0 */
-	i = wc_image_write_hdr(b, 0, y0, w, h);
+	i = wc_image_write_hdr(b, 0, y0, w, h, 0xffffffff);
 	for (r = 0; r < h * w; r++)
 		b[i++] = 0;
 	b[i++] = cpu_to_le32(0x5a000001);

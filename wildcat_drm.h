@@ -9,7 +9,13 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	45	/* ABI 1.45: the native glCopyPixels copy */
+#define DRM_WILDCAT_ABI_MINOR	46	/* ABI 1.46: 2D writes leave the alpha
+					 * plane alone -- the KMS damage flush,
+					 * the 2D upload and the 2D fill/copy
+					 * write RGB only; alpha belongs to GL
+					 * (depth-24 server; the glass alpha is
+					 * GL-readable state).  No struct or
+					 * flag changed. */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1

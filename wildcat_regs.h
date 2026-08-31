@@ -555,7 +555,7 @@ static inline void wc_fill_jfb(void __iomem *regs, int x, int y, int w, int h,
  * op is overlap-correct. Caller must wc_rop_wait() before and after, and only
  * issue under a known-good GSR. */
 static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
-			       int dx, int dy, int w, int h)
+			       int dx, int dy, int w, int h, u32 planemask)
 {
 	void __iomem *reg = regs + WC_JFB_ENGINE;
 	int ddx = dx - sx, ddy = dy - sy;
@@ -580,7 +580,7 @@ static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
 	writel(WC_CG_LOAD(0x63, CG_DLCTRL), reg);
 	writel(WC_ROP_COPY, reg);				/* ROP = copy */
 	writel(WC_CG_LOAD(0x63, CG_IMGWRTMASK), reg);
-	writel(0xffffffff, reg);				/* planemask */
+	writel(planemask, reg);					/* planemask */
 	writel(0x33f01000 | dir, reg);				/* copy primitive */
 	writel(WC_COORDS(dx, dy), reg);				/* dest */
 	writel(WC_COORDS(w, h), reg);				/* extent */

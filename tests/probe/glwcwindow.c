@@ -15,9 +15,9 @@
  *
  * The fix freshens the drawable's resource from the render target before
  * every window-system copy (wildcat_flush_resource) and serves reads of the
- * unbound sibling attachment while the device draws single-buffered.  The
- * ALPHA plane stays a casualty of the copy itself (X preserves its shadow's
- * zero fourth byte), so this probe asserts RGB only -- see phase A.
+ * unbound sibling attachment while the device draws single-buffered.  Since
+ * ABI 1.46 the kernel's 2D writes mask to RGB (the alpha plane belongs to
+ * GL), so phase A also asserts the cleared ALPHA survives the copy.
  *
  * This probe replays the failure shape at BOTH positions with per-phase
  * UNIQUE colours (derived from the pid), so a stale or one-behind read can
@@ -111,18 +111,17 @@ static void run_position(Display *dpy, XVisualInfo *vi, int px, int py,
 	glLoadIdentity();
 	glOrtho(0, WSZ, 0, WSZ, -1, 1);
 
-	/* Phase A: clear-only.  The read must be THIS clear.  RGB only: the
-	 * windowed alpha plane is real (fbconfigs carry alpha 8) but a
-	 * single-buffered front flush makes X copy the drawable into the
-	 * window and X's copy preserves its shadow's zero fourth byte, so
-	 * glass alpha dies wherever the copy lands -- the known C4 residual
-	 * (gl-1.0-polygon-line-aa is its piglit witness; the fix is an
-	 * alpha-preserving DDX upload, not this probe looking away). */
+	/* Phase A: clear-only, ALPHA ASSERTED.  The windowed alpha plane is
+	 * real (fbconfigs carry alpha 8) and since ABI 1.46 every 2D write --
+	 * the KMS damage flush the front-flush copy lands as included --
+	 * masks to RGB, so the cleared alpha must survive the copy round
+	 * trip.  This is the kernel planemask's canary; before 1.46 the copy
+	 * zeroed it (gl-1.0-polygon-line-aa was the piglit witness). */
 	glClearColor(ca[0] / 255.0f, ca[1] / 255.0f, ca[2] / 255.0f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glFinish();
 	snprintf(what, sizeof(what), "A clear-only");
-	read_check(what, 80, 80, ca, -1);
+	read_check(what, 80, 80, ca, 255);
 
 	/* Phase B: clear + engine quad. */
 	glClearColor(cb[0] / 255.0f, cb[1] / 255.0f, cb[2] / 255.0f, 1.0f);

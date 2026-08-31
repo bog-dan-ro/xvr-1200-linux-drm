@@ -330,6 +330,70 @@ int main(int argc, char **argv)
 	check(ret == 0 && verify(37, small_y, 17, 3, 19),
 	      "odd padded-pitch pixels are exact");
 
+	/*
+	 * ABI 1.46: THE UPLOAD MUST LEAVE THE ALPHA PLANE ALONE.  The glass
+	 * alpha is GL-readable state on this depth-24 server, and a full-word
+	 * 2D write destroying it was the last red test of the GL 1.3 profile
+	 * (gl-1.0-polygon-line-aa; GL13_C4_window_fix_2026-08-31.md).  The
+	 * contract is checked directly: snapshot the rect's fourth bytes,
+	 * upload twice with two different VARYING source alphas (so a
+	 * full-word write cannot match the snapshot by luck), and require the
+	 * glass snapshot byte-identical throughout.
+	 */
+	printf("\n== preserve-alpha upload (ABI 1.46) ==\n");
+	{
+		unsigned int aw = 40, ah = 8, ax = 64, ay = small_y + 24;
+		uint8_t *alpha_before = malloc((size_t)aw * ah);
+		unsigned int x, y, pass_no, changed = 0;
+
+		check(alpha_before != NULL, "alpha snapshot allocation");
+		cache_flush();
+		for (y = 0; y < ah; y++)
+			for (x = 0; x < aw; x++)
+				alpha_before[y * aw + x] =
+					bar0[((size_t)(ay + y) * stride_px +
+					      ax + x) * 4 + 3];
+		for (pass_no = 0; pass_no < 2; pass_no++) {
+			struct drm_wildcat_2d_upload request = {
+				.handle = fb_handle,
+				.dst_x = ax,
+				.dst_y = ay,
+				.w = aw,
+				.h = ah,
+				.src_pitch = aw * 4,
+				.pixels = (uintptr_t)source,
+			};
+
+			fill_source(source, aw * 4, aw, ah, 31 + pass_no);
+			for (y = 0; y < ah; y++) {
+				uint32_t *row = (uint32_t *)(source +
+					(size_t)y * aw * 4);
+
+				for (x = 0; x < aw; x++)
+					row[x] |= (uint32_t)((x * 7u ^ y * 13u ^
+						(pass_no * 0x5au)) & 0xffu)
+						<< 24;
+			}
+			ret = do_upload(&request);
+			check(ret == 0, pass_no ? "second alpha-laden upload"
+						: "first alpha-laden upload");
+			check(ret == 0 && verify(ax, ay, aw, ah, 31 + pass_no),
+			      "RGB exact under the alpha-laden source");
+		}
+		cache_flush();
+		for (y = 0; y < ah; y++)
+			for (x = 0; x < aw; x++)
+				if (bar0[((size_t)(ay + y) * stride_px +
+					  ax + x) * 4 + 3] !=
+				    alpha_before[y * aw + x])
+					changed++;
+		printf("    alpha bytes changed: %u of %u\n", changed,
+		       aw * ah);
+		check(changed == 0,
+		      "the glass alpha plane is untouched by uploads");
+		free(alpha_before);
+	}
+
 	fill_source(source, pitch, 8, 2, 23);
 	negative_tests(source, pitch, small_y + 16);
 
