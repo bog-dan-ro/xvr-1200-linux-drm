@@ -398,7 +398,9 @@ static irqreturn_t wc_irq(int irq, void *arg)
 				ready = wc->ring_tail == wc->ring_held_pos &&
 					!readl(wc->regs + WC_DMA_NEXTCB) &&
 					!(readl(wc->regs + WC_DMA_CTRL) &
-					  WC_DMA_BUSY);
+					  WC_DMA_BUSY) &&
+					(readl(wc->regs + WC_STATUS) &
+					 WC_STATUS_DONE);
 				if (late || !ready) {
 					/* Hold for the next edge.  A dropped
 					 * frame is invisible; a torn one is the
@@ -1110,7 +1112,8 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 			wc_ring_reap(wc);
 			ready = wc->ring_tail == wc->ring_held_pos &&
 				!readl(wc->regs + WC_DMA_NEXTCB) &&
-				!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY);
+				!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
+				(readl(wc->regs + WC_STATUS) & WC_STATUS_DONE);
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 			if (ready || wc_engine_is_wedged(wc))
 				break;
@@ -1131,7 +1134,8 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 			if (wc->ring_held &&
 			    wc->ring_tail == wc->ring_held_pos &&
 			    !readl(wc->regs + WC_DMA_NEXTCB) &&
-			    !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY))
+			    !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
+			    (readl(wc->regs + WC_STATUS) & WC_STATUS_DONE))
 				wc_ring_release_held(wc, false);
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
@@ -4577,7 +4581,17 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		}
 		wc_write_gsr(wc, wc->gsr_main);	/* as wc_3d_submit does */
 
-		if (seq) {
+		/*
+		 * swap_queue=2: the VENDOR-FAITHFUL form.  No flush frame and
+		 * no DB read -- the vendor's own swap waits with register
+		 * polls, never with chained engine work, and the chained form
+		 * (=1) wedged the engine and panicked the box on 2026-08-31.
+		 * Only the FILL is queued; the VRT release's readiness check
+		 * (ring consumed to the boundary, DMA parked, WC_STATUS_DONE)
+		 * is those same polls, done by the interrupt instead of a
+		 * blocked client.
+		 */
+		if (seq && READ_ONCE(param_swap_queue) != 2) {
 			ret = wc_ring_reserve_locked(wc, &slot);
 			if (ret)
 				goto out;
