@@ -4712,6 +4712,11 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 			   wc->swap_async_vrt + wc->swap_async_forced) : 0ull,
 		   param_swap_async);
 	seq_printf(m,
+		   "hold_waiters      %u producers slept for a held swap, %llu us total, %llu us avg\n",
+		   wc->hold_waiters, div_u64(wc->hold_wait_ns, 1000),
+		   wc->hold_waiters ?
+		   div_u64(wc->hold_wait_ns / 1000, wc->hold_waiters) : 0ull);
+	seq_printf(m,
 		   "swap_isr          %llu ns avg, %u ns worst (IRQ entry -> display-select GO); %u edge(s) skipped as late, period %u ns\n",
 		   wc->swap_async_vrt ?
 		   div_u64(wc->swap_isr_ns, wc->swap_async_vrt) : 0ull,

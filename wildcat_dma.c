@@ -975,9 +975,19 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 {
 	unsigned long flags;
 	unsigned int waited = 0;
+	ktime_t t0;
 
 	if (!READ_ONCE(wc->ring_held))
 		return;
+	/*
+	 * Somebody is about to sleep until the blanking edge.  Count it: this
+	 * wait is invisible to a cycles profile (the task sleeps) and lands in
+	 * whatever bucket the CALLER was in -- measured 2026-08-31, a game's
+	 * first CLEAR of each frame sat here for most of the hold and the time
+	 * was booked as "app + state tracker".
+	 */
+	wc->hold_waiters++;
+	t0 = ktime_get();
 	while (READ_ONCE(wc->ring_held) && waited < budget_us) {
 		if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
 			break;
@@ -1004,6 +1014,7 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 	if (wc->ring_held)
 		wc_ring_release_held(wc, false);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc->hold_wait_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
 }
 
 /*
@@ -3295,11 +3306,15 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 {
 	unsigned long flags;
 	u32 command_words;
-	u64 seq;
+	u64 seq = 0;
 	bool first_use;
 	struct wc3d_fastclear_tag fc_tag = { 0 };
 	struct wc3d_target fc_target;
 	bool armed_tag = false;
+	bool ring_clear;
+	unsigned int slot = 0;
+	__le32 *dst;
+	u32 dst_words;
 	int ret;
 
 	*out_seq = 0;
@@ -3334,12 +3349,6 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 
-	wc_ring_drain(wc);
-	if (wc_engine_is_wedged(wc)) {
-		ret = -EIO;
-		goto out;
-	}
-	wc_write_gsr(wc, wc->gsr_main);
 	/*
 	 * A8: a clear under an ARMED tag.  Either this clear re-arms with the
 	 * union of the buffers (carrying the armed values for the ones it does
@@ -3366,6 +3375,40 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		else
 			wc_3d_fastclear_retire_locked(wc);
 	}
+	/*
+	 * A RING job, exactly as DRAW is (wc_3d_submit): reserve a slot, build
+	 * the stream into the slot's own coherent buffer, append.  The clear
+	 * then chains behind whatever the engine still owes -- including an
+	 * asynchronous swap's held display-select FILL -- instead of draining.
+	 *
+	 * That drain was measured (2026-08-31, hold_waiters): a double-buffered
+	 * game's first CLEAR of each frame slept in wc_swap_wait_release until
+	 * the blanking edge -- 970 sleeps, 5.16 s, of one 44 s Quake III run,
+	 * ~12% of its wall time -- and the time was invisible to a cycles
+	 * profile, booked upstream as "app + state tracker".  Everything the
+	 * old quiesced path guaranteed, the chain guarantees in order, the way
+	 * it already does for DRAW; wc_write_gsr beside a live ring is what
+	 * wc_3d_submit has always done.
+	 *
+	 * dma_ring=0 keeps the original drain + dedicated-CB path.
+	 */
+	ring_clear = wc->ring_ok && !READ_ONCE(wc->dma_stopping);
+	if (ring_clear) {
+		ret = wc_ring_reserve_locked(wc, &slot);
+		if (ret)
+			goto out;
+		dst = (__le32 *)wc->slot_buf[slot];
+		dst_words = WC_RING_SLOT_BYTES / sizeof(__le32);
+	} else {
+		wc_ring_drain(wc);
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		dst = wc->dmabuf;
+		dst_words = WC_DMABUF_SIZE / sizeof(__le32);
+	}
+	wc_write_gsr(wc, wc->gsr_main);
 	first_use = !wc->context3d.bootstrap_emitted;
 	fc_target = wc->context3d.target;
 	fc_target.alpha_buffer = alpha_buffer;
@@ -3398,7 +3441,7 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 				     clear_depth, color_write_mask,
 				     stencil_word)) {
 		if (!wc_3d_build_fastclear_arm_locked(
-			    wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+			    wc, dst, dst_words,
 			    &fc_target, &fc_tag, first_use, &command_words)) {
 			armed_tag = true;
 			ret = 0;
@@ -3413,7 +3456,7 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		wc_3d_fastclear_retire_locked(wc);
 	if (ret && param_fastclear_probe)
 		ret = wc_3d_build_fastclear_probe_locked(
-			wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+			wc, dst, dst_words,
 			param_fastclear_probe, buffers, clear_color, clear_depth,
 			color_write_mask, alpha_buffer, stencil_word,
 			&command_words, &first_use);
@@ -3432,16 +3475,32 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 			 ret ? 0 : command_words, clear_color);
 	if (ret)
 		ret = wc_3d_build_clear_locked(
-			wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+			wc, dst, dst_words,
 			buffers, clear_color, clear_depth, color_write_mask,
 			alpha_buffer, stencil_word, &command_words, &first_use);
 	if (ret)
 		goto out;
-	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
-				  command_words * sizeof(__le32),
-				  WC_TBUS_FIFO, 0);
-	if (ret)
-		goto out;
+	if (ring_clear) {
+		if (READ_ONCE(wc->dma_stopping)) {
+			ret = -ENODEV;
+			goto out;
+		}
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		seq = ++wc->submit_seq_next;
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_append_locked(wc, command_words * sizeof(__le32),
+				      WC_TBUS_FIFO, WC_JOB_GEOMETRY, seq);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	} else {
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					  command_words * sizeof(__le32),
+					  WC_TBUS_FIFO, 0);
+		if (ret)
+			goto out;
+	}
 	wc->context3d.machine_3d = true;
 	/*
 	 * Publish ownership only AFTER the arm frame has actually been
@@ -3459,14 +3518,20 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	}
 
 	wc_3d_state_queued_locked(wc, first_use, false, 0);
-	seq = ++wc->submit_seq_next;
-	spin_lock_irqsave(&wc->irq_lock, flags);
-	if (seq > READ_ONCE(wc->submit_seq_dma_done))
-		WRITE_ONCE(wc->submit_seq_dma_done, seq);
-	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (!ring_clear) {
+		/* The dedicated run is synchronous: the engine consumed the
+		 * stream before __wc_dma_run_locked returned, so the sequence
+		 * publishes immediately.  A ring clear's sequence publishes
+		 * from the reaper when its CB is consumed, like any DRAW. */
+		seq = ++wc->submit_seq_next;
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (seq > READ_ONCE(wc->submit_seq_dma_done))
+			WRITE_ONCE(wc->submit_seq_dma_done, seq);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wake_up_all(&wc->submit_wq);
+	}
 	*out_seq = seq;
 	wc->context3d.drawn_since_swap = true;
-	wake_up_all(&wc->submit_wq);
 	/* drm_dbg, NOT drm_info: this runs once per frame, and this board's
 	 * console is ttyS0 at 9600 baud with ignore_loglevel, where a line this
 	 * long is ~140 ms of synchronous output INSIDE the ioctl.  See the SWAP

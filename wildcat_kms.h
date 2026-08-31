@@ -564,6 +564,11 @@ struct wildcat_device {
 	u32 swap_async_vrt;		/* holds released by the VRT interrupt */
 	u32 swap_async_forced;		/* holds released by a blocked producer */
 	u64 swap_async_hold_ns;
+	/* Producers that slept in wc_swap_wait_release until the edge -- the
+	 * hold's REAL cost: it books itself into the caller's wall time and no
+	 * cycles profile ever sees it. */
+	u32 hold_waiters;
+	u64 hold_wait_ns;
 	/* Interrupt-entry to GO, i.e. how much of the ~650 us blanking interval
 	 * this driver spends before the display-select FILL is even started.
 	 * What it CANNOT see is the dispatch latency before entry. */
