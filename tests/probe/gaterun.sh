@@ -170,7 +170,7 @@ x_up
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
-	     glwctexgen glwclight glwccopy; do
+	     glwctexgen glwclight glwccopy glwcla; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -261,6 +261,18 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aqE 'hw-copies=[1-9]' "$log"; then
 				echo "### GATE FAILED: glwccopy pixels passed without a hardware copy -- see $log"
 				grep -aE 'wildcat: .*batches submitted|hw-copies' "$log" || true
+				exit 1
+			fi
+		fi
+		# C2: LUMINANCE_ALPHA alpha planes, plain and LATC-compressed.
+		# The probe itself asserts the storage really is compressed;
+		# correct pixels alone could still be softpipe, so require the
+		# native statistics.
+		if [ "$probe" = glwcla ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log"; then
+				echo "### GATE FAILED: glwcla pixels passed without native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
 				exit 1
 			fi
 		fi

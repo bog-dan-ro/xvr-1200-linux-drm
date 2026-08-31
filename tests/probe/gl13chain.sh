@@ -22,7 +22,10 @@ exec >"$LOG" 2>&1
 echo "=== gl13chain $TAG start $(date -u +%FT%TZ)"
 # One chain at a time.  A lock, not pgrep: a `$(pgrep -x gl13chain.sh)` sees
 # its own command-substitution subshell, which inherits this script's comm,
-# and refused the very first run that way.
+# and refused the very first run that way.  Fd 9 is CLOSED for every child
+# below -- the first c2 start was refused by the C1 gate's still-running
+# Xorg, which had inherited this very descriptor through gaterun's setsid
+# (the same disease gaterun.sh documents for benchlock's lock fd).
 exec 9>/var/lock/wildcat-gl13chain.lock
 flock -n 9 || { echo "ABORT: another gl13chain.sh holds the lock"; echo "=== DONE rc=98"; exit 98; }
 xpid=$(pgrep -x Xorg | head -1)
@@ -39,7 +42,7 @@ echo "loaded srcversion: $(cat /sys/module/wildcat_kms/srcversion)"
 echo "libgallium:        $(readelf -nW /root/mesa/b-wildcat/src/gallium/targets/dri/libgallium-26.1.4.so |
 	grep -A1 'Build ID' | tr -d '\n' | sed 's/.*Build ID: //')"
 echo "=== gate $TAG $(date -u +%FT%TZ)"
-cd /root/wildcat/probe && ./gaterun.sh "$TAG" > "/root/wildcat/gate-$TAG.log" 2>&1
+cd /root/wildcat/probe && ./gaterun.sh "$TAG" > "/root/wildcat/gate-$TAG.log" 2>&1 9>&-
 grc=$?
 echo "=== GATE DONE rc=$grc $(date -u +%FT%TZ)"
 cat "/root/wildcat/gate-$TAG.log"
@@ -48,7 +51,7 @@ sync
 echo "=== piglit $TAG $(date -u +%FT%TZ)"
 cd /root/wildcat/bench &&
 	./benchlock.sh "/root/wildcat/bench/piglit_$TAG.log" \
-		./piglitrun.sh tests/wildcat_gl13.py "$TAG"
+		./piglitrun.sh tests/wildcat_gl13.py "$TAG" 9>&-
 prc=$?
 echo "=== PIGLIT DONE rc=$prc $(date -u +%FT%TZ)"
 grep -E "^ *(pass|fail|crash|skip|dmesg-warn|dmesg-fail|timeout|incomplete):" \
