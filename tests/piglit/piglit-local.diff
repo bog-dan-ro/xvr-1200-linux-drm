@@ -56,6 +56,45 @@ index db6cbeafa..179d07305 100644
  	assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
  	glClearDepth(0.0);
  	glClear(GL_DEPTH_BUFFER_BIT);
+diff --git a/tests/general/push-pop-color-material.c b/tests/general/push-pop-color-material.c
+index 7738743d2..04a708121 100644
+--- a/tests/general/push-pop-color-material.c
++++ b/tests/general/push-pop-color-material.c
+@@ -107,16 +107,20 @@ piglit_display(void)
+    static const GLfloat red_float[3] = {1.0f, 0.0f, 0.0f};
+    static const GLfloat green_float[3] = {0.0f, 1.0f, 0.0f};
+    static const GLfloat blue_float[3] = {0.0f, 0.0f, 1.0f};
+-   static const GLuint red = 0xff0000ff;
+-   static const GLuint green = 0xff00ff00;
+-   static const GLuint blue = 0xffff0000;
++   /* Byte arrays, not GLuint word constants: a word like 0xff00ff00
++    * read back through (GLubyte *) is byte-order dependent, and on a
++    * big-endian host it comes out as magenta with alpha 0 rather than
++    * green.  The arrays mean the same colours on every host. */
++   static const GLubyte red[4]   = {255, 0, 0, 255};
++   static const GLubyte green[4] = {0, 255, 0, 255};
++   static const GLubyte blue[4]  = {0, 0, 255, 255};
+ 
+    /* Set color to red and then use glPushAttrib to store that on the stack. */
+-   glColor4ubv((GLubyte*)&red);
++   glColor4ubv(red);
+    glPushAttrib(GL_CURRENT_BIT);
+ 
+    /* Change the color to green and draw a green triangle */
+-   glColor4ubv((GLubyte*)&green);
++   glColor4ubv(green);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, g_indices1);
+ 
+    /* Pop green off the attrib stack (back to red) */
+@@ -125,7 +129,7 @@ piglit_display(void)
+    glPushAttrib(GL_CURRENT_BIT);
+ 
+    /* Change the color to blue and draw two blue triangles */
+-   glColor4ubv((GLubyte*)&blue);
++   glColor4ubv(blue);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, g_indices3);
+ 
+    /* Pop blue off the attrib stack (back to red) */
 diff --git a/tests/spec/gl-1.1/xor-copypixels.c b/tests/spec/gl-1.1/xor-copypixels.c
 index 93a382a57..7819115fb 100644
 --- a/tests/spec/gl-1.1/xor-copypixels.c
@@ -80,6 +119,29 @@ index 93a382a57..7819115fb 100644
  		     GL_RGBA, GL_FLOAT, pixel);
  	if (pixel[0] == 0.0 ||
  	    pixel[1] == 0.0 ||
+diff --git a/tests/texturing/cubemap-mismatch.c b/tests/texturing/cubemap-mismatch.c
+index 517d5993f..67435cb99 100644
+--- a/tests/texturing/cubemap-mismatch.c
++++ b/tests/texturing/cubemap-mismatch.c
+@@ -46,10 +46,17 @@ piglit_display(void)
+ {
+ 	GLuint tex;
+ 	const int w = 64, h = 64;
++	/* w/3 = 21 is not a power of two; without
++	 * GL_ARB_texture_non_power_of_two the GL requires GL_INVALID_VALUE
++	 * for it (GL 1.x texture sizes are 2^n + 2*border).  The subject of
++	 * this test is the per-face size MISMATCH, which a power-of-two
++	 * third size preserves, so use w/4 on such implementations. */
++	const int third = piglit_is_extension_supported(
++		"GL_ARB_texture_non_power_of_two") ? w / 3 : w / 4;
+ 	GLsizei sizes[6][2] = {
+ 		{ w, h },
+ 		{ w/2, h/2 },
+-		{ w/3, h/3 },
++		{ third, third },
+ 		{ w/2, h/2 },
+ 		{ w, h },
+ 		{ w/2, h/2 }
 diff --git a/tests/texturing/streaming-texture-leak.c b/tests/texturing/streaming-texture-leak.c
 index 117327a34..209ca9e2d 100644
 --- a/tests/texturing/streaming-texture-leak.c
@@ -107,6 +169,40 @@ index 117327a34..209ca9e2d 100644
  
  	glEnable(GL_TEXTURE_2D);
  }
+diff --git a/tests/texturing/texsubimage-depth-formats.c b/tests/texturing/texsubimage-depth-formats.c
+index 4dadd7700..f35f331a2 100644
+--- a/tests/texturing/texsubimage-depth-formats.c
++++ b/tests/texturing/texsubimage-depth-formats.c
+@@ -189,6 +189,8 @@ piglit_display(void)
+ {
+ 	int i, j;
+ 	bool result, pass = true;
++	const bool npot = piglit_is_extension_supported(
++		"GL_ARB_texture_non_power_of_two");
+ 	const int w = piglit_width / 2, h = piglit_height / 2;
+ 	const float expected[4][4] = {{ 0.25, 0.25, 0.25, 1.00 },
+ 				      { 0.50, 0.50, 0.50, 1.00 },
+@@ -205,6 +207,20 @@ piglit_display(void)
+ 		}
+ 
+ 		for (j = 0; j < ARRAY_SIZE(tex_size); j++) {
++			const int tw = tex_size[j].width;
++			const int th = tex_size[j].height;
++			if (!npot && ((tw & (tw - 1)) || (th & (th - 1)))) {
++				/* Without GL_ARB_texture_non_power_of_two
++				 * these sizes are required to fail with
++				 * GL_INVALID_VALUE; a correct refusal is
++				 * not a test failure. */
++				printf("internal_format = %s, width = %d, "
++				       "height = %d, result = skip "
++				       "(no NPOT support)\n",
++				       piglit_get_gl_enum_name(
++					formats[i].internal_format), tw, th);
++				continue;
++			}
+ 			result = true;
+ 			load_texture(i, j);
+ 
 diff --git a/tests/util/piglit-shader.c b/tests/util/piglit-shader.c
 index b03221053..5e95dd0c2 100644
 --- a/tests/util/piglit-shader.c

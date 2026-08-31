@@ -14,7 +14,7 @@ or nearly lost once:
 | `piglit_triage.py` | groups a result set's failures by cause |
 | `*.txt` | iteration subsets: small named test lists for fast loops |
 
-## piglit-local.diff -- five fixes to piglit, not to the driver
+## piglit-local.diff -- eight fixes to piglit, not to the driver
 
 **`tests/texturing/streaming-texture-leak.c` -- big-endian.**  The texture is
 filled by storing the host int `0x0000ff00` and uploaded as
@@ -66,6 +66,36 @@ rounding happens to give 1/255 there, which is why the control arm never tripped
 probes at H/4 instead, where the interpolated colour is (0.5, 0.25, 0.25) on any conformant
 rasterizer.  Verified PASS on both arms, both forms.  Found the day ABI 1.45's native copy made
 the first (GL_COPY) copy read the real rendering rather than a CPU shadow.
+
+**`tests/general/push-pop-color-material.c` -- big-endian (2026-08-31).**  The
+colours are `GLuint` word constants (`green = 0xff00ff00`) passed to
+`glColor4ubv` through `(GLubyte *)&`, which is byte-order dependent: on sparc64
+green reads as R=ff,G=00,B=ff,A=00 -- magenta with alpha 0 -- and blue as
+yellow, while red (`0xff0000ff`) happens to survive.  That is exactly the
+recorded failure (magenta where green, yellow where blue, red passing), so the
+driver rendered precisely what it was handed.  The patch uses `GLubyte`
+arrays.  With correct colours the test PASSES on both arms -- Mesa 26.1.4's
+fix for the issue the test was written for (mesa #7122, glPopAttrib vs
+GL_COLOR_MATERIAL) is present and working; there was no driver or Mesa bug
+here at all.
+
+**`tests/texturing/cubemap-mismatch.c` -- NPOT without requiring NPOT
+(2026-08-31).**  The mismatched face sizes include `64/3 = 21`; without
+`GL_ARB_texture_non_power_of_two` the GL *requires* `GL_INVALID_VALUE` for
+that (GL 1.x sizes are `2^n + 2*border`), so Mesa's refusal is correct and the
+test failed its own no-error check.  The subject of the test is the per-face
+size MISMATCH, which a power-of-two third size preserves, so the patch uses
+`w/4` when NPOT is absent (and `w/3`, unchanged, when present).  PASSES both
+arms.  Piglit's own `cubemap npot` test does the extension check and duly
+skips here; this one forgot.
+
+**`tests/texturing/texsubimage-depth-formats.c` -- same NPOT assumption
+(2026-08-31).**  Four of its five sizes (6x12, 8x14, 12x22, 130x64) are NPOT
+and die on the same correct `GL_INVALID_VALUE`, cascading into
+`glTexSubImage2D` errors against the stale 16x32 texture.  The patch skips
+NPOT sizes when the extension is absent, printing a per-size `skip` line; the
+POT 16x32 iterations still run for all four depth formats and PASS on both
+arms.
 
 The committed diff now also carries the `tests/general/CMakeLists.gl.txt` hunk that builds the
 three `wc-*` executables below, reconciling the blade tree's previously uncommitted edit.
