@@ -168,6 +168,18 @@ module_param_named(line_aa_quality, param_line_aa_quality, int, 0644);
 MODULE_PARM_DESC(line_aa_quality, "1=smooth lines use Tomcat line mode 0x8991 (default), 0=the DDX default of zero");
 
 int param_readback_engine = 1;
+/* ABI 1.45 bring-up aids: override the copy frame's GCR word, float anchor
+ * and raster-position scale at run time (0 = the built-in value).  Writable
+ * so a hardware sweep needs no reload; production leaves all three at 0. */
+int param_copy_gcr;
+module_param_named(copy_gcr, param_copy_gcr, int, 0644);
+MODULE_PARM_DESC(copy_gcr, "debug: override the copy frame's geometry-control word (0 = built-in)");
+int param_copy_anchor;
+module_param_named(copy_anchor, param_copy_anchor, int, 0644);
+MODULE_PARM_DESC(copy_anchor, "debug: override the copy frame's float destination anchor (0 = built-in 2048)");
+int param_copy_pos_scale;
+module_param_named(copy_pos_scale, param_copy_pos_scale, int, 0644);
+MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 4096)");
 module_param_named(readback_engine, param_readback_engine, int, 0644);
 MODULE_PARM_DESC(readback_engine, "1=colour readback through the vendor engine chain, ordered behind the draws (default), 0=CPU aperture read");
 
@@ -580,7 +592,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
 		if (wc->truecolor && wc->fb && wc->context3d.target.valid)
-			info->features |= DRM_WILDCAT_FEATURE_READBACK;
+			info->features |= DRM_WILDCAT_FEATURE_READBACK |
+					  DRM_WILDCAT_FEATURE_COPYPIXELS;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
 		info->tex_pool_bytes = (u64)wc->tex.total_blocks <<
@@ -4465,6 +4478,58 @@ out:
 	return ret;
 }
 
+/*
+ * ABI 1.45: the native in-framebuffer copy (glCopyPixels' fast arm).  The
+ * shape mirrors the readback ioctl: same target checks, same ring drain and
+ * the A8 rule first -- the copy both READS the colour planes (an engine read
+ * resolves a tag by itself, but only for the pixels it reads) and WRITES
+ * them (a write under an armed tag destroys the whole tag plane on this
+ * silicon), so the tag is materialized before either happens.
+ */
+static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_copy *a = data;
+	int ret;
+
+	if (a->size != sizeof(*a) || a->flags)
+		return -EINVAL;
+	if (!a->width || !a->height)
+		return -EINVAL;
+	wc_3d_fastclear_retire(wc);
+	mutex_lock(&wc->dma_mutex);
+	if (!wc->context3d.target.valid) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EOPNOTSUPP;
+	}
+	if (wc->context3d.target.explicit_base &&
+	    wc->context3d.target_owner != file) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EOPNOTSUPP;
+	}
+	if (a->src_x >= wc->context3d.target.width ||
+	    a->src_y >= wc->context3d.target.height ||
+	    a->width > wc->context3d.target.width - a->src_x ||
+	    a->height > wc->context3d.target.height - a->src_y ||
+	    a->dst_x >= wc->context3d.target.width ||
+	    a->dst_y >= wc->context3d.target.height ||
+	    a->width > wc->context3d.target.width - a->dst_x ||
+	    a->height > wc->context3d.target.height - a->dst_y) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EINVAL;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EIO;
+	}
+	ret = wc_copy_rect_locked(wc, a->src_x, a->src_y, a->dst_x, a->dst_y,
+				  a->width, a->height);
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
@@ -4476,6 +4541,7 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_COPY, wildcat_copy_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TARGET, wildcat_target_ioctl, DRM_AUTH),

@@ -4972,6 +4972,44 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 }
 
 /*
+ * ABI 1.45: one in-framebuffer rectangle copy -- the vendor's ICDCopyPixels
+ * frame -- through the same ordered FIFO the draws and the engine readback
+ * use, so it lands strictly after every queued draw.  Unlike the readback
+ * there is no device-to-host descriptor: the frame is one synchronous FIFO
+ * run, and the raster operation is then waited idle the way the 2D upload
+ * waits, so a wedge is caught here rather than by the next victim.
+ *
+ * The caller (the ioctl) holds dma_mutex, has retired any fast-clear tag
+ * (the copy both reads and writes the colour planes) and drained the ring.
+ */
+int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
+			u32 dst_x, u32 dst_y, u32 width, u32 height)
+{
+	u32 words;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	ret = wc_3d_build_copy_locked(wc, wc->dmabuf,
+				      WC_DMABUF_SIZE / sizeof(__le32),
+				      src_x, src_y, dst_x, dst_y,
+				      width, height, &words);
+	if (ret)
+		return ret;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	if (!wc_rop_wait(wc->regs)) {
+		wc_engine_wedge(wc, "copy-rect completion timeout");
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/*
  * Copy only the returned diagnostic rectangle into the matching centre of
  * linear IMAGE0.  ReadPixels rows arrive in GL bottom-up order, while scanout
  * rows are top-down.  IMAGE0's proved byte order is [R,G,B,X], staged through

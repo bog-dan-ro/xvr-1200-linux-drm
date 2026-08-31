@@ -35,6 +35,7 @@ SWAP_WORDS = 17
 FIRST_USE_CLEAR_DEPTHVIS_WORDS = FIRST_USE_CLEAR_WORDS + DEPTHVIS_RESET_WORDS
 READBACK_SETUP_WORDS = 30
 READBACK_CLOSE_WORDS = 3
+COPY_WORDS = 38
 READBACK_WORDS = READBACK_SETUP_WORDS + READBACK_CLOSE_WORDS
 EXEC_FUNCTION_COUNT = 5
 EXEC_INSN_WORDS = 8
@@ -522,6 +523,101 @@ def execute_address_words(
     return words
 
 
+def copy_words(
+    target: dict[str, int],
+    src_x: int,
+    src_y: int,
+    dst_x: int,
+    dst_y: int,
+    width: int,
+    height: int,
+    *,
+    display: bool = False,
+) -> list[int]:
+    """The ABI 1.45 native copy stream, derived INDEPENDENTLY of the C
+    builder from the RE record (copypixels_frame_re_2026-08-21.md and the B3
+    closure): the vendor's default pixel pipeline block, the raster position
+    (dest - 0.5) * 4096, the geometry control the READ frame proves, then the
+    12-word ICDCopyPixels frame with the 2048-anchored float destination and
+    the unit-zoom direction selector of ICDCopyPixels@0001e043..e329.
+    Coordinates are top-origin device rows, the builder's contract."""
+    for x, y in ((src_x, src_y), (dst_x, dst_y)):
+        if (
+            width < 1
+            or height < 1
+            or not 0 <= x <= target["width"] - width
+            or not 0 <= y <= target["height"] - height
+        ):
+            raise ValueError("copy coordinate is outside the target")
+    src_gl_y = target["height"] - src_y - height
+    dst_gl_y = target["height"] - dst_y - height
+    ddx = src_x - dst_x
+    ddy = src_gl_y - dst_gl_y
+    if abs(ddx) >= width or abs(ddy) >= height:
+        direction = 0x8
+    elif ddy > 0:
+        direction = 0x8
+    elif ddy < 0 or ddx > 0:
+        direction = 0x2
+    elif ddx < 0:
+        direction = 0x7
+    else:
+        direction = 0
+    sx = src_x + width - 1 if direction & 0x4 else src_x
+    sy = src_y + height - 1 if direction & 0x8 else src_y
+
+    def f32(value: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+
+    words = [
+        0x00400004,
+        0x5B000002,
+        0x5A000000,
+        0x53000000,
+        0x54FF00FF,
+        0x00400003,
+        0x61000006,
+        # CG_VPXOFF/VPYOFF: (dest - 0.5) at the 2048 scale -- this stack's
+        # GCR-bit-1-CLEAR convention, measured pixel-exact 2026-08-31 (the
+        # 4096 form of the RHEL3 transcription landed at 2*dest-1).
+        (dst_x * 2048 - 1024) & 0xFFFFFFFF,
+        (dst_gl_y * 2048 - 1024) & 0xFFFFFFFF,
+        0x00400003,
+        0x61080001,
+        0x00201000,
+        0x00000000,
+        0x00400002,
+        0x5A000001,
+        0x5B000001,
+        0x00400002,
+        0x5B000002,
+        0x5A000000,
+        0x0040000B,
+        0x54C00303 if display else 0x54C0FF03,
+        0x5C0000FF,
+        0x64080A00,
+        0x02000104 if display else 0x02002184,
+        0 if display else target["pixel_pitch_base"],
+        0 if display else target["pixel_pitch_base"],
+        0x33F01300 | direction,
+        f32(2048.0 + width if direction & 0x1 else 2048.0),
+        f32(2048.0 + height if direction & 0x2 else 2048.0),
+        (height << 16) | width,
+        sx | (sy << 16),
+        # the viewport-origin restore (-0.5 * 2048 both axes)
+        0x00400003,
+        0x61000006,
+        0xFFFFFC00,
+        0xFFFFFC00,
+        0x00400002,
+        0x5A000001,
+        0x5B000001,
+    ]
+    if len(words) != COPY_WORDS:
+        raise AssertionError(f"copy oracle has {len(words)} words")
+    return words
+
+
 def parse_tcat_segment0(path: Path) -> bytes:
     data = path.read_bytes()
     if len(data) < 24 or data[:4] != b"TCAT":
@@ -693,6 +789,15 @@ def main() -> int:
     expected_readback = readback_words(target, 640, 512)
     expected_readback_16 = readback_words(target, 632, 504, 16, 16)
     expected_readback_1280x16 = readback_words(target, 0, 504, 1280, 16)
+    expected_copy_16 = copy_words(target, 112, 48, 300, 200, 16, 16)
+    expected_copy_up_16 = copy_words(target, 100, 100, 100, 92, 16, 16)
+    expected_copy_right_16 = copy_words(target, 100, 100, 108, 100, 16, 16)
+    expected_display_copy_16 = copy_words(
+        display_target, 112, 48, 300, 200, 16, 16, display=True
+    )
+    if (expected_copy_16[26] & 0xF, expected_copy_up_16[26] & 0xF,
+            expected_copy_right_16[26] & 0xF) != (0x8, 0x2, 0x7):
+        raise AssertionError("copy direction selector lost its three arms")
     expected_display_depth_readback_16 = readback_words(
         display_target, 632, 504, 16, 16, display=True, depth=True
     )
@@ -792,6 +897,10 @@ def main() -> int:
     actual_readback_1280x16, readback_1280x16_metadata_raw = run_dump(
         executable, "readback-1280x16"
     )
+    actual_copy_16, _ = run_dump(executable, "copy-16x16")
+    actual_copy_up_16, _ = run_dump(executable, "copy-up-16x16")
+    actual_copy_right_16, _ = run_dump(executable, "copy-right-16x16")
+    actual_display_copy_16, _ = run_dump(executable, "display-copy-16x16")
     (
         actual_display_depth_readback_16,
         display_depth_readback_16_metadata_raw,
@@ -835,6 +944,12 @@ def main() -> int:
     ) = run_dump(executable, "display-first-clear-image1")
     compare("first-use", actual_first, expected_first)
     compare("dynamic", actual_dynamic, expected_dynamic)
+    compare("copy-16x16", actual_copy_16, expected_copy_16)
+    compare("copy-up-16x16", actual_copy_up_16, expected_copy_up_16)
+    compare("copy-right-16x16", actual_copy_right_16, expected_copy_right_16)
+    compare(
+        "display-copy-16x16", actual_display_copy_16, expected_display_copy_16
+    )
     compare(
         "descriptor-covered rebased dynamic target",
         actual_rebased_dynamic,

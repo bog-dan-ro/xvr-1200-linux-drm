@@ -170,7 +170,7 @@ x_up
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
-	     glwctexgen glwclight; do
+	     glwctexgen glwclight glwccopy; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -249,6 +249,18 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log3"; then
 				echo "### GATE FAILED: glwclight normalize must fall back and pass -- see $log3"
 				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log3" || true
+				exit 1
+			fi
+		fi
+		# ABI 1.45: the native in-framebuffer copy.  Correct pixels alone
+		# could be a lucky CPU blit of the software shadow -- the exact
+		# bug the feature fixes -- so the copy counter is required, not
+		# just the pixels.
+		if [ "$probe" = glwccopy ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'hw-copies=[1-9]' "$log"; then
+				echo "### GATE FAILED: glwccopy pixels passed without a hardware copy -- see $log"
+				grep -aE 'wildcat: .*batches submitted|hw-copies' "$log" || true
 				exit 1
 			fi
 		fi

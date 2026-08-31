@@ -856,6 +856,19 @@ int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			       u32 width, u32 height, u32 *out);
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
+/* ABI 1.45: one in-framebuffer rectangle copy through the ordered engine
+ * FIFO (the ICDCopyPixels frame); coordinates are top-origin device rows.
+ * Caller holds dma_mutex, has retired any fast-clear tag and drained the
+ * ring.  Waits for the raster operation to go idle before returning. */
+extern int param_copy_gcr;
+extern int param_copy_anchor;
+extern int param_copy_pos_scale;
+int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
+			u32 dst_x, u32 dst_y, u32 width, u32 height);
+int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,
+			    u32 capacity_words, u32 src_x, u32 src_y,
+			    u32 dst_x, u32 dst_y, u32 width, u32 height,
+			    u32 *out_words);
 void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table, u32 execute_function);
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,

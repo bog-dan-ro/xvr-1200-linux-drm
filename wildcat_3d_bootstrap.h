@@ -2215,6 +2215,177 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 	return 0;
 }
 
+/*
+ * ABI 1.45: the vendor's native in-framebuffer rectangle copy -- glCopyPixels'
+ * fast arm.  RE: findings/phase7_dri/copypixels_frame_re_2026-08-21.md (the
+ * 12-word ICDCopyPixels@0001deca frame and the direction bits), the B3 closure
+ * (passR1_R2_R3_B3_..._2026-08-23.md: `dwTcGeometryMode & 2` proven set for
+ * every real viewport, so the 4096 fixed-point scale and the 2048 anchor are
+ * the only live pair) and GL13_C1_copypixels_triage_2026-08-30.md.
+ *
+ * The stream is the vendor's two halves, concatenated, since this kernel owns
+ * both: __TCCopyPixelsColor@001505ea's client block for the default pixel
+ * pipeline (transfer defaults 0x53/0x54, the raster position 0x61000006 as
+ * `round((dest - 0.5) * 4096)` from __CGSetupPipeLine@000f7fa8, the geometry
+ * control 0x2080 = 0x00201000 exactly as the READ frame sends it, and the
+ * packed raster colour 0x2093 = 0 -- a copy consumes no foreground), then
+ * ICDCopyPixels' 12-word frame: header 0x64080a00 = the READ frame's
+ * 0x64080200 plus CG_PIXELBUFWRTBASE 0x20d3 (the destination base beside the
+ * source base 0x20db), render 0x33f01300 | direction bits, the 2048-anchored
+ * float destination, packed extent and packed top-origin source.
+ *
+ * The float words are built with integer arithmetic (wc3d_f32_bits_uint):
+ * this header is kernel-shared and the values are small exact integers.
+ */
+#define WC3D_COPY_WORDS	38u
+
+/* IEEE-754 single-precision bits of a small unsigned integer (v < 2^18 is
+ * exact), with no floating-point arithmetic: kernel-safe. */
+static inline wc3d_u32 wc3d_f32_bits_uint(wc3d_u32 v)
+{
+	wc3d_u32 e = 0, m = v;
+
+	if (!v)
+		return 0;
+	while (m >> 1) {
+		m >>= 1;
+		e++;
+	}
+	return ((127u + e) << 23) | ((v << (23u - e)) & 0x7fffffu);
+}
+
+/*
+ * The overlap-safe walk-direction bits, transcribed from
+ * ICDCopyPixels@0001e043..0001e329 for unit zoom (the only zoom this driver
+ * emits).  ddx/ddy = source minus destination position in GL (y-up) window
+ * coordinates.  Bits: 0x1 X walked right-to-left, 0x2 Y anchored at the top
+ * edge, 0x4 X source anchored right, 0x8 Y source anchored bottom.
+ *
+ *   disjoint rectangles      -> 0x8   (the plain arm, positive zoom)
+ *   source above the dest    -> 0x8   (bottom-up read stays ahead)
+ *   source below or right    -> 0x2   (top-down)
+ *   source left of the dest  -> 0x7   (right-to-left, top anchor, right edge)
+ *   the identity copy        -> 0
+ */
+static inline wc3d_u32 wc3d_copy_direction(int ddx, int ddy,
+					   wc3d_u32 width, wc3d_u32 height)
+{
+	int ax = ddx < 0 ? -ddx : ddx;
+	int ay = ddy < 0 ? -ddy : ddy;
+
+	if (ax >= (int)width || ay >= (int)height)
+		return 0x8u;
+	if (ddy > 0)
+		return 0x8u;
+	if (ddy < 0 || ddx > 0)
+		return 0x2u;
+	if (ddx < 0)
+		return 0x7u;
+	return 0;
+}
+
+/*
+ * The complete copy stream.  src/dst x,y are TOP-ORIGIN device rows of the
+ * rectangle's top-left corner, like the readback ioctl speaks; the builder
+ * converts to the frame's GL lower-left and top-origin-source conventions.
+ * Same drawable, same image: source and destination base words are equal and
+ * the colour-mode word's source/destination selects already agree
+ * (WC3D_COLOR_MODE_DISPLAY/PBUFFER carry 0x104/0x2184), which is the vendor's
+ * own same-drawable condition for the overlap analysis.
+ */
+static inline int wc3d_build_copy(struct wc3d_writer *writer,
+				  const struct wc3d_target *target,
+				  wc3d_u32 src_x, wc3d_u32 src_y,
+				  wc3d_u32 dst_x, wc3d_u32 dst_y,
+				  wc3d_u32 width, wc3d_u32 height)
+{
+	wc3d_u32 start = writer->count;
+	wc3d_u32 route, base, dir, sx, sy, src_gl_y, dst_gl_y;
+
+	if (!target->valid || target->num_cougars != 2 ||
+	    !width || !height || width > 0xffff || height > 0xffff ||
+	    src_x >= target->width || src_y >= target->height ||
+	    width > target->width - src_x || height > target->height - src_y ||
+	    dst_x >= target->width || dst_y >= target->height ||
+	    width > target->width - dst_x || height > target->height - dst_y)
+		return -1;
+	route = target->explicit_base ? target->route | 0x0000ff00u :
+					target->route;
+	base = target->explicit_base ? target->pixel_pitch_base : 0;
+	src_gl_y = target->height - src_y - height;
+	dst_gl_y = target->height - dst_y - height;
+	dir = wc3d_copy_direction((int)src_x - (int)dst_x,
+				  (int)src_gl_y - (int)dst_gl_y,
+				  width, height);
+	/* Top-origin source anchor: left/top, or right/bottom per the bits. */
+	sx = (dir & 0x4u) ? src_x + width - 1u : src_x;
+	sy = (dir & 0x8u) ? src_y + height - 1u : src_y;
+
+	if (wc3d_put(writer, 0x00400004) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x53000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x00400003) ||
+	    wc3d_put(writer, 0x61000006) ||
+	    /*
+	     * CG_VPXOFF/CG_VPYOFF -- the destination as the viewport origin,
+	     * (dest - 0.5) at the 2048 scale.  MEASURED 2026-08-31: GCR bit 1
+	     * selects the scale the raster engine divides these by.  This
+	     * driver's whole 3D stack runs bit-1 CLEAR -- the Solaris-derived
+	     * viewport companion writes VPXOFF = 0xfffffc00 = -0.5 * 2048 under
+	     * GCR 0x80201000 -- and in that convention the divisor is 2048
+	     * (the RHEL3 4096 form belongs to its bit-1-SET context, which is
+	     * what B3 transcribed).  With the 4096 form here the copy landed at
+	     * exactly 2*dest-1; with this form the probe's single-pixel edge
+	     * columns land pixel-exact (glwccopy `edge`, 950/951).
+	     */
+	    wc3d_put(writer, (wc3d_u32)((int)dst_x * 2048 - 1024)) ||
+	    wc3d_put(writer, (wc3d_u32)((int)dst_gl_y * 2048 - 1024)) ||
+	    wc3d_put(writer, 0x00400003) ||
+	    wc3d_put(writer, 0x61080001) ||
+	    /* The READ frame's geometry control, bit 1 clear like the rest of
+	     * this stack (see the position comment above; setting bit 1 here
+	     * with the live state's 2048-scaled viewport registers made the
+	     * copy vanish entirely). */
+	    wc3d_put(writer, 0x00201000) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x0040000b) ||
+	    wc3d_put(writer, route) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x64080a00) ||
+	    wc3d_put(writer, target->color_mode) ||
+	    wc3d_put(writer, base) ||		/* destination base/pitch */
+	    wc3d_put(writer, base) ||		/* source base/pitch */
+	    wc3d_put(writer, 0x33f01300u | dir) ||
+	    wc3d_put(writer, wc3d_f32_bits_uint((dir & 0x1u) ?
+						2048u + width : 2048u)) ||
+	    wc3d_put(writer, wc3d_f32_bits_uint((dir & 0x2u) ?
+						2048u + height : 2048u)) ||
+	    wc3d_put(writer, (height << 16) | width) ||
+	    wc3d_put(writer, sx | (sy << 16)) ||
+	    /* Restore the viewport origin the copy repositioned: the ordinary
+	     * -0.5 * 2048 pair every draw runs under, so the operation is
+	     * self-contained instead of relying on the client's next state
+	     * emission (the vendor leaves this to its GL revalidation). */
+	    wc3d_put(writer, 0x00400003) ||
+	    wc3d_put(writer, 0x61000006) ||
+	    wc3d_put(writer, 0xfffffc00) ||
+	    wc3d_put(writer, 0xfffffc00) ||
+	    wc3d_put(writer, 0x00400002) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_COPY_WORDS)
+		return -1;
+	return 0;
+}
+
 /* ---- Texture memory upload/readback ------------------------------------ *
  *
  * Both blocks are transcriptions of the RHEL3 *kernel* driver's own texture

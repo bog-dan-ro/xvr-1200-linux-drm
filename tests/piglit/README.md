@@ -14,7 +14,7 @@ or nearly lost once:
 | `piglit_triage.py` | groups a result set's failures by cause |
 | `*.txt` | iteration subsets: small named test lists for fast loops |
 
-## piglit-local.diff -- four fixes to piglit, not to the driver
+## piglit-local.diff -- five fixes to piglit, not to the driver
 
 **`tests/texturing/streaming-texture-leak.c` -- big-endian.**  The texture is
 filled by storing the host int `0x0000ff00` and uploaded as
@@ -56,6 +56,19 @@ The test requires `ARB_copy_image` and `ARB_framebuffer_object` and never NPOT
 or ES2 compatibility, so both are missing requirements in the test.  The
 depth-only FBO, `glCopyImageSubData` and the depth readback all run through
 softpipe here.
+
+**`tests/spec/gl-1.1/xor-copypixels.c` -- a probe point on the Gouraud diagonal (2026-08-31).**
+Its "did the copy do something" check reads (3W/4, H/2), whose source pixel sits exactly on the
+test pattern fan's shared diagonal, where GREEN interpolates to 0.0 -- the point is (bl+tr)/2 of
+a red/green/blue/yellow fan -- and the check calls any zero channel a failure.  A rasterizer that
+hits the diagonal dead on, as this hardware does, therefore fails a bit-correct copy; softpipe's
+rounding happens to give 1/255 there, which is why the control arm never tripped.  The patch
+probes at H/4 instead, where the interpolated colour is (0.5, 0.25, 0.25) on any conformant
+rasterizer.  Verified PASS on both arms, both forms.  Found the day ABI 1.45's native copy made
+the first (GL_COPY) copy read the real rendering rather than a CPU shadow.
+
+The committed diff now also carries the `tests/general/CMakeLists.gl.txt` hunk that builds the
+three `wc-*` executables below, reconciling the blade tree's previously uncommitted edit.
 
 These are piglit bugs on a big-endian, NPOT-less GL 1.3 host, not driver bugs.  Keep them
 separate from driver findings: a result set is only quotable if it records which

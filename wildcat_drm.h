@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	44	/* ABI 1.44: fixed-function lighting */
+#define DRM_WILDCAT_ABI_MINOR	45	/* ABI 1.45: the native glCopyPixels copy */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -349,6 +349,17 @@
  * unit, no fog, multisampling or user clipping in this ABI.
  */
 #define DRM_WILDCAT_FEATURE_LIGHTING		(1ULL << 31)
+/*
+ * ABI 1.45: DRM_IOCTL_WILDCAT_COPY -- the vendor's native in-framebuffer
+ * rectangle copy, glCopyPixels' unzoomed untransferred colour arm.  One
+ * ICDCopyPixels frame through the ordered engine FIFO: header 0x64080a00 =
+ * the READ frame's colour-mode/source-base pair plus the destination base
+ * CG_PIXELBUFWRTBASE 0x20d3, render 0x33f01300 with kernel-chosen
+ * overlap-safe direction bits, the 2048-anchored float destination and the
+ * fixed-point raster position (destination - 0.5) * 4096.
+ * findings/phase7_dri/copypixels_frame_re_2026-08-21.md.
+ */
+#define DRM_WILDCAT_FEATURE_COPYPIXELS		(1ULL << 32)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1196,5 +1207,32 @@ struct drm_wildcat_readback {
 #define DRM_IOCTL_WILDCAT_READBACK \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_READBACK, \
 		 struct drm_wildcat_readback)
+
+/*
+ * Copy a rectangle of the bound 3D colour target onto itself through the
+ * vendor's native engine copy (ABI 1.45, DRM_WILDCAT_FEATURE_COPYPIXELS).
+ * Source and destination are the SAME drawable and image -- the frame the
+ * hardware takes carries one base pair, and the kernel picks the walk
+ * direction so an overlapping copy never reads a pixel it has already
+ * written.  Coordinates are top-origin device rows of each rectangle's
+ * top-left corner, exactly like DRM_IOCTL_WILDCAT_READBACK's; both
+ * rectangles must lie inside the target.  Ordered strictly behind every
+ * queued draw (the ring is drained first), and an armed fast-clear tag is
+ * materialized before the copy reads or writes the colour planes.
+ */
+struct drm_wildcat_copy {
+	__u32 size;		/* = sizeof(struct drm_wildcat_copy) */
+	__u32 flags;		/* must be 0 */
+	__u32 src_x;
+	__u32 src_y;
+	__u32 dst_x;
+	__u32 dst_y;
+	__u32 width;
+	__u32 height;
+};
+
+#define DRM_WILDCAT_COPY	0x0c
+#define DRM_IOCTL_WILDCAT_COPY \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_COPY, struct drm_wildcat_copy)
 
 #endif

@@ -82,6 +82,10 @@ int main(int argc, char **argv)
 		DUMP_READBACK_1X1,
 		DUMP_READBACK_16X16,
 		DUMP_READBACK_1280X16,
+		DUMP_COPY_16X16,
+		DUMP_COPY_UP_16X16,
+		DUMP_COPY_RIGHT_16X16,
+		DUMP_DISPLAY_COPY_16X16,
 		DUMP_EXEC_ADDRESS_TABLE,
 		DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC,
 		DUMP_DISPLAY_FIRST_USE,
@@ -159,6 +163,14 @@ int main(int argc, char **argv)
 			mode = DUMP_READBACK_16X16;
 		else if (!strcmp(argv[1], "readback-1280x16"))
 			mode = DUMP_READBACK_1280X16;
+		else if (!strcmp(argv[1], "copy-16x16"))
+			mode = DUMP_COPY_16X16;
+		else if (!strcmp(argv[1], "copy-up-16x16"))
+			mode = DUMP_COPY_UP_16X16;
+		else if (!strcmp(argv[1], "copy-right-16x16"))
+			mode = DUMP_COPY_RIGHT_16X16;
+		else if (!strcmp(argv[1], "display-copy-16x16"))
+			mode = DUMP_DISPLAY_COPY_16X16;
 		else if (!strcmp(argv[1], "execute-address-table"))
 			mode = DUMP_EXEC_ADDRESS_TABLE;
 		else if (!strcmp(argv[1], "first-use-clear-depthvis-exec"))
@@ -217,7 +229,8 @@ int main(int argc, char **argv)
 				     mode == DUMP_DISPLAY_STENCIL_READBACK_16X16 ||
 				     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
 				     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
-				     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16))
+				     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16 ||
+				     mode == DUMP_DISPLAY_COPY_16X16))
 			return 2;
 		if (mode == DUMP_REBASED_DYNAMIC &&
 		    wc3d_rebase_target(&target, 0x00800000, 0x08000000))
@@ -228,7 +241,17 @@ int main(int argc, char **argv)
 		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
-	if (mode == DUMP_SMALL_READBACK_32X32) {
+	if (mode == DUMP_COPY_16X16 || mode == DUMP_DISPLAY_COPY_16X16) {
+		if (wc3d_build_copy(&writer, &target, 112, 48, 300, 200, 16, 16))
+			return 3;
+	} else if (mode == DUMP_COPY_UP_16X16) {
+		/* top-origin: the destination 8 rows above the source */
+		if (wc3d_build_copy(&writer, &target, 100, 100, 100, 92, 16, 16))
+			return 3;
+	} else if (mode == DUMP_COPY_RIGHT_16X16) {
+		if (wc3d_build_copy(&writer, &target, 100, 100, 108, 100, 16, 16))
+			return 3;
+	} else if (mode == DUMP_SMALL_READBACK_32X32) {
 		if (wc3d_build_readback_rect_setup(&writer, &target,
 					       112, 48, 32, 32) ||
 		    wc3d_build_readback_close(&writer))
