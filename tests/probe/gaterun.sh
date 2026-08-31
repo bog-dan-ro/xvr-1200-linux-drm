@@ -170,7 +170,7 @@ x_up
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
-	     glwctexgen glwclight glwccopy glwcla glwccube; do
+	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -193,6 +193,19 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   grep -aqE 'fog dropped on the draw module=[1-9][0-9]*' "$log"; then
 				echo "### GATE FAILED: glwcfog pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|wildcat: diverted to softpipe:' "$log" || true
+				exit 1
+			fi
+		fi
+		# The C4 windowed-read gate: reads of a window at (0,0) -- where
+		# piglit puts every window, on the render band -- must be THIS
+		# frame's, not one behind (the window-system copy used to paint
+		# the stale client buffer over the band).  The quads must be
+		# geometry-engine draws, or the probe measured softpipe.
+		if [ "$probe" = glwcwindow ]; then
+			if ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
+			   ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log"; then
+				echo "### GATE FAILED: glwcwindow pixels passed without native draws -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
 				exit 1
 			fi
 		fi

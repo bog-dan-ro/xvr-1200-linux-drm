@@ -270,9 +270,12 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # Needs X UP, unlike the EGL probes above.
 # glwcfcalpha is the A8 clear-under-tag gate: a colour tag followed by a
 # depth-only clear, and a colour+depth tag superseded by a colour-only one.
+# glwcwindow is the C4 windowed-read gate: a single-visual window at (0,0)
+# (piglit's position, on the render band) and at (200,300), per-phase unique
+# colours -- reads must be this frame's, not one window-system copy behind.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
-	      glwccopy glwcla glwccube
+	      glwccopy glwcla glwccube glwcwindow
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
