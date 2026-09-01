@@ -37,10 +37,20 @@
  *              texel (1,1), white, everywhere.  (At eye z = 0 the eye vector
  *              lies in the quad's plane and the map degenerates to a texel
  *              per quadrant -- measured on the interpreter, not a bug.)
- *              Not run by default: it is interpreted on the CPU (the normal
- *              and the normalise are not an affine map), so the gate's
- *              native-statistics check would refuse it.  GLWCTEXGEN_ARM=sphere
- *              or =all runs it.
+ *
+ * ABI 1.50 (DRM_WILDCAT_FEATURE_TEXGEN): sphere/normal/reflection generation
+ * runs on the geometry engine (function codes 0xab/0xac/0xad, routine 0x20/
+ * 0x22, the STR3+normal layout unlit), so the sphere arm joined the DEFAULT
+ * run beside five new native arms -- reflect2d, normalmap (a rotated modelview:
+ * the normal-matrix word-order witness), cubereflect (planet --cube-reflect's
+ * state), sphererot (the eye distance moved into the modelview) and rescale
+ * (GL_RESCALE_NORMAL folded into the engine's normal matrix) and nonunit
+ * (|n| = 3 with no GL_NORMALIZE -- measured 2026-09-01: the engine does NOT
+ * normalize internally, it implements GL's raw non-unit arithmetic exactly,
+ * so the arm pins that semantic).  One arm stays OPT-IN: normalize
+ * (GL_NORMALIZE stays on the exact CPU path; the gate asserts the fallback).
+ * The texgen arms draw with NO glTexCoord: a per-vertex texcoord input
+ * beside generated coordinates keeps the draw on the CPU.
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwctexgen glwctexgen.c -lGL -lX11 -lm
@@ -53,6 +63,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* GL 1.2/1.3 enums, in case the build box's gl.h predates them. */
+#ifndef GL_RESCALE_NORMAL
+#define GL_RESCALE_NORMAL		0x803A
+#endif
+#ifndef GL_NORMAL_MAP
+#define GL_NORMAL_MAP			0x8511
+#endif
+#ifndef GL_REFLECTION_MAP
+#define GL_REFLECTION_MAP		0x8512
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_TEXTURE_CUBE_MAP		0x8513
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X	0x8515
+#endif
 
 #define TOL		8
 
@@ -98,6 +125,33 @@ static void expect_texel(float x, float y, float tx, unsigned texel,
 	      abs((int)px[2] - (int)texel_rgb[texel][2]) <= TOL, label);
 }
 
+/* Cube face colours, +X -X +Y -Y +Z -Z. */
+static const unsigned char face_rgb[6][3] = {
+	{ 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 },
+	{ 255, 255, 255 }, { 255, 255, 0 }, { 0, 255, 255 }
+};
+static const char *const face_name[6] = {
+	"+X red", "-X green", "+Y blue", "-Y white", "+Z yellow", "-Z cyan"
+};
+
+static void expect_face(float x, float y, float tx, unsigned face,
+			const char *what)
+{
+	unsigned char px[4];
+	unsigned wx, wy;
+	char label[200];
+
+	window_of(x, y, tx, &wx, &wy);
+	glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	snprintf(label, sizeof(label),
+		 "%s at object (%+.1f,%+.1f) -> window (%u,%u) is %s: %u/%u/%u",
+		 what, (double)x, (double)y, wx, wy, face_name[face],
+		 px[0], px[1], px[2]);
+	check(abs((int)px[0] - (int)face_rgb[face][0]) <= TOL &&
+	      abs((int)px[1] - (int)face_rgb[face][1]) <= TOL &&
+	      abs((int)px[2] - (int)face_rgb[face][2]) <= TOL, label);
+}
+
 static void draw_quad(float nx, float ny, float nz, float z)
 {
 	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -113,6 +167,29 @@ static void draw_quad(float nx, float ny, float nz, float z)
 	glFinish();
 }
 
+/*
+ * The texgen arms' quad: NO glTexCoord.  A per-vertex texcoord would become a
+ * TEX0 vertex INPUT feeding the non-generated coordinates, and the engine's
+ * packed layout cannot carry a real coordinate beside generated ones -- the
+ * driver (correctly) keeps such draws on the CPU.  With no texcoord calls the
+ * pass-through coordinates read the current-attribute constant (0, 0, 0, 1),
+ * which is the shape the recognizer takes.
+ */
+static void draw_quad_n(float nx, float ny, float nz, float z)
+{
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor3f(1.0f, 1.0f, 1.0f);
+	glBegin(GL_QUADS);
+	glNormal3f(nx, ny, nz);
+	glVertex3f(-1.0f, -1.0f, z);
+	glVertex3f( 1.0f, -1.0f, z);
+	glVertex3f( 1.0f,  1.0f, z);
+	glVertex3f(-1.0f,  1.0f, z);
+	glEnd();
+	glFinish();
+}
+
 int main(void)
 {
 	static int attribs[] = {
@@ -120,7 +197,9 @@ int main(void)
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
 	};
 	static const char *const names[] = {
-		"objlinear", "eyelinear", "texmatrix", "sphere"
+		"objlinear", "eyelinear", "texmatrix", "sphere",
+		"reflect2d", "normalmap", "cubereflect", "sphererot",
+		"rescale", "nonunit", "normalize"
 	};
 	static const GLfloat s_obj[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
 	static const GLfloat t_obj[4] = { 0.0f, 0.5f, 0.0f, 0.5f };
@@ -131,7 +210,7 @@ int main(void)
 	GLXContext ctx;
 	XSetWindowAttributes swa;
 	Window win;
-	GLuint tex;
+	GLuint tex, cube;
 	const char *renderer, *arm;
 	unsigned arm_index, arm_first = 0, arm_end = 3, i;
 	int native;
@@ -140,18 +219,30 @@ int main(void)
 	if (arm && *arm && strcmp(arm, "all")) {
 		unsigned k;
 
-		for (k = 0; k < 4; k++)
+		for (k = 0; k < 11; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 4) {
+		if (k == 11) {
 			fprintf(stderr, "GLWCTEXGEN_ARM must be objlinear, eyelinear, "
-					"texmatrix, sphere or all\n");
+					"texmatrix, sphere, reflect2d, normalmap, "
+					"cubereflect, sphererot, rescale, normalize, "
+					"nonunit or all\n");
 			return 2;
 		}
 		arm_first = k;
 		arm_end = k + 1;
 	} else if (arm && *arm) {
-		arm_end = 4;
+		arm_end = 11;
+	} else {
+		/*
+		 * ABI 1.50 default run: the sphere/reflection/normal-map arms
+		 * are NATIVE now (the gate's clean-statistics check covers
+		 * them).  `normalize` (GL_NORMALIZE stays on the exact CPU
+		 * path -- the engine's table rsqrt is the lighting campaign's
+		 * closed negative) and `nonunit` (a hardware measurement of
+		 * whether the engine normalizes internally) stay opt-in.
+		 */
+		arm_end = 10;
 	}
 
 	dpy = XOpenDisplay(NULL);
@@ -220,12 +311,42 @@ int main(void)
 	glEnable(GL_TEXTURE_2D);
 	check(glGetError() == GL_NO_ERROR, "texture created");
 
+	/* The cube map: six solid-colour 2x2 faces (ABI 1.50's cubereflect
+	 * arm).  Created up front so the arm only binds it. */
+	glGenTextures(1, &cube);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	for (i = 0; i < 6; i++) {
+		unsigned char face[2 * 2 * 4];
+		unsigned k;
+
+		for (k = 0; k < 4; k++) {
+			face[k * 4 + 0] = face_rgb[i][0];
+			face[k * 4 + 1] = face_rgb[i][1];
+			face[k * 4 + 2] = face_rgb[i][2];
+			face[k * 4 + 3] = 255;
+		}
+		glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA,
+			     2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, face);
+	}
+	glBindTexture(GL_TEXTURE_2D, tex);
+	check(glGetError() == GL_NO_ERROR, "cube map created");
+
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
 		float tx = 0.0f;
 
 		printf("\n-- %s arm --\n", names[arm_index]);
 		glDisable(GL_TEXTURE_GEN_S);
 		glDisable(GL_TEXTURE_GEN_T);
+		glDisable(GL_TEXTURE_GEN_R);
+		glDisable(GL_NORMALIZE);
+		glDisable(GL_RESCALE_NORMAL);
+		glDisable(GL_TEXTURE_CUBE_MAP);
+		glEnable(GL_TEXTURE_2D);
+		glBindTexture(GL_TEXTURE_2D, tex);
 		glMatrixMode(GL_TEXTURE);
 		glLoadIdentity();
 		glMatrixMode(GL_MODELVIEW);
@@ -301,14 +422,125 @@ int main(void)
 			expect_texel(-0.5f,  0.5f, tx, 3, "upper left");
 			expect_texel( 0.5f,  0.5f, tx, 3, "upper right");
 			break;
-		case 3:	/* sphere */
+		case 3:	/* sphere -- NATIVE since ABI 1.50 (no texcoord calls) */
 			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
 			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
 			glEnable(GL_TEXTURE_GEN_S);
 			glEnable(GL_TEXTURE_GEN_T);
-			draw_quad(0.57735f, 0.57735f, 0.57735f, -10.0f);
+			draw_quad_n(0.57735f, 0.57735f, 0.57735f, -10.0f);
 			expect_texel(-0.5f, -0.5f, tx, 3, "lower left");
 			expect_texel( 0.5f,  0.5f, tx, 3, "upper right");
+			break;
+		case 4:	/* reflect2d: REFLECTION_MAP on S,T, 2D texture.
+			 * n = (0.6, 0, 0.8), quad at z = -10: u = normalize(x,
+			 * y, -10) is near (0, 0, -1), n.u = -0.79 +- 0.06, so
+			 * r = u - 2(n.u)n has rx = 0.95 +- 0.1 (column 1) and
+			 * ry = +-0.1 (row 0, negatives clamp): GREEN
+			 * everywhere, with >= 0.3 margin to the 0.5 texel
+			 * boundary at every read point. */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			draw_quad_n(0.6f, 0.0f, 0.8f, -10.0f);
+			expect_texel(-0.5f, -0.5f, tx, 1, "lower left");
+			expect_texel( 0.5f, -0.5f, tx, 1, "lower right");
+			expect_texel(-0.5f,  0.5f, tx, 1, "upper left");
+			expect_texel( 0.5f,  0.5f, tx, 1, "upper right");
+			break;
+		case 5:	/* normalmap: NORMAL_MAP on S,T under a ROTATED
+			 * modelview -- the normal-matrix word-order witness.
+			 * n = (0.9, 0, 0.436), MV = rotz(+90): the eye normal
+			 * is (0, 0.9, 0.436), s = 0 (column 0), t = 0.9 (row
+			 * 1): BLUE.  A transposed normal matrix would rotate
+			 * the other way, t = -0.9 clamps to row 0: red.  The
+			 * rotation moves the quad's corners but not its
+			 * centre, so only the centre is read. */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glRotatef(90.0f, 0.0f, 0.0f, 1.0f);
+			draw_quad_n(0.9f, 0.0f, 0.43589f, -10.0f);
+			expect_texel(0.0f, 0.0f, tx, 2, "centre (rotated NM)");
+			break;
+		case 6:	/* cubereflect: REFLECTION_MAP on S,T,R with a cube
+			 * map -- planet --cube-reflect's exact texgen state.
+			 * n = (0, 0, 1): r = (0, 0, 1) at the centre, the +Z
+			 * face.  n = (0.707, 0, 0.707): r = (1, 0, 0), +X. */
+			glDisable(GL_TEXTURE_2D);
+			glEnable(GL_TEXTURE_CUBE_MAP);
+			glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glEnable(GL_TEXTURE_GEN_R);
+			draw_quad_n(0.0f, 0.0f, 1.0f, -10.0f);
+			expect_face(0.0f, 0.0f, tx, 4, "centre reflects +Z");
+			draw_quad_n(0.70711f, 0.0f, 0.70711f, -10.0f);
+			expect_face(0.0f, 0.0f, tx, 0, "tilted normal reflects +X");
+			break;
+		case 7:	/* sphererot: the sphere arm's numbers with the eye
+			 * distance moved into the MODELVIEW -- quad at z = +5
+			 * under translate(0, 0, -15) is the same eye geometry,
+			 * so the same white; an engine that ignored the
+			 * modelview would see eye z = +5 and reflect the other
+			 * way (column 0). */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glTranslatef(0.0f, 0.0f, -15.0f);
+			draw_quad_n(0.57735f, 0.57735f, 0.57735f, 5.0f);
+			expect_texel(-0.5f, -0.5f, tx, 3, "lower left");
+			expect_texel( 0.5f,  0.5f, tx, 3, "upper right");
+			break;
+		case 8:	/* rescale: GL_RESCALE_NORMAL under a uniform scale-2
+			 * modelview, the reflect2d shape.  The inverse
+			 * transpose halves the normal and the rescale factor
+			 * 2 restores it -- folded into the engine's normal
+			 * matrix, so the centre is GREEN like reflect2d.  A
+			 * missing fold leaves n' = (0.3, 0, 0.4): rx = 0.29,
+			 * column 0, red.  The scale moves the read points, so
+			 * only the centre is read. */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glEnable(GL_RESCALE_NORMAL);
+			glTranslatef(0.0f, 0.0f, -12.0f);
+			glScalef(2.0f, 2.0f, 2.0f);
+			draw_quad_n(0.6f, 0.0f, 0.8f, 0.0f);
+			expect_texel(0.0f, 0.0f, tx, 1, "centre (rescale folded)");
+			break;
+		case 10: /* normalize (OPT-IN): GL_NORMALIZE with |n| = 2.
+			 * GL normalizes exactly, so the pixels are reflect2d's
+			 * -- but the draw must stay on the CPU (the engine's
+			 * table rsqrt is approximate; the gate asserts the
+			 * fallback counter for this arm). */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glEnable(GL_NORMALIZE);
+			draw_quad_n(1.2f, 0.0f, 1.6f, -10.0f);
+			expect_texel(0.0f, 0.0f, tx, 1, "centre (CPU-normalized)");
+			break;
+		case 9:	/* nonunit: |n| = 3, NO normalize.  GL's arithmetic
+			 * scales the reflection by |n|^2: n = 3*(0.2, 0, 0.98)
+			 * gives rx = 3.5, column 1 (green); an engine that
+			 * normalized n internally would compute rx = 0.39,
+			 * column 0 (red).  Measured 2026-09-01: GREEN, native
+			 * -- the engine implements GL's raw semantics, so this
+			 * arm pins it in the default run. */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			draw_quad_n(0.6f, 0.0f, 2.94f, -10.0f);
+			expect_texel(0.0f, 0.0f, tx, 1, "centre (GL's non-unit arithmetic)");
 			break;
 		}
 		glXSwapBuffers(dpy, win);

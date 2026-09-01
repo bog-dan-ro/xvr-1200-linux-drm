@@ -2718,6 +2718,101 @@ int main(void)
 		}
 	}
 
+	/* ABI 1.50: the one-unit texgen blocks. */
+	{
+		struct wc3c_texture_state tex = {
+			.width = 2,
+			.height = 2,
+			.enabled = 1,
+			.texgen_codes = WC3C_TEXGEN_SPHERE |
+					(WC3C_TEXGEN_SPHERE << 8) |
+					(WC3C_TEXGEN_OFF << 16) |
+					(WC3C_TEXGEN_OFF << 24),
+		};
+		uint32_t k, off, codes = 0, fn51 = 0, sel = 0;
+		uint32_t start;
+		float it[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		for (k = 0; k < stream.entry_count; k++) {
+			off = stream.entries[k].offset_words;
+			if (words[off] == 0x1d02f010u &&
+			    stream.entries[k].words == 22 &&
+			    words[off + 17] == 0x10837004u)
+				codes = off + 18;
+			if (words[off] == 0x1c019801u)
+				fn51 = off + 1;
+			if (words[off] == 0x1c01d001u)
+				sel = off + 1;
+		}
+		check(!stream.failed && codes &&
+		      words[codes] == 0xabu && words[codes + 1] == 0xabu &&
+		      words[codes + 2] == 0xa8u && words[codes + 3] == 0xa8u,
+		      "one-unit texgen block: identity matrix + sphere codes (ABI 1.50)");
+		check(fn51 && words[fn51] == 0xa4u,
+		      "the S,T sphere pair takes the vendor fast path 0xa4");
+		check(sel && words[sel] == 0x21u,
+		      "texgen moves the packed-vertex selector to 0x21 on a 2D target");
+
+		tex.texgen_codes = WC3C_TEXGEN_REFLECT |
+				   (WC3C_TEXGEN_REFLECT << 8) |
+				   (WC3C_TEXGEN_REFLECT << 16) |
+				   (WC3C_TEXGEN_OFF << 24);
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		fn51 = 0;
+		for (k = 0; k < stream.entry_count; k++) {
+			off = stream.entries[k].offset_words;
+			if (words[off] == 0x1c019801u)
+				fn51 = off + 1;
+		}
+		check(!stream.failed && fn51 && words[fn51] == 0xa5u,
+		      "S,T,R reflection takes the general form 0xa5");
+
+		/* The off-transition restores the no-texgen codes once. */
+		tex.prev_texgen_codes = tex.texgen_codes;
+		tex.texgen_codes = 0;
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		codes = fn51 = 0;
+		for (k = 0; k < stream.entry_count; k++) {
+			off = stream.entries[k].offset_words;
+			if (words[off] == 0x1d02f010u &&
+			    stream.entries[k].words == 22 &&
+			    words[off + 17] == 0x10837004u)
+				codes = off + 18;
+			if (words[off] == 0x1c019801u)
+				fn51 = off + 1;
+		}
+		check(!stream.failed && codes &&
+		      words[codes] == 0xa8u && words[codes + 1] == 0xa8u &&
+		      words[codes + 2] == 0xa8u && words[codes + 3] == 0xa8u &&
+		      fn51 && words[fn51] == 0xa0u,
+		      "the texgen off-transition restores 0xa8 codes and 0xa0");
+
+		/* The normal matrix's vendor word order: row 0, row 1 rotated
+		 * (z, x, y), row 2 -- A15 section 6.2, two vendors. */
+		start = stream.count;
+		wc3c_emit_normal_matrix(&stream, it);
+		check(!stream.failed &&
+		      words[start] == 0x1082a009u &&
+		      words[start + 1] == wc3c_float_bits(1.0f) &&
+		      words[start + 2] == wc3c_float_bits(2.0f) &&
+		      words[start + 3] == wc3c_float_bits(3.0f) &&
+		      words[start + 4] == wc3c_float_bits(6.0f) &&
+		      words[start + 5] == wc3c_float_bits(4.0f) &&
+		      words[start + 6] == wc3c_float_bits(5.0f) &&
+		      words[start + 7] == wc3c_float_bits(7.0f) &&
+		      words[start + 8] == wc3c_float_bits(8.0f) &&
+		      words[start + 9] == wc3c_float_bits(9.0f),
+		      "normal matrix in the vendors' word order (row 1 rotated)");
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

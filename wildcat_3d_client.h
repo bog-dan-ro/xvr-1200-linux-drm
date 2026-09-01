@@ -1065,7 +1065,30 @@ struct wc3c_texture_state {
 	uint32_t level_address[WC3C_TEX_MAX_LEVELS];
 	float min_lod;
 	float max_lod;
+	/*
+	 * ABI 1.50: texture-coordinate generation on the geometry engine, unit 0
+	 * only.  `texgen_codes` packs the four per-coordinate function codes for
+	 * registers 110..113 (S in bits [7:0] .. Q in bits [31:24]), each
+	 * WC3C_TEXGEN_OFF / _SPHERE / _NORMAL / _REFLECT; zero means texgen off
+	 * (the field never carries four literal 0xa8s -- a fully pass-through
+	 * draw is simply not a texgen draw).  `prev_texgen_codes` is what the
+	 * previous state carried, so the off-transition can restore the
+	 * no-texgen selectors once (the code registers themselves are inert
+	 * under dwTexCoordFunction 0xa0, the 2026-08-01 bisect, but a stale
+	 * register with no enable bit is exactly the class the logic-op leak
+	 * came from, so they are restored anyway).
+	 */
+	uint32_t texgen_codes;
+	uint32_t prev_texgen_codes;
 };
+
+/* ABI 1.50 texgen function codes, __TC3ValidateTexturing@00138dc4's own values
+ * for registers 110..113 (A14 section 1).  The linear modes 0xa9/0xaa stay
+ * client-side (they are an affine map the HWTL reader keeps native). */
+#define WC3C_TEXGEN_OFF		0xa8u
+#define WC3C_TEXGEN_SPHERE	0xabu
+#define WC3C_TEXGEN_NORMAL	0xacu
+#define WC3C_TEXGEN_REFLECT	0xadu
 
 /*
  * Sampler selectors.  Like WC3C_BLEND_*, these are the HARDWARE codes, not GL
@@ -1861,6 +1884,37 @@ static inline void wc3c_emit_modelview(struct wc3c_stream *s, const float *m)
 	wc3c_put(s, 0x1d022010);
 	for (i = 0; i < 16; i++)
 		wc3c_put_f(s, m[i]);
+	wc3c_end(s);
+}
+
+/*
+ * ABI 1.50: the NORMAL MATRIX with real values, registers 84..92.
+ *
+ * `it` is the modelview inverse-transpose 3x3 in ROW-MAJOR order (it[3*i+j] =
+ * IT(i,j)), the matrix GL applies to the normal.  The packet's word order is
+ * the vendors' scrambled one -- row 0 straight, row 1 rotated (z, x, y), row 2
+ * straight:
+ *
+ *	[IT00 IT01 IT02  IT12 IT10 IT11  IT20 IT21 IT22]
+ *
+ * proved twice (RHEL3 __TC3ValidateGeometry's aAfInverseTranspose3 copy, and
+ * Solaris 10 ogl_ifb_eval_modelview_inv_transpose's [N0 N4 N8 N9 N1 N5 N2 N6
+ * N10] over a column-major N) -- A15 section 6.2.  The lit paths send the
+ * IDENTITY through CMD_STATE_NORMALMATRIX in plain row-major order, which the
+ * object-space routines demonstrably never read; texgen is the first consumer
+ * with a live matrix, so the order matters here and a rotation shows it (the
+ * glwctexgen rotated arms).
+ */
+static inline void wc3c_emit_normal_matrix(struct wc3c_stream *s,
+					   const float *it)
+{
+	static const uint8_t order[9] = { 0, 1, 2, 5, 3, 4, 6, 7, 8 };
+	unsigned i;
+
+	wc3c_begin(s, WC3C_CMD_STATE_NORMALMATRIX);
+	wc3c_put(s, 0x1082a009);
+	for (i = 0; i < 9; i++)
+		wc3c_put_f(s, it[order[i]]);
 	wc3c_end(s);
 }
 
@@ -3362,6 +3416,40 @@ wc3c_emit_texture_state_units(
 		for (i = 0; i < 4; i++)
 			wc3c_put(s, 0x000000a8);
 		wc3c_end(s);
+	} else if (enabled && tex->texgen_codes) {
+		/*
+		 * ABI 1.50: the one-unit texgen form -- __TC3ValidateTexturing's
+		 * unit-0 matrix and function-code blocks, which its changed-mask
+		 * gates (& 0x80300 / & 0x1f300) open whenever texgen state is
+		 * dirty.  The texture matrix is pinned identity (a texgen draw
+		 * under glMatrixMode(GL_TEXTURE) stays on the CPU) and the plane
+		 * registers 114..129 are not sent: no linear coordinate, so the
+		 * vendor's own plane count n is zero.
+		 */
+		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
+		wc3c_put(s, 0x1d02f010);		/* registers 94..109 */
+		for (i = 0; i < 16; i++)
+			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+		wc3c_put(s, 0x10837004);		/* registers 110..113 */
+		for (i = 0; i < 4; i++)
+			wc3c_put(s, (tex->texgen_codes >> (8u * i)) & 0xffu);
+		wc3c_end(s);
+	} else if (enabled && tex->prev_texgen_codes) {
+		/*
+		 * The off-transition, texture still on: restore the no-texgen
+		 * codes once.  Register 51 below already returns to 0xa0, under
+		 * which the hardware consults neither block (the 2026-08-01
+		 * bisect), but a stale register with no enable bit is the
+		 * logic-op leak's class, so the codes are put back explicitly.
+		 */
+		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
+		wc3c_put(s, 0x1d02f010);
+		for (i = 0; i < 16; i++)
+			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+		wc3c_put(s, 0x10837004);
+		for (i = 0; i < 4; i++)
+			wc3c_put(s, 0x000000a8);
+		wc3c_end(s);
 	}
 
 	/*
@@ -3392,9 +3480,21 @@ wc3c_emit_texture_state_units(
 		 * 0xa6 for two units, from __TC3ValidateTexturing's own `else`:
 		 * once dwTextureControl1 & 0x300 is set it writes 0xa6 with no
 		 * texgen or matrix sub-case at all.
+		 *
+		 * ABI 1.50: under texgen the vendor's register-51 selection is
+		 * 0xa4 for exactly "S and T generated, same mode, identity
+		 * matrix" -- for the modes this ABI takes, the sphere pair --
+		 * and 0xa5, the general form that consults registers 110..113,
+		 * for every other combination (A14 section 1).
 		 */
 		wc3c_put(s, tex1 ? 0x000000a6u :
-			 enabled ? 0x000000a0u : 0x00000000u);
+			 !enabled ? 0x00000000u :
+			 !tex->texgen_codes ? 0x000000a0u :
+			 tex->texgen_codes == (WC3C_TEXGEN_OFF << 24 |
+					       WC3C_TEXGEN_OFF << 16 |
+					       WC3C_TEXGEN_SPHERE << 8 |
+					       WC3C_TEXGEN_SPHERE) ?
+			 0x000000a4u : 0x000000a5u);
 		wc3c_end(s);
 	}
 
@@ -3416,11 +3516,16 @@ wc3c_emit_texture_state_units(
 	 * Register 58.  Vertex-state mask bit 0x80 -- set by a 3D/cube target OR
 	 * by unit 1 (`(ef & 0x300) && (ef & 0x80600)`) -- selects
 	 * __TC3VertexFunctionTable[mask | 0x40] = 0x21 either way.
+	 *
+	 * ABI 1.50: one unit with any texgen sets the same bit
+	 * (`(ef & 0x300) == 0x100 && (ef & 0x1f000)`, A14 section 1), so a
+	 * texgen draw takes 0x21 whatever the target.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
 	wc3c_put(s, 0x1c01d001);
 	wc3c_put(s, !enabled ? 0x0000001a :
-		 (!tex1 && tex->target == WC3C_TEX_TARGET_2D) ? 0x0000001b :
+		 (!tex1 && !tex->texgen_codes &&
+		  tex->target == WC3C_TEX_TARGET_2D) ? 0x0000001b :
 		 0x00000021);
 	wc3c_end(s);
 

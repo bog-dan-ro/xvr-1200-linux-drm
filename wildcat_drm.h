@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	49	/* ABI 1.49: the zoomed engine copy
+#define DRM_WILDCAT_ABI_MINOR	50	/* ABI 1.50: sphere/normal/reflection
+					 * texture-coordinate generation on the
+					 * geometry engine
+					 * (DRM_WILDCAT_FEATURE_TEXGEN). */
+					/* ABI 1.49: the zoomed engine copy
 					 * (DRM_WILDCAT_FEATURE_ASYNC_SWAP);
 					 * out_sequence publishes at the
 					 * present, not at ioctl return. */
@@ -423,6 +427,39 @@
  */
 #define DRM_WILDCAT_FEATURE_COPY_ZOOM		(1ULL << 35)
 /*
+ * ABI 1.50: sphere / normal / reflection texture-coordinate generation on the
+ * geometry engine (glTexGen's non-linear modes; the linear modes were already
+ * an affine map the HWTL reader keeps native, A14 section 3).
+ *
+ * The vendor's transports, all from __TC3ValidateTexturing@00138dc4 and
+ * __TC3ValidateGeometry@001375b6 (A14 section 1):
+ *
+ *  - CMD_STATE_TEXCOORD gains a 22-word ONE-UNIT form: {0x1d02f010, identity
+ *    16} (unit 0 texture matrix, registers 94..109) then {0x10837004, s t r q}
+ *    (function codes, registers 110..113) with each coordinate 0xa8 "take it
+ *    from the vertex", 0xab GL_SPHERE_MAP (S and T only -- GL refuses sphere
+ *    on R, and Q generation is refused for all three modes), 0xac
+ *    GL_NORMAL_MAP or 0xad GL_REFLECTION_MAP.  At least one coordinate must
+ *    generate; the plane registers 114..129 are not sent (no linear
+ *    coordinate, so the vendor's plane count n is zero).
+ *  - register 51 (0x1c019801): 0xa4 for the S,T sphere pair (the vendor's
+ *    fast path), 0xa5 otherwise (the general form that consults 110..113).
+ *  - the REAL modelview {0x1d022010} (the engine's per-vertex eye position
+ *    feeds u = normalize(eye)) and the REAL normal matrix {0x1082a009} in the
+ *    vendor word order [IT00 IT01 IT02 IT12 IT10 IT11 IT20 IT21 IT22] (A15
+ *    section 6.2, two vendors) are required before a texgen primitive.
+ *  - the vertex carries the NORMAL: the ABI 1.48 STR3+colour+N3+XYZ layout,
+ *    now accepted UNLIT (generated coordinate words are dummies, pass-through
+ *    coordinates are real); vertex-state mask bit 0x80 selects routine 0x20
+ *    (0x22 culled, with the register-122 discard pair) and packed-vertex
+ *    selector 0x21, exactly the 3D/cube-target values.
+ *
+ * Triangle lists only, one 2D or cube unit, unlit and unfogged; texgen with
+ * lighting, fog, user clipping, multisampling or a non-FILL polygon mode is
+ * refused (unmeasured streams).
+ */
+#define DRM_WILDCAT_FEATURE_TEXGEN		(1ULL << 36)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -721,6 +758,11 @@ struct drm_wildcat_2d_upload {
  * Only the identity matrix and the no-texgen selector are accepted: the
  * hardware meaning of 0xa9..0xad is not established, and glMatrixMode(GL_TEXTURE)
  * is not implemented anywhere above this.
+ *
+ * ABI 1.50 adds a 22-word ONE-UNIT form for texture-coordinate generation:
+ * {0x1d02f010, identity 16} + {0x10837004, s t r q function codes} -- see
+ * DRM_WILDCAT_FEATURE_TEXGEN below for the accepted codes.  The two-unit
+ * 44-word form is unchanged (still 0xa8 everywhere).
  */
 #define DRM_WILDCAT_CMD_STATE_TEXCOORD	18
 /*

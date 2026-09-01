@@ -266,6 +266,21 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
+		# ABI 1.50's opt-in texgen normalize arm: GL_NORMALIZE with
+		# non-unit normals must stay on the exact CPU path (same closed
+		# negative as lighting's) AND render right.
+		if [ "$probe" = glwctexgen ]; then
+			log3=/tmp/gate_glwctexgen_normalize_$TAG.log
+			env -C /root/mesa meson devenv -C b-wildcat \
+				env WILDCAT_NATIVE=1 DISPLAY=:1 GLWCTEXGEN_ARM=normalize \
+				/root/wildcat/probe/glwctexgen >"$log3" 2>&1 || true
+			if ! grep -aq "^== PASS" "$log3" ||
+			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log3"; then
+				echo "### GATE FAILED: glwctexgen normalize must fall back and pass -- see $log3"
+				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log3" || true
+				exit 1
+			fi
+		fi
 		# ABI 1.45: the native in-framebuffer copy.  Correct pixels alone
 		# could be a lucky CPU blit of the software shadow -- the exact
 		# bug the feature fixes -- so the copy counter is required, not

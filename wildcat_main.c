@@ -593,6 +593,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LIGHTING |
 				  DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX |
 				  DRM_WILDCAT_FEATURE_COPY_ZOOM |
+				  DRM_WILDCAT_FEATURE_TEXGEN |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -867,6 +868,14 @@ struct wc_cmd_validation {
 	u32 texture_units;	/* ABI 1.24: units the last STATE_TEXTURE bound */
 	bool texcoord_seen;	/* ABI 1.24: the two-unit CMD_STATE_TEXCOORD block */
 	/*
+	 * ABI 1.50: the one-unit CMD_STATE_TEXCOORD form carried live texgen
+	 * function codes (any of 0xab/0xac/0xad in registers 110..113).  All
+	 * the accepted codes consume the vertex NORMAL, so `texgen` is also
+	 * what extends the has_normal pairing to unlit draws.  Cleared with
+	 * the texture transition like texcoord_seen.
+	 */
+	bool texgen;
+	/*
 	 * A8: this submission carries a live polygon stipple.  A stippled draw
 	 * over an armed fast-clear tag reads back with every pixel lit --
 	 * measured, wc3dstipple 10/10 red -- because the draw untags pixels the
@@ -888,6 +897,8 @@ struct wc_cmd_validation {
 	 * comes first in the frame and fog is armed later.
 	 */
 	bool modelview;
+	/* ABI 1.50: a STATE_NORMALMATRIX entry was seen; texgen requires it. */
+	bool normal_matrix;
 	bool point_raster_seen;
 	bool line_raster_seen;
 	bool line_quality_seen;
@@ -1955,6 +1966,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		validation->texture_vertex_mode = texture ? texture_vertex_mode : 0;
 		validation->texture_units = texture ? texture_units : 0;
 		validation->texcoord_seen = false;
+		validation->texgen = false;	/* ABI 1.50: per texture block */
 		/*
 		 * Do not clear msaa_state_seen here.  The CLOSED RHEL3 producer order
 		 * is rasterization/MSCTRL, then texturing, then fragment state; a
@@ -1973,10 +1985,56 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * is a different selector no bisect covers.
 		 *
 		 * Only the identity matrix and 0xa8 ("no generation function on
-		 * this coordinate, take it from the vertex") are accepted.  The
-		 * hardware meaning of 0xa9..0xad is not established and no caller
-		 * above this implements glMatrixMode(GL_TEXTURE) or texgen.
+		 * this coordinate, take it from the vertex") are accepted in
+		 * the two-unit form.  The hardware meaning of 0xa9/0xaa (the
+		 * linear modes) is still not carried by this ABI: they are an
+		 * affine map the client keeps on its own T&L path.
+		 *
+		 * ABI 1.50: a 22-word ONE-UNIT form -- the unit-0 matrix and
+		 * function-code blocks __TC3ValidateTexturing emits when its
+		 * changed-mask gates open (& 0x80300 / & 0x1f300).  The
+		 * matrix is pinned identity; the codes are per-coordinate:
+		 * S,T from {0xa8, 0xab sphere, 0xac normal, 0xad reflection},
+		 * R from {0xa8, 0xac, 0xad} (GL refuses sphere on R), Q 0xa8
+		 * (GL refuses generating it in these modes).  All-0xa8 is the
+		 * off-transition restore.  The plane registers 114..129 are
+		 * never sent: no linear coordinate, so the vendor's own plane
+		 * count is zero.
 		 */
+		if (n == 22 && validation->texture_bound &&
+		    validation->texture_units == 1) {
+			bool live = false;
+
+			for (i = 0; i < 18; i++) {
+				u32 w = wc_cmd_word(cmd, off + i);
+				u32 expect;
+
+				if (i == 0)
+					expect = 0x1d02f010;
+				else if (i < 17)
+					expect = ((i - 1) % 5) ? 0u :
+						 0x3f800000u;
+				else
+					expect = 0x10837004;
+				if (w != expect)
+					return -EINVAL;
+			}
+			for (i = 18; i < 22; i++) {
+				u32 w = wc_cmd_word(cmd, off + i);
+				u32 coord = i - 18;
+
+				if (w == 0xa8u)
+					continue;
+				if (coord == 3)
+					return -EINVAL;
+				if (w != 0xacu && w != 0xadu &&
+				    !(w == 0xabu && coord < 2))
+					return -EINVAL;
+				live = true;
+			}
+			validation->texgen = live;
+			break;
+		}
 		if (n != 44 || !validation->texture_bound ||
 		    validation->texture_units != 2)
 			return -EINVAL;
@@ -2698,7 +2756,26 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		      (validation->light_function == 0x81u ||
 		       validation->light_function == 0x83u ||
 		       validation->light_function == 0x85u);
-		if (has_normal != (lit && e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
+		/*
+		 * ABI 1.50: texgen is triangles-only (the point/line exec
+		 * tables were never measured with it), needs the real
+		 * modelview (the engine's eye vector) and normal matrix, and
+		 * combines with nothing unmeasured: no lighting, fog,
+		 * clipping, multisampling or a second unit.  The accepted
+		 * codes all consume the vertex NORMAL, so the has_normal
+		 * pairing extends to unlit texgen draws.
+		 */
+		if (validation->texgen &&
+		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+		     lit || validation->fog ||
+		     validation->clip_mode == 0xe4u ||
+		     (validation->msaa_visual &&
+		      validation->multisample_enabled) ||
+		     validation->texture_units != 1 ||
+		     !validation->modelview || !validation->normal_matrix))
+			return -EINVAL;
+		if (has_normal != ((lit || validation->texgen) &&
+				   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 			return -EINVAL;
 		validation->lit = lit;
 		validation->lit_exec = exec_fn;
@@ -2837,7 +2914,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				if (tri_fn != 0x20 && tri_fn != 0x22)
 					return -EINVAL;
 			} else if (validation->texture_vertex_mode == 0x00060000) {
-				if (tri_fn != 0x10 && tri_fn != 0x1b)
+				/*
+				 * ABI 1.50: one 2D unit with texgen sets
+				 * vertex-state mask bit 0x80 exactly as a
+				 * 3D/cube target does (`(ef & 0x300) == 0x100
+				 * && (ef & 0x1f000)`), so the routine class
+				 * moves to 0x20/0x22 -- 0x22 culls only
+				 * through the register-122 discard pair the
+				 * client emits beside it.
+				 */
+				if (validation->texgen ?
+				    (tri_fn != 0x20 && tri_fn != 0x22) :
+				    (tri_fn != 0x10 && tri_fn != 0x1b))
 					return -EINVAL;
 			} else if (tri_fn != 0x10 &&
 				   tri_fn != (validation->fog ? 0x1bu :
@@ -2955,9 +3043,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			if (texcoords != expected_texcoords &&
 			    /* ABI 1.48: one 2D unit rides the complex STR
 			     * layout with a dummy r beside the normal (the
-			     * triangles arm pins routine 0x20 to it). */
-			    !(lit && has_normal && texcoords == 3u &&
-			      expected_texcoords == 2u))
+			     * triangles arm pins routine 0x20 to it).
+			     * ABI 1.50: the unlit texgen form is the same
+			     * layout -- generated words are dummies. */
+			    !((lit || validation->texgen) && has_normal &&
+			      texcoords == 3u && expected_texcoords == 2u))
 				return -EINVAL;
 			/*
 			 * ABI 1.24: two units also require the four register
@@ -3024,8 +3114,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			       (has_normal ? 3u : 0u) &&
 		     /* ABI 1.48: the complex layout carries the texcoord
 		      * words beside the normal (one dummy r textured, all
-		      * three untextured). */
-		     !(lit && has_normal && texcoords == 3u &&
+		      * three untextured).  ABI 1.50: unlit texgen is the
+		      * same textured form. */
+		     !((lit || validation->texgen) && has_normal &&
+		       texcoords == 3u &&
 		       stride == validation->vertex_stride +
 				 (validation->texture_bound ? 4u : 6u))))
 			return -EINVAL;
@@ -3239,6 +3331,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/* ABI 1.44: registers 84..92, nine floats, any values. */
 		if (hdr != 0x1082a009u || n != 10)
 			return -EINVAL;
+		/* ABI 1.50: a texgen primitive requires this witness -- the
+		 * accepted codes all transform the normal through it. */
+		validation->normal_matrix = true;
 		break;
 	case DRM_WILDCAT_CMD_STATE_MATERIAL: {
 		/*
