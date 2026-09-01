@@ -11,6 +11,7 @@
 #include "wildcat_3d_bootstrap.h"
 
 
+
 struct wc_3d_emit_state {
 	__le32 *dst;
 	u32 index;
@@ -170,8 +171,8 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	    /* ABI 1.44: the lit rows */
 	    execute_function != 0x12 && execute_function != 0x13 &&
 	    execute_function != 0x18 && execute_function != 0x1d &&
-	    /* ABI 1.48: the complex lit routine's own table image. */
-	    execute_function != 0x20)
+	    /* ABI 1.48: the complex lit routines' own table images. */
+	    execute_function != 0x20 && execute_function != 0x22)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = execute_function;

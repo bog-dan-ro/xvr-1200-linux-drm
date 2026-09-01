@@ -129,7 +129,7 @@ int main(void)
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
-		"normalize"
+		"culled", "normalize"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -144,21 +144,21 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 11; /* normalize is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 12; /* normalize is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 12; k++)
+		for (k = 0; k < 13; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 12) {
+		if (k == 13) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
-					"rotated or normalize\n");
+					"rotated, normalize or culled\n");
 			return 2;
 		}
 		arm_first = k;
@@ -316,7 +316,7 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 11: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
+		case 12: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
 			 * engine's normalize is a table rsqrt (~14% off a non-unit
 			 * normal, A15 section 9.4), so a GL_NORMALIZE draw must
 			 * fall back to the exact CPU path; gaterun.sh asserts
@@ -332,6 +332,36 @@ int main(void)
 			expect_rgb(140, 70, 255, "GL_NORMALIZE, short normal (0,0,0.5)");
 			glDisable(GL_NORMALIZE);
 			break;
+		case 11: {	/* culled: the culled lit routines -- simple 0x18,
+				 * and complex 0x22 with register 122's per-face
+				 * discard codes (ABI 1.48, A15 s9.6). */
+			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+			int cg = getenv("GLWCLIGHT_GREY") ? 64 : 0;
+
+			glEnable(GL_CULL_FACE);
+			/* First the SIMPLE culled routine 0x18 (directional
+			 * light): its culling was whitelisted in ABI 1.44 but
+			 * never measured by an arm. */
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(140, 70, 255, "culled simple: front-facing quad lit");
+			glFrontFace(GL_CW);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(cg, cg, cg, "culled simple: back-facing quad culled");
+			glFrontFace(GL_CCW);
+			/* Then the COMPLEX culled routine 0x22. */
+			glLightfv(GL_LIGHT0, GL_POSITION, pos_light);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(234, 117, 58, "culled complex: front-facing quad lit");
+			glFrontFace(GL_CW);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(cg, cg, cg, "culled complex: back-facing quad culled");
+			glFrontFace(GL_CCW);
+			glDisable(GL_CULL_FACE);
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
 		case 8: {	/* positional: ABI 1.48, the complex routine with
 				 * light function 0x83 and the table's w word -1.0. */
 			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
@@ -390,6 +420,18 @@ int main(void)
 			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
 			expect_rgb(78, 39, 19,
 				   "positional+attenuated, rotated modelview");
+			/* And under a UNIFORM SCALE with GL_NORMALIZE (the
+			 * planet-sphere shape): the light stays at object
+			 * (0,0,1), N.L stays 0.816, but GL attenuates by the
+			 * EYE distance 2*sqrt(6): att = 1/(1 + 0.5*24) = 1/13.
+			 * colour x (0.1 + 0.816/13) -> 42/21/10. */
+			glEnable(GL_NORMALIZE);
+			glScalef(2.0f, 2.0f, 2.0f);
+			glLightfv(GL_LIGHT0, GL_POSITION, pos_light);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(42, 21, 10,
+				   "positional+attenuated, scaled + GL_NORMALIZE");
+			glDisable(GL_NORMALIZE);
 			glLightf(GL_LIGHT0, GL_QUADRATIC_ATTENUATION, 0.0f);
 			glLoadIdentity();
 			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);

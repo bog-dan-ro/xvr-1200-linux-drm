@@ -393,8 +393,9 @@
  *    in the vertex (A15 section 9.3): all dummies untextured, real (s,t)
  *    plus a dummy r for the one permitted 2D unit.
  *  - routine 0x20 in the vertex headers AND as the execute-table image;
- *    culling is not part of this ABI (0x22 was never run), so a culled
- *    complex draw stays on the CPU.
+ *    0x22, its culled twin, under face culling -- like the two-unit 0x22
+ *    it culls only via register 122's per-face discard codes (0xc6), so
+ *    the client emits that pair last beside it.
  *  - the light function word is DERIVED: 0x85 when any light attenuates
  *    (table words 19..21 live, __TC3ValidateLightParameters' dwFlags-bit-2
  *    form), else 0x83 when any light is positional (table w word -1.0,

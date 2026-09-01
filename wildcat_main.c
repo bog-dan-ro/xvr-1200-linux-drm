@@ -2782,7 +2782,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				    !validation->material_seen)
 					return -EINVAL;
 				if (complex_form ?
-				    (tri_fn != 0x20 || texcoords != 3u) :
+				    /* 0x22 is the culled twin: it culls via
+				     * register 122's discard codes, which the
+				     * client emits beside it (A15 s9.6). */
+				    ((tri_fn != 0x20 && tri_fn != 0x22) ||
+				     texcoords != 3u) :
 				    (validation->texture_bound ?
 				     (tri_fn != 0x13 && tri_fn != 0x1d) :
 				     (tri_fn != 0x12 && tri_fn != 0x18)))
