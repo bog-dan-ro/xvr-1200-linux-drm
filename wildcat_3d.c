@@ -172,7 +172,10 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	    execute_function != 0x12 && execute_function != 0x13 &&
 	    execute_function != 0x18 && execute_function != 0x1d &&
 	    /* ABI 1.48: the complex lit routines' own table images. */
-	    execute_function != 0x20 && execute_function != 0x22)
+	    execute_function != 0x20 && execute_function != 0x22 &&
+	    /* ABI 1.51: the non-FILL GL_POLYGON routine, whole-submission
+	     * like 0x24 (__TC3FillVertexExecAddressTable's 0x79400401). */
+	    execute_function != 0x25)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = execute_function;

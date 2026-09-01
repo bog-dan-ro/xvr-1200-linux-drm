@@ -92,6 +92,42 @@ static void expect(unsigned x, unsigned y, int lit, const char *what)
 	      label);
 }
 
+/* The n-gon arms' rectangle: (AX,AY)..(BX,QY), drawn at pixel centres.
+ * `mode` is GL_QUADS or GL_POLYGON -- four vertices either way, so the two
+ * arms share every expectation and differ only in the routine they run
+ * (the ordinary one for quads, 0x25 for the unfilled polygon). */
+#define QY 700
+
+static void draw_rect_ngon(GLenum mode)
+{
+	glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor3f(1.0f, 1.0f, 1.0f);
+	glBegin(mode);
+	glVertex2f(AX + 0.5f, AY + 0.5f);
+	glVertex2f(BX + 0.5f, AY + 0.5f);
+	glVertex2f(BX + 0.5f, QY + 0.5f);
+	glVertex2f(AX + 0.5f, QY + 0.5f);
+	glEnd();
+	glFinish();
+}
+
+static void expect_rect_edges(int lit)
+{
+	expect((AX + BX) / 2, AY, lit, "bottom edge midpoint");
+	expect((AX + BX) / 2, QY, lit, "top edge midpoint");
+	expect(AX, (AY + QY) / 2, lit, "left edge midpoint");
+	expect(BX, (AY + QY) / 2, lit, "right edge midpoint");
+}
+
+static void expect_rect_corners(int lit)
+{
+	expect(AX, AY, lit, "corner (AX,AY)");
+	expect(BX, AY, lit, "corner (BX,AY)");
+	expect(BX, QY, lit, "corner (BX,QY)");
+	expect(AX, QY, lit, "corner (AX,QY)");
+}
+
 static void draw_triangle(int ccw)
 {
 	glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
@@ -140,7 +176,8 @@ int main(void)
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
 	};
 	static const char *const names[] = {
-		"fill", "line", "wide", "point", "twosided"
+		"fill", "line", "wide", "point", "twosided",
+		"quadline", "quadpoint", "polyline"
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -148,19 +185,20 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned W, H, arm_index, arm_first = 0, arm_end = 5;
+	unsigned W, H, arm_index, arm_first = 0, arm_end = 8;
 	int native;
 
 	arm = getenv("GLWCPOLY_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 5; k++)
+		for (k = 0; k < 8; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 5) {
+		if (k == 8) {
 			fprintf(stderr, "GLWCPOLY_ARM must be fill, line, wide, "
-					"point or twosided\n");
+					"point, twosided, quadline, quadpoint "
+					"or polyline\n");
 			return 2;
 		}
 		arm_first = k;
@@ -298,6 +336,38 @@ int main(void)
 			expect_interior(0);
 			expect_edges(1);
 			glDisable(GL_CULL_FACE);
+			break;
+		case 5:	/* quadline: ABI 1.51 -- a native GL_QUADS under
+			 * LINE/LINE draws FOUR edges and no diagonal.  The
+			 * diagonal midpoints are the witnesses: a triangle
+			 * decomposition would light one of them. */
+			glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			draw_rect_ngon(GL_QUADS);
+			expect_rect_edges(1);
+			expect((AX + BX) / 2, (AY + QY) / 2, 0,
+			       "centre (both diagonals' midpoint)");
+			expect((AX + BX) / 2 - 100, (AY + QY) / 2 - 75, 0,
+			       "on the A-to-(BX,QY) diagonal, off centre");
+			expect((AX + BX) / 2 + 100, (AY + QY) / 2 - 75, 0,
+			       "on the (BX,AY)-to-(AX,QY) diagonal, off centre");
+			break;
+		case 6:	/* quadpoint: the POINT face -- corners only. */
+			glPolygonMode(GL_FRONT_AND_BACK, GL_POINT);
+			draw_rect_ngon(GL_QUADS);
+			expect_rect_corners(1);
+			expect_rect_edges(0);
+			expect((AX + BX) / 2, (AY + QY) / 2, 0, "interior");
+			break;
+		case 7:	/* polyline: GL_POLYGON under LINE/LINE runs routine
+			 * 0x25 (the vendor's dwPolygonExecAddress) -- same
+			 * rectangle, same expectations as quadline. */
+			glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			draw_rect_ngon(GL_POLYGON);
+			expect_rect_edges(1);
+			expect((AX + BX) / 2, (AY + QY) / 2, 0,
+			       "centre (no fan edge)");
+			expect((AX + BX) / 2 - 100, (AY + QY) / 2 - 75, 0,
+			       "off-centre fan-diagonal probe");
 			break;
 		}
 		glXSwapBuffers(dpy, win);

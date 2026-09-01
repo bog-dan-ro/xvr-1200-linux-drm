@@ -59,6 +59,9 @@
 #define WC3C_CMD_STATE_MATERIAL		25u	/* ABI 1.44: colour-material + 4 commands */
 #define WC3C_CMD_STATE_NORMALMATRIX	26u	/* ABI 1.44: 0x1082a009 + 9 floats */
 #define WC3C_CMD_STATE_LIGHTSTAGE	27u	/* ABI 1.44: the Cougar lighting stage */
+#define WC3C_CMD_PRIM_QUADS		28u	/* ABI 1.51: native n-gons */
+#define WC3C_CMD_PRIM_QUAD_STRIP	29u
+#define WC3C_CMD_PRIM_POLYGON		30u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -3846,6 +3849,53 @@ static inline void wc3c_emit_triangles_iva(struct wc3c_stream *s,
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
 		iva, exec_function, WC3C_CMD_PRIM_TRIANGLES, 0x6201433a,
 		3u, WC3C_MAX_PRIM_TRI_VERTICES);
+}
+
+/*
+ * ABI 1.51: the n-gon classes -- identical framing, the vendor's own begin
+ * header per class (__TCBeginHeaders@00233a1c), each class's vertex quantum.
+ * A quad strip needs at least four vertices and a polygon at least three;
+ * the shared emitter's quantum test covers the rest.
+ */
+static inline void wc3c_emit_quads_iva(struct wc3c_stream *s,
+				       const float *vertices,
+				       uint32_t n_vertices,
+				       uint32_t floats_per_vertex,
+				       uint32_t iva, uint32_t exec_function)
+{
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
+		iva, exec_function, WC3C_CMD_PRIM_QUADS, 0x6201736f,
+		4u, 508u);
+}
+
+static inline void wc3c_emit_quad_strip_iva(struct wc3c_stream *s,
+					    const float *vertices,
+					    uint32_t n_vertices,
+					    uint32_t floats_per_vertex,
+					    uint32_t iva, uint32_t exec_function)
+{
+	if (n_vertices < 4) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
+		iva, exec_function, WC3C_CMD_PRIM_QUAD_STRIP, 0x61818377,
+		2u, WC3C_MAX_PRIM_TRI_VERTICES);
+}
+
+static inline void wc3c_emit_polygon_iva(struct wc3c_stream *s,
+					 const float *vertices,
+					 uint32_t n_vertices,
+					 uint32_t floats_per_vertex,
+					 uint32_t iva, uint32_t exec_function)
+{
+	if (n_vertices < 3) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
+		iva, exec_function, WC3C_CMD_PRIM_POLYGON, 0x62019252,
+		1u, 511u);
 }
 
 /*

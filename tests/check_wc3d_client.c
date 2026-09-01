@@ -2813,6 +2813,76 @@ int main(void)
 		      "normal matrix in the vendors' word order (row 1 rotated)");
 	}
 
+	/* ABI 1.51: the native n-gon classes. */
+	{
+		static const float quad[4 * WC3C_FLOATS_PER_VERTEX] = {
+			1, 1, 1, -1, -1, 0,   1, 1, 1,  1, -1, 0,
+			1, 1, 1,  1,  1, 0,   1, 1, 1, -1,  1, 0,
+		};
+		uint32_t floats, iva;
+		uint32_t k, off = 0;
+
+		check(wc3c_vertex_layout(0, 0, &floats, &iva) && floats == 6 &&
+		      iva == 0x70003400u, "the n-gon arms use the RGB3+XYZ3 layout");
+
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_quads_iva(&stream, quad, 4, floats, iva,
+				    WC3C_EXEC_FUNCTION);
+		check(!stream.failed && stream.entry_count == 1 &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_QUADS &&
+		      words[0] == 0x6201736fu &&
+		      words[1] == ((0x74000401u & 0x8ffffbfeu) | iva | 4u) &&
+		      words[stream.count - 1] == 0x61c00000u,
+		      "GL_QUADS: header 0x6201736f, begin | 4, terminator");
+
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_quad_strip_iva(&stream, quad, 4, floats, iva,
+					 WC3C_EXEC_FUNCTION);
+		check(!stream.failed && words[0] == 0x61818377u &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_QUAD_STRIP,
+		      "GL_QUAD_STRIP: header 0x61818377");
+
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_polygon_iva(&stream, quad, 4, floats, iva, 0x25u);
+		check(!stream.failed && words[0] == 0x62019252u &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_POLYGON &&
+		      ((words[1] >> 22) & 0x3fu) == 0x25u,
+		      "GL_POLYGON: header 0x62019252 and routine 0x25 in the begin word");
+		/* The routine field of the begin word is the vendor's own
+		 * dwPolygonExecAddress literal; the rest of the word is this
+		 * primitive's IVA and vertex count. */
+		off = words[1];
+		check(((0x25u << 22) | 0x70000401u) == 0x79400401u &&
+		      (off & 0x0fc00000u) == (0x79400401u & 0x0fc00000u),
+		      "the polygon routine field is the vendor's 0x79400401");
+
+		/* Each class's vertex quantum. */
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_quads_iva(&stream, quad, 3, floats, iva,
+				    WC3C_EXEC_FUNCTION);
+		k = stream.failed;
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_quad_strip_iva(&stream, quad, 3, floats, iva,
+					 WC3C_EXEC_FUNCTION);
+		k += stream.failed ? 2u : 0u;
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_polygon_iva(&stream, quad, 2, floats, iva, 0x25u);
+		k += stream.failed ? 4u : 0u;
+		check(k == 7u,
+		      "quantum refusals: quads %% 4, quad strips >= 4 and even, polygons >= 3");
+		stream.failed = 0;
+	}
+
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);
 	return failures ? 1 : 0;

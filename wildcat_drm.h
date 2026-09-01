@@ -9,7 +9,12 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	50	/* ABI 1.50: sphere/normal/reflection
+#define DRM_WILDCAT_ABI_MINOR	51	/* ABI 1.51: native quads, quad strips
+					 * and GL_POLYGON -- the vendor begin
+					 * words -- with routine 0x25 for the
+					 * non-FILL polygon
+					 * (DRM_WILDCAT_FEATURE_NGON). */
+					/* ABI 1.50: sphere/normal/reflection
 					 * texture-coordinate generation on the
 					 * geometry engine
 					 * (DRM_WILDCAT_FEATURE_TEXGEN). */
@@ -460,6 +465,33 @@
  */
 #define DRM_WILDCAT_FEATURE_TEXGEN		(1ULL << 36)
 /*
+ * ABI 1.51: quads, quad strips and GL_POLYGON as NATIVE primitives -- the
+ * vendor's own begin headers (__TCBeginHeaders@00233a1c, read from the
+ * binary):
+ *
+ *   QUADS       {0x6201736f, (exec & 0x8ffffbfe) | iva | 4n, verts, 0x61c00000}
+ *   QUAD_STRIP  {0x61818377, ... | 2n (n >= 2), ...}
+ *   POLYGON     {0x62019252, ... | n (n >= 3), ...}
+ *
+ * exactly the triangle-list framing with a different header word: the engine
+ * reads the primitive type from the header, so a LINE/POINT polygon mode
+ * draws a quad's four edges with no diagonal and an n-gon's perimeter only.
+ * __TC3FillVertexExecAddressTable@001399ba assigns quads and quad strips THE
+ * SAME execution word as triangles in every state, and the polygon slot too
+ * while both faces are FILL; a non-FILL polygon runs routine 0x25
+ * (0x79400401), which this ABI installs as the whole-submission table image
+ * exactly like the clip routine 0x24 -- legitimate because such a submission
+ * carries only polygon primitives (the client cuts the batch).
+ *
+ * Held to the glwcpoly-measured class: unlit, untextured or one ordinary 2D
+ * unit, no texgen, fog beside the ordinary rules, no multisampling, no user
+ * clipping, and the ABI 1.43 polygon-mode requirements (line/point raster
+ * state in the stream) apply unchanged.  Batch-split polygons would need the
+ * vendor's edge flags (dwFormatMask 0x100); refused instead -- a polygon must
+ * fit one primitive packet, and the client keeps bigger ones on the CPU.
+ */
+#define DRM_WILDCAT_FEATURE_NGON		(1ULL << 37)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -895,6 +927,13 @@ struct drm_wildcat_2d_upload {
  * under texturing; D4 = 0x8281; D8 = 0x81; DC = 0), and the close.
  */
 #define DRM_WILDCAT_CMD_STATE_LIGHTSTAGE	27
+/*
+ * ABI 1.51.  The three n-gon primitive classes -- triangle-list framing with
+ * the vendor's own begin header per class; see DRM_WILDCAT_FEATURE_NGON.
+ */
+#define DRM_WILDCAT_CMD_PRIM_QUADS		28
+#define DRM_WILDCAT_CMD_PRIM_QUAD_STRIP		29
+#define DRM_WILDCAT_CMD_PRIM_POLYGON		30
 
 /*
  * Typed entries one DRAW may carry.

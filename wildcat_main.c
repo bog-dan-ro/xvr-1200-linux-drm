@@ -594,6 +594,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX |
 				  DRM_WILDCAT_FEATURE_COPY_ZOOM |
 				  DRM_WILDCAT_FEATURE_TEXGEN |
+				  DRM_WILDCAT_FEATURE_NGON |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -899,6 +900,9 @@ struct wc_cmd_validation {
 	bool modelview;
 	/* ABI 1.50: a STATE_NORMALMATRIX entry was seen; texgen requires it. */
 	bool normal_matrix;
+	/* ABI 1.51: the entry being validated is a non-FILL GL_POLYGON, whose
+	 * routine 0x25 becomes the whole-submission table image. */
+	bool ngon_polygon_25;
 	bool point_raster_seen;
 	bool line_raster_seen;
 	bool line_quality_seen;
@@ -1079,6 +1083,18 @@ required:
 		    validation->clip_mode == 0xe4u)
 			return -EINVAL;
 		function = validation->lit_exec;
+	}
+	/*
+	 * ABI 1.51: a non-FILL GL_POLYGON runs routine 0x25 -- installed as
+	 * the whole-submission image like 0x24, legitimate because the batch
+	 * carries only polygon primitives (any other class in the same
+	 * submission demands a different image and the pin below refuses).
+	 */
+	if (validation->ngon_polygon_25) {
+		if (validation->multisample_enabled ||
+		    validation->clip_mode == 0xe4u || validation->lit)
+			return -EINVAL;
+		function = 0x25u;
 	}
 	if (validation->required_execute_function &&
 	    validation->required_execute_function != function)
@@ -2650,9 +2666,15 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES:
 	case DRM_WILDCAT_CMD_PRIM_POINTS:
 	case DRM_WILDCAT_CMD_PRIM_LINES:		/* begin + verts + 0x61c00000 */
+	case DRM_WILDCAT_CMD_PRIM_QUADS:	/* ABI 1.51: same framing, the */
+	case DRM_WILDCAT_CMD_PRIM_QUAD_STRIP:	/* vendor's own begin header */
+	case DRM_WILDCAT_CMD_PRIM_POLYGON:	/* per class (00233a1c) */
 		if (n < 3 ||
 		    hdr != (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? 0x6201433a :
 			   e->type == DRM_WILDCAT_CMD_PRIM_POINTS ? 0x62810300 :
+			   e->type == DRM_WILDCAT_CMD_PRIM_QUADS ? 0x6201736f :
+			   e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ? 0x61818377 :
+			   e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ? 0x62019252 :
 			   0x62811315) ||
 		    wc_cmd_word(cmd, off + n - 1) != 0x61c00000)
 			return -EINVAL;
@@ -2777,6 +2799,33 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (has_normal != ((lit || validation->texgen) &&
 				   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 			return -EINVAL;
+		/*
+		 * ABI 1.51: the n-gon classes are held to the glwcpoly-measured
+		 * state family -- unlit, no texgen, untextured or one ordinary
+		 * 2D unit, no multisampling or user clipping; a POLYGON's two
+		 * faces must agree (routine 0x25 was measured same-face only).
+		 */
+		if ((e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
+		     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
+		     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
+		    (lit || validation->texgen ||
+		     validation->clip_mode == 0xe4u ||
+		     (validation->msaa_visual &&
+		      validation->multisample_enabled) ||
+		     validation->texture_units == 2 ||
+		     (validation->texture_bound &&
+		      validation->texture_vertex_mode != 0x00060000u) ||
+		     (e->type == DRM_WILDCAT_CMD_PRIM_POLYGON &&
+		      validation->polygon_front != validation->polygon_back)))
+			return -EINVAL;
+		/* The non-FILL polygon's routine 0x25 is the whole-submission
+		 * table image, decided inside wc_cmd_validate_msaa_primitive
+		 * exactly like the clip routine 0x24.  Explicit LINE/POINT
+		 * witnesses only -- both faces already agree above. */
+		validation->ngon_polygon_25 =
+			e->type == DRM_WILDCAT_CMD_PRIM_POLYGON &&
+			(validation->polygon_front == 0x00800001u ||
+			 validation->polygon_front == 0x00800000u);
 		validation->lit = lit;
 		validation->lit_exec = exec_fn;
 		if (wc_cmd_validate_msaa_primitive(validation, &msaa_exec))
@@ -2803,9 +2852,25 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * 0x1c012801 / 0x1c811003 / 0x1c014001 packets, which the CLIPCULL
 		 * and RASTER classes above already carry.
 		 */
-		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES) {
+		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+		    e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
+		    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
+		    e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) {
 			u32 tri_fn = exec_fn;
 
+			/*
+			 * ABI 1.51: __TC3FillVertexExecAddressTable assigns
+			 * quads and quad strips THE SAME execution word as
+			 * triangles in every state, and the polygon slot too
+			 * while both faces are FILL, so the whole triangle
+			 * routing chain below applies verbatim.  The one
+			 * exception is the non-FILL polygon: routine 0x25.
+			 */
+			if (validation->ngon_polygon_25) {
+				if (tri_fn != 0x25u)
+					return -EINVAL;
+				goto ngon_count;
+			}
 			/*
 			 * ABI 1.42: a clipped draw runs routine 0x24 and carries
 			 * the ids it displaced in register 41; those must be the
@@ -2939,7 +3004,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 */
 				return -EINVAL;
 			}
-			if (!count || count % 3 || count > 510)
+ngon_count:
+			/* ABI 1.51: each class's own vertex quantum inside the
+			 * 9-bit count field. */
+			if (e->type == DRM_WILDCAT_CMD_PRIM_QUADS ?
+			    (!count || count % 4 || count > 508) :
+			    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ?
+			    (count < 4 || count % 2 || count > 510) :
+			    e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ?
+			    (count < 3 || count > 511) :
+			    (!count || count % 3 || count > 510))
 				return -EINVAL;
 			/*
 			 * ABI 1.43 polygon mode.  A LINE face draws the triangle's
