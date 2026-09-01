@@ -69,8 +69,18 @@ cat $STATE 2>/dev/null || echo "(no debugfs state)"
 rm -f "$LOG"
 # Q2PRE goes in FRONT of the map command: Quake II applies "+set" in order, so
 # anything that must be true before the level loads has to precede it.
+#
+# THE CANONICAL RENDER CONFIG IS PINNED HERE, not trusted to config.cfg
+# (Quake II archives these and rewrites the file on every exit, so a stray
+# hand run would silently change what the gate measures):
+#   gl1_multitexture 1  -- single-pass world on two native units.  The old
+#       forced 0 predates two-unit support; with the REPLACE-form recognizer
+#       (2026-09-01) the whole world runs native single-pass: 25.5 -> 32.3
+#       fps, culling on, demo completing.
+#   gl1_overbrightbits 0 -- its GL_COMBINE env has no native shape and
+#       diverts; 0 is also yquake2's default.
 Q2W="$W" Q2H="$H" \
-	Q2ARGS="$Q2PRE +set timedemo 1 +demomap $DEMO" WCENV="$EXTRA" \
+	Q2ARGS="+set gl1_multitexture 1 +set gl1_overbrightbits 0 $Q2PRE +set timedemo 1 +demomap $DEMO" WCENV="$EXTRA" \
 	setsid "$HERE"/q2run1.sh >"$LOG" 2>&1 </dev/null &
 #
 # HARD CAP: never let a client sit on the screen longer than Q2CAP seconds of
