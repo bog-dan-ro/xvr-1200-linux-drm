@@ -129,7 +129,7 @@ int main(void)
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
-		"culled", "spot", "localviewer", "normalize"
+		"culled", "spot", "localviewer", "twosided", "normalize"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -144,22 +144,22 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 14; /* normalize is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 15; /* normalize is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 15; k++)
+		for (k = 0; k < 16; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 15) {
+		if (k == 16) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
-					"rotated, culled, spot, normalize or "
-					"localviewer\n");
+					"rotated, culled, spot, localviewer, "
+					"normalize or twosided\n");
 			return 2;
 		}
 		arm_first = k;
@@ -350,7 +350,7 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 14: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
+		case 15: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
 			 * engine's normalize is a table rsqrt (~14% off a non-unit
 			 * normal, A15 section 9.4), so a GL_NORMALIZE draw must
 			 * fall back to the exact CPU path; gaterun.sh asserts
@@ -492,6 +492,54 @@ int main(void)
 			glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_FALSE);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, blk4);
 			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+			break;
+		}
+		case 14: {	/* twosided: ABI 1.48 -- GL_LIGHT_MODEL_TWO_SIDE
+				 * on routine 0x22 (reg 27 bit 8, cull control
+				 * 0x200, the BDU back pairs).  Front face takes
+				 * the front diffuse, the back face the BACK
+				 * diffuse with the negated normal. */
+			static const GLfloat mf[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat mb[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+			static const GLfloat blk4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat wht4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+			glDisable(GL_COLOR_MATERIAL);
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			glMaterialfv(GL_FRONT, GL_DIFFUSE, mf);
+			glMaterialfv(GL_BACK, GL_DIFFUSE, mb);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
+			/* front: N.L = 1 on the front diffuse -> red 255. */
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(255, 0, 0, "two-sided: front face, front diffuse");
+			/* back (CW winding): GL negates the normal, N.L = 1 on
+			 * the BACK diffuse -> green 255. */
+			glFrontFace(GL_CW);
+			draw_quad(0.0f, 0.0f, -1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(0, 255, 0, "two-sided: back face, back diffuse");
+			glFrontFace(GL_CCW);
+			/* And WITH face culling: the same 0x22 must both cull
+			 * the back face away and light the front per face. */
+			{
+				int cg = getenv("GLWCLIGHT_GREY") ? 64 : 0;
+
+				glEnable(GL_CULL_FACE);
+				draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+				expect_rgb(255, 0, 0,
+					   "two-sided + cull: front face lit");
+				glFrontFace(GL_CW);
+				draw_quad(0.0f, 0.0f, -1.0f, 1.0f, 1.0f, 1.0f);
+				expect_rgb(cg, cg, cg,
+					   "two-sided + cull: back face culled");
+				glFrontFace(GL_CCW);
+				glDisable(GL_CULL_FACE);
+			}
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, wht4);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
+			glEnable(GL_COLOR_MATERIAL);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
 		}

@@ -853,6 +853,7 @@ struct wc_cmd_validation {
 	bool lights_attenuated;	/* ABI 1.48: any live words 19..21 */
 	bool lights_spot;	/* ABI 1.48: any live word 7 or 11 */
 	bool lights_local_viewer;	/* ABI 1.48: register 27 bit 2 */
+	bool lights_two_sided;	/* ABI 1.48: register 27 bit 8 */
 	/* ABI 1.44: the primitive being validated is lit; its routine id goes
 	 * into the execute table like the clip routine does. */
 	bool lit;
@@ -1456,8 +1457,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * bit 2 is the LOCAL VIEWER (the engine computes the
 			 * per-vertex half with the viewer at the object-space
 			 * origin -- glwclight's localviewer arm). */
-			if (glc & ~0x0000f8f5u)
+			/* ABI 1.48: bit 8 is two-sided lighting -- the
+			 * cull-class routines compute the facing and the BDU
+			 * back pairs carry the back material. */
+			if (glc & ~0x0000f9f5u)
 				return -EINVAL;
+			validation->lights_two_sided = (glc & 0x100u) != 0;
 			validation->light_count = (glc >> 11) & 0x1fu;
 			if (validation->light_count > 8u)
 				return -EINVAL;
@@ -2775,7 +2780,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					0x83u : 0x81u;
 				bool complex_form =
 					validation->light_count != 1 ||
-					want_fn != 0x81u;
+					want_fn != 0x81u ||
+					/* ABI 1.48: the two-sided class. */
+					validation->lights_two_sided;
 
 				if (!has_normal || validation->fog ||
 				    validation->clip_mode == 0xe4u ||
@@ -2794,12 +2801,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				if (complex_form ?
 				    /* 0x22 is the culled twin: it culls via
 				     * register 122's discard codes, which the
-				     * client emits beside it (A15 s9.6). */
-				    ((tri_fn != 0x20 && tri_fn != 0x22) ||
+				     * client emits beside it (A15 s9.6); a
+				     * two-sided draw needs the facing test the
+				     * cull-class routines carry (A15 s9.9). */
+				    (((validation->lights_two_sided ?
+				       tri_fn != 0x22 :
+				       tri_fn != 0x20 && tri_fn != 0x22)) ||
 				     texcoords != 3u) :
 				    (validation->texture_bound ?
-				     (tri_fn != 0x13 && tri_fn != 0x1d) :
-				     (tri_fn != 0x12 && tri_fn != 0x18)))
+				     (validation->lights_two_sided ?
+				      tri_fn != 0x1d :
+				      tri_fn != 0x13 && tri_fn != 0x1d) :
+				     (validation->lights_two_sided ?
+				      tri_fn != 0x18 :
+				      tri_fn != 0x12 && tri_fn != 0x18)))
 					return -EINVAL;
 			} else if (validation->msaa_visual &&
 			    validation->multisample_enabled) {
@@ -3240,14 +3255,31 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		static const u32 modes[] = { 0x01, 0x04, 0x05, 0x10, 0x40 };
 		bool ok = false;
 
-		if (n != 21 ||
-		    (wc_cmd_word(cmd, off) & ~0xffu) != 0x51000000u ||
-		    wc_cmd_word(cmd, off + 1) != 0 ||
-		    wc_cmd_word(cmd, off + 2) != 0x30005603u ||
-		    wc_cmd_word(cmd, off + 6) != 0x30006604u ||
-		    wc_cmd_word(cmd, off + 11) != 0x30007603u ||
-		    wc_cmd_word(cmd, off + 15) != 0x30008603u ||
-		    wc_cmd_word(cmd, off + 19) != 0x30009601u)
+		if ((wc_cmd_word(cmd, off) & ~0xffu) != 0x51000000u ||
+		    wc_cmd_word(cmd, off + 1) != 0)
+			return -EINVAL;
+		if (n == 21) {
+			if (wc_cmd_word(cmd, off + 2) != 0x30005603u ||
+			    wc_cmd_word(cmd, off + 6) != 0x30006604u ||
+			    wc_cmd_word(cmd, off + 11) != 0x30007603u ||
+			    wc_cmd_word(cmd, off + 15) != 0x30008603u ||
+			    wc_cmd_word(cmd, off + 19) != 0x30009601u)
+				return -EINVAL;
+		} else if (n == 40) {
+			/* ABI 1.48 two-sided: the both-faces set then the BACK
+			 * overrides (__TCSetCurrentInVertex's nibble-4 ids). */
+			if (wc_cmd_word(cmd, off + 2) != 0x30005603u ||
+			    wc_cmd_word(cmd, off + 6) != 0x30006604u ||
+			    wc_cmd_word(cmd, off + 11) != 0x30007603u ||
+			    wc_cmd_word(cmd, off + 15) != 0x30008603u ||
+			    wc_cmd_word(cmd, off + 19) != 0x30009601u ||
+			    wc_cmd_word(cmd, off + 21) != 0x30005403u ||
+			    wc_cmd_word(cmd, off + 25) != 0x30006404u ||
+			    wc_cmd_word(cmd, off + 30) != 0x30007403u ||
+			    wc_cmd_word(cmd, off + 34) != 0x30008403u ||
+			    wc_cmd_word(cmd, off + 38) != 0x30009401u)
+				return -EINVAL;
+		} else
 			return -EINVAL;
 		mask = wc_cmd_word(cmd, off) & 0xffu;
 		if (!mask)

@@ -640,6 +640,7 @@ struct wc3c_fragment_state {
 #define WC3C_POLYGON_POINT		2u
 
 struct wc3c_cull_state {
+	int two_sided_light;	/* ABI 1.48: GL_LIGHT_MODEL_TWO_SIDE */
 	int enabled;		/* GL_CULL_FACE */
 	int cull_front;		/* glCullFace(GL_FRONT); otherwise GL_BACK */
 	int front_ccw;		/* glFrontFace(GL_CCW) in hardware device space */
@@ -683,9 +684,12 @@ static inline uint32_t wc3c_cull_control(const struct wc3c_cull_state *cull)
 	 * not) -- differing polygon modes need the facing computed even though
 	 * nothing is culled.
 	 */
-	if (!cull || (!cull->enabled && !wc3c_polygon_two_sided(cull)))
+	if (!cull || (!cull->enabled && !wc3c_polygon_two_sided(cull) &&
+		      !cull->two_sided_light))
 		return 0;
 	base = cull->front_ccw ? 0x408000f8u : 0xc00000f8u;
+	if (cull->two_sided_light)
+		base |= 0x200u;		/* ABI 1.48: two-sided lighting */
 	if (!cull->enabled)
 		return base | 0x100u;
 	return base | (cull->cull_front ? 0x4000u : 0x15000u);
@@ -4225,6 +4229,19 @@ struct wc3c_lighting_state {
 	 * modelviews; the half words then carry the infinite-viewer value as
 	 * the placeholder. */
 	int local_viewer;
+	/*
+	 * ABI 1.48: GL_LIGHT_MODEL_TWO_SIDE -- register 27 bit 8, cull
+	 * control 0x200 (the facing is computed by the cull-class routine
+	 * 0x22 whether or not culling is on), the both-faces material set
+	 * followed by the BACK overrides (__TCSetCurrentInVertex's nibble-4
+	 * ids) into the BDU back pairs.
+	 */
+	int two_sided;
+	float back_ambient[3];
+	float back_diffuse[4];
+	float back_specular[3];
+	float back_emission[3];
+	float back_shininess;
 	uint32_t color_material_mask;
 	float ambient[3];		/* material, both faces */
 	float diffuse[4];
@@ -4290,6 +4307,9 @@ static inline void wc3c_emit_material_state(struct wc3c_stream *s,
 	wc3c_begin(s, WC3C_CMD_STATE_MATERIAL);
 	wc3c_put(s, 0x51000000u | light->color_material_mask);
 	wc3c_put(s, 0);
+	/* The BOTH-faces set (nibble 6, the ABI 1.44 block) loads front and
+	 * back alike; the two-sided form then overrides the BACK pairs with
+	 * the nibble-4 set (__TCSetCurrentInVertex's back ids). */
 	wc3c_put(s, 0x30005603u);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->ambient[i]);
@@ -4304,6 +4324,22 @@ static inline void wc3c_emit_material_state(struct wc3c_stream *s,
 		wc3c_put_f(s, light->emission[i]);
 	wc3c_put(s, 0x30009601u);
 	wc3c_put_f(s, light->shininess);
+	if (light->two_sided) {
+		wc3c_put(s, 0x30005403u);
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, light->back_ambient[i]);
+		wc3c_put(s, 0x30006404u);
+		for (i = 0; i < 4; i++)
+			wc3c_put_f(s, light->back_diffuse[i]);
+		wc3c_put(s, 0x30007403u);
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, light->back_specular[i]);
+		wc3c_put(s, 0x30008403u);
+		for (i = 0; i < 3; i++)
+			wc3c_put_f(s, light->back_emission[i]);
+		wc3c_put(s, 0x30009401u);
+		wc3c_put_f(s, light->back_shininess);
+	}
 	wc3c_end(s);
 }
 
@@ -4442,7 +4478,8 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	wc3c_put(s, 0x1c00d801);
 	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11) |
 		    (light->normalize ? 1u : 0u) |
-		    (light->local_viewer ? 4u : 0u));
+		    (light->local_viewer ? 4u : 0u) |
+		    (light->two_sided ? 0x100u : 0u));
 	wc3c_end(s);
 
 	/* Register 50: __TC3LightFunctionsTable[3] = 0x81, infinite lights;
