@@ -133,7 +133,7 @@ MODULE_PARM_DESC(swap_async, "1=queue SWAP's display-select and let the VRT inte
  * pinned, so the default is the proven drain-then-hold arm. */
 int param_swap_queue;
 module_param_named(swap_queue, param_swap_queue, int, 0644);
-MODULE_PARM_DESC(swap_queue, "1=fully asynchronous SUBMIT_SWAP (flush+drain-read as ring jobs, no drain in the ioctl); 0=drain and render-finish in the ioctl, then hold the FILL (default)");
+MODULE_PARM_DESC(swap_queue, "0=drain+finish in the ioctl then hold the FILL (default, proven); 3=queued swap, the WORKER runs the finish triplet at the quiesced boundary (client never blocks); 1/2=broken diagnostics kept for the record (1 chains the triplet and wedges; 2 skips the flush and presents dirty caches)");
 
 /* occlusion_probe=1: reset and read the geometry depth-visibility bits through
  * Solaris' ordered DMA path.  This is a debug measurement of whether any
@@ -4721,6 +4721,9 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   div_u64(wc->swap_async_hold_ns / 1000,
 			   wc->swap_async_vrt + wc->swap_async_forced) : 0ull,
 		   param_swap_async);
+	seq_printf(m,
+		   "swap_worker       %u finish triplets run at the quiesced boundary, %u gave up\n",
+		   wc->swap_worker_runs, wc->swap_worker_gaveup);
 	seq_printf(m,
 		   "hold_waiters      %u producers slept for a held swap, %llu us total, %llu us avg\n",
 		   wc->hold_waiters, div_u64(wc->hold_wait_ns, 1000),

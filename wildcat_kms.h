@@ -577,6 +577,24 @@ struct wildcat_device {
 	bool ring_held_fresh;
 	u64 ring_held_seq;
 	u32 swap_async_notready;	/* edges skipped: work before the FILL */
+	/*
+	 * swap_queue=3, the WORKER TRIPLET.  The flush/DB-read pair may only
+	 * run against a quiesced engine (the triplet law, campaign findings
+	 * section 10), and the queued swap's whole point is that no CLIENT
+	 * waits for that quiesce.  So the swap ioctl hold-appends the FILL
+	 * unflushed and queues this worker, which polls (mutex-free) for the
+	 * ring to retire to the boundary and the register ladder to read
+	 * idle -- the engine getting there on its own -- then takes dma_mutex
+	 * briefly and runs the DEDICATED finish pair in exactly the sync
+	 * path's proven idle context.  Only a flushed hold may be released;
+	 * every readiness check requires ring_held_flushed, so an unflushed
+	 * hold can never flip with dirty span caches (the =2a partial-frame
+	 * bug), and a worker failure surfaces as a loud drain timeout rather
+	 * than a silent wrong frame.
+	 */
+	bool ring_held_flushed;
+	struct work_struct swap_flush_work;
+	u32 swap_worker_runs, swap_worker_gaveup;
 	u32 swap_async_vrt;		/* holds released by the VRT interrupt */
 	u32 swap_async_forced;		/* holds released by a blocked producer */
 	u64 swap_async_hold_ns;
@@ -760,6 +778,8 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 		       u32 len, u32 tbus, u32 ctrl_extra);
 void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev);
 void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev);
+void wc_swap_flush_work_init(struct wildcat_device *wc);
+void wc_swap_flush_work_cancel(struct wildcat_device *wc);
 int wc_enable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_disable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_dma_fence_test(struct wildcat_device *wc);

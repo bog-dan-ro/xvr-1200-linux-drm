@@ -518,6 +518,13 @@ int main(int argc, char **argv)
 			break;
 		}
 		draw_frame(cycle);
+		/* Bisection knob for the queued-swap bring-up: finishing HERE
+		 * means the swap ioctl runs against an already-idle engine, so
+		 * a frame that only survives with EGL_PREFINISH=1 is being
+		 * damaged by something the swap ioctl does while the frame is
+		 * still in flight. */
+		if (getenv("EGL_PREFINISH"))
+			glFinish();
 		if (!eglSwapBuffers(display, surface)) {
 			egl_fail("eglSwapBuffers");
 			failures++;

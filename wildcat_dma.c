@@ -89,10 +89,15 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 	 * NEXTCB := the FILL, GO, nothing zeroed.
 	 */
 	if (cb_bus && wc->ring_head != wc->ring_tail) {
-		if (wc->ring_held_fresh) {
-			writel(0, wc->regs + WC_DMA_CURCB);
-			writel(0, wc->regs + WC_DMA_STATUS1);
-		}
+		/*
+		 * ALWAYS the vendor's fresh-chain start form (Status0/1 := 0,
+		 * CB -> NEXTCB, GO): every release now runs against a
+		 * four-rung-verified parked engine, so the zeroing is safe --
+		 * and the mid-chain kick form was the last asymmetry standing
+		 * between the proven synchronous swap and the queued one.
+		 */
+		writel(0, wc->regs + WC_DMA_CURCB);
+		writel(0, wc->regs + WC_DMA_STATUS1);
 		writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
 		readl(wc->regs + WC_DMA_CTRL);	/* posted-write flush */
 		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
@@ -155,6 +160,7 @@ static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 		wc->ring_held = false;
 		wc->ring_held_cb = 0;
 		wc->ring_held_seq = 0;
+		wc->ring_held_flushed = false;
 		wc->swap_vrt_armed = false;
 		for (pos = wc->ring_tail; pos != wc->ring_head; pos++) {
 			struct wc_job *job = &wc->ring_job[pos & WC_RING_MASK];
@@ -338,6 +344,18 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	ktime_t entered = ktime_get();
 	u32 status;
 
+	/*
+	 * NEVER read a wedged engine's registers, even here.  A wedged
+	 * Wildcat can stop answering MMIO altogether, and this shared line
+	 * keeps firing for the OTHER device -- the 2026-09-01 panic trace is
+	 * exactly this read (`wc_irq+0x9c`) taking the Cheetah deferred error
+	 * from the idle CPU.  This closes the post-detection window; the
+	 * detection-to-flag gap (a drain timeout is what usually detects the
+	 * wedge) cannot be closed on sparc64, only shrunk.
+	 */
+	if (atomic_read(&wc->engine_wedged))
+		return IRQ_NONE;
+
 	spin_lock(&wc->irq_lock);
 	status = readl(wc->regs + WC_INTR_STATUS);
 	wc->last_irq_status = status;
@@ -402,7 +420,8 @@ static irqreturn_t wc_irq(int irq, void *arg)
 				 * take the next edge, exactly like a late one.
 				 */
 				wc_ring_reap(wc);
-				ready = wc->ring_tail == wc->ring_held_pos &&
+				ready = wc->ring_held_flushed &&
+					wc->ring_tail == wc->ring_held_pos &&
 					!readl(wc->regs + WC_DMA_NEXTCB) &&
 					!(readl(wc->regs + WC_DMA_CTRL) &
 					  WC_DMA_BUSY) &&
@@ -410,7 +429,9 @@ static irqreturn_t wc_irq(int irq, void *arg)
 					 WC_STATUS_DONE) &&
 					(readl(wc->regs + WC_PY_GRFSTAT) &
 					 WC_GRFSTAT_IN_MASK) ==
-					WC_GRFSTAT_IN_EMPTY;
+					WC_GRFSTAT_IN_EMPTY &&
+					(readl(wc->regs + WC_TC_STAT) &
+					 WC_TC_STAT_IDLE);
 				if (late || !ready) {
 					/* Hold for the next edge.  A dropped
 					 * frame is invisible; a torn one is the
@@ -918,7 +939,7 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
  * this links normally and therefore executes after the flip.
  */
 static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
-				       u64 sequence)
+				       u64 sequence, bool flushed)
 {
 	unsigned int slot = wc->ring_head & WC_RING_MASK;
 	struct wc_job *job = &wc->ring_job[slot];
@@ -944,12 +965,89 @@ static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
 	wc->ring_held_pos = wc->ring_head;
 	wc->ring_held_fresh = wc->ring_head == wc->ring_tail;
 	wc->ring_held_seq = sequence;
+	/* Only a flushed hold may be released; see the field's comment.  The
+	 * drained arms hold AFTER their finish pair ran, so they hold flushed;
+	 * the worker triplet holds unflushed and its worker sets it. */
+	wc->ring_held_flushed = flushed;
 	wc->ring_held_at = ktime_get();
 	wc->ring_head++;
 	wc->ring_submitted++;
 }
 
 void wc_ring_drain(struct wildcat_device *wc);	/* defined below */
+static int wc_3d_render_finish_locked(struct wildcat_device *wc);
+
+/*
+ * The worker half of swap_queue=3; see the ring_held_flushed comment in
+ * wildcat_kms.h and campaign findings section 10.  Phase 1 polls WITHOUT
+ * dma_mutex -- producers must stay free to append (they park behind the
+ * boundary) -- until the engine retires the frame and quiesces on its own:
+ * ring at the boundary, DMA parked, WC_STATUS_DONE, GRFSTAT input FIFO
+ * empty.  That state is STABLE once reached (appends never start a held
+ * chain, and no release path accepts an unflushed hold), so phase 2 takes
+ * dma_mutex briefly and runs the dedicated finish pair in exactly the sync
+ * path's proven idle context, then marks the hold flushed for the VRT
+ * release.
+ */
+static void wc_swap_flush_worker(struct work_struct *work)
+{
+	struct wildcat_device *wc =
+		container_of(work, struct wildcat_device, swap_flush_work);
+	unsigned long flags;
+	unsigned int i;
+	bool quiesced = false;
+
+	for (i = 0; i < 5000; i++) {
+		if (!READ_ONCE(wc->ring_held) ||
+		    READ_ONCE(wc->ring_held_flushed) ||
+		    wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
+			return;
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_reap(wc);
+		quiesced = wc->ring_tail == wc->ring_held_pos &&
+			   !readl(wc->regs + WC_DMA_NEXTCB) &&
+			   !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
+			   (readl(wc->regs + WC_STATUS) & WC_STATUS_DONE) &&
+			   (readl(wc->regs + WC_PY_GRFSTAT) &
+			    WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY &&
+			   (readl(wc->regs + WC_TC_STAT) & WC_TC_STAT_IDLE);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (quiesced)
+			break;
+		usleep_range(100, 200);
+	}
+	if (!quiesced) {
+		/* Leave the hold UNFLUSHED: it can never release, and the
+		 * next drain times out LOUDLY instead of flipping a frame
+		 * with dirty span caches. */
+		wc->swap_worker_gaveup++;
+		drm_warn(&wc->drm,
+			 "swap flush worker: engine never quiesced at the boundary\n");
+		return;
+	}
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->ring_held) && !wc->ring_held_flushed &&
+	    wc->ring_tail == wc->ring_held_pos &&
+	    !wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping)) {
+		wc_write_gsr(wc, wc->gsr_main);
+		if (!wc_3d_render_finish_locked(wc)) {
+			WRITE_ONCE(wc->ring_held_flushed, true);
+			wc->swap_worker_runs++;
+		}
+	}
+	mutex_unlock(&wc->dma_mutex);
+}
+
+void wc_swap_flush_work_init(struct wildcat_device *wc)
+{
+	INIT_WORK(&wc->swap_flush_work, wc_swap_flush_worker);
+}
+
+void wc_swap_flush_work_cancel(struct wildcat_device *wc)
+{
+	cancel_work_sync(&wc->swap_flush_work);
+}
 
 /* Caller holds dma_mutex and has drained any ring jobs.  RHEL3 emits this
  * transition through the direct JFB FIFO, not inside an image-write DMA
@@ -1120,12 +1218,14 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 		for (r = 0; r < 5000 && READ_ONCE(wc->ring_held); r++) {
 			spin_lock_irqsave(&wc->irq_lock, flags);
 			wc_ring_reap(wc);
-			ready = wc->ring_tail == wc->ring_held_pos &&
+			ready = wc->ring_held_flushed &&
+				wc->ring_tail == wc->ring_held_pos &&
 				!readl(wc->regs + WC_DMA_NEXTCB) &&
 				!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
 				(readl(wc->regs + WC_STATUS) & WC_STATUS_DONE) &&
 				(readl(wc->regs + WC_PY_GRFSTAT) &
-				 WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY;
+				 WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY &&
+				(readl(wc->regs + WC_TC_STAT) & WC_TC_STAT_IDLE);
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 			if (ready || wc_engine_is_wedged(wc))
 				break;
@@ -1143,13 +1243,14 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 					udelay(1);
 				}
 			spin_lock_irqsave(&wc->irq_lock, flags);
-			if (wc->ring_held &&
+			if (wc->ring_held && wc->ring_held_flushed &&
 			    wc->ring_tail == wc->ring_held_pos &&
 			    !readl(wc->regs + WC_DMA_NEXTCB) &&
 			    !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
 			    (readl(wc->regs + WC_STATUS) & WC_STATUS_DONE) &&
 			    (readl(wc->regs + WC_PY_GRFSTAT) &
-			     WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY)
+			     WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY &&
+			    (readl(wc->regs + WC_TC_STAT) & WC_TC_STAT_IDLE))
 				wc_ring_release_held(wc, false);
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
@@ -4593,7 +4694,14 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			ret = -EIO;
 			goto out;
 		}
-		wc_write_gsr(wc, wc->gsr_main);	/* as wc_3d_submit does */
+		/*
+		 * NO GSR WRITE HERE.  The frame's stream is still executing;
+		 * GSR is the ROUTE, and touching it mid-stream drops one
+		 * Cougar's spans -- the deterministic top-half loss eglgbmswap
+		 * kept showing (the two rasterizers split the screen).  The
+		 * flush worker writes gsr_main after the quiesce, exactly
+		 * where the synchronous arm writes it.
+		 */
 
 		/*
 		 * swap_queue=2: the CACHE-FLUSH FRAME is chained, the DB READ
@@ -4612,7 +4720,15 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		 * vendor's own drain polls, run by the interrupt instead of a
 		 * blocked client).
 		 */
-		if (seq) {
+		/*
+		 * CHAINED flush/read belong to the =1 diagnostic ONLY -- both
+		 * halves of the triplet wedge mid-chain (=1: the read blocks
+		 * the DMA engine; =2b: the flush's read-request word jams
+		 * unconsumed).  =2 chains nothing (its partial frames are the
+		 * documented dirty-cache negative); =3 chains nothing either
+		 * and instead queues the flush worker after the hold below.
+		 */
+		if (seq && READ_ONCE(param_swap_queue) == 1) {
 			ret = wc_ring_reserve_locked(wc, &slot);
 			if (ret)
 				goto out;
@@ -4628,15 +4744,6 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 					      WC_TBUS_FIFO, WC_JOB_SCANOUT, 0);
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 
-			/* The ordered read: it can only complete after the
-			 * flush ahead of it, exactly the dedicated finish
-			 * chain's cb0->cb1 ordering, now expressed in the
-			 * ring.  Its payload buffer is its own slot's.
-			 * =2 SKIPS IT: this read BLOCKS the DMA engine until
-			 * fragments drain, which is the =1 wedge; the VRT
-			 * release's register ladder is =2's completion proof. */
-			if (READ_ONCE(param_swap_queue) == 2)
-				goto fill;
 			ret = wc_ring_reserve_locked(wc, &slot);
 			if (ret)
 				goto out;
@@ -4648,7 +4755,6 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
 
-fill:
 		ret = wc_ring_reserve_locked(wc, &slot);
 		if (ret)
 			goto out;
@@ -4660,8 +4766,11 @@ fill:
 			goto out;
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32),
-					   seq);
+					   seq,
+					   READ_ONCE(param_swap_queue) != 3);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (READ_ONCE(param_swap_queue) == 3)
+			queue_work(system_unbound_wq, &wc->swap_flush_work);
 		wc->swap_vblank_hits++;
 		queued_async = true;
 	} else if (param_swap_vblank && param_swap_async && wc->ring_ok &&
@@ -4699,8 +4808,9 @@ fill:
 		if (ret)
 			goto out;
 		spin_lock_irqsave(&wc->irq_lock, flags);
-		/* Publishing here means the hold carries no sequence. */
-		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32), 0);
+		/* Publishing here means the hold carries no sequence; the finish
+		 * pair just ran, so the hold is flushed. */
+		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32), 0, true);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		wc->swap_vblank_hits++;
 		wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
@@ -6102,6 +6212,7 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 	mutex_init(&wc->dma_mutex);
 	init_completion(&wc->dma_done);
 	init_waitqueue_head(&wc->ring_wq);
+	wc_swap_flush_work_init(wc);
 	init_waitqueue_head(&wc->submit_wq);	/* native 3D DMA-consumed fence */
 	atomic_set(&wc->engine_wedged, 0);
 
@@ -6196,6 +6307,9 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	int i;
 
 	WRITE_ONCE(wc->dma_stopping, true);
+	/* The swap flush worker checks dma_stopping and bails; wait it out
+	 * before the ring and the dedicated CBs it touches are torn down. */
+	wc_swap_flush_work_cancel(wc);
 
 	/* Where SUBMIT_SWAP's time actually went, reported once per module life
 	 * because there is nowhere else to put it: a per-swap print would bury

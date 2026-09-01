@@ -402,6 +402,17 @@
 #define WC_PY_GRFSTAT		0x3014
 #define WC_GRFSTAT_IN_MASK	0x3ffu
 #define WC_GRFSTAT_IN_EMPTY	0x100u
+/*
+ * The vendor drain ladder's LAST rung, reg[0x1004] in the RHEL3 kernel's
+ * index space = BAR offset 0x4010: bit 2 set = idle.  Probe-read twice on
+ * this board 2026-09-01 (0x00000c05 both times).  The other three rungs
+ * (DMA parked, GRFSTAT input FIFO empty, WC_STATUS_DONE) can ALL read idle
+ * while a rasterizer sweep is still in flight -- a bottom-up clear released
+ * against was cut mid-sweep (eglgbmswap frame 2) -- so a hold release
+ * without this rung presents partial frames.
+ */
+#define WC_TC_STAT		0x4010
+#define WC_TC_STAT_IDLE		0x4u
 
 #define WC_DMA_CTRL		0x3040	/* write WC_DMA_GO to start; bit2 = busy */
 #define WC_DMA_CURCB		0x3044	/* executing/last CB bus addr (:=0 pre-GO) */
