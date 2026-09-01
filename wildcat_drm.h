@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	47	/* ABI 1.47: the asynchronous SUBMIT_SWAP
+#define DRM_WILDCAT_ABI_MINOR	48	/* ABI 1.48: the complex lit routine class
 					 * (DRM_WILDCAT_FEATURE_ASYNC_SWAP);
 					 * out_sequence publishes at the
 					 * present, not at ioctl return. */
@@ -382,6 +382,34 @@
  * The synchronous poll arm (swap_async=0, or no armed VRT) is unchanged.
  */
 #define DRM_WILDCAT_FEATURE_ASYNC_SWAP		(1ULL << 33)
+/*
+ * ABI 1.48: the vendor's COMPLEX lit routine class (0x20), which reads the
+ * whole light table -- two to eight lights, positional lights and attenuated
+ * lights, exact against GL on glwclight's twolights / positional /
+ * attenuated / rotated arms.  The complex form is:
+ *
+ *  - packed layout 0x7001bc00 (RGB) / 0x7001cc00 (RGBA): STR3 + colour + N3
+ *    + XYZ3.  The three texcoord words are what the routine class requires
+ *    in the vertex (A15 section 9.3): all dummies untextured, real (s,t)
+ *    plus a dummy r for the one permitted 2D unit.
+ *  - routine 0x20 in the vertex headers AND as the execute-table image;
+ *    culling is not part of this ABI (0x22 was never run), so a culled
+ *    complex draw stays on the CPU.
+ *  - the light function word is DERIVED: 0x85 when any light attenuates
+ *    (table words 19..21 live, __TC3ValidateLightParameters' dwFlags-bit-2
+ *    form), else 0x83 when any light is positional (table w word -1.0,
+ *    direction words the negated spot direction), else the 1.44 form 0x81
+ *    with light_count > 1.
+ *  - register 27 carries bit 0 (the engine's normalize) beside the count:
+ *    exact for unit normals (the rsqrt table is exact on powers of two),
+ *    and the guard that keeps GL_NORMALIZE beside a positional form from
+ *    mis-lighting.
+ *  - GL attenuates by the EYE distance: under an isotropic modelview the
+ *    client transforms lights into object space and rescales the linear /
+ *    quadratic words by s / s^2 (A15 section 9.4); anisotropic modelviews
+ *    stay on the CPU.
+ */
+#define DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX	(1ULL << 34)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

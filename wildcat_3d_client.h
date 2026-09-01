@@ -3747,7 +3747,8 @@ static inline void wc3c_emit_triangles_iva(struct wc3c_stream *s,
  * ABI 1.44: the lit layouts add the IVA normal bit (0x800) and three floats
  * between the colour and the position -- __TCCheckForIVAModeTransition
  * @001b71ac's packed order texcoord, colour, normal, position.  Lit triangle
- * lists only; the 3D/cube and two-unit layouts have no lit form in this ABI.
+ * lists only; ABI 1.48 adds the texcoords == 3 complex form below; the
+ * 3D/cube and two-unit layouts have no lit form.
  */
 static inline int wc3c_vertex_layout_normal(uint32_t texcoords, int rgba,
 					    uint32_t *floats, uint32_t *iva)
@@ -3764,6 +3765,14 @@ static inline int wc3c_vertex_layout_normal(uint32_t texcoords, int rgba,
 		*floats = rgba ? WC3C_ST_RGBA_N_FLOATS_PER_VERTEX :
 				 WC3C_ST_N_FLOATS_PER_VERTEX;
 		*iva = rgba ? 0x70014c00u : 0x70013c00u;
+		return 1;
+	}
+	if (texcoords == 3) {
+		/* ABI 1.48: the complex lit layout, STR3 + colour + N3 +
+		 * XYZ3 -- the texcoord words routine 0x20 requires in the
+		 * vertex (dummies untextured, (s,t,0) for one 2D unit). */
+		*floats = rgba ? 13u : 12u;
+		*iva = rgba ? 0x7001cc00u : 0x7001bc00u;
 		return 1;
 	}
 	return 0;
@@ -4169,6 +4178,20 @@ struct wc3c_light {
 	float ambient[3];
 	float diffuse[3];
 	float specular[3];
+	/*
+	 * ABI 1.48: a positional light.  `dir` then carries the light's
+	 * OBJECT-space position (the client transforms the eye-space value
+	 * under an isotropic modelview), the table's w word is -1.0 instead
+	 * of 0 and `half` is the negated spot direction ((0,0,1) for the GL
+	 * default) -- __TC3ValidateLightParameters' positional form exactly.
+	 * `attenuated` puts the real (c, l, q) factors in table words 19..21
+	 * (the vendor's dwFlags bit 2 form) and moves the light function to
+	 * 0x85; GL attenuates by the EYE distance, so under a scaled
+	 * modelview the linear/quadratic factors arrive pre-scaled by s/s^2.
+	 */
+	int positional;
+	int attenuated;
+	float atten[3];
 };
 
 struct wc3c_lighting_state {
@@ -4184,6 +4207,10 @@ struct wc3c_lighting_state {
 	 * bits for GL_FRONT_AND_BACK.  A tracked component comes from the
 	 * vertex colour and its material register is ignored.
 	 */
+	/* ABI 1.48: register 27 bit 0, the engine's own normalize -- exact
+	 * for unit normals (the rsqrt table is exact on powers of two), sent
+	 * with every positional/attenuated form as the GL_NORMALIZE guard. */
+	int normalize;
 	uint32_t color_material_mask;
 	float ambient[3];		/* material, both faces */
 	float diffuse[4];
@@ -4342,7 +4369,8 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->dir[i]);
-		wc3c_put(s, 0);				/* w: directional */
+		/* w: 0 directional, -1.0 positional (ABI 1.48). */
+		wc3c_put(s, lt->positional ? 0xbf800000u : 0u);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->half[i]);
 		wc3c_put(s, 0);				/* spot exponent */
@@ -4354,9 +4382,15 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		wc3c_put(s, 0);				/* pad */
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->specular[i]);
-		wc3c_put(s, 0x3f800000u);		/* constant attenuation 1 */
-		wc3c_put(s, 0);
-		wc3c_put(s, 0);
+		if (lt->attenuated) {
+			/* ABI 1.48: the vendor's dwFlags-bit-2 form. */
+			for (i = 0; i < 3; i++)
+				wc3c_put_f(s, lt->atten[i]);
+		} else {
+			wc3c_put(s, 0x3f800000u);	/* constant attenuation 1 */
+			wc3c_put(s, 0);
+			wc3c_put(s, 0);
+		}
 	}
 	if (light->count & 1u)
 		for (i = 0; i < 22; i++)
@@ -4382,16 +4416,24 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		wc3c_put_f(s, (i % 4u) ? 0.0f : 1.0f);
 	wc3c_end(s);
 
-	/* Register 27: the count in bits [15:11] beside the wrap nibble. */
+	/* Register 27: the count in bits [15:11] beside the wrap nibble;
+	 * bit 0 is the engine's normalize (ABI 1.48). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, 0x1c00d801);
-	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11));
+	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11) |
+		    (light->normalize ? 1u : 0u));
 	wc3c_end(s);
 
-	/* Register 50: __TC3LightFunctionsTable[3] = 0x81, infinite lights. */
+	/* Register 50: __TC3LightFunctionsTable[3] = 0x81, infinite lights;
+	 * ABI 1.48 rows: 0x85 attenuated, 0x83 positional.  The kernel
+	 * derives the same value from the table, so a mismatch rejects. */
+	for (l = 0, i = 0; l < light->count; l++)
+		i |= (light->lights[l].attenuated ? 2u : 0u) |
+		     (light->lights[l].positional ? 1u : 0u);
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, 0x1c019001);
-	wc3c_put(s, 0x00000081u);
+	wc3c_put(s, (i & 2u) ? 0x00000085u :
+		    (i & 1u) ? 0x00000083u : 0x00000081u);
 	wc3c_end(s);
 
 	/* Register 45: lit is 0xbd, textured lit 0xbf (A5/A7 rule, lit term). */

@@ -591,6 +591,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_USER_CLIP |
 				  DRM_WILDCAT_FEATURE_POLYGON_MODE |
 				  DRM_WILDCAT_FEATURE_LIGHTING |
+				  DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -848,6 +849,8 @@ struct wc_cmd_validation {
 	 */
 	u32 light_count;
 	u32 lights_loaded;
+	bool lights_positional;	/* ABI 1.48: any table w word -1.0 */
+	bool lights_attenuated;	/* ABI 1.48: any live words 19..21 */
 	/* ABI 1.44: the primitive being validated is lit; its routine id goes
 	 * into the execute table like the clip routine does. */
 	bool lit;
@@ -1411,8 +1414,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			/* ABI 1.44: 0x81 = __TC3LightFunctionsTable[3], infinite
 			 * lights, no GL_NORMALIZE (also [0x13], the same code
 			 * under fog -- but fog with lighting is refused below). */
+			/* ABI 1.48 adds the 0x83 (positional) and 0x85
+			 * (attenuated) rows; the primitive arm derives which
+			 * one the light table demands. */
 			if (function != 0 && function != 0x88u &&
-			    function != 0x81u)
+			    function != 0x81u && function != 0x83u &&
+			    function != 0x85u)
 				return -EINVAL;
 			validation->light_function = function;
 			validation->light_function_seen = true;
@@ -1442,7 +1449,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * two-sided flag (bit 8) and the multisample line stipple
 			 * (bit 1) are not part of this ABI.
 			 */
-			if (glc & ~0x0000f8f0u)
+			/* ABI 1.48: bit 0 is the engine's normalize (exact on
+			 * unit normals), sent with every complex lit draw. */
+			if (glc & ~0x0000f8f1u)
 				return -EINVAL;
 			validation->light_count = (glc >> 11) & 0x1fu;
 			if (validation->light_count > 8u)
@@ -2653,11 +2662,28 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			texcoords = 2;
 			has_normal = true;
 			break;
+		/*
+		 * ABI 1.48: the complex lit layout, STR3 + colour + N3 + XYZ3.
+		 * The three texcoord words are what routine 0x20 requires in
+		 * the vertex (dummies untextured, (s,t,0) for one 2D unit).
+		 */
+		case 0x7001bc00:
+			stride = 12;	/* STR3 + RGB3  + N3 + XYZ3 */
+			texcoords = 3;
+			has_normal = true;
+			break;
+		case 0x7001cc00:
+			stride = 13;	/* STR3 + RGBA4 + N3 + XYZ3 */
+			texcoords = 3;
+			has_normal = true;
+			break;
 		default:
 			return -EINVAL;
 		}
 		lit = validation->light_function_seen &&
-		      validation->light_function == 0x81u;
+		      (validation->light_function == 0x81u ||
+		       validation->light_function == 0x83u ||
+		       validation->light_function == 0x85u);
 		if (has_normal != (lit && e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 			return -EINVAL;
 		validation->lit = lit;
@@ -2719,19 +2745,28 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			}
 			if (lit) {
 				/*
-				 * ABI 1.44.  __TC3VertexFunctionTable rows: lit
-				 * 0x12, lit + texture 0x13, and 0x18 / 0x1d under
-				 * culling; the lights, both ambient registers and
-				 * the material must be in the stream and the count
-				 * loaded must be the count register 27 announces --
-				 * and be ONE: __TC3ValidateFunctions@00139acc moves
-				 * `dwActiveLightCount != 1` to the complex class
-				 * (0x20 / 0x22), so these routines read a single
-				 * light; a longer table would light light 0 only.
-				 * The states this ABI did not measure are refused:
-				 * a second unit, a 3D/cube target, fog,
+				 * ABI 1.44's simple form and ABI 1.48's complex
+				 * form.  __TC3ValidateFunctions@00139acc moves
+				 * `dwActiveLightCount != 1` (and, through
+				 * __CGValidateLighting's flags, positional and
+				 * attenuated lights) to the complex class, whose
+				 * routine 0x20 reads the whole table; the light
+				 * function is DERIVED from the table the stream
+				 * loaded (0x85 attenuated, 0x83 positional,
+				 * 0x81 plain) so a mismatched function word can
+				 * never mis-light.  Culling's 0x22 was never
+				 * run: a culled complex draw is refused.  The
+				 * states neither ABI measured stay refused: a
+				 * second unit, a 3D/cube target, fog,
 				 * multisampling and user clipping.
 				 */
+				u32 want_fn = validation->lights_attenuated ?
+					0x85u : validation->lights_positional ?
+					0x83u : 0x81u;
+				bool complex_form =
+					validation->light_count != 1 ||
+					want_fn != 0x81u;
+
 				if (!has_normal || validation->fog ||
 				    validation->clip_mode == 0xe4u ||
 				    (validation->msaa_visual &&
@@ -2741,14 +2776,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				     validation->texture_vertex_mode != 0x00060000u) ||
 				    !validation->lights_loaded ||
 				    validation->lights_loaded != validation->light_count ||
-				    validation->light_count != 1 ||
+				    validation->light_function != want_fn ||
 				    !validation->model_ambient_seen ||
 				    !validation->scene_ambient_seen ||
 				    !validation->material_seen)
 					return -EINVAL;
-				if (validation->texture_bound ?
-				    (tri_fn != 0x13 && tri_fn != 0x1d) :
-				    (tri_fn != 0x12 && tri_fn != 0x18))
+				if (complex_form ?
+				    (tri_fn != 0x20 || texcoords != 3u) :
+				    (validation->texture_bound ?
+				     (tri_fn != 0x13 && tri_fn != 0x1d) :
+				     (tri_fn != 0x12 && tri_fn != 0x18)))
 					return -EINVAL;
 			} else if (validation->msaa_visual &&
 			    validation->multisample_enabled) {
@@ -2885,7 +2922,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				validation->texture_units == 2 ? 4 :
 				validation->texture_vertex_mode == 0x00060000 ? 2 : 3;
 
-			if (texcoords != expected_texcoords)
+			if (texcoords != expected_texcoords &&
+			    /* ABI 1.48: one 2D unit rides the complex STR
+			     * layout with a dummy r beside the normal (the
+			     * triangles arm pins routine 0x20 to it). */
+			    !(lit && has_normal && texcoords == 3u &&
+			      expected_texcoords == 2u))
 				return -EINVAL;
 			/*
 			 * ABI 1.24: two units also require the four register
@@ -2899,7 +2941,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			     e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 				return -EINVAL;
 		} else if (texcoords) {
-			return -EINVAL;
+			/* ABI 1.48: the untextured complex layout carries
+			 * three dummy texcoord words. */
+			if (!(lit && has_normal && texcoords == 3u))
+				return -EINVAL;
 		}
 		/*
 		 * ABI 1.31.  This check used to read 0x1b as "textured", which
@@ -2911,7 +2956,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (!(validation->msaa_visual &&
 		      validation->multisample_enabled) &&
 		    validation->vertex_selector !=
-		    (lit ? (texcoords ? 0x1du : 0x1cu) :
+		    /* ABI 1.48: the lit selector keys on the TEXTURE, not the
+		     * texcoord count -- the complex layout carries texcoord
+		     * words even untextured. */
+		    (lit ? (validation->texture_bound ? 0x1du : 0x1cu) :
 		     texcoords >= 3 ? 0x21 :
 		     (texcoords || validation->fog) ? 0x1b : 0x1a))
 			return -EINVAL;
@@ -2935,14 +2983,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * constant without this register (measured).
 		 */
 		if (validation->light_function_seen ?
-		    validation->light_function !=
-			    (lit ? 0x81u : validation->fog ? 0x88u : 0u) :
+		    (!lit && validation->light_function !=
+			    (validation->fog ? 0x88u : 0u)) :
 		    (validation->fog && validation->texture_bound &&
 		     validation->texture_vertex_mode != 0x00060000u))
 			return -EINVAL;
 
 		if (n != 3 + count * stride ||
-		    stride != validation->vertex_stride + (has_normal ? 3u : 0u))
+		    (stride != validation->vertex_stride +
+			       (has_normal ? 3u : 0u) &&
+		     /* ABI 1.48: the complex layout carries the texcoord
+		      * words beside the normal (one dummy r textured, all
+		      * three untextured). */
+		     !(lit && has_normal && texcoords == 3u &&
+		       stride == validation->vertex_stride +
+				 (validation->texture_bound ? 4u : 6u))))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR: {
@@ -3076,6 +3131,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 */
 		u32 lights, l, w;
 
+		validation->lights_positional = false;
+		validation->lights_attenuated = false;
 		if (n < 23 || hdr != (0x10860000u | (n - 1)) || (n - 1) % 22 ||
 		    ((n - 1) / 22) & 1)
 			return -EINVAL;
@@ -3097,14 +3154,26 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				lights--;
 				break;
 			}
-			if (wc_cmd_word(cmd, base + 3) != 0 ||
+			/*
+			 * ABI 1.48: the w word marks a positional light
+			 * (-1.0, __TC3ValidateLightParameters's form) and
+			 * words 19..21 carry live attenuation (its
+			 * dwFlags-bit-2 form).  Both are tracked; the
+			 * primitive arm derives the light function this
+			 * table demands from them.
+			 */
+			w = wc_cmd_word(cmd, base + 3);
+			if ((w != 0 && w != 0xbf800000u) ||
 			    wc_cmd_word(cmd, base + 7) != 0 ||
 			    wc_cmd_word(cmd, base + 11) != 0xc0000000u ||
-			    wc_cmd_word(cmd, base + 15) != 0 ||
-			    wc_cmd_word(cmd, base + 19) != 0x3f800000u ||
+			    wc_cmd_word(cmd, base + 15) != 0)
+				return -EINVAL;
+			if (w == 0xbf800000u)
+				validation->lights_positional = true;
+			if (wc_cmd_word(cmd, base + 19) != 0x3f800000u ||
 			    wc_cmd_word(cmd, base + 20) != 0 ||
 			    wc_cmd_word(cmd, base + 21) != 0)
-				return -EINVAL;
+				validation->lights_attenuated = true;
 		}
 		if (!lights)
 			return -EINVAL;

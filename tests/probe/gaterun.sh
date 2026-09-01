@@ -240,24 +240,13 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# glwclight's opt-in twolights arm: two lights need the vendor's
-		# complex routine class, which this driver cannot drive (A15
-		# section 9), so the draw must FALL BACK and render on the CPU.
-		# The ABI 1.44 Mesa once sent both lights to the single-light
-		# routine and read 153/25/76 for 153/128/77 with a clean native
-		# statistics line -- so this arm requires the fallback counter.
-		if [ "$probe" = glwclight ]; then
-			log2=/tmp/gate_glwclight_twolights_$TAG.log
-			env -C /root/mesa meson devenv -C b-wildcat \
-				env WILDCAT_NATIVE=1 DISPLAY=:1 GLWCLIGHT_ARM=twolights \
-				/root/wildcat/probe/glwclight >"$log2" 2>&1 || true
-			if ! grep -aq "^== PASS" "$log2" ||
-			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log2"; then
-				echo "### GATE FAILED: glwclight twolights must fall back and pass -- see $log2"
-				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log2" || true
-				exit 1
-			fi
-		fi
+		# ABI 1.48 flipped the twolights assertion: the twolights,
+		# positional, attenuated and rotated arms are in glwclight's
+		# DEFAULT run now, so the native-statistics check above already
+		# requires them to pass with ZERO fallbacks on the complex
+		# routine 0x20.  (Pre-1.48 this block required the fallback
+		# counter instead -- 153/25/76 with clean native statistics was
+		# the bug that rule caught.)
 		# glwclight's opt-in normalize arm: GL_NORMALIZE with non-unit
 		# normals.  The lit routines dot the normal exactly as sent and
 		# the vendor's normalizing routine pair is not in ABI 1.44, so

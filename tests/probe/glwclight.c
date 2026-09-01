@@ -34,15 +34,18 @@
  *   textured  colour (1,1,1) under a solid 2x2 GL_MODULATE texel (0.5,1,0.25):
  *             lit 1.1 clamps to 1 -> the texel: (0.5,1,0.25) -> 128/255/64
  *             (routine 0x13, selector 0x1d, vertex output 0xbf)
- *   twolights (opt-in, not in the default run) light 0 diffuse (0.5,0,0) from
- *             +z, light 1 diffuse (0,0.5,0) ambient (0,0,0.2) from (0.6,0,0.8),
- *             colour (1,1,1): (0.6, 0.5, 0.3) -> 153/128/77.  Two lights need
- *             the vendor's complex routine class (0x20), which this driver
- *             cannot drive yet (A15 section 9), so Mesa keeps such draws on
- *             the CPU and this arm reads the software rasterizer's value.
- *             It is the instrument for the bug it found: a driver that sends
- *             both lights to the single-light routine reads 153/25/76 (light
- *             0 plus the summed ambient, light 1's diffuse gone).
+ *   twolights light 0 diffuse (0.5,0,0) from +z, light 1 diffuse (0,0.5,0)
+ *             ambient (0,0,0.2) from (0.6,0,0.8), colour (1,1,1):
+ *             (0.6, 0.5, 0.3) -> 153/128/77.  ABI 1.48 runs it on the complex
+ *             routine 0x20; a driver that sends both lights to the
+ *             single-light routine reads 153/25/76 (light 1's diffuse gone),
+ *             which is the bug this arm caught.
+ *   positional / attenuated / rotated  the ABI 1.48 complex forms: function
+ *             0x83 with the table w word -1.0, function 0x85 with live
+ *             attenuation words, and the isotropic object-space transform
+ *             under a rotated+translated modelview.  All native.
+ *   normalize (opt-in) GL_NORMALIZE must FALL BACK: the engine's normalize is
+ *             a table rsqrt (~14% off a non-unit normal); the CPU is exact.
  *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
  *             (0.6,0,0.8) normalized, N.L = 0.8 -> 115/57/230 as `tilted`,
  *             and (0,0,0.5) is (0,0,1), N.L = 1 -> 140/70/255 as `facing`.
@@ -125,7 +128,8 @@ int main(void)
 	};
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
-		"textured", "twolights", "normalize"
+		"textured", "twolights", "positional", "attenuated", "rotated",
+		"normalize"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -140,20 +144,21 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 7;	/* twolights, normalize opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 11; /* normalize is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 9; k++)
+		for (k = 0; k < 12; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 9) {
+		if (k == 12) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
-					"twolights or normalize\n");
+					"twolights, positional, attenuated, "
+					"rotated or normalize\n");
 			return 2;
 		}
 		arm_first = k;
@@ -285,10 +290,9 @@ int main(void)
 			glDeleteTextures(1, &tex);
 			break;
 		}
-		case 7: {	/* twolights: opt-in (GLWCLIGHT_ARM=twolights) -- the
-				 * complex routine class draws nothing on this driver
-				 * yet (A15 section 9), so the draw must fall back;
-				 * gaterun.sh asserts that it does. */
+		case 7: {	/* twolights: ABI 1.48 runs two to eight lights on the
+				 * complex routine 0x20; gaterun.sh asserts the draw
+				 * stays NATIVE and correct. */
 			static const GLfloat red_half[4] = { 0.5f, 0.0f, 0.0f, 1.0f };
 			static const GLfloat green_half[4] = { 0.0f, 0.5f, 0.0f, 1.0f };
 			static const GLfloat blue_amb[4] = { 0.0f, 0.0f, 0.2f, 1.0f };
@@ -312,9 +316,11 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 8:	/* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the lit
-			 * routines take the normal as sent, so a GL_NORMALIZE draw
-			 * must fall back; gaterun.sh asserts that it does. */
+		case 11: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
+			 * engine's normalize is a table rsqrt (~14% off a non-unit
+			 * normal, A15 section 9.4), so a GL_NORMALIZE draw must
+			 * fall back to the exact CPU path; gaterun.sh asserts
+			 * that it does. */
 			glEnable(GL_NORMALIZE);
 			/* (3,0,4) -> (0.6,0,0.8): N.L = 0.8, 0.9c -> 115/57/230; the raw
 			 * normal gives N.L = 4, 4.1c, saturated white 255/255/255. */
@@ -326,6 +332,70 @@ int main(void)
 			expect_rgb(140, 70, 255, "GL_NORMALIZE, short normal (0,0,0.5)");
 			glDisable(GL_NORMALIZE);
 			break;
+		case 8: {	/* positional: ABI 1.48, the complex routine with
+				 * light function 0x83 and the table's w word -1.0. */
+			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+
+			glLightfv(GL_LIGHT0, GL_POSITION, pos_light);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			/* Corners (+-1,+-1,-1), light at (0,0,1), identity
+			 * modelview: L = (-+0.408, -+0.408, 0.816), so N.L =
+			 * 0.816 at every corner, constant attenuation 1.
+			 * colour (1, 0.5, 0.25) x (0.1 + 0.816) -> 234/117/58.
+			 * A driver that silently read the light as directional
+			 * would give 1.1c -> 255/140/70. */
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(234, 117, 58, "one positional light");
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 9: {	/* attenuated: ABI 1.48, quadratic attenuation on a
+				 * positional light -- function 0x85, live table
+				 * words 19..21. */
+			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+
+			glLightfv(GL_LIGHT0, GL_POSITION, pos_light);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			glLightf(GL_LIGHT0, GL_QUADRATIC_ATTENUATION, 0.5f);
+			/* |VP| = sqrt(6) at every corner, att = 1/(1 + 0.5*6)
+			 * = 0.25, N.L = 0.816: colour (1, 0.5, 0.25) x
+			 * (0.1 + 0.25*0.816) -> 78/39/19.  Unattenuated the
+			 * same light reads 234/117/58. */
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(78, 39, 19, "quadratic attenuation");
+			glLightf(GL_LIGHT0, GL_QUADRATIC_ATTENUATION, 0.0f);
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 10: {	/* rotated: the isotropic object-space light
+				 * transform (ABI 1.48).  The same light as
+				 * the attenuated arm under a rotated+translated
+				 * modelview: every corner still sees N.L = 0.816
+				 * and att = 0.25 (both are rotation-invariant),
+				 * so the value must be exactly the attenuated
+				 * arm's; a driver that skipped the object-space
+				 * transform reads an asymmetric, different
+				 * centre. */
+			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity();
+			glRotatef(33.0f, 0.0f, 0.0f, 1.0f);
+			glTranslatef(0.37f, -0.21f, 0.13f);
+			glLightfv(GL_LIGHT0, GL_POSITION, pos_light);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			glLightf(GL_LIGHT0, GL_QUADRATIC_ATTENUATION, 0.5f);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(78, 39, 19,
+				   "positional+attenuated, rotated modelview");
+			glLightf(GL_LIGHT0, GL_QUADRATIC_ATTENUATION, 0.0f);
+			glLoadIdentity();
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
 		}
 		glXSwapBuffers(dpy, win);
 	}

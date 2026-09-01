@@ -2662,12 +2662,52 @@ int main(void)
 			wc3c_emit_lighting_state(&stream, &light, 0, 0, 1);
 			check(stream.failed, "an unproducible colour-material mask is refused");
 
+			/* ABI 1.48: the positional/attenuated form. */
+			light.color_material_mask = 0x0fu;
+			light.lights[0].positional = 1;
+			light.lights[0].attenuated = 1;
+			light.lights[0].atten[0] = 1.0f;
+			light.lights[0].atten[2] = 0.5f;
+			light.normalize = 1;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_lighting_state(&stream, &light, 0x30u, 0, 1);
+			lights = glc = fn = 0;
+			for (k = 0; k < stream.entry_count; k++) {
+				off = stream.entries[k].offset_words;
+				if (stream.entries[k].type == WC3C_CMD_STATE_LIGHTS)
+					lights = k + 1;
+				if (words[off] == 0x1c00d801u)
+					glc = k + 1;
+				if (words[off] == 0x1c019001u)
+					fn = k + 1;
+			}
+			off = lights ? stream.entries[lights - 1].offset_words : 0;
+			check(lights && words[off + 4] == 0xbf800000u &&
+			      words[off + 20] == 0x3f800000u &&
+			      words[off + 21] == 0 &&
+			      words[off + 22] == 0x3f000000u,
+			      "positional attenuated light: w -1.0, live attenuation words (ABI 1.48)");
+			check(fn && words[stream.entries[fn - 1].offset_words + 1] == 0x85u,
+			      "the attenuated row 0x85 outranks the positional row 0x83");
+			check(glc && words[stream.entries[glc - 1].offset_words + 1] ==
+				      (0x30u | (1u << 11) | 1u),
+			      "register 27 carries the engine-normalize bit (ABI 1.48)");
+			light.lights[0].positional = 0;
+			light.lights[0].attenuated = 0;
+			light.lights[0].atten[0] = 0.0f;
+			light.lights[0].atten[2] = 0.0f;
+			light.normalize = 0;
+
 			check(wc3c_vertex_layout_normal(0, 0, &floats, &iva) &&
 			      floats == 9 && iva == 0x70003c00u &&
 			      wc3c_vertex_layout_normal(2, 1, &floats, &iva) &&
 			      floats == 12 && iva == 0x70014c00u &&
-			      !wc3c_vertex_layout_normal(3, 0, &floats, &iva),
-			      "lit layouts: IVA bit 0x800, three more floats, no STR form");
+			      /* ABI 1.48: the complex lit layout. */
+			      wc3c_vertex_layout_normal(3, 0, &floats, &iva) &&
+			      floats == 12 && iva == 0x7001bc00u,
+			      "lit layouts: IVA bit 0x800, three more floats, the 1.48 STR form");
 			check(wc3c_lit_exec_function(&cull, 0) == 0x12u &&
 			      wc3c_lit_exec_function(&cull, 1) == 0x13u,
 			      "lit routines 0x12 / 0x13 without culling");
