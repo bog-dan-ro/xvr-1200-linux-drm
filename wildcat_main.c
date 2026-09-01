@@ -851,6 +851,7 @@ struct wc_cmd_validation {
 	u32 lights_loaded;
 	bool lights_positional;	/* ABI 1.48: any table w word -1.0 */
 	bool lights_attenuated;	/* ABI 1.48: any live words 19..21 */
+	bool lights_spot;	/* ABI 1.48: any live word 7 or 11 */
 	/* ABI 1.44: the primitive being validated is lit; its routine id goes
 	 * into the execute table like the clip routine does. */
 	bool lit;
@@ -2760,7 +2761,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * second unit, a 3D/cube target, fog,
 				 * multisampling and user clipping.
 				 */
-				u32 want_fn = validation->lights_attenuated ?
+				u32 want_fn = (validation->lights_attenuated ||
+					       validation->lights_spot) ?
 					0x85u : validation->lights_positional ?
 					0x83u : 0x81u;
 				bool complex_form =
@@ -3137,6 +3139,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 
 		validation->lights_positional = false;
 		validation->lights_attenuated = false;
+		validation->lights_spot = false;
 		if (n < 23 || hdr != (0x10860000u | (n - 1)) || (n - 1) % 22 ||
 		    ((n - 1) / 22) & 1)
 			return -EINVAL;
@@ -3168,12 +3171,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			w = wc_cmd_word(cmd, base + 3);
 			if ((w != 0 && w != 0xbf800000u) ||
-			    wc_cmd_word(cmd, base + 7) != 0 ||
-			    wc_cmd_word(cmd, base + 11) != 0xc0000000u ||
 			    wc_cmd_word(cmd, base + 15) != 0)
 				return -EINVAL;
 			if (w == 0xbf800000u)
 				validation->lights_positional = true;
+			/*
+			 * ABI 1.48 spot form: a live exponent (word 7) or a
+			 * real cos cutoff (word 11; -2.0 marks no spot)
+			 * selects the 0x85 row exactly as attenuation does.
+			 */
+			if (wc_cmd_word(cmd, base + 7) != 0 ||
+			    wc_cmd_word(cmd, base + 11) != 0xc0000000u)
+				validation->lights_spot = true;
 			if (wc_cmd_word(cmd, base + 19) != 0x3f800000u ||
 			    wc_cmd_word(cmd, base + 20) != 0 ||
 			    wc_cmd_word(cmd, base + 21) != 0)

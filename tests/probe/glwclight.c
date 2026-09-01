@@ -129,7 +129,7 @@ int main(void)
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
-		"culled", "normalize"
+		"culled", "spot", "normalize"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -144,21 +144,21 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 12; /* normalize is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 13; /* normalize is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 13; k++)
+		for (k = 0; k < 14; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 13) {
+		if (k == 14) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
-					"rotated, normalize or culled\n");
+					"rotated, culled, spot or normalize\n");
 			return 2;
 		}
 		arm_first = k;
@@ -316,7 +316,40 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 12: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
+		case 12: {	/* spot: ABI 1.48 -- word 7 the exponent, word 11
+				 * the cos cutoff, the direction words the negated
+				 * spot direction, function 0x85.  Light at
+				 * (0,0,1), spot dir (0,0,-1): every corner sees
+				 * spot . dir = 2/sqrt(6) = 0.8165. */
+			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+			static const GLfloat spot_dir[3] = { 0.0f, 0.0f, -1.0f };
+
+			glLightfv(GL_LIGHT0, GL_POSITION, pos_light);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, spot_dir);
+			/* cutoff 45: cos 0.707 < 0.8165, inside, exponent 0 ->
+			 * the plain positional value. */
+			glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 45.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(234, 117, 58, "spot, corners inside the cone");
+			/* cutoff 30: cos 0.866 > 0.8165, outside -> only the
+			 * global ambient 0.1c. */
+			glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 30.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(26, 13, 6, "spot, corners outside the cone");
+			/* cutoff 45, exponent 2: 0.8165^2 = 0.6667 scales the
+			 * light: c x (0.1 + 0.6667 x 0.8165) -> 164/82/41. */
+			glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 45.0f);
+			glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, 2.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.25f);
+			expect_rgb(164, 82, 41, "spot, exponent 2");
+			glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, 0.0f);
+			glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 180.0f);
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 13: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
 			 * engine's normalize is a table rsqrt (~14% off a non-unit
 			 * normal, A15 section 9.4), so a GL_NORMALIZE draw must
 			 * fall back to the exact CPU path; gaterun.sh asserts

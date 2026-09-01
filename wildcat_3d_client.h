@@ -4192,6 +4192,14 @@ struct wc3c_light {
 	int positional;
 	int attenuated;
 	float atten[3];
+	/*
+	 * ABI 1.48: a spot light.  `half` carries the NEGATED normalized spot
+	 * direction, word 7 the exponent, word 11 the cos of the cutoff
+	 * (-2.0 = no spot); a live word 7 or 11 selects the 0x85 row.
+	 */
+	int spot;
+	float spot_exponent;
+	float spot_cutoff_cos;
 };
 
 struct wc3c_lighting_state {
@@ -4373,10 +4381,16 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		wc3c_put(s, lt->positional ? 0xbf800000u : 0u);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->half[i]);
-		wc3c_put(s, 0);				/* spot exponent */
+		if (lt->spot)				/* spot exponent */
+			wc3c_put_f(s, lt->spot_exponent);
+		else
+			wc3c_put(s, 0);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->ambient[i]);
-		wc3c_put(s, 0xc0000000u);		/* cos cutoff: -2.0 */
+		if (lt->spot)				/* cos cutoff */
+			wc3c_put_f(s, lt->spot_cutoff_cos);
+		else
+			wc3c_put(s, 0xc0000000u);	/* -2.0: no spot */
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->diffuse[i]);
 		wc3c_put(s, 0);				/* pad */
@@ -4428,7 +4442,8 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	 * ABI 1.48 rows: 0x85 attenuated, 0x83 positional.  The kernel
 	 * derives the same value from the table, so a mismatch rejects. */
 	for (l = 0, i = 0; l < light->count; l++)
-		i |= (light->lights[l].attenuated ? 2u : 0u) |
+		i |= ((light->lights[l].attenuated ||
+		       light->lights[l].spot) ? 2u : 0u) |
 		     (light->lights[l].positional ? 1u : 0u);
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, 0x1c019001);
