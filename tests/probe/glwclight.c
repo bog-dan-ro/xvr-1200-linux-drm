@@ -129,7 +129,8 @@ int main(void)
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
-		"culled", "spot", "localviewer", "twosided", "normalize"
+		"culled", "spot", "localviewer", "twosided", "normalize",
+		"eyespace"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -151,15 +152,15 @@ int main(void)
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 16; k++)
+		for (k = 0; k < 17; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 16) {
+		if (k == 17) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
 					"rotated, culled, spot, localviewer, "
-					"normalize or twosided\n");
+					"twosided, normalize or eyespace\n");
 			return 2;
 		}
 		arm_first = k;
@@ -539,6 +540,25 @@ int main(void)
 			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, wht4);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
 			glEnable(GL_COLOR_MATERIAL);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 16: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
+				 * routine 0x14 / function 0x82 with the REAL
+				 * modelview and normal matrix.  MV =
+				 * T(0,-0.5,0) R(30,x): the object normal
+				 * (0,0,1) becomes (0,-0.5,0.866) in eye space,
+				 * N.L = cos30 = 0.866 against the eye light:
+				 * colour (0.5,0.25,1) x 0.966 -> 123/62/246. */
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity();
+			glTranslatef(0.0f, -0.5f, 0.0f);
+			glRotatef(30.0f, 1.0f, 0.0f, 0.0f);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(123, 62, 246,
+				   "eye-space: rotated normal, eye light");
+			glLoadIdentity();
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
