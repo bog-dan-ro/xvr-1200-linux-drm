@@ -4219,6 +4219,12 @@ struct wc3c_lighting_state {
 	 * for unit normals (the rsqrt table is exact on powers of two), sent
 	 * with every positional/attenuated form as the GL_NORMALIZE guard. */
 	int normalize;
+	/* ABI 1.48: register 27 bit 2 + the 0x85 row -- the engine computes
+	 * the per-vertex half vector with the viewer at the OBJECT-space
+	 * origin, so the client sends it only for translation-free
+	 * modelviews; the half words then carry the infinite-viewer value as
+	 * the placeholder. */
+	int local_viewer;
 	uint32_t color_material_mask;
 	float ambient[3];		/* material, both faces */
 	float diffuse[4];
@@ -4435,7 +4441,8 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, 0x1c00d801);
 	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11) |
-		    (light->normalize ? 1u : 0u));
+		    (light->normalize ? 1u : 0u) |
+		    (light->local_viewer ? 4u : 0u));
 	wc3c_end(s);
 
 	/* Register 50: __TC3LightFunctionsTable[3] = 0x81, infinite lights;
@@ -4447,7 +4454,7 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		     (light->lights[l].positional ? 1u : 0u);
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, 0x1c019001);
-	wc3c_put(s, (i & 2u) ? 0x00000085u :
+	wc3c_put(s, ((i & 2u) || light->local_viewer) ? 0x00000085u :
 		    (i & 1u) ? 0x00000083u : 0x00000081u);
 	wc3c_end(s);
 

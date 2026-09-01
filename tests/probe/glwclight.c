@@ -129,7 +129,7 @@ int main(void)
 	static const char *const names[] = {
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
-		"culled", "spot", "normalize"
+		"culled", "spot", "localviewer", "normalize"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -144,21 +144,22 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 13; /* normalize is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 14; /* normalize is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 14; k++)
+		for (k = 0; k < 15; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 14) {
+		if (k == 15) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
-					"rotated, culled, spot or normalize\n");
+					"rotated, culled, spot, normalize or "
+					"localviewer\n");
 			return 2;
 		}
 		arm_first = k;
@@ -349,7 +350,7 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 13: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
+		case 14: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
 			 * engine's normalize is a table rsqrt (~14% off a non-unit
 			 * normal, A15 section 9.4), so a GL_NORMALIZE draw must
 			 * fall back to the exact CPU path; gaterun.sh asserts
@@ -469,6 +470,28 @@ int main(void)
 			glLoadIdentity();
 			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 13: {	/* localviewer: ABI 1.48, register 27 bit 2 + the
+				 * 0x85 row (the viewer at the object-space
+				 * origin).  Black colour, white specular
+				 * shininess 4: infinite viewer reads (N.H)^4 =
+				 * 1 -> white; the local viewer's per-corner
+				 * half gives N.H = 0.8881, ^4 = 0.622 ->
+				 * 159/159/159. */
+			static const GLfloat wht[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+			static const GLfloat blk4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, wht);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 4.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+			expect_rgb(255, 255, 255, "infinite viewer: specular saturates");
+			glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+			expect_rgb(159, 159, 159, "local viewer: per-vertex half");
+			glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_FALSE);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, blk4);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
 			break;
 		}
 		}

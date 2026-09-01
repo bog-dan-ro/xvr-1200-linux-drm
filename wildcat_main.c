@@ -852,6 +852,7 @@ struct wc_cmd_validation {
 	bool lights_positional;	/* ABI 1.48: any table w word -1.0 */
 	bool lights_attenuated;	/* ABI 1.48: any live words 19..21 */
 	bool lights_spot;	/* ABI 1.48: any live word 7 or 11 */
+	bool lights_local_viewer;	/* ABI 1.48: register 27 bit 2 */
 	/* ABI 1.44: the primitive being validated is lit; its routine id goes
 	 * into the execute table like the clip routine does. */
 	bool lit;
@@ -1451,12 +1452,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * (bit 1) are not part of this ABI.
 			 */
 			/* ABI 1.48: bit 0 is the engine's normalize (exact on
-			 * unit normals), sent with every complex lit draw. */
-			if (glc & ~0x0000f8f1u)
+			 * unit normals), sent with every complex lit draw;
+			 * bit 2 is the LOCAL VIEWER (the engine computes the
+			 * per-vertex half with the viewer at the object-space
+			 * origin -- glwclight's localviewer arm). */
+			if (glc & ~0x0000f8f5u)
 				return -EINVAL;
 			validation->light_count = (glc >> 11) & 0x1fu;
 			if (validation->light_count > 8u)
 				return -EINVAL;
+			/* ABI 1.48: bit 2 selects the 0x85 row like the
+			 * spot/attenuation table words do. */
+			validation->lights_local_viewer = (glc & 4u) != 0;
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_RASTER:		/* 0x1c40/0x1c41/0x1c42/0x1c81 */
@@ -2762,7 +2769,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * multisampling and user clipping.
 				 */
 				u32 want_fn = (validation->lights_attenuated ||
-					       validation->lights_spot) ?
+					       validation->lights_spot ||
+					       validation->lights_local_viewer) ?
 					0x85u : validation->lights_positional ?
 					0x83u : 0x81u;
 				bool complex_form =
