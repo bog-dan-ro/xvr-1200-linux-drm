@@ -130,7 +130,7 @@ int main(void)
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
 		"culled", "spot", "localviewer", "twosided", "normalize",
-		"eyespace"
+		"aniso", "flatlit", "eyespace", "sepspec"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -145,17 +145,17 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 15; /* normalize is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 18; /* eyespace is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 17; k++)
+		for (k = 0; k < 20; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 17) {
+		if (k == 20) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
@@ -351,11 +351,12 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 15: /* normalize: opt-in (GLWCLIGHT_ARM=normalize) -- the
-			 * engine's normalize is a table rsqrt (~14% off a non-unit
-			 * normal, A15 section 9.4), so a GL_NORMALIZE draw must
-			 * fall back to the exact CPU path; gaterun.sh asserts
-			 * that it does. */
+		case 15: /* normalize: NATIVE since A19.  The engine's own
+			 * normalize is a table rsqrt (~14% off a non-unit
+			 * normal, A15 section 9.4) and stays OFF; the PACKER
+			 * computes the unit normal in float instead, so the
+			 * draw is both native and exact.  In the default run
+			 * since A19, under the gate's clean-statistics rule. */
 			glEnable(GL_NORMALIZE);
 			/* (3,0,4) -> (0.6,0,0.8): N.L = 0.8, 0.9c -> 115/57/230; the raw
 			 * normal gives N.L = 4, 4.1c, saturated white 255/255/255. */
@@ -366,6 +367,54 @@ int main(void)
 			draw_quad(0.0f, 0.0f, 0.5f, 0.5f, 0.25f, 1.0f);
 			expect_rgb(140, 70, 255, "GL_NORMALIZE, short normal (0,0,0.5)");
 			glDisable(GL_NORMALIZE);
+			break;
+		case 16: /* aniso: an ANISOTROPIC modelview (A19).  scale
+			  * (1,1,2) is not length-preserving, so GL switches to
+			  * eye-space lighting and the normal goes through the
+			  * inverse-transpose diag(1,1,0.5) -- which no rotation
+			  * of the light can imitate, which is why this used to
+			  * fall back.  The packer applies the inverse-transpose
+			  * itself and the lights travel in eye space untouched.
+			  * Object normal (0.6,0,0.8) -> eye (0.6,0,0.4):
+			  * N.L = 0.4 (an object-space reading would give 0.8,
+			  * i.e. 115/57/230), so 0.5c -> 64/32/128. */
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity();
+			glScalef(1.0f, 1.0f, 2.0f);
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(64, 32, 128, "anisotropic modelview, raw normal");
+			/* + GL_NORMALIZE: (0.6,0,0.4)/|.| = (0.832,0,0.5547),
+			 * N.L = 0.5547 -> 0.6547c -> 83/42/167. */
+			glEnable(GL_NORMALIZE);
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(83, 42, 167, "anisotropic modelview + GL_NORMALIZE");
+			glDisable(GL_NORMALIZE);
+			/* + GL_RESCALE_NORMAL: GL scales the transformed normal
+			 * by 1/sqrt(inv[2]^2+inv[6]^2+inv[10]^2) = 2, so
+			 * (0.6,0,0.4)*2 = (1.2,0,0.8), N.L = 0.8 -> 0.9c ->
+			 * 115/57/230.  The packer folds that factor into the
+			 * matrix it applies. */
+			glEnable(GL_RESCALE_NORMAL);
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(115, 57, 230,
+				   "anisotropic modelview + GL_RESCALE_NORMAL");
+			glDisable(GL_RESCALE_NORMAL);
+			glLoadIdentity();
+			break;
+		case 17: /* flatlit: GL_FLAT with lighting (A19).  The engine
+			  * lights per vertex and interpolates; GL takes the
+			  * provoking vertex's colour for the whole primitive.
+			  * They agree exactly when the primitive's normal (and
+			  * tracked colour) is uniform -- which is what faceted
+			  * geometry has, and what the driver now checks per
+			  * primitive instead of refusing every flat lit draw.
+			  * One glNormal3f per quad, so the value is `facing`'s. */
+			glShadeModel(GL_FLAT);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(140, 70, 255, "flat + lighting, uniform normal");
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(115, 57, 230, "flat + lighting, tilted uniform normal");
+			glShadeModel(GL_SMOOTH);
 			break;
 		case 11: {	/* culled: the culled lit routines -- simple 0x18,
 				 * and complex 0x22 with register 122's per-face
@@ -543,7 +592,54 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 16: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
+		case 19: {	/* sepspec: OPT-IN experiment (A20 section 2).
+				 * GL_SEPARATE_SPECULAR_COLOR with a texture.
+				 * GL adds the specular AFTER the texture, so a
+				 * white highlight on a dark texel stays bright;
+				 * folding it in before the modulate (what this
+				 * driver's engine does today) darkens it.
+				 *
+				 * Texture (0.25,0.25,0.25), material specular
+				 * white with shininess 4, light and viewer both
+				 * along +z so N.H = 1: GL gives
+				 * texel x (ambient 0.1 + diffuse 1) + specular 1
+				 * = 0.25 x 1.1 clamped 1 -> 0.25, + 1 -> 1.0,
+				 * i.e. WHITE 255/255/255.  Folded-in specular
+				 * gives (1.1 + 1) clamped 1 x 0.25 = 64/64/64.
+				 * Needs WILDCAT_X_SEPSPEC=1 and the kernel's
+				 * sepspec_experiment=1. */
+			static const GLubyte grey[4 * 4] = {
+				64, 64, 64, 255, 64, 64, 64, 255,
+				64, 64, 64, 255, 64, 64, 64, 255
+			};
+			GLuint tex;
+
+			glGenTextures(1, &tex);
+			glBindTexture(GL_TEXTURE_2D, tex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
+				     GL_UNSIGNED_BYTE, grey);
+			glEnable(GL_TEXTURE_2D);
+			glLightModeli(GL_LIGHT_MODEL_COLOR_CONTROL,
+				      GL_SEPARATE_SPECULAR_COLOR);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 4.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(255, 255, 255,
+				   "separate specular: the highlight survives the texture");
+			glLightModeli(GL_LIGHT_MODEL_COLOR_CONTROL,
+				      GL_SINGLE_COLOR);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, black);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+			glDisable(GL_TEXTURE_2D);
+			glDeleteTextures(1, &tex);
+			break;
+		}
+		case 18: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
 				 * routine 0x14 / function 0x82 with the REAL
 				 * modelview and normal matrix.  MV =
 				 * T(0,-0.5,0) R(30,x): the object normal

@@ -240,47 +240,14 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# ABI 1.48 flipped the twolights assertion: the twolights,
-		# positional, attenuated and rotated arms are in glwclight's
-		# DEFAULT run now, so the native-statistics check above already
-		# requires them to pass with ZERO fallbacks on the complex
-		# routine 0x20.  (Pre-1.48 this block required the fallback
-		# counter instead -- 153/25/76 with clean native statistics was
-		# the bug that rule caught.)
-		# glwclight's opt-in normalize arm: GL_NORMALIZE with non-unit
-		# normals.  The lit routines dot the normal exactly as sent and
-		# the vendor's normalizing routine pair is not in ABI 1.44, so
-		# Mesa must keep such draws on the CPU.  The first 1.44 reader
-		# could not see GL_NORMALIZE (it leaves no state slot) and lit
-		# piglit's draw-elements-vs-inputs with a raw (1,1,1); this arm
-		# requires the pass AND the fallback counter.
-		if [ "$probe" = glwclight ]; then
-			log3=/tmp/gate_glwclight_normalize_$TAG.log
-			env -C /root/mesa meson devenv -C b-wildcat \
-				env WILDCAT_NATIVE=1 DISPLAY=:1 GLWCLIGHT_ARM=normalize \
-				/root/wildcat/probe/glwclight >"$log3" 2>&1 || true
-			if ! grep -aq "^== PASS" "$log3" ||
-			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log3"; then
-				echo "### GATE FAILED: glwclight normalize must fall back and pass -- see $log3"
-				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log3" || true
-				exit 1
-			fi
-		fi
-		# ABI 1.50's opt-in texgen normalize arm: GL_NORMALIZE with
-		# non-unit normals must stay on the exact CPU path (same closed
-		# negative as lighting's) AND render right.
-		if [ "$probe" = glwctexgen ]; then
-			log3=/tmp/gate_glwctexgen_normalize_$TAG.log
-			env -C /root/mesa meson devenv -C b-wildcat \
-				env WILDCAT_NATIVE=1 DISPLAY=:1 GLWCTEXGEN_ARM=normalize \
-				/root/wildcat/probe/glwctexgen >"$log3" 2>&1 || true
-			if ! grep -aq "^== PASS" "$log3" ||
-			   ! grep -aqE 'geometry engine, [1-9][0-9]* fell back to the draw module' "$log3"; then
-				echo "### GATE FAILED: glwctexgen normalize must fall back and pass -- see $log3"
-				grep -aE '^  \[FAIL\]|^== |wildcat: hardware T.L' "$log3" || true
-				exit 1
-			fi
-		fi
+		# ABI 1.48 flipped the twolights assertion, and A19 flipped
+		# glwclight's `normalize` one the same way: GL_NORMALIZE is
+		# native AND exact now (the PACKER computes the unit normal;
+		# the engine's coarse rsqrt is never used), so the arm is in
+		# the default run above and the clean-native-statistics check
+		# already covers it.  The old opt-in block asserted the
+		# OPPOSITE -- that the draw must fall back -- and failing that
+		# assertion is how the a19 gate caught the flip.
 		# ABI 1.45: the native in-framebuffer copy.  Correct pixels alone
 		# could be a lucky CPU blit of the software shadow -- the exact
 		# bug the feature fixes -- so the copy counter is required, not

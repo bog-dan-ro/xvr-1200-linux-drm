@@ -492,6 +492,15 @@
  */
 #define DRM_WILDCAT_FEATURE_NGON		(1ULL << 37)
 /*
+ * Bit 38 is NOT lighting+texgen.  That combination is a measured hardware
+ * NEGATIVE: with a stream verified register by register (light table, both
+ * matrices, selector, routine, vertex layout) the engine draws BLACK, on
+ * routine 0x20 and 0x22, with a 2D sphere map and with a cube reflection,
+ * and with ambient-only light so the normal cannot be the cause.  See
+ * A19 section 4; the open lead is the light-function selector's rows
+ * 0x1c..0x2b, which this driver never sends.
+ */
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the

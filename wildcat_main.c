@@ -296,6 +296,16 @@ MODULE_PARM_DESC(fastclear, "1=hardware tag fast clear (default), 0=ordinary ful
  * private pbuffer is therefore correct and unusable, and 0 is kept only for
  * the readback/present probes that explicitly want an offscreen target.
  */
+/*
+ * A20 section 2 experiment: accept the Cougar lighting stage's
+ * separate-specular D0 word (0x80000600).  Off by default -- it is one
+ * hardware question, not a shipped state.
+ */
+int param_sepspec_experiment;
+module_param_named(sepspec_experiment, param_sepspec_experiment, int, 0644);
+MODULE_PARM_DESC(sepspec_experiment,
+		 "accept the separate-specular lighting-stage word (experiment)");
+
 int param_display_target = 1;
 module_param_named(display_target, param_display_target, int, 0444);
 MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target, 1=render straight into the live display buffer (default)");
@@ -2787,6 +2797,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * codes all consume the vertex NORMAL, so the has_normal
 		 * pairing extends to unlit texgen draws.
 		 */
+		/* Lighting stays out: the combination draws black on this
+		 * firmware, measured four ways (A19 section 4). */
 		if (validation->texgen &&
 		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 		     lit || validation->fog ||
@@ -3392,7 +3404,10 @@ ngon_count:
 		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != 0x6d02000fu ||
-		    wc_cmd_word(cmd, off + 6) != 0x00000600u ||
+		    (wc_cmd_word(cmd, off + 6) != 0x00000600u &&
+		     /* A20 experiment: the separate-specular stage word. */
+		     !(param_sepspec_experiment &&
+		       wc_cmd_word(cmd, off + 6) == 0x80000600u)) ||
 		    wc_cmd_word(cmd, off + 7) != 0x00008281u ||
 		    wc_cmd_word(cmd, off + 8) != 0x00000081u ||
 		    wc_cmd_word(cmd, off + 9) != 0 ||

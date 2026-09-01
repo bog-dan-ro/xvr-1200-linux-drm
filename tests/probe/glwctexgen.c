@@ -199,7 +199,7 @@ int main(void)
 	static const char *const names[] = {
 		"objlinear", "eyelinear", "texmatrix", "sphere",
 		"reflect2d", "normalmap", "cubereflect", "sphererot",
-		"rescale", "nonunit", "normalize"
+		"rescale", "nonunit", "normalize", "litcube"
 	};
 	static const GLfloat s_obj[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
 	static const GLfloat t_obj[4] = { 0.0f, 0.5f, 0.0f, 0.5f };
@@ -219,20 +219,20 @@ int main(void)
 	if (arm && *arm && strcmp(arm, "all")) {
 		unsigned k;
 
-		for (k = 0; k < 11; k++)
+		for (k = 0; k < 12; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 11) {
+		if (k == 12) {
 			fprintf(stderr, "GLWCTEXGEN_ARM must be objlinear, eyelinear, "
 					"texmatrix, sphere, reflect2d, normalmap, "
-					"cubereflect, sphererot, rescale, normalize, "
-					"nonunit or all\n");
+					"cubereflect, sphererot, rescale, "
+					"nonunit, litcube, normalize or all\n");
 			return 2;
 		}
 		arm_first = k;
 		arm_end = k + 1;
 	} else if (arm && *arm) {
-		arm_end = 11;
+		arm_end = 12;
 	} else {
 		/*
 		 * ABI 1.50 default run: the sphere/reflection/normal-map arms
@@ -527,6 +527,144 @@ int main(void)
 			glEnable(GL_NORMALIZE);
 			draw_quad_n(1.2f, 0.0f, 1.6f, -10.0f);
 			expect_texel(0.0f, 0.0f, tx, 1, "centre (CPU-normalized)");
+			break;
+		case 11: /* litcube (OPT-IN): LIGHTING and TEXGEN in the same
+			  * draw -- a measured hardware NEGATIVE (A19 section 4).
+			  * Fed to the engine on routine 0x20 or 0x22, with a
+			  * 2D sphere map or a cube reflection, and even with
+			  * ambient-only light so the normal cannot be blamed,
+			  * the engine draws BLACK from a stream verified
+			  * register by register.  So the driver refuses the
+			  * combination and this arm asserts the refusal: the
+			  * pixels must be right (the draw module renders them)
+			  * AND the fallback counter must move, which gaterun
+			  * checks.  Opt-in for that reason. */
+			glDisable(GL_TEXTURE_2D);
+			glEnable(GL_TEXTURE_CUBE_MAP);
+			glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glEnable(GL_TEXTURE_GEN_R);
+			{
+				static const GLfloat half[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+				static const GLfloat none[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+				unsigned char px[4];
+				unsigned wx, wy;
+				char label[200];
+
+				static const GLfloat full[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+				/* Rung 0: the same question with a 2D SPHERE
+				 * map, to separate "lit + texgen" from "lit +
+				 * a cube target".  The sphere arm's read point
+				 * is texel (1,1), white, so ambient-only white
+				 * lighting must leave it white. */
+				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+				glLightfv(GL_LIGHT0, GL_DIFFUSE, none);
+				glLightfv(GL_LIGHT0, GL_SPECULAR, none);
+				glLightModelfv(GL_LIGHT_MODEL_AMBIENT, full);
+				glEnable(GL_LIGHTING);
+				glEnable(GL_LIGHT0);
+				glEnable(GL_COLOR_MATERIAL);
+				glDisable(GL_TEXTURE_CUBE_MAP);
+				glEnable(GL_TEXTURE_2D);
+				glBindTexture(GL_TEXTURE_2D, tex);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glDisable(GL_TEXTURE_GEN_R);
+				draw_quad_n(0.57735f, 0.57735f, 0.57735f, -10.0f);
+				window_of(-0.5f, -0.5f, tx, &wx, &wy);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "lit(ambient) + 2D sphere map: white texel "
+					 "at (%u,%u): %u/%u/%u", wx, wy,
+					 px[0], px[1], px[2]);
+				check(abs((int)px[0] - 255) <= TOL &&
+				      abs((int)px[1] - 255) <= TOL &&
+				      abs((int)px[2] - 255) <= TOL, label);
+				glDisable(GL_TEXTURE_2D);
+				glEnable(GL_TEXTURE_CUBE_MAP);
+				glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+				glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+				glEnable(GL_TEXTURE_GEN_R);
+
+				/* Rung 0b: the same, on the CULLED complex
+				 * twin 0x22 (the quad is front-facing, so
+				 * nothing is culled).  A15 section 9.6 found
+				 * 0x22 as tame as 0x20 for lighting; this asks
+				 * whether the lit+texgen combination fares
+				 * differently there. */
+				glEnable(GL_CULL_FACE);
+				glCullFace(GL_BACK);
+				glDisable(GL_TEXTURE_CUBE_MAP);
+				glEnable(GL_TEXTURE_2D);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glDisable(GL_TEXTURE_GEN_R);
+				draw_quad_n(0.57735f, 0.57735f, 0.57735f, -10.0f);
+				window_of(-0.5f, -0.5f, tx, &wx, &wy);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "lit(ambient) + 2D sphere on routine 0x22: "
+					 "%u/%u/%u", px[0], px[1], px[2]);
+				check(abs((int)px[0] - 255) <= TOL &&
+				      abs((int)px[1] - 255) <= TOL &&
+				      abs((int)px[2] - 255) <= TOL, label);
+				glDisable(GL_CULL_FACE);
+				glDisable(GL_TEXTURE_2D);
+				glEnable(GL_TEXTURE_CUBE_MAP);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+				glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+				glEnable(GL_TEXTURE_GEN_R);
+
+				/* Rung 1: AMBIENT ONLY -- the lit colour is
+				 * white no matter what the normal does, so
+				 * this asks only whether a lit texgen draw
+				 * reaches the texture stage at all. */
+				glLightfv(GL_LIGHT0, GL_DIFFUSE, none);
+				glLightfv(GL_LIGHT0, GL_SPECULAR, none);
+				glLightModelfv(GL_LIGHT_MODEL_AMBIENT, full);
+				glEnable(GL_LIGHTING);
+				glEnable(GL_LIGHT0);
+				glEnable(GL_COLOR_MATERIAL);
+				draw_quad_n(0.0f, 0.0f, 1.0f, -10.0f);
+				window_of(0.0f, 0.0f, tx, &wx, &wy);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "lit(ambient only) + cube reflection: +Z yellow "
+					 "at full: %u/%u/%u", px[0], px[1], px[2]);
+				check(abs((int)px[0] - 255) <= TOL &&
+				      abs((int)px[1] - 255) <= TOL &&
+				      abs((int)px[2] - 0) <= TOL, label);
+				/* Rung 2: the diffuse half-light. */
+				glLightfv(GL_LIGHT0, GL_DIFFUSE, half);
+				glLightModelfv(GL_LIGHT_MODEL_AMBIENT, none);
+				draw_quad_n(0.0f, 0.0f, 1.0f, -10.0f);
+				window_of(0.0f, 0.0f, tx, &wx, &wy);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "lit + cube reflection at (%u,%u): +Z yellow "
+					 "dimmed to half by N.L=1 x 0.5: %u/%u/%u",
+					 wx, wy, px[0], px[1], px[2]);
+				check(abs((int)px[0] - 128) <= TOL &&
+				      abs((int)px[1] - 128) <= TOL &&
+				      abs((int)px[2] - 0) <= TOL, label);
+				glDisable(GL_COLOR_MATERIAL);
+				glDisable(GL_LIGHT0);
+				glDisable(GL_LIGHTING);
+			}
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 			break;
 		case 9:	/* nonunit: |n| = 3, NO normalize.  GL's arithmetic
 			 * scales the reflection by |n|^2: n = 3*(0.2, 0, 0.98)

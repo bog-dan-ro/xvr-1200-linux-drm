@@ -4392,6 +4392,14 @@ struct wc3c_lighting_state {
 	 * ids) into the BDU back pairs.
 	 */
 	int two_sided;
+	/*
+	 * EXPERIMENT (A20 section 2): GL_SEPARATE_SPECULAR_COLOR.  The Cougar
+	 * lighting stage's D0 word is 0x600 normally and 0x80000600 when the
+	 * specular is kept separate under texturing -- RE'd long ago, never
+	 * sent.  Setting it asks the engine to add its own specular AFTER the
+	 * texture instead of folding it into the primary colour.
+	 */
+	int separate_specular;
 	float back_ambient[3];
 	float back_diffuse[4];
 	float back_specular[3];
@@ -4498,7 +4506,8 @@ static inline void wc3c_emit_material_state(struct wc3c_stream *s,
 	wc3c_end(s);
 }
 
-static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units)
+static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units,
+					 int separate_specular)
 {
 	wc3c_begin(s, WC3C_CMD_STATE_LIGHTSTAGE);
 	wc3c_put(s, 0x00400009);
@@ -4507,7 +4516,7 @@ static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units)
 	wc3c_put(s, 0x53000000);
 	wc3c_put(s, wc3c_route_word(units));
 	wc3c_put(s, 0x6d02000fu);
-	wc3c_put(s, 0x00000600u);
+	wc3c_put(s, separate_specular ? 0x80000600u : 0x00000600u);
 	wc3c_put(s, 0x00008281u);
 	wc3c_put(s, 0x00000081u);
 	wc3c_put(s, 0x00000000u);
@@ -4542,7 +4551,8 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		return;
 	}
 
-	wc3c_emit_light_stage(s, textured ? 1u : 0u);
+	wc3c_emit_light_stage(s, textured ? 1u : 0u,
+			      textured && light->separate_specular);
 
 	/* Registers 42..44: the model ambient; 46..48: model + sum of the
 	 * active lights' ambient (__TC3ValidateLighting@0013814c). */

@@ -354,6 +354,22 @@ static int build_draw(int line, unsigned prim, uint32_t exec,
 		cull.polygon_back = WC3C_POLYGON_POINT;
 		frag.polygon_front = WC3C_POLYGON_POINT;
 		frag.polygon_back = WC3C_POLYGON_POINT;
+	} else if (line == 3) {
+		/* Two-sided: front LINE, back FILL.  A13 section 1.2: differing
+		 * faces select the CULL-class routine, which is what computes
+		 * the facing; the n-gon classes take it the same way.
+		 *
+		 * front_ccw MATTERS here and nowhere else in this probe: the
+		 * quad below is wound counter-clockwise, and with the zeroed
+		 * cull state the hardware's front is CW -- so it would be
+		 * BACK-facing and take the FILL mode.  Measured that way first
+		 * (interior filled), which is the model working, not the
+		 * hardware surprising us. */
+		cull.front_ccw = 1;
+		cull.polygon_front = WC3C_POLYGON_LINE;
+		cull.polygon_back = WC3C_POLYGON_FILL;
+		frag.polygon_front = WC3C_POLYGON_LINE;
+		frag.polygon_back = WC3C_POLYGON_FILL;
 	}
 	if (wc3c_append_state_block_hw_primitive_live_mv(
 		    &stream, W, H, NULL, NULL, &cull, &raster, 0))
@@ -474,6 +490,22 @@ static int run_safe(void)
 		     "quad LINE interior (the would-be diagonal) is clear") ||
 	    rect_any(ndc_x_px(0.6f), H / 2, 255, 255, 255,
 		     "quad LINE right edge is lit"))
+		return 2;
+
+	/* 5b: a TWO-SIDED quad -- front LINE, back FILL.  The vendor's
+	 * cull-class routine computes the facing for every n-gon class, so
+	 * this asks whether the per-face modes apply to a native quad the way
+	 * A13 measured them for triangles.  The quad is wound CCW, so the
+	 * FRONT (LINE) mode applies: edges only, interior clear. */
+	printf("\n-- quads under LINE/FILL (two-sided) --\n");
+	/* Differing faces select the CULL-class routine even with culling off
+	 * (A13 section 1.2), and the kernel refuses 0x10 there. */
+	if (draw_it(3, WC3C_CMD_PRIM_QUADS, WC3C_EXEC_FUNCTION_CULL, v, 4))
+		goto engine_failed;
+	if (rect_all(W / 2, H / 2, 0, 0, 255,
+		     "two-sided quad, front-facing: interior clear (LINE)") ||
+	    rect_any(ndc_x_px(0.6f), H / 2, 255, 255, 255,
+		     "two-sided quad, front-facing: right edge lit"))
 		return 2;
 
 	/* 5: the POINT/POINT quad -- four corner points, nothing else.  The
