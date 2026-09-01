@@ -242,14 +242,17 @@ int main(int argc, char **argv)
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
 	if (mode == DUMP_COPY_16X16 || mode == DUMP_DISPLAY_COPY_16X16) {
-		if (wc3d_build_copy(&writer, &target, 112, 48, 300, 200, 16, 16))
+		if (wc3d_build_copy(&writer, &target, 112, 48, 300, 200, 16, 16,
+				    0x00080000, 0x00080000))
 			return 3;
 	} else if (mode == DUMP_COPY_UP_16X16) {
 		/* top-origin: the destination 8 rows above the source */
-		if (wc3d_build_copy(&writer, &target, 100, 100, 100, 92, 16, 16))
+		if (wc3d_build_copy(&writer, &target, 100, 100, 100, 92, 16, 16,
+				    0x00080000, 0x00080000))
 			return 3;
 	} else if (mode == DUMP_COPY_RIGHT_16X16) {
-		if (wc3d_build_copy(&writer, &target, 100, 100, 108, 100, 16, 16))
+		if (wc3d_build_copy(&writer, &target, 100, 100, 108, 100, 16, 16,
+				    0x00080000, 0x00080000))
 			return 3;
 	} else if (mode == DUMP_SMALL_READBACK_32X32) {
 		if (wc3d_build_readback_rect_setup(&writer, &target,

@@ -640,12 +640,12 @@ struct wc3c_fragment_state {
 #define WC3C_POLYGON_POINT		2u
 
 struct wc3c_cull_state {
-	int two_sided_light;	/* ABI 1.48: GL_LIGHT_MODEL_TWO_SIDE */
 	int enabled;		/* GL_CULL_FACE */
 	int cull_front;		/* glCullFace(GL_FRONT); otherwise GL_BACK */
 	int front_ccw;		/* glFrontFace(GL_CCW) in hardware device space */
 	uint32_t polygon_front;	/* WC3C_POLYGON_* for front-facing polygons */
 	uint32_t polygon_back;	/* WC3C_POLYGON_* for back-facing polygons */
+	int two_sided_light;	/* ABI 1.48: GL_LIGHT_MODEL_TWO_SIDE */
 };
 
 static inline int wc3c_polygon_two_sided(const struct wc3c_cull_state *cull)

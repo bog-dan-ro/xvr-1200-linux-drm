@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	48	/* ABI 1.48: the complex lit routine class
+#define DRM_WILDCAT_ABI_MINOR	49	/* ABI 1.49: the zoomed engine copy
 					 * (DRM_WILDCAT_FEATURE_ASYNC_SWAP);
 					 * out_sequence publishes at the
 					 * present, not at ioctl return. */
@@ -411,6 +411,17 @@
  *    stay on the CPU.
  */
 #define DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX	(1ULL << 34)
+/*
+ * ABI 1.49: DRM_IOCTL_WILDCAT_COPY takes signed-12.19 zoom factors
+ * (glPixelZoom in hardware, CG_ZOOMX/CG_ZOOMY 0x208a/0x208b).  The vendor's
+ * recipe, straight from __CGSetupZoomRegisters@000f870c: the pair loads as
+ * {0x00400003, 0x61000c00, x, y} with 1.0 = 0x00080000, the pixel frame's
+ * geometry-control word gains bit 0x800, and negative factors set render
+ * direction bits 1/2.  This ABI ships POSITIVE zoom only, source and
+ * destination rectangles disjoint, the scaled destination in bounds; the
+ * frame restores 1.0 after the copy so the operation stays self-contained.
+ */
+#define DRM_WILDCAT_FEATURE_COPY_ZOOM		(1ULL << 35)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1280,6 +1291,15 @@ struct drm_wildcat_copy {
 	__u32 dst_y;
 	__u32 width;
 	__u32 height;
+	/*
+	 * ABI 1.49 (DRM_WILDCAT_FEATURE_COPY_ZOOM): signed 12.19 fixed-point
+	 * zoom factors, 1.0 = 0x00080000; 0 means 1.0 so an older client's
+	 * zero-filled tail keeps the old behaviour.  Positive only in this
+	 * ABI, and a zoomed copy must be disjoint from its source with the
+	 * scaled destination inside the target.
+	 */
+	__u32 zoom_x;
+	__u32 zoom_y;
 };
 
 #define DRM_WILDCAT_COPY	0x0c

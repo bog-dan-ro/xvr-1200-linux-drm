@@ -592,6 +592,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_POLYGON_MODE |
 				  DRM_WILDCAT_FEATURE_LIGHTING |
 				  DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX |
+				  DRM_WILDCAT_FEATURE_COPY_ZOOM |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -4624,11 +4625,27 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_copy *a = data;
+	u32 zx, zy, dst_w, dst_h;
 	int ret;
 
-	if (a->size != sizeof(*a) || a->flags)
+	/* The pre-1.49 struct ends at height; DRM zero-fills the tail. */
+	if ((a->size != sizeof(*a) &&
+	     a->size != offsetof(struct drm_wildcat_copy, zoom_x)) || a->flags)
 		return -EINVAL;
 	if (!a->width || !a->height)
+		return -EINVAL;
+	/*
+	 * ABI 1.49: signed 12.19 zoom, 0 = the legacy 1.0.  Positive only,
+	 * and bounded so the scaled extents below cannot overflow.
+	 */
+	zx = a->zoom_x ? a->zoom_x : 0x00080000u;
+	zy = a->zoom_y ? a->zoom_y : 0x00080000u;
+	if ((s32)zx <= 0 || (s32)zy <= 0 ||
+	    zx > (0xfffu << 19) || zy > (0xfffu << 19))
+		return -EINVAL;
+	dst_w = (u32)(((u64)a->width * zx + (1u << 19) - 1) >> 19);
+	dst_h = (u32)(((u64)a->height * zy + (1u << 19) - 1) >> 19);
+	if (!dst_w || !dst_h)
 		return -EINVAL;
 	wc_3d_fastclear_retire(wc);
 	mutex_lock(&wc->dma_mutex);
@@ -4647,8 +4664,20 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	    a->height > wc->context3d.target.height - a->src_y ||
 	    a->dst_x >= wc->context3d.target.width ||
 	    a->dst_y >= wc->context3d.target.height ||
-	    a->width > wc->context3d.target.width - a->dst_x ||
-	    a->height > wc->context3d.target.height - a->dst_y) {
+	    dst_w > wc->context3d.target.width - a->dst_x ||
+	    dst_h > wc->context3d.target.height - a->dst_y) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EINVAL;
+	}
+	/*
+	 * A zoomed copy walks the vendor's disjoint arm only: the overlap
+	 * directions were derived for unit zoom (wc3d_copy_direction), so a
+	 * scaled copy that touches its own source is refused.  Mesa's
+	 * blit_copy_pixels never produces one.
+	 */
+	if ((zx != 0x00080000u || zy != 0x00080000u) &&
+	    a->src_x < a->dst_x + dst_w && a->dst_x < a->src_x + a->width &&
+	    a->src_y < a->dst_y + dst_h && a->dst_y < a->src_y + a->height) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EINVAL;
 	}
@@ -4658,7 +4687,7 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 		return -EIO;
 	}
 	ret = wc_copy_rect_locked(wc, a->src_x, a->src_y, a->dst_x, a->dst_y,
-				  a->width, a->height);
+				  a->width, a->height, zx, zy);
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
 }

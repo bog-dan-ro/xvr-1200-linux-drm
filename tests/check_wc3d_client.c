@@ -1870,7 +1870,7 @@ int main(void)
 			0, 0, 4, 0,
 			0, 0, 0, 1,
 		};
-		struct wc3c_cull_state cull = { 0, 0, 1, 0, 0 };
+		struct wc3c_cull_state cull = { 0, 0, 1, 0, 0, 0 };
 		float st[3 * WC3C_ST_FLOATS_PER_VERTEX];
 		uint32_t trifn[3], start;
 

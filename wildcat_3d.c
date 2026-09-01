@@ -644,8 +644,9 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,
 			    u32 capacity_words, u32 src_x, u32 src_y,
 			    u32 dst_x, u32 dst_y, u32 width, u32 height,
-			    u32 *out_words)
+			    u32 zoom_x, u32 zoom_y, u32 *out_words)
 {
+	const int zoomed = zoom_x != 0x00080000u || zoom_y != 0x00080000u;
 	struct wc_3d_emit_state emit = {
 		.dst = dst,
 	};
@@ -660,36 +661,39 @@ int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,
 	if (!target->valid || !target->width || !target->height ||
 	    !target->stride || target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
-	if (capacity_words < WC3D_COPY_WORDS)
+	if (capacity_words < WC3D_COPY_ZOOM_WORDS)
 		return -E2BIG;
 	if (wc3d_build_copy(&writer, target, src_x, src_y, dst_x, dst_y,
-			    width, height))
+			    width, height, zoom_x, zoom_y))
 		return -EINVAL;
-	if (emit.index != writer.count || writer.count != WC3D_COPY_WORDS)
+	if (emit.index != writer.count ||
+	    writer.count != (zoomed ? WC3D_COPY_ZOOM_WORDS : WC3D_COPY_WORDS))
 		return -EIO;
 	/*
-	 * Bring-up overrides (default 0 = leave the built-in stream alone).
-	 * Word indices in the 34-word stream: 7/8 = the fixed-point raster
+	 * Bring-up overrides (default 0 = leave the built-in stream alone),
+	 * UNZOOMED frames only -- the zoom pair shifts every index past 8.
+	 * Word indices in the unzoomed stream: 7/8 = the fixed-point raster
 	 * position, 11 = the geometry-control payload, 27/28 = the anchored
 	 * float destination.  Disjoint copies only carry the plain anchor in
 	 * the floats, which is all the sweep uses.
 	 */
-	if (READ_ONCE(param_copy_gcr))
+	if (!zoomed && READ_ONCE(param_copy_gcr))
 		dst[11] = cpu_to_le32((u32)READ_ONCE(param_copy_gcr));
-	if (READ_ONCE(param_copy_pos_scale) > 0) {
+	if (!zoomed && READ_ONCE(param_copy_pos_scale) > 0) {
 		u32 sc = (u32)READ_ONCE(param_copy_pos_scale);
 		u32 dgl = wc->context3d.target.height - dst_y - height;
 
 		dst[7] = cpu_to_le32((u32)((int)dst_x * (int)sc - (int)sc / 2));
 		dst[8] = cpu_to_le32((u32)((int)dgl * (int)sc - (int)sc / 2));
 	}
-	if (READ_ONCE(param_copy_anchor) > 0) {
+	if (!zoomed && READ_ONCE(param_copy_anchor) > 0) {
 		dst[27] = cpu_to_le32(wc3d_f32_bits_uint(
 					(u32)READ_ONCE(param_copy_anchor)));
 		dst[28] = cpu_to_le32(wc3d_f32_bits_uint(
 					(u32)READ_ONCE(param_copy_anchor)));
 	}
 	BUILD_BUG_ON(WC3D_COPY_WORDS != 38u);
+	BUILD_BUG_ON(WC3D_COPY_ZOOM_WORDS != 46u);
 	*out_words = writer.count;
 	return 0;
 }

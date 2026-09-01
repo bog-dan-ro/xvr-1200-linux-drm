@@ -122,7 +122,7 @@ int main(void)
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
 	};
 	static const char *const names[] = {
-		"disjoint", "up", "right", "edge", "xor"
+		"disjoint", "up", "right", "edge", "zoom2", "zoomhalf", "xor"
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -130,19 +130,20 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 4;	/* xor is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 6;	/* xor is opt-in */
 	int native;
 
 	arm = getenv("GLWCCOPY_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 5; k++)
+		for (k = 0; k < 7; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 5) {
+		if (k == 7) {
 			fprintf(stderr, "GLWCCOPY_ARM must be disjoint, up, "
-					"right, edge or xor\n");
+					"right, edge, zoom2, zoomhalf or "
+					"xor\n");
 			return 2;
 		}
 		arm_first = k;
@@ -254,7 +255,43 @@ int main(void)
 			expect_rgb(951, 516, 0, 0, 255, "blue column landed at 951");
 			expect_rgb(952, 516, 0, 0, 0, "right of the pair");
 			break;
-		case 4:	/* xor: opt-in -- st's textured-quad path, the
+		case 4:	/* zoom2: ABI 1.49, glPixelZoom(2,2) on the engine
+			 * copy (CG_ZOOMX/Y) -- each source pixel becomes a
+			 * 2x2 block. */
+			rect(100, 400, 8, 8, 0.0f, 1.0f, 0.0f);
+			rect(104, 400, 4, 8, 1.0f, 0.0f, 0.0f);
+			glRasterPos2i(200, 400);
+			glPixelZoom(2.0f, 2.0f);
+			glCopyPixels(100, 400, 8, 8, GL_COLOR);
+			glPixelZoom(1.0f, 1.0f);
+			glFinish();
+			scan_frame("after the 2x zoomed copy");
+			expect_rgb(200, 400, 0, 255, 0, "zoom2 lower-left");
+			expect_rgb(207, 415, 0, 255, 0, "zoom2 green half top");
+			expect_rgb(208, 400, 255, 0, 0, "zoom2 red half start");
+			expect_rgb(215, 415, 255, 0, 0, "zoom2 upper-right");
+			expect_rgb(216, 400, 0, 0, 0, "right of the zoomed copy");
+			expect_rgb(200, 416, 0, 0, 0, "above the zoomed copy");
+			expect_rgb(199, 400, 0, 0, 0, "left of the zoomed copy");
+			break;
+		case 5:	/* zoomhalf: glPixelZoom(0.5,0.5), 16x16 -> 8x8; GL's
+			 * fragment centers select source pixel 2j+1, which is
+			 * nearest sampling exactly. */
+			rect(300, 400, 16, 16, 0.0f, 0.0f, 1.0f);
+			rect(308, 400, 8, 16, 1.0f, 1.0f, 0.0f);
+			glRasterPos2i(400, 400);
+			glPixelZoom(0.5f, 0.5f);
+			glCopyPixels(300, 400, 16, 16, GL_COLOR);
+			glPixelZoom(1.0f, 1.0f);
+			glFinish();
+			scan_frame("after the half zoomed copy");
+			expect_rgb(400, 400, 0, 0, 255, "zoomhalf lower-left blue");
+			expect_rgb(403, 407, 0, 0, 255, "zoomhalf blue half");
+			expect_rgb(404, 400, 255, 255, 0, "zoomhalf yellow half");
+			expect_rgb(407, 407, 255, 255, 0, "zoomhalf upper-right");
+			expect_rgb(408, 400, 0, 0, 0, "right of the half copy");
+			break;
+		case 6:	/* xor: opt-in -- st's textured-quad path, the
 			 * gl-1.1-xor-copypixels witness */
 			rect(200, 400, 64, 64, 0.0f, 1.0f, 0.0f);
 			glFinish();

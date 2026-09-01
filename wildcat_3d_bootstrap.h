@@ -2238,6 +2238,8 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
  * this header is kernel-shared and the values are small exact integers.
  */
 #define WC3D_COPY_WORDS	38u
+/* ABI 1.49: + the zoom pair load and its tail restore (4 words each). */
+#define WC3D_COPY_ZOOM_WORDS	46u
 
 /* IEEE-754 single-precision bits of a small unsigned integer (v < 2^18 is
  * exact), with no floating-point arithmetic: kernel-safe. */
@@ -2297,24 +2299,40 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 				  const struct wc3d_target *target,
 				  wc3d_u32 src_x, wc3d_u32 src_y,
 				  wc3d_u32 dst_x, wc3d_u32 dst_y,
-				  wc3d_u32 width, wc3d_u32 height)
+				  wc3d_u32 width, wc3d_u32 height,
+				  wc3d_u32 zoom_x, wc3d_u32 zoom_y)
 {
 	wc3d_u32 start = writer->count;
 	wc3d_u32 route, base, dir, sx, sy, src_gl_y, dst_gl_y;
+	/*
+	 * ABI 1.49: positive s12.19 zoom (1.0 = 0x00080000).  The scaled
+	 * destination extents drive the bounds and the frame's GL-origin
+	 * arithmetic; the caller has already refused source overlap, so the
+	 * walk stays the plain disjoint arm.
+	 */
+	const int zoomed = zoom_x != 0x00080000u || zoom_y != 0x00080000u;
+	wc3d_u32 dst_w = (wc3d_u32)(((wc3d_u64)width * zoom_x +
+				     (1u << 19) - 1) >> 19);
+	wc3d_u32 dst_h = (wc3d_u32)(((wc3d_u64)height * zoom_y +
+				     (1u << 19) - 1) >> 19);
 
+	if ((wc3d_s32)zoom_x <= 0 || (wc3d_s32)zoom_y <= 0 ||
+	    !dst_w || !dst_h)
+		return -1;
 	if (!target->valid || target->num_cougars != 2 ||
 	    !width || !height || width > 0xffff || height > 0xffff ||
 	    src_x >= target->width || src_y >= target->height ||
 	    width > target->width - src_x || height > target->height - src_y ||
 	    dst_x >= target->width || dst_y >= target->height ||
-	    width > target->width - dst_x || height > target->height - dst_y)
+	    dst_w > target->width - dst_x || dst_h > target->height - dst_y)
 		return -1;
 	route = target->explicit_base ? target->route | 0x0000ff00u :
 					target->route;
 	base = target->explicit_base ? target->pixel_pitch_base : 0;
 	src_gl_y = target->height - src_y - height;
-	dst_gl_y = target->height - dst_y - height;
-	dir = wc3d_copy_direction((int)src_x - (int)dst_x,
+	dst_gl_y = target->height - dst_y - dst_h;
+	dir = zoomed ? 0x8u :
+	      wc3d_copy_direction((int)src_x - (int)dst_x,
 				  (int)src_gl_y - (int)dst_gl_y,
 				  width, height);
 	/* Top-origin source anchor: left/top, or right/bottom per the bits. */
@@ -2342,13 +2360,21 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 	     */
 	    wc3d_put(writer, (wc3d_u32)((int)dst_x * 2048 - 1024)) ||
 	    wc3d_put(writer, (wc3d_u32)((int)dst_gl_y * 2048 - 1024)) ||
+	    /* ABI 1.49: CG_ZOOMX/CG_ZOOMY, the vendor's
+	     * __CGSetupZoomRegisters pair, only when zoomed. */
+	    (zoomed &&
+	     (wc3d_put(writer, 0x00400003) ||
+	      wc3d_put(writer, 0x61000c00) ||
+	      wc3d_put(writer, zoom_x) ||
+	      wc3d_put(writer, zoom_y))) ||
 	    wc3d_put(writer, 0x00400003) ||
 	    wc3d_put(writer, 0x61080001) ||
 	    /* The READ frame's geometry control, bit 1 clear like the rest of
 	     * this stack (see the position comment above; setting bit 1 here
 	     * with the live state's 2048-scaled viewport registers made the
-	     * copy vanish entirely). */
-	    wc3d_put(writer, 0x00201000) ||
+	     * copy vanish entirely).  Bit 0x800 arms the zoom
+	     * (__CGSetupZoomRegisters). */
+	    wc3d_put(writer, zoomed ? 0x00201800 : 0x00201000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00400002) ||
 	    wc3d_put(writer, 0x5a000001) ||
@@ -2378,10 +2404,17 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x61000006) ||
 	    wc3d_put(writer, 0xfffffc00) ||
 	    wc3d_put(writer, 0xfffffc00) ||
+	    /* And the zoom back to 1.0 for the same reason. */
+	    (zoomed &&
+	     (wc3d_put(writer, 0x00400003) ||
+	      wc3d_put(writer, 0x61000c00) ||
+	      wc3d_put(writer, 0x00080000) ||
+	      wc3d_put(writer, 0x00080000))) ||
 	    wc3d_put(writer, 0x00400002) ||
 	    wc3d_put(writer, 0x5a000001) ||
 	    wc3d_put(writer, 0x5b000001) ||
-	    writer->count - start != WC3D_COPY_WORDS)
+	    writer->count - start !=
+		    (zoomed ? WC3D_COPY_ZOOM_WORDS : WC3D_COPY_WORDS))
 		return -1;
 	return 0;
 }

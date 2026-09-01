@@ -5448,7 +5448,8 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
  * (the copy both reads and writes the colour planes) and drained the ring.
  */
 int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
-			u32 dst_x, u32 dst_y, u32 width, u32 height)
+			u32 dst_x, u32 dst_y, u32 width, u32 height,
+			u32 zoom_x, u32 zoom_y)
 {
 	u32 words;
 	int ret;
@@ -5460,7 +5461,7 @@ int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
 	ret = wc_3d_build_copy_locked(wc, wc->dmabuf,
 				      WC_DMABUF_SIZE / sizeof(__le32),
 				      src_x, src_y, dst_x, dst_y,
-				      width, height, &words);
+				      width, height, zoom_x, zoom_y, &words);
 	if (ret)
 		return ret;
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
