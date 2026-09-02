@@ -553,6 +553,13 @@ struct wildcat_device {
 	u32 ring_restarts;		/* engine-drained-before-link race restarts */
 	u32 ring_full_waits, ring_timeouts;
 	u32 tex_ring_uploads;		/* uploads that went through the ring */
+	/* DRAW rejections by site, for debugfs: the per-entry validator, the
+	 * whole-stream tail check, and the build/submit after validation.  The
+	 * once-only log line is consumed by the first bad stream of a module
+	 * load (piglit provokes some on purpose), so these count instead. */
+	u32 draw_reject_entry, draw_reject_tail, draw_reject_build;
+	u32 draw_reject_last_index, draw_reject_last_type, draw_reject_last_hdr;
+	int draw_reject_last_ret;
 
 	/*
 	 * Asynchronous swap.

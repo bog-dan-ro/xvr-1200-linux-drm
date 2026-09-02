@@ -3636,6 +3636,12 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		if (ret) {
 			u32 dbg_off = entries[i].offset_words;
 
+			wc->draw_reject_entry++;
+			wc->draw_reject_last_index = i;
+			wc->draw_reject_last_type = entries[i].type;
+			wc->draw_reject_last_hdr = dbg_off < words ?
+				le32_to_cpu(*(const __le32 *)&cmd[dbg_off]) : 0;
+			wc->draw_reject_last_ret = ret;
 			/*
 			 * Name the packet that was refused.  Without this the
 			 * ioctl just returns -EINVAL and the client can only
@@ -3667,6 +3673,11 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	    entries[a->num_entries - 1].type != DRM_WILDCAT_CMD_FLUSH_TRAILER) {
 		/* Entries tile the stream, and every DRAW ends at the proved
 		 * Solaris/RHEL fragment flush/idle boundary. */
+		wc->draw_reject_tail++;
+		wc->draw_reject_last_index = a->num_entries;
+		wc->draw_reject_last_type = validation.expected_vertex_mode ? 0xee : 0xcc;
+		wc->draw_reject_last_hdr = validation.cursor;
+		wc->draw_reject_last_ret = -EINVAL;
 		ret = -EINVAL;
 		goto free_cmd;
 	}
@@ -3697,6 +3708,13 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 			   validation.msaa_visual,
 			   validation.required_execute_function ?: 0x10,
 			   validation.msctrl, seq);
+	if (ret) {
+		wc->draw_reject_build++;
+		wc->draw_reject_last_index = 0xffff;
+		wc->draw_reject_last_type = 0xbb;
+		wc->draw_reject_last_hdr = validation.required_execute_function;
+		wc->draw_reject_last_ret = ret;
+	}
 
 free_cmd:
 	kfree(cmd);
@@ -5491,6 +5509,11 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 	 * behind a held swap that is the client re-coupling to the vblank edge. */
 	seq_printf(m, "ring_full         %u waits, %u timeouts (%u slots)\n",
 		   wc->ring_full_waits, wc->ring_timeouts, WC_RING_SLOTS);
+	seq_printf(m, "draw_rejects      entry %u, tail %u, build %u; last: index %u type %#x hdr %#08x ret %d\n",
+		   wc->draw_reject_entry, wc->draw_reject_tail,
+		   wc->draw_reject_build, wc->draw_reject_last_index,
+		   wc->draw_reject_last_type, wc->draw_reject_last_hdr,
+		   wc->draw_reject_last_ret);
 	seq_printf(m, "pci command       0x%04x  (mem %s, bus-master %s)\n", cmd,
 		   cmd & PCI_COMMAND_MEMORY ? "on" : "OFF",
 		   cmd & PCI_COMMAND_MASTER ? "on" : "OFF");
