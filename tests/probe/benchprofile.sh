@@ -115,7 +115,7 @@ q3)
 	Q3DIR=${Q3DIR:-/root/games/ioqauke3/ioq3/b/RelWithDebInfo}
 	HQ="+set r_colorbits 32 +set r_texturebits 32 +set r_depthbits 24 \
 +set r_picmip 0 +set r_vertexLight 0 +set r_lodbias 0 +set r_subdivisions 4 \
-+set r_detailtextures 1 +set r_fastsky 0 +set com_maxfps 0 \
++set r_detailtextures 1 +set r_fastsky 0 +set com_maxfps 0 +set r_textureMode GL_LINEAR_MIPMAP_LINEAR \
 +set vm_cgame 0 +set vm_game 0 +set vm_ui 0"
 	cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
 	Q3DIR="$Q3DIR" Q3W=${Q3W:-1024} Q3H=${Q3H:-768} \
