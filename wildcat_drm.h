@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	53	/* ABI 1.53: fog with TWO texture units
+#define DRM_WILDCAT_ABI_MINOR	54	/* ABI 1.54: TEXTURE ALLOC takes the mip
+					 * level and places consecutive levels in
+					 * alternate texture banks
+					 * (DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK).
+					 * ABI 1.53: fog with TWO texture units
 					 * (DRM_WILDCAT_FEATURE_TWO_UNIT_FOG). */
 					/* ABI 1.52: GL_SEPARATE_SPECULAR_COLOR --
 					 * the four vendor words, admitted only
@@ -531,6 +535,17 @@
  * the light function to have been sent and to be 0x88 at the primitive.
  */
 #define DRM_WILDCAT_FEATURE_TWO_UNIT_FOG		(1ULL << 39)
+/*
+ * ABI 1.54.  DRM_WILDCAT_TEX_ALLOC honours `level`: the allocation is carved
+ * from texture bank (level & 1) when that bank has room, so a mip chain
+ * alternates banks level by level.  That is the vendor's rule
+ * (C3TexAllocateBlock@00027094 hands the previous level's address to its
+ * free-list search, which PREFERS a block whose masked address differs), and
+ * it is what a trilinear fetch needs: the two levels it samples come from two
+ * banks.  Measured 2026-09-02 with every level in one bank: trilinear
+ * minification filled at 67 Mpixel/s against 236+ for bilinear.
+ */
+#define DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK		(1ULL << 40)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1280,7 +1295,8 @@ struct drm_wildcat_texture {
 	__u32 format;		/* DRM_WILDCAT_TEX_FORMAT_* */
 	__u32 width;		/* power of two, <= 2048 */
 	__u32 height;		/* power of two, <= 2048 */
-	__u32 level;		/* must be 0 */
+	__u32 level;		/* ALLOC: mip level (ABI 1.54, bank = level & 1);
+				 * else must be 0 */
 	__u32 address;		/* bank bit 31 + local dword offset */
 	__u32 blocks;		/* ALLOC: out, 2048-byte allocator blocks */
 	__u64 data;		/* UPLOAD: in.  READBACK: out.  else 0 */

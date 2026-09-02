@@ -597,6 +597,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_NGON |
 				  DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR |
 				  DRM_WILDCAT_FEATURE_TWO_UNIT_FOG |
+				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -4123,6 +4124,10 @@ MODULE_PARM_DESC(tex_upper_half, "Use both texture banks (default 1); 0 restrict
  */
 int param_tex_alloc_high;
 module_param_named(tex_alloc_high, param_tex_alloc_high, int, 0644);
+/* ABI 1.54 bank alternation for mip levels; 0 = pack low as before (A/B). */
+int param_tex_level_bank = 1;
+module_param_named(tex_level_bank, param_tex_level_bank, int, 0644);
+MODULE_PARM_DESC(tex_level_bank, "1=consecutive mip levels alternate texture banks (default, ABI 1.54), 0=pack low");
 MODULE_PARM_DESC(tex_alloc_high, "1=carve allocations from the top of texture memory (diagnostic: forces bank-1 addresses), 0=pack low (default)");
 
 /*
@@ -4222,12 +4227,79 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
  * allocation is carved off its TOP.  It remains useful for forcing bank-1 test
  * coverage; ordinary allocation packs bank 0 before bank 1.
  */
-static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks, u32 *out_addr)
+static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks,
+			    int prefer_bank, u32 *out_addr)
 {
 	struct wc_tex_extent *e, *best = NULL;
 
 	if (!blocks || blocks > wc->tex.free_blocks)
 		return -ENOSPC;
+	/*
+	 * ABI 1.54: a mip level asks for bank (level & 1), so consecutive
+	 * levels alternate banks and a trilinear fetch reads its two levels
+	 * from two banks -- the vendor's own placement rule
+	 * (C3TexAllocateBlock@00027094 prefers a block whose masked address
+	 * differs from the previous level's).  Best fit within the preferred
+	 * bank's part of each free extent, carving from the bank boundary when
+	 * the extent straddles it (the list stays address-ordered: the
+	 * right-hand remainder goes in after the left).  No room in that bank:
+	 * fall through to the plain packed-low fit below.
+	 */
+	if (prefer_bank >= 0 && wc->tex_wrap_bit && !param_tex_alloc_high) {
+		const u32 need = blocks * WC_TEX_BLOCK_ADDRS;
+		u32 best_len = 0, best_start = 0;
+
+		list_for_each_entry(e, &wc->tex.free, link) {
+			u32 lo = e->address;
+			u32 hi = e->address + e->blocks * WC_TEX_BLOCK_ADDRS;
+			u32 wlo = prefer_bank ? max(lo, wc->tex_wrap_bit) : lo;
+			u32 whi = prefer_bank ? hi : min(hi, wc->tex_wrap_bit);
+
+			if (whi <= wlo || whi - wlo < need)
+				continue;
+			if (!best || whi - wlo < best_len) {
+				best = e;
+				best_len = whi - wlo;
+				best_start = wlo;
+			}
+		}
+		if (best) {
+			u32 lo = best->address;
+			u32 hi = lo + best->blocks * WC_TEX_BLOCK_ADDRS;
+			u32 start = best_start, end = start + need;
+			struct wc_tex_extent *right = NULL;
+
+			if (start != lo && end != hi) {
+				right = kzalloc(sizeof(*right), GFP_KERNEL);
+				if (!right)
+					goto plain;
+				right->address = end;
+				right->blocks = (hi - end) / WC_TEX_BLOCK_ADDRS;
+			}
+			if (start == lo && end == hi) {
+				list_del(&best->link);
+				kfree(best);
+			} else if (start == lo) {
+				best->address = end;
+				best->blocks -= blocks;
+			} else if (end == hi) {
+				best->blocks -= blocks;
+			} else {
+				best->blocks = (start - lo) / WC_TEX_BLOCK_ADDRS;
+				list_add(&right->link, &best->link);
+			}
+			*out_addr = start;
+			wc->tex.free_blocks -= blocks;
+			wc->tex.bank_placed++;
+			if (wc->tex.total_blocks - wc->tex.free_blocks >
+			    wc->tex.peak_used_blocks)
+				wc->tex.peak_used_blocks =
+					wc->tex.total_blocks - wc->tex.free_blocks;
+			return 0;
+		}
+	}
+plain:
+	best = NULL;
 	list_for_each_entry(e, &wc->tex.free, link)
 		if (e->blocks >= blocks &&
 		    (!best || (param_tex_alloc_high ? e->blocks <= best->blocks
@@ -4378,7 +4450,10 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	u32 blocks, address, logical;
 	int ret;
 
-	if (a->size != sizeof(*a) || a->level ||
+	/* ABI 1.54: ALLOC carries the mip level (its bank preference); every
+	 * other operation addresses a level by its own address, level 0. */
+	if (a->size != sizeof(*a) ||
+	    (a->level && (a->op != DRM_WILDCAT_TEX_ALLOC || a->level > 12)) ||
 	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8)
 		return -EINVAL;
 	if (!wc3d_tex_is_pot(a->width) || !wc3d_tex_is_pot(a->height) ||
@@ -4409,7 +4484,10 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			kfree(al);
 			return -EOPNOTSUPP;
 		}
-		ret = wc_tex_pool_take(wc, blocks, &logical);
+		ret = wc_tex_pool_take(wc, blocks,
+				       READ_ONCE(param_tex_level_bank) ?
+				       (int)(a->level & 1u) : -1,
+				       &logical);
 		if (ret) {
 			mutex_unlock(&wc->dma_mutex);
 			kfree(al);
@@ -5216,10 +5294,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_lock_ns);
 	seq_printf(m, "scanout_writes    %u (suppressed %u)\n",
 		   wc->scanout_writes, wc->scanout_writes_suppressed);
-	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u; %u uploads via the ring\n",
+	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u; %u uploads via the ring; %u bank-placed levels\n",
 		   wc->tex.total_blocks, wc->tex.free_blocks,
 		   wc->tex.num_allocs, wc->tex.peak_used_blocks,
-		   wc->tex_ring_uploads);
+		   wc->tex_ring_uploads, wc->tex.bank_placed);
 	return 0;
 }
 

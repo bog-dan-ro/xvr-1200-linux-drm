@@ -277,6 +277,7 @@ struct wc_tex_extent {
 
 struct wc_tex_pool {
 	u32 total_blocks;	/* usable pool across both texture banks */
+	u32 bank_placed;	/* ABI 1.54 allocations that got their preferred bank */
 	u32 free_blocks;
 	u32 num_allocs;
 	u32 peak_used_blocks;	/* high-water, for the residency report */
