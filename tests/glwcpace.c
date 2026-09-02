@@ -74,6 +74,8 @@ int main(int argc, char **argv)
     double cpu_us = 0.0, seconds = 10.0;
     int tris = 1000, batches = 1, quiet = 0, a;
     int fill_quads = 0, fill_tex = 0, fill_depth = 0, fill_blend = 0;
+    int fill_mip = 2;		/* 2 trilinear, 1 bilinear+nearest mip, 0 no mipmaps */
+    float fill_repeats = 4.0f;
     GLuint fill_texture = 0;
     Display *dpy;
     XVisualInfo *vi;
@@ -98,6 +100,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[a], "-x")) fill_tex = 1;
         else if (!strcmp(argv[a], "-z")) fill_depth = 1;
         else if (!strcmp(argv[a], "-B")) fill_blend = 1;
+        else if (!strcmp(argv[a], "-N")) fill_mip = 1;
+        else if (!strcmp(argv[a], "-L")) fill_mip = 0;
+        else if (!strcmp(argv[a], "-r") && a + 1 < argc) fill_repeats = (float)atof(argv[++a]);
         else {
             fprintf(stderr, "usage: %s [-c cpu_us] [-t tris] [-b batches] [-T seconds] [-q] [-f quads [-x] [-z] [-B]]\n", argv[0]);
             return 2;
@@ -155,9 +160,15 @@ int main(int argc, char **argv)
             }
         glGenTextures(1, &fill_texture);
         glBindTexture(GL_TEXTURE_2D, fill_texture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        fill_mip == 2 ? GL_LINEAR_MIPMAP_LINEAR :
+                        fill_mip == 1 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+        if (fill_mip)
+            glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+        printf("Texture    : 256x256 RGBA, %s, %.1f repeats across the screen\n",
+               fill_mip == 2 ? "trilinear" : fill_mip == 1 ? "bilinear + nearest mip" : "bilinear, no mipmaps",
+               fill_repeats);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     }
@@ -218,7 +229,9 @@ int main(int argc, char **argv)
             for (q = 0; q < fill_quads; q++) {
                 /* Each quad a little nearer than the last, so a depth test passes. */
                 float z = 0.5f - 0.001f * (float)q;
-                static float qv[4][3], qt[4][2] = { {0, 0}, {4, 0}, {4, 4}, {0, 4} };
+                static float qv[4][3], qt[4][2];
+                qt[0][0] = 0; qt[0][1] = 0; qt[1][0] = fill_repeats; qt[1][1] = 0;
+                qt[2][0] = fill_repeats; qt[2][1] = fill_repeats; qt[3][0] = 0; qt[3][1] = fill_repeats;
                 qv[0][0] = -1; qv[0][1] = -1; qv[0][2] = z;
                 qv[1][0] =  1; qv[1][1] = -1; qv[1][2] = z;
                 qv[2][0] =  1; qv[2][1] =  1; qv[2][2] = z;
