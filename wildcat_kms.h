@@ -450,6 +450,17 @@ struct wildcat_device {
 	bool dma_ok;
 	bool dma_stopping;		/* detach: reject new submissions */
 	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
+	/*
+	 * Probe-time geometry bring-up in progress (wc_ucode_load and the DMA
+	 * warm-up that follows the initial fbdev modeset).  DRM vblank is
+	 * declined while it is set: on a cold boot the fbcon damage worker
+	 * commits during the load, its 100 ms vblank wait timed out twice
+	 * (drm_atomic_helper_wait_for_vblanks WARN at +358 s and +360 s,
+	 * 2026-09-02, bracketing the load exactly), and a commit that cannot
+	 * get a vblank reference completes with an immediate event instead --
+	 * the standard no-vblank path, which is what the load deserves.
+	 */
+	bool bringup_vblank_off;
 	bool vblank_irq_enabled;	/* DRM has demand for VRT */
 	bool vblank_polling;		/* precise poll temporarily owns bit 24 */
 	bool swap_vrt_armed;		/* an async swap is waiting for VRT */
