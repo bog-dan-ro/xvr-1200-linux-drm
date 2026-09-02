@@ -79,7 +79,15 @@
  * payload; kept comfortably under the vendor's dwCmdBufferThreshold (~384 KB)
  * so a slot is never split. 16 * 256 KB = 4 MB of coherent DMA memory.
  * (These, and the ucode counts below, are needed by struct wildcat_device.) */
-#define WC_RING_SLOTS		16
+/*
+ * 64 (was 16, 2026-09-02).  Ring depth is the client's run-ahead: every slot
+ * queued behind a held swap is a frame's worth of CPU work that can overlap
+ * the vblank wait.  With 16, matrix filled the ring ~0.4 times per frame and
+ * slept 2.7 ms/frame in the hold wait once its CLEAR stopped waiting (see
+ * findings/profile/perf_campaign_2026-09-02.md).  Cost: 64 x 256 KiB of
+ * coherent bounce; the CB page holds 256 blocks.
+ */
+#define WC_RING_SLOTS		64
 #define WC_RING_MASK		(WC_RING_SLOTS - 1)
 #define WC_RING_SLOT_BYTES	(256 * 1024)
 
@@ -178,6 +186,7 @@ enum wc_job_type {
 	WC_JOB_NONE,
 	WC_JOB_SCANOUT,
 	WC_JOB_GEOMETRY,
+	WC_JOB_TEXTURE,		/* an ordered texture upload segment chunk */
 };
 
 /*
@@ -318,6 +327,14 @@ struct wc_3d_context {
 	 */
 	struct wc3d_fastclear_tag fastclear;
 	struct drm_file *fastclear_owner;
+	/*
+	 * fastclear=2 (auto): once a DRAW has had to materialize an armed tag,
+	 * this context's clears go the ordinary ring way until a clear again
+	 * survives to a present untouched.  A game pays a synchronous drain +
+	 * full-surface fill per frame otherwise (matrix 52 -> 61 fps, 09-02).
+	 */
+	bool fastclear_draw_retired;
+	u64 fastclear_auto_skipped;
 	u64 fastclear_generation;
 	/* Quotability: a run only counts if these say the path was taken. */
 	u64 fastclear_armed_count;
@@ -535,6 +552,7 @@ struct wildcat_device {
 	u32 ring_submitted, ring_reaped;/* debug counters */
 	u32 ring_restarts;		/* engine-drained-before-link race restarts */
 	u32 ring_full_waits, ring_timeouts;
+	u32 tex_ring_uploads;		/* uploads that went through the ring */
 
 	/*
 	 * Asynchronous swap.

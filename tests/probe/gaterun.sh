@@ -179,9 +179,22 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	echo
 	echo "### $probe (X up, hardware pixels)"
 	log=/tmp/gate_${probe}_$TAG.log
+	# glwcfcalpha is the fast-clear TAG's witness, so it must run with the
+	# tag armed unconditionally (fastclear=1).  The module's default is 2
+	# (auto: a context whose tag a DRAW had to materialize stops arming),
+	# under which this probe's later cases would silently run ordinary
+	# clears and pass without testing the arm.  Restore the default after.
+	fcparam=/sys/module/wildcat_kms/parameters/fastclear
+	fcsaved=""
+	if [ "$probe" = glwcfcalpha ] && [ -w "$fcparam" ]; then
+		fcsaved=$(cat "$fcparam")
+		echo 1 > "$fcparam"
+		echo "### fastclear=1 for this probe (module default $fcsaved restored after)"
+	fi
 	env -C /root/mesa meson devenv -C b-wildcat \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
+	[ -n "$fcsaved" ] && echo "$fcsaved" > "$fcparam"
 	if grep -aq "^== PASS" "$log"; then
 		# A7 extends glwcfog with a single-2D-texture arm.  Correct pixels
 		# alone could still be softpipe; require submitted geometry draws and

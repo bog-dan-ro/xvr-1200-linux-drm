@@ -272,9 +272,9 @@ MODULE_PARM_DESC(fastclear_probe, "A8 ladder: 1=quiesce only, 2=arm+fill+quiesce
  * first -- RHEL3 ICDClear's own order.  fastclear=0 stays the escape hatch and
  * the reference arm.
  */
-int param_fastclear = 1;
+int param_fastclear = 2;
 module_param_named(fastclear, param_fastclear, int, 0644);
-MODULE_PARM_DESC(fastclear, "1=hardware tag fast clear (default), 0=ordinary full-surface fill");
+MODULE_PARM_DESC(fastclear, "2=hardware tag fast clear only while it pays, i.e. until a DRAW has to materialize it (default, 2026-09-02); 1=always arm the tag (the glwcfcalpha arm under test); 0=ordinary full-surface fill");
 
 /*
  * display_target=1 binds the 3D render target to the live display buffer
@@ -4996,6 +4996,9 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 		wc->context3d.accum_owner = NULL;
 	if (!wc->context3d.accum_owner)
 		wc->context3d.accum_cookie = 0;
+	/* fastclear=2 history is per process in spirit but device-wide in
+	 * storage: a fresh client starts with the tag path available. */
+	wc->context3d.fastclear_draw_retired = false;
 	mutex_unlock(&wc->dma_mutex);
 
 	/* The resolver/store uses the display target and double-buffer routing, so
@@ -5080,12 +5083,14 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	struct wildcat_device *wc = to_wildcat(ent->dev);
 
 	seq_printf(m,
-		   "fastclear      %s armed=%llu retired=%llu outstanding=%u owner=%p\n",
-		   param_fastclear ? "on" : "off",
+		   "fastclear      %s armed=%llu retired=%llu outstanding=%u owner=%p auto-skipped=%llu draw-retired=%u\n",
+		   param_fastclear == 2 ? "auto" : param_fastclear ? "on" : "off",
 		   (unsigned long long)wc->context3d.fastclear_armed_count,
 		   (unsigned long long)wc->context3d.fastclear_retired_count,
 		   wc->context3d.fastclear.armed,
-		   wc->context3d.fastclear_owner);
+		   wc->context3d.fastclear_owner,
+		   (unsigned long long)wc->context3d.fastclear_auto_skipped,
+		   wc->context3d.fastclear_draw_retired);
 	seq_printf(m, "double_buffered   %u\n", wc->context3d.double_buffered);
 	seq_printf(m, "display_image     %u\n", wc->context3d.display_image);
 	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
@@ -5193,9 +5198,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_lock_ns);
 	seq_printf(m, "scanout_writes    %u (suppressed %u)\n",
 		   wc->scanout_writes, wc->scanout_writes_suppressed);
-	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u\n",
+	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u; %u uploads via the ring\n",
 		   wc->tex.total_blocks, wc->tex.free_blocks,
-		   wc->tex.num_allocs, wc->tex.peak_used_blocks);
+		   wc->tex.num_allocs, wc->tex.peak_used_blocks,
+		   wc->tex_ring_uploads);
 	return 0;
 }
 
@@ -5481,6 +5487,10 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 	seq_printf(m, "dma ctrl/cur/next 0x%08x / 0x%08x / 0x%08x%s\n",
 		   ctrl, cur, next,
 		   cur == next ? "   <-- cur == next: the chain is not advancing" : "");
+	/* A producer that found all WC_RING_SLOTS in flight and had to sleep --
+	 * behind a held swap that is the client re-coupling to the vblank edge. */
+	seq_printf(m, "ring_full         %u waits, %u timeouts (%u slots)\n",
+		   wc->ring_full_waits, wc->ring_timeouts, WC_RING_SLOTS);
 	seq_printf(m, "pci command       0x%04x  (mem %s, bus-master %s)\n", cmd,
 		   cmd & PCI_COMMAND_MEMORY ? "on" : "OFF",
 		   cmd & PCI_COMMAND_MASTER ? "on" : "OFF");

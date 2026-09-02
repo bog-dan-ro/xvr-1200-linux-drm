@@ -3530,11 +3530,18 @@ int wc_3d_fastclear_retire_locked(struct wildcat_device *wc)
 	return 0;
 }
 
+/*
+ * The DRAW-side materialize (the submit and copy ioctls call this before they
+ * run).  Remember that a draw had to pay for the tag: under fastclear=2 the
+ * next clears of this context go the ordinary ring way (see wc_3d_clear).
+ */
 int wc_3d_fastclear_retire(struct wildcat_device *wc)
 {
 	int ret;
 
 	mutex_lock(&wc->dma_mutex);
+	if (wc->context3d.fastclear.armed)
+		wc->context3d.fastclear_draw_retired = true;
 	ret = wc_3d_fastclear_retire_locked(wc);
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
@@ -3674,7 +3681,20 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	 * the win lives -- a clear-every-frame workload never pays a fill at all.
 	 */
 	ret = -EOPNOTSUPP;
+	/*
+	 * fastclear=2: a tag only pays when nothing draws before the present
+	 * (the DRAW ioctl must otherwise materialize it behind a ring drain --
+	 * a synchronous full-surface fill on the client's critical path, on
+	 * EVERY frame of a game).  So once a draw has retired this context's
+	 * tag, arm no more until a clear again reaches a present untouched
+	 * (wc_3d_swap clears the flag).  fastclear=1 arms unconditionally (the
+	 * glwcfcalpha probe arm), 0 never does.
+	 */
+	if (param_fastclear == 2 && wc->context3d.fastclear_draw_retired &&
+	    !param_fastclear_probe)
+		wc->context3d.fastclear_auto_skipped++;
 	if (param_fastclear && !param_fastclear_probe &&
+	    !(param_fastclear == 2 && wc->context3d.fastclear_draw_retired) &&
 	    !wc->context3d.msaa_active &&
 	    (!wc->context3d.fastclear_owner ||
 	     wc->context3d.fastclear_owner == file) &&
@@ -4340,6 +4360,87 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 
 /* Shared entry: serialize against every other engine producer, drain the
  * asynchronous ring, reassert the known-good route, then run one block. */
+/*
+ * Texture upload as ORDERED RING JOBS (2026-09-02).  The synchronous form
+ * below drains the ring first -- which sleeps on the held swap -- and then
+ * waits for its own DMA; Quake II's 1.7 dynamic-lightmap uploads per frame
+ * cost it ~3 ms of every frame that way (benchprofile.sh, hold waiters).  On
+ * the ring the upload takes its place behind the draws already queued and
+ * ahead of the draws that follow, which is exactly the ordering the drain
+ * bought.  The whole segment (open .. chunks .. close) is appended under
+ * dma_mutex, so no other producer's words can land inside it; a chunk is
+ * sized to its slot.  Readback keeps the drained synchronous form.
+ */
+static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
+				     u32 width, u32 height, u32 depth,
+				     u32 address, const void *texels)
+{
+	const u32 hdr_max = (WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS +
+			     WC3D_TEX_CLOSE_WORDS) * sizeof(__le32);
+	const u32 cap = (WC_RING_SLOT_BYTES - hdr_max) & ~3u;
+	const u8 *src = texels;
+	u64 left = (u64)width * height * depth * 4;
+	bool first = true;
+	unsigned long flags;
+	int ret;
+
+	while (left) {
+		u32 chunk = left > cap ? cap : (u32)left;
+		u32 cmd_words, close_words = 0, len;
+		unsigned int slot;
+		u8 *dst;
+
+		ret = wc_ring_reserve_locked(wc, &slot);
+		if (ret)
+			goto broken;
+		dst = wc->slot_buf[slot];
+		if (first)
+			ret = wc_3d_build_tex_upload((__le32 *)dst,
+						     WC3D_TEX_OPEN_WORDS +
+						     WC3D_TEX_UPLOAD_HDR_WORDS,
+						     target, width, height,
+						     depth, address,
+						     wc_tex_cougar_mask(wc),
+						     wc_tex_cougar_mask(wc),
+						     chunk / sizeof(__le32),
+						     &cmd_words);
+		else
+			ret = wc_3d_build_tex_upload_continue(
+				(__le32 *)dst, 1, chunk / sizeof(__le32),
+				&cmd_words);
+		if (ret)
+			goto broken;
+		memcpy(dst + cmd_words * sizeof(__le32), src, chunk);
+		if (chunk == left) {
+			ret = wc_3d_build_tex_close(
+				(__le32 *)(dst + cmd_words * sizeof(__le32) +
+					   chunk),
+				WC3D_TEX_CLOSE_WORDS, &close_words);
+			if (ret)
+				goto broken;
+		}
+		len = (cmd_words + close_words) * sizeof(__le32) + chunk;
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_TEXTURE, 0);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		src += chunk;
+		left -= chunk;
+		first = false;
+	}
+	wc->tex_ring_uploads++;
+	return 0;
+broken:
+	/*
+	 * The builders fail only on capacity, which the chunk sizing rules out,
+	 * and a reserve fails only when the engine is already gone; but a
+	 * segment left open mid-way would corrupt the texture machine, so say
+	 * so instead of letting a later draw find out.
+	 */
+	if (!first)
+		wc_engine_wedge(wc, "texture upload segment left open");
+	return ret;
+}
+
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		    u32 width, u32 height, u32 depth, u32 address, void *buffer)
 {
@@ -4374,6 +4475,12 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 	}
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
+		goto out;
+	}
+	if (upload && wc->ring_ok && param_dma_ring) {
+		wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
+		ret = wc_tex_upload_ring_locked(wc, target, width, height,
+						depth, address, buffer);
 		goto out;
 	}
 	wc_ring_drain(wc);
@@ -4626,6 +4733,11 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		ret = 0;
 		goto publish;
 	}
+
+	/* A tag still armed at the present was never materialized by a draw:
+	 * this context is a clear-and-present user, keep arming for it. */
+	if (wc->context3d.fastclear.armed)
+		wc->context3d.fastclear_draw_retired = false;
 
 	completed_image = wc->context3d.draw_image;
 	next_image = completed_image ^ 1;
