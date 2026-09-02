@@ -186,6 +186,13 @@ struct Options {
     int disable_vsync;
     int positional_light;
     float sample_coverage;
+    /*
+     * Wall-clock length of the run.  The default is the 10 s flight; a longer
+     * value makes the flight LOOP so a profiler can attach to a steady state
+     * (perf must never see the load or the first seconds).  The gate uses the
+     * default, so its frames are unchanged.
+     */
+    double seconds;
 };
 
 static struct Options opt = {
@@ -203,7 +210,8 @@ static struct Options opt = {
     1,  /* fog */
     1,  /* disable_vsync */
     0,  /* positional_light */
-    1.0f /* sample_coverage */
+    1.0f, /* sample_coverage */
+    BENCHMARK_DURATION,  /* seconds */
 };
 
 static int actual_msaa_samples = 0;
@@ -229,6 +237,8 @@ static void print_usage(const char *argv0)
     printf("  --positional-light      Positional (w=1) light instead of the directional\n");
     printf("                          default -- the form headed for hardware next\n");
     printf("  --vsync                 Do not force swap interval 0\n");
+    printf("  --seconds S             Run for S seconds, looping the 10 s flight\n");
+    printf("                          (profiling aid; the default flight is unchanged)\n");
     printf("  --quality               Good-looking preset (4x MSAA + all visual features)\n");
     printf("  --max                   Heavier preset (8x MSAA + all visual features)\n");
     printf("  -h, --help              Show this help\n\n");
@@ -312,6 +322,19 @@ static int parse_options(int argc, char **argv)
             opt.positional_light = 1;
         } else if (!strcmp(a, "--vsync")) {
             opt.disable_vsync = 0;
+        } else if (!strcmp(a, "--seconds")) {
+            char *end = NULL;
+            double v;
+            if (++i >= argc) {
+                fprintf(stderr, "--seconds requires a value\n");
+                return -1;
+            }
+            v = strtod(argv[i], &end);
+            if (!end || *end || v <= 0.0) {
+                fprintf(stderr, "--seconds requires a positive number\n");
+                return -1;
+            }
+            opt.seconds = v;
         } else if (!strcmp(a, "--coverage")) {
             char *end = NULL;
             double v;
@@ -1277,7 +1300,7 @@ int main(int argc, char **argv)
            PLANET_SLICES * PLANET_STACKS * 2);
     printf("Stars       : %d points\n", NUM_STARS);
     printf("Flight      : through rotating belt toward planet\n");
-    printf("Benchmark   : %.0f seconds\n", BENCHMARK_DURATION);
+    printf("Benchmark   : %.0f seconds\n", opt.seconds);
     printf("MSAA        : requested %dx, active %dx\n", opt.msaa_samples, actual_msaa_samples);
     printf("Texture units: %d (multitex %s)\n", max_texture_units, opt.multitex ? "ON" : "OFF");
     printf("Mipmaps     : %s%s\n", opt.mipmap ? "trilinear" : "OFF",
@@ -1383,10 +1406,16 @@ int main(int argc, char **argv)
         }
 
         current_time = get_time();
-        if (current_time - bench_start >= BENCHMARK_DURATION)
+        if (current_time - bench_start >= opt.seconds)
             break;
 
-        update_scene((float)(current_time - bench_start));
+        {
+            /* Beyond the flight's own length the flight repeats (--seconds). */
+            double t = current_time - bench_start;
+            if (opt.seconds > BENCHMARK_DURATION)
+                t = fmod(t, BENCHMARK_DURATION);
+            update_scene((float)t);
+        }
         draw_scene();
         glXSwapBuffers(dpy, win);
 

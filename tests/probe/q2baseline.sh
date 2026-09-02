@@ -144,6 +144,9 @@ fi
 
 # 7. stop the client -- SIGTERM first, so stdio flushes at exit
 "$HERE"/q2kill.sh || true
+# A killed client leaves its 1280x720@60 mode behind; return the screen to the
+# gate mode so the next arm is measured on the 75 Hz ladder (screenmode.sh).
+"$HERE"/screenmode.sh || true
 
 # 7a. RE-READ after the stop, but only if the live poll came up empty.  A
 # graceful exit flushes whatever the client still held, so this is what turns a

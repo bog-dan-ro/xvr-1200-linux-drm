@@ -134,6 +134,9 @@ if [ "$QUIT" = "1" ]; then
 	[ $w -le 60 ] && echo "### client exited cleanly after ${w}s"
 fi
 /root/q3kill.sh
+# Return the screen to the gate mode/refresh (see screenmode.sh): a killed
+# fullscreen client leaves its mode behind and SDL inherits the refresh.
+/root/wildcat/bench/screenmode.sh || true
 echo "### Mesa driver counters (atexit; needs Q3QUIT=1)"
 grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|texture residency\|texture path TOTAL\|SWAP split\|wildcat_drops\|drops=\|draws=" \
 	"$LOG" | tail -20 || true

@@ -188,8 +188,8 @@ GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL -lm
 # rate rather than pass/fail, so they are MEASURED by gaterun.sh (beside
 # glwcscene and Quake III) and are deliberately not in run-suite.sh's tiers.
 # Plain GLX + Xlib, so they need neither libdrm nor GBM.
-GLX_BENCHES     := matrix_square_rotating planet_asteroid_belt_bench
-GLX_BENCH_LIBS  := -lGL -lX11 -lm
+GLX_BENCHES     := matrix_square_rotating planet_asteroid_belt_bench glwcpace
+GLX_BENCH_LIBS  := -lGL -lX11 -lXrandr -lm
 TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS) $(GLX_BENCHES)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h \
 		   wildcat_cougar_regs.h

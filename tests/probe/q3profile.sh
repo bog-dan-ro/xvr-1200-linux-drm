@@ -14,6 +14,10 @@
 #            stat  perf stat -e cycles,instructions        (IPC; 2 counters, no
 #                                                           multiplexing)
 #            sys   perf stat -e raw_syscalls:sys_enter     (syscalls per frame)
+#            task  perf stat -e task-clock                 (CPU ms per frame: the
+#                                                           one number that says
+#                                                           how far a frame is
+#                                                           from a vblank edge)
 #            sysw  system-wide companion, cycles, whole machine
 #
 # UltraSPARC IIIi has only ~2 PMU counters: asking for more multiplexes and
@@ -86,6 +90,8 @@ stat) perf stat -e cycles,instructions -p "$PID" \
 	-o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr ;;
 sys)  perf stat -e raw_syscalls:sys_enter,raw_syscalls:sys_exit -p "$PID" \
 	-o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr ;;
+task) perf stat -e task-clock,context-switches -p "$PID" \
+	-o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr ;;
 sysw) perf record -e cycles -F 499 -a -o $OUT.data -- sleep "$DUR" \
 	2>$OUT.perferr ;;
 *)    echo "unknown mode $MODE"; /root/q3kill.sh; exit 2 ;;
@@ -110,6 +116,12 @@ fi
 /root/q3kill.sh
 echo "### perf stderr:"; cat $OUT.perferr 2>/dev/null | grep -v "bpf_prog_info\|btf" || true
 [ -f $OUT.stat ] && { echo "### perf stat:"; cat $OUT.stat; }
+# task mode: CPU milliseconds per frame, against the 13.33 ms vblank period.
+if [ "$MODE" = task ] && [ -f $OUT.stat ] && [ "$FRAMES" -gt 0 ]; then
+	awk -v f="$FRAMES" -v e="$ELAPSED" '/task-clock/ { gsub(",", "", $1);
+		ms = $1; printf "### CPU %.2f ms/frame of %.2f ms/frame wall = %.0f%% busy (%.2f vblank periods of CPU)\n",
+		ms / f, e * 1000 / f, 100 * ms / (e * 1000), ms / f / 13.333 }' $OUT.stat
+fi
 [ -f $OUT.data ] && { echo "### samples:"; perf report -i $OUT.data --stdio \
 	--header-only 2>/dev/null | grep -E "nr_events|sample|cpus" | head -5; }
 echo "### output in $OUT.*"
