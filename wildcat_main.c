@@ -297,14 +297,15 @@ MODULE_PARM_DESC(fastclear, "1=hardware tag fast clear (default), 0=ordinary ful
  * the readback/present probes that explicitly want an offscreen target.
  */
 /*
- * A20 section 2 experiment: accept the Cougar lighting stage's
- * separate-specular D0 word (0x80000600).  Off by default -- it is one
- * hardware question, not a shipped state.
+ * A22 experiment (two-unit fog, A7 section 2): admit the vendor's rewritten
+ * vertex-mode target 0x70000 beside unit bit 0x20 with the proven 2+2 layout,
+ * and fog with two units.  Off by default: the stream is unmeasured, and
+ * tests/wc3dfog `twounit` is the measurement.
  */
-int param_sepspec_experiment;
-module_param_named(sepspec_experiment, param_sepspec_experiment, int, 0644);
-MODULE_PARM_DESC(sepspec_experiment,
-		 "accept the separate-specular lighting-stage word (experiment)");
+int param_twounit_fog_experiment;
+module_param_named(twounit_fog_experiment, param_twounit_fog_experiment, int, 0644);
+MODULE_PARM_DESC(twounit_fog_experiment,
+		 "admit two-unit fog streams for the wc3dfog twounit rungs (experiment)");
 
 int param_display_target = 1;
 module_param_named(display_target, param_display_target, int, 0444);
@@ -605,6 +606,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_COPY_ZOOM |
 				  DRM_WILDCAT_FEATURE_TEXGEN |
 				  DRM_WILDCAT_FEATURE_NGON |
+				  DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -933,6 +935,17 @@ struct wc_cmd_validation {
 	u32 clip_output_back;
 	u32 msctrl;
 	u32 required_execute_function;
+	/*
+	 * ABI 1.52: the three halves of GL_SEPARATE_SPECULAR_COLOR as the
+	 * stream last set them -- vertex mode bit 0x100000, geometry mode bit
+	 * 0x40000 (shared registers: the last write wins, as on the chip), and
+	 * the lighting stage's D0 bit 31.  The PRIMITIVE checks require all
+	 * three together with clip output 0x94, or none: wc3dspec rung C is
+	 * the measured wrong picture a subset paints.
+	 */
+	bool sepspec_vmode;
+	bool sepspec_geometry;
+	bool sepspec_stage;
 };
 
 /*
@@ -958,6 +971,11 @@ static u32 wc_vertex_mode_stride(u32 vertex_mode)
 	case 0x00060000:
 		return stride + ((vertex_mode & 0x20) ? 4 : 2);
 	case 0x00070000:
+		/* A22 experiment: the vendor's fogged two-unit rewrite keeps
+		 * the 2+2 layout (hypothesis under test). */
+		if ((vertex_mode & 0x20) && param_twounit_fog_experiment)
+			return stride + 4;
+		fallthrough;
 	case 0x00030000:
 		/* Two units are 2D-only: the target term is only idempotent for
 		 * equal targets and the layout assumes 2+2 coordinates. */
@@ -1558,18 +1576,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * stricter -- it ties a fog vertex mode to the fragment frame
 		 * that validated the fog registers.
 		 */
-		/* A20 section 2 experiment: __TC3ValidateFunctions sets bit
-		 * 0x100000 (with 0x4000) for separate specular under
-		 * texturing; the probe's rung C sends it. */
-		if ((vertex_mode & ~(0x00478820u |
-				     (param_sepspec_experiment ? 0x00100000u : 0u)))
-		    != 0x20004300)
+		/* ABI 1.52: bit 0x100000 is separate specular's Tomcat half
+		 * (__TC3ValidateFunctions, textured only); paired at the
+		 * primitive with the other three words. */
+		if ((vertex_mode & ~0x00578820u) != 0x20004300)
 			return -EINVAL;
+		validation->sepspec_vmode = !!(vertex_mode & 0x00100000u);
 		top = vertex_mode & 0x00070000;
 		if (top != 0 && top != 0x00060000 &&
 		    top != 0x00070000 && top != 0x00030000)
 			return -EINVAL;
-		if (top != validation->texture_vertex_mode ||
+		if ((top != validation->texture_vertex_mode &&
+		     /* A22 experiment: the fogged two-unit rewrite. */
+		     !(param_twounit_fog_experiment && top == 0x00070000 &&
+		       validation->texture_units == 2 &&
+		       validation->texture_vertex_mode == 0x00060000)) ||
 		    (!!top != validation->texture_bound))
 			return -EINVAL;
 		/* ABI 1.24: bit 0x20 is set exactly when unit 1 is bound. */
@@ -1600,11 +1621,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			validation->polygon_front = tf;
 			validation->polygon_back = tb;
 		}
-		/* A20 section 2 experiment: the armed expectation never carries
-		 * the separate-specular bit, so compare without it. */
+		/* The armed expectation never carries the separate-specular
+		 * bit; compare without it. */
 		if (validation->expected_vertex_mode &&
 		    validation->expected_vertex_mode !=
-		    (vertex_mode & ~(param_sepspec_experiment ? 0x00100000u : 0u)))
+		    (vertex_mode & ~0x00100000u))
 			return -EINVAL;
 		/*
 		 * ABI 1.31.  Fog in the vertex mode is legal ONLY as part of a
@@ -1617,7 +1638,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 */
 		if ((vertex_mode & 0x00400000) &&
 		    validation->expected_vertex_mode !=
-		    (vertex_mode & ~(param_sepspec_experiment ? 0x00100000u : 0u)))
+		    (vertex_mode & ~0x00100000u))
 			return -EINVAL;
 		validation->expected_vertex_mode = 0;
 		validation->vertex_mode = vertex_mode;
@@ -1994,12 +2015,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * the target anyway -- a scissor only ever restricts
 		 * rasterisation.
 		 */
-		/* A20 section 2 experiment: __C3ValidateSystem sets geometry
-		 * mode bit 0x40000 for separate specular under texturing. */
-		if ((geometry_mode & ~(0x0e900000u |
-				       (param_sepspec_experiment ? 0x00040000u : 0u))) !=
-		    (texture ? 0x80221000 : 0x80201000))
+		/* ABI 1.52: bit 0x40000 is separate specular's Cougar half
+		 * (__C3ValidateSystem, textured only). */
+		if ((geometry_mode & ~0x0e940000u) !=
+		    (texture ? 0x80221000 : 0x80201000) ||
+		    ((geometry_mode & 0x00040000u) && !texture))
 			return -EINVAL;
+		validation->sepspec_geometry = !!(geometry_mode & 0x00040000u);
 		validation->texture_bound = texture;
 		validation->texture_vertex_mode = texture ? texture_vertex_mode : 0;
 		validation->texture_units = texture ? texture_units : 0;
@@ -2124,9 +2146,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x63, CG_ADTSTCTRL) ||
 		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
 		    wc_cmd_word(cmd, off + 7) != WC_CG_LOAD(0x61, CG_GCR) ||
-		    (wc_cmd_word(cmd, off + 8) &
-		     ~(0x02000000u | (param_sepspec_experiment ? 0x00040000u : 0u))) !=
+		    (wc_cmd_word(cmd, off + 8) & ~0x02040000u) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
+		    ((wc_cmd_word(cmd, off + 8) & 0x00040000u) &&
+		     !validation->texture_bound) ||
 		    wc_cmd_word(cmd, off + 9) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + 10) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + 11) != 0x5b000001)
@@ -2415,9 +2438,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * code (bClearRequestFlag4 has one writer, a store of 0), so the
 		 * bit is unproven and a client must not be able to set it.
 		 */
-		if ((geometry_mode & ~(0x0f980000u |
-				       (param_sepspec_experiment ? 0x00040000u : 0u))) !=
+		if ((geometry_mode & ~0x0f9c0000u) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
+		    ((geometry_mode & 0x00040000u) &&
+		     !validation->texture_bound) ||
 		    (geometry_mode & 0x0c000000) !=
 		    (blend ? 0x0c000000 : 0) ||
 		    (geometry_mode & 0x00100000) !=
@@ -2451,7 +2475,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     * has not been measured on hardware.
 		     */
 		    (fog && validation->texture_bound &&
-		     (validation->texture_units != 1u ||
+		     ((validation->texture_units != 1u &&
+		       !param_twounit_fog_experiment) ||
 		      (validation->texture_vertex_mode != 0x00060000u &&
 		       validation->texture_vertex_mode != 0x00070000u &&
 		       validation->texture_vertex_mode != 0x00030000u))))
@@ -2802,6 +2827,38 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		      (validation->light_function == 0x81u ||
 		       validation->light_function == 0x83u ||
 		       validation->light_function == 0x85u);
+		/*
+		 * ABI 1.52: GL_SEPARATE_SPECULAR_COLOR is four words or none.
+		 * The stage word alone changes nothing, the Tomcat pair alone
+		 * loses the specular (wc3dspec rungs B and C), so a subset is
+		 * a wrong picture and is refused; the whole set is admitted
+		 * only inside the measured envelope -- lit, one 2D unit, FILL
+		 * faces, the smooth clip-output row, no fog, multisampling,
+		 * user clip or two-sided lighting.
+		 */
+		if (validation->sepspec_vmode || validation->sepspec_geometry ||
+		    validation->sepspec_stage ||
+		    (validation->clip_output_seen &&
+		     (validation->clip_output_front == 0x94u ||
+		      validation->clip_output_back == 0x94u))) {
+			if (!validation->sepspec_vmode ||
+			    !validation->sepspec_geometry ||
+			    !validation->sepspec_stage ||
+			    !lit || !validation->texture_bound ||
+			    validation->texture_units != 1 ||
+			    validation->texture_vertex_mode != 0x00060000u ||
+			    validation->fog ||
+			    (validation->msaa_visual &&
+			     validation->multisample_enabled) ||
+			    validation->clip_mode == 0xe4u ||
+			    validation->polygon_front != 0x2u ||
+			    validation->polygon_back != 0x2u ||
+			    validation->lights_two_sided ||
+			    !validation->clip_output_seen ||
+			    validation->clip_output_front != 0x94u ||
+			    validation->clip_output_back != 0x94u)
+				return -EINVAL;
+		}
 		/*
 		 * ABI 1.50: texgen is triangles-only (the point/line exec
 		 * tables were never measured with it), needs the real
@@ -3419,9 +3476,8 @@ ngon_count:
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != 0x6d02000fu ||
 		    (wc_cmd_word(cmd, off + 6) != 0x00000600u &&
-		     /* A20 experiment: the separate-specular stage word. */
-		     !(param_sepspec_experiment &&
-		       wc_cmd_word(cmd, off + 6) == 0x80000600u)) ||
+		     /* ABI 1.52: bit 31 is separate specular's stage half. */
+		     wc_cmd_word(cmd, off + 6) != 0x80000600u) ||
 		    wc_cmd_word(cmd, off + 7) != 0x00008281u ||
 		    wc_cmd_word(cmd, off + 8) != 0x00000081u ||
 		    wc_cmd_word(cmd, off + 9) != 0 ||
@@ -3429,6 +3485,8 @@ ngon_count:
 		    wc_cmd_word(cmd, off + 11) != 0x5a000001 ||
 		    wc_cmd_word(cmd, off + 12) != 0x5b000001)
 			return -EINVAL;
+		validation->sepspec_stage =
+			wc_cmd_word(cmd, off + 6) == 0x80000600u;
 		break;
 	case DRM_WILDCAT_CMD_STATE_NORMALMATRIX:
 		/* ABI 1.44: registers 84..92, nine floats, any values. */

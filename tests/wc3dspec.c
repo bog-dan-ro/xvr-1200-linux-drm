@@ -23,7 +23,8 @@
  * 255/255/255.  The two are far apart, so the answer is unambiguous -- and it
  * came back FOLDED for both, which is why rung B now asserts 64/64/64.
  *
- * Needs the kernel's sepspec_experiment=1 for rung B.
+ * Rungs B and C assert the ABI 1.52 refusal of a half-state; rung D is the
+ * shipped four-word form.
  *
  * Run only with display_target=1 double_buffer=N pbuffer_clear=0 (the
  * production insmod).
@@ -529,7 +530,7 @@ static int draw_it(int separate_specular)
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "/dev/dri/card0";
-	const char *mode = argc > 2 ? argv[2] : "folded";
+	const char *mode = argc > 2 ? argv[2] : "all";
 	struct drm_wildcat_get_info info = { .size = sizeof(info) };
 	int ret = 0;
 
@@ -577,48 +578,43 @@ int main(int argc, char **argv)
 				 "folded specular: texel x sat(0.5 + 1) = 64/64/64");
 		}
 	}
-	if (!ret && (!strcmp(mode, "separate") || !strcmp(mode, "all")) &&
-	    !require_parameter("sepspec_experiment", "1")) {
-		printf("\n-- rung B SKIPPED: needs sepspec_experiment=1 --\n");
-	} else if (!ret && (!strcmp(mode, "separate") || !strcmp(mode, "all"))) {
-		printf("\n-- rung B: D0 = 0x80000600, separate specular --\n");
-		if (draw_it(1)) {
+	if (!ret && (!strcmp(mode, "separate") || !strcmp(mode, "all"))) {
+		/*
+		 * MEASURED 2026-09-01 under the old experiment param: the
+		 * stage word alone drew 64/64/64, the folded picture.  ABI
+		 * 1.52 therefore REFUSES the half-state: this rung now asserts
+		 * -EINVAL from the kernel, which is what keeps a client from
+		 * painting that picture.
+		 */
+		printf("\n-- rung B: D0 = 0x80000600 alone -- the kernel must refuse --\n");
+		errno = 0;
+		if (draw_it(1) == 0)
+			check(0, "stage word alone: kernel ACCEPTED a half-state");
+		else if (errno == EINVAL)
+			check(1, "stage word alone: refused (-EINVAL)");
+		else {
 			fprintf(stderr, "engine op failed (%s): sync and REBOOT\n",
 				strerror(errno));
 			ret = 2;
-		} else {
-			/*
-			 * MEASURED 2026-09-01: 64/64/64 -- the SAME as the
-			 * folded rung.  The stage word alone does not make
-			 * the engine keep the specular separate, so this
-			 * asserts what the hardware does, not what the name
-			 * promised.  A20 section 2 carries the consequence:
-			 * the raster half (CG_SPECCLR 0x2095 plus whatever
-			 * stage record consumes it) is missing, and that is
-			 * the RE task, not this one word.
-			 */
-			rect_all(W / 2, H / 2, 64, 64, 64,
-				 "separate-specular stage word changes NOTHING: still folded 64/64/64");
 		}
 	}
-	if (!ret && (!strcmp(mode, "geometry") || !strcmp(mode, "all")) &&
-	    !require_parameter("sepspec_experiment", "1")) {
-		printf("\n-- rung C SKIPPED: needs sepspec_experiment=1 --\n");
-	} else if (!ret && (!strcmp(mode, "geometry") || !strcmp(mode, "all"))) {
-		printf("\n-- rung C: D0 = 0x80000600 + vertex mode 0x100000 + clip output 0x94 --\n");
-		if (draw_it(2)) {
+	if (!ret && (!strcmp(mode, "geometry") || !strcmp(mode, "all"))) {
+		/* MEASURED 2026-09-02 under the experiment param: the Tomcat
+		 * pair without the Cougar bit drew 32/32/32 -- the specular
+		 * emitted separately and never added.  Refused since 1.52. */
+		printf("\n-- rung C: the Tomcat pair without the Cougar bit -- the kernel must refuse --\n");
+		errno = 0;
+		if (draw_it(2) == 0)
+			check(0, "Tomcat pair alone: kernel ACCEPTED a half-state");
+		else if (errno == EINVAL)
+			check(1, "Tomcat pair alone: refused (-EINVAL)");
+		else {
 			fprintf(stderr, "engine op failed (%s): sync and REBOOT\n",
 				strerror(errno));
 			ret = 2;
-		} else {
-			rect_all(W / 2, H / 2, 255, 255, 255,
-				 "separate specular with the vendor's geometry words: highlight on top (32 = dropped, 64 = folded)");
 		}
 	}
-	if (!ret && (!strcmp(mode, "cougar") || !strcmp(mode, "all")) &&
-	    !require_parameter("sepspec_experiment", "1")) {
-		printf("\n-- rung D SKIPPED: needs sepspec_experiment=1 --\n");
-	} else if (!ret && (!strcmp(mode, "cougar") || !strcmp(mode, "all"))) {
+	if (!ret && (!strcmp(mode, "cougar") || !strcmp(mode, "all"))) {
 		printf("\n-- rung D: rung C + Cougar geometry mode bit 0x40000 --\n");
 		if (draw_it(3)) {
 			fprintf(stderr, "engine op failed (%s): sync and REBOOT\n",

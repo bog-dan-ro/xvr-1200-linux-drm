@@ -130,7 +130,7 @@ int main(void)
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
 		"culled", "spot", "localviewer", "twosided", "normalize",
-		"aniso", "flatlit", "anisopos", "eyespace", "sepspec"
+		"aniso", "flatlit", "anisopos", "sepspec", "anisolv", "eyespace"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -145,17 +145,17 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 19; /* eyespace is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 21; /* eyespace is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 21; k++)
+		for (k = 0; k < 22; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 21) {
+		if (k == 22) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
@@ -592,7 +592,7 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 20: {	/* sepspec: OPT-IN experiment (A20 section 2).
+		case 19: {	/* sepspec (ABI 1.52): GL_SEPARATE_SPECULAR_COLOR.
 				 * GL_SEPARATE_SPECULAR_COLOR with a texture.
 				 * GL adds the specular AFTER the texture, so a
 				 * white highlight on a dark texel stays bright;
@@ -606,8 +606,9 @@ int main(void)
 				 * = 0.25 x 1.1 clamped 1 -> 0.25, + 1 -> 1.0,
 				 * i.e. WHITE 255/255/255.  Folded-in specular
 				 * gives (1.1 + 1) clamped 1 x 0.25 = 64/64/64.
-				 * Needs WILDCAT_X_SEPSPEC=1 and the kernel's
-				 * sepspec_experiment=1. */
+				 * Native since ABI 1.52: the four vendor words
+				 * (wc3dspec rung D), recognized from st's
+				 * MODULATE + COLOR[1] program. */
 			static const GLubyte grey[4 * 4] = {
 				64, 64, 64, 255, 64, 64, 64, 255,
 				64, 64, 64, 255, 64, 64, 64, 255
@@ -687,7 +688,42 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
 			break;
 		}
-		case 19: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
+		case 20: {	/* anisolv (A22): GL_LIGHT_MODEL_LOCAL_VIEWER under
+				 * the anisotropic modelview.  The engine puts the
+				 * viewer at the origin of the space it is handed;
+				 * the driver hands it EYE-space positions here, so
+				 * that origin is the eye and the engine's own half
+				 * vector is GL's.
+				 *
+				 * scale (1,1,2), GL_NORMALIZE, facing normal ->
+				 * eye normal (0,0,1), N.L = 1.  The quad's eye
+				 * corners are (+-1,+-1,-2): V = (-+1,-+1,2)/sqrt6,
+				 * H = normalize(L+V), N.H = 1.816/1.906 = 0.953,
+				 * shininess 32 -> 0.214, the same at all four
+				 * corners so the centre interpolates to it.  On
+				 * c = (0.5,0.25,1): 0.1c + c + 0.214 ->
+				 * 195/125/255.  An infinite viewer would read
+				 * 255/255/255 (N.H = 1); the object-space viewer
+				 * A19 refused would read 146/76/255 (N.H = 0.888,
+				 * ^32 = 0.022). */
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity();
+			glScalef(1.0f, 1.0f, 2.0f);
+			glEnable(GL_NORMALIZE);
+			glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, 1);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 32.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(195, 125, 255,
+				   "local viewer under an anisotropic modelview");
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, black);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+			glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, 0);
+			glDisable(GL_NORMALIZE);
+			glLoadIdentity();
+			break;
+		}
+		case 21: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
 				 * routine 0x14 / function 0x82 with the REAL
 				 * modelview and normal matrix.  MV =
 				 * T(0,-0.5,0) R(30,x): the object normal

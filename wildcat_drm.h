@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	51	/* ABI 1.51: native quads, quad strips
+#define DRM_WILDCAT_ABI_MINOR	52	/* ABI 1.52: GL_SEPARATE_SPECULAR_COLOR --
+					 * the four vendor words, admitted only
+					 * together (DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR). */
+					/* ABI 1.51: native quads, quad strips
 					 * and GL_POLYGON -- the vendor begin
 					 * words -- with routine 0x25 for the
 					 * non-FILL polygon
@@ -492,14 +495,26 @@
  */
 #define DRM_WILDCAT_FEATURE_NGON		(1ULL << 37)
 /*
- * Bit 38 is NOT lighting+texgen.  That combination is a measured hardware
- * NEGATIVE: with a stream verified register by register (light table, both
- * matrices, selector, routine, vertex layout) the engine draws BLACK, on
- * routine 0x20 and 0x22, with a 2D sphere map and with a cube reflection,
- * and with ambient-only light so the normal cannot be the cause.  See
- * A19 section 4; the open lead is the light-function selector's rows
- * 0x1c..0x2b, which this driver never sends.
+ * ABI 1.52: GL_SEPARATE_SPECULAR_COLOR on the engine.
+ *
+ * The vendor drives it with FOUR words, and the hardware needs all four
+ * (tests/wc3dspec, A21 section 3): on the Tomcat side VERTEX MODE bit
+ * 0x100000 and CLIP OUTPUT row 0x94 (__TC3ClipOutputFunctionsTable[7], the
+ * lit textured smooth row with the specular term), on the Cougar side
+ * GEOMETRY MODE bit 0x40000 and the lighting stage's D0 = 0x80000600.  The
+ * stage word alone changes nothing (64/64/64); the Tomcat pair alone makes
+ * the engine EMIT the specular separately and nobody adds it back (32/32/32,
+ * the specular lost); all four give the highlight on top of the texture
+ * (255/255/255).  So the kernel takes the four together or none of them,
+ * and only in the measured envelope: one 2D unit, lit, FILL faces, smooth,
+ * no fog, multisampling, user clip or two-sided lighting.
+ *
+ * (Lighting beside TEXGEN is still a measured NEGATIVE -- the engine draws
+ * black with a stream verified register by register, A19 section 4 -- and
+ * the light-function selector has no unexplored rows: its three writers are
+ * enumerated in A21 section 2.)
  */
+#define DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR	(1ULL << 38)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

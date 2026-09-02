@@ -448,6 +448,15 @@ struct wc3c_stream {
  * selectors, not GL or Gallium enums.
  */
 struct wc3c_fragment_state {
+	/*
+	 * ABI 1.52: GL_SEPARATE_SPECULAR_COLOR.  Set only for a lit, single
+	 * 2D-unit draw; the fragment and texture emitters then add geometry
+	 * mode bit 0x40000 and vertex mode bit 0x100000 (__C3ValidateSystem /
+	 * __TC3ValidateFunctions), the texture emitter sends clip output 0x94,
+	 * and the lighting emitter's stage word carries bit 31.  The kernel
+	 * refuses any subset of the four.
+	 */
+	int separate_specular;
 	uint32_t depth_func;
 	uint32_t alpha_func;
 	uint32_t alpha_ref;
@@ -2737,6 +2746,12 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 					     state->texture_units ?
 						state->texture_units :
 						(state->texture ? 1u : 0u));
+	if (state->separate_specular && state->texture) {
+		/* ABI 1.52: the Cougar and Tomcat halves of separate specular,
+		 * both shared registers, both OR'd the way fog's are. */
+		geometry_mode |= 0x00040000u;
+		vertex_mode |= 0x00100000u;
+	}
 	if (state->fog) {
 		/*
 		 * Both registers are shared, and both producers OR their own
@@ -3159,6 +3174,14 @@ wc3c_emit_texture_state_units(
 					     wc3c_fragment_needs_alpha(frag),
 					     texture_bits, units);
 	clip_output = wc3c_clip_output_function_units(raster, enabled, units);
+	if (frag && frag->separate_specular && enabled && units == 1u) {
+		/* ABI 1.52: separate specular -- geometry mode bit 0x40000,
+		 * vertex mode bit 0x100000, and the clip-output row with the
+		 * specular term (__TC3ClipOutputFunctionsTable[5 | 2]). */
+		geometry_mode |= 0x00040000u;
+		vertex_mode |= 0x00100000u;
+		clip_output = 0x00000094u;
+	}
 	/*
 	 * Register 166.  Unit 1's nibble is the same three tests shifted four
 	 * bits (0x10 << unit*4), and bit 31 is the `local_30 = 0x80000000` that
