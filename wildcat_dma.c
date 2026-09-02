@@ -494,7 +494,7 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		wc_thermal_irq(wc);
 
 	/* W1C-ack every top-level status bit we saw; preserve demand enables. */
-	writel((status & 0x00ffffff) | wc_intr_enable_mask(wc),
+	writel((status & WC_INTR_ACK_MASK) | wc_intr_enable_mask(wc),
 	       wc->regs + WC_INTR_STATUS);
 	readl(wc->regs + WC_INTR_STATUS);	/* posted-write flush */
 
@@ -725,11 +725,11 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
 	u32 *b = buf;
 	unsigned int i = 0;
 
-	b[i++] = cpu_to_le32(0x00400016);
-	b[i++] = cpu_to_le32(0x5b000002);
-	b[i++] = cpu_to_le32(0x5a000000);
-	b[i++] = cpu_to_le32(0x54ff0303);	/* spr */
-	b[i++] = cpu_to_le32(0x5c0000ff);	/* splr */
+	b[i++] = cpu_to_le32(WC_CG_PACKET_HEADER(22));
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
+	b[i++] = cpu_to_le32(WC_CG_SET_PIPELINE_ROUTING(0xff0303u));	/* spr */
+	b[i++] = cpu_to_le32(WC_CG_LOAD_ROUTING_ALL);	/* splr */
 	b[i++] = cpu_to_le32(WC_CG_LOAD(0x61, CG_GCR));
 	b[i++] = 0;
 	b[i++] = cpu_to_le32(WC_CG_2D_FRAGMENT_GROUP);
@@ -746,8 +746,8 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
 	b[i++] = cpu_to_le32(WC_COORDS(x, y));	/* dst */
 	b[i++] = cpu_to_le32(WC_COORDS(w, h));
 	b[i++] = cpu_to_le32(WC_COORDS(x, y));	/* src == dst */
-	b[i++] = cpu_to_le32(0x5a000001);
-	b[i++] = cpu_to_le32(0x5b000001);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 	return i * 4;
 }
 
@@ -807,25 +807,25 @@ static unsigned int wc_image_write_hdr(u32 *b, int x, int y, int w, int h,
 	unsigned int i = 0, n = (unsigned int)w * h;
 
 	/* ROP = copy (0x33 is the hw source-copy code, == WC_ROP_COPY>>16) */
-	b[i++] = cpu_to_le32(0x00400006);
-	b[i++] = cpu_to_le32(0x5b000002);
-	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(WC_CG_PACKET_HEADER(6));
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
 	b[i++] = cpu_to_le32(WC_CG_LOAD(0x63, CG_DLCTRL));
 	b[i++] = cpu_to_le32(WC_ROP_COPY);
-	b[i++] = cpu_to_le32(0x5a000001);
-	b[i++] = cpu_to_le32(0x5b000001);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 	/* planemask (see WC_2D_PLANEMASK) */
-	b[i++] = cpu_to_le32(0x00400006);
-	b[i++] = cpu_to_le32(0x5b000002);
-	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(WC_CG_PACKET_HEADER(6));
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
 	b[i++] = cpu_to_le32(WC_CG_LOAD(0x63, CG_IMGWRTMASK));
 	b[i++] = cpu_to_le32(planemask);
-	b[i++] = cpu_to_le32(0x5a000001);
-	b[i++] = cpu_to_le32(0x5b000001);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 	/* image-write primitive + dest rect */
-	b[i++] = cpu_to_le32(0x00400000 | (n + 7));
-	b[i++] = cpu_to_le32(0x5b000002);
-	b[i++] = cpu_to_le32(0x5a000000);
+	b[i++] = cpu_to_le32(WC_CG_PACKET_HEADER(n + 7));
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
 	b[i++] = cpu_to_le32(0x31701080);
 	b[i++] = cpu_to_le32(((u32)y << 16) | ((u32)x & 0xffff));
 	b[i++] = cpu_to_le32(((u32)h << 16) | ((u32)w & 0xffff));
@@ -841,8 +841,8 @@ static u32 wc_build_image_write(void *buf, int x, int y, int w, int h,
 
 	for (p = 0; p < n; p++)
 		b[i++] = cpu_to_le32(src ? src[p] : fill);
-	b[i++] = cpu_to_le32(0x5a000001);
-	b[i++] = cpu_to_le32(0x5b000001);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 	return i * 4;
 }
 
@@ -1132,8 +1132,8 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 			for (c = 0; c < w; c++)
 				b[i++] = wc_xrgb_to_dma(s[c]);
 		}
-		b[i++] = cpu_to_le32(0x5a000001);
-		b[i++] = cpu_to_le32(0x5b000001);
+		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 
 		/* 3. append to the chain — the engine pipelines it, no wait */
 		if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
@@ -1484,8 +1484,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 			for (c = 0; c < w; c++)
 				b[i++] = wc_xrgb_to_dma(s[c]);
 		}
-		b[i++] = cpu_to_le32(0x5a000001);
-		b[i++] = cpu_to_le32(0x5b000001);
+		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, i * 4,
 					  WC_TBUS_FIFO, 0);
 		if (ret) {
@@ -1653,7 +1653,7 @@ static const u32 wc_msaa_link_reg[4] = {
 
 /* Exact CGJitterOffset4Table@00048620, including its PassThrough envelope. */
 static const u32 wc_msaa_jitter4_packet[134] = {
-	0x00400085u, 0x5b000002u, 0x5a000000u, 0x6a020000u,
+	WC_CG_PACKET_HEADER(133), WC_CG_ENVELOPE_OPEN_TOKEN, WC_CG_ENVELOPE_OPEN, 0x6a020000u,
 	0x38c773adu, 0xd8827e16u, 0x83377dcau, 0x827e07eau,
 	0xc857b23eu, 0x7a84cc32u, 0x3962e6bdu, 0x82e86d06u,
 	0xc8277fa3u, 0xc729ad52u, 0x8977c33eu, 0x97f87c02u,
@@ -1686,7 +1686,7 @@ static const u32 wc_msaa_jitter4_packet[134] = {
 	0x88d5430cu, 0x588d17f0u, 0xc9365ca0u, 0x39adc441u,
 	0xa65cea23u, 0xd9366eb0u, 0x876aec03u, 0x8d631bf5u,
 	0xaa7e34c2u, 0x845bce23u, 0x588217eeu, 0x74d9b31fu,
-	0x5a000001u, 0x5b000001u,
+	WC_CG_ENVELOPE_CLOSE, WC_CG_ENVELOPE_CLOSE_TOKEN,
 };
 
 /* Exact CGJitterShuffleTable@00048a60. */
@@ -1720,8 +1720,8 @@ static u32 wc_msaa_build_store_tile(__le32 *dst, u32 tile)
 	u32 bank, i, off, index = 0;
 
 	for (bank = 0; bank < 4; bank++) {
-		wc_msaa_put(dst, &index, 0x00400062);
-		wc_msaa_put(dst, &index, 0x58000000);
+		wc_msaa_put(dst, &index, WC_CG_PACKET_HEADER(98));
+		wc_msaa_put(dst, &index, WC_CG_WRITE_GRAPHICS_MEMORY);
 		for (i = 0; i < 24; i++) {
 			u32 address = 0xf0000000u | (tile << 10) |
 				      (bank << 8) | (i << 1);
@@ -1733,8 +1733,8 @@ static u32 wc_msaa_build_store_tile(__le32 *dst, u32 tile)
 		}
 		wc_msaa_put(dst, &index, 0xffffffff);
 
-		wc_msaa_put(dst, &index, 0x00400062);
-		wc_msaa_put(dst, &index, 0x58000000);
+		wc_msaa_put(dst, &index, WC_CG_PACKET_HEADER(98));
+		wc_msaa_put(dst, &index, WC_CG_WRITE_GRAPHICS_MEMORY);
 		for (off = 0x60; off < 0x90; off++) {
 			wc_msaa_put(dst, &index, 0xf0000000u | (tile << 10) |
 					      (bank << 8) | off);
@@ -1742,8 +1742,8 @@ static u32 wc_msaa_build_store_tile(__le32 *dst, u32 tile)
 		}
 		wc_msaa_put(dst, &index, 0xffffffff);
 
-		wc_msaa_put(dst, &index, 0x00400062);
-		wc_msaa_put(dst, &index, 0x58000000);
+		wc_msaa_put(dst, &index, WC_CG_PACKET_HEADER(98));
+		wc_msaa_put(dst, &index, WC_CG_WRITE_GRAPHICS_MEMORY);
 		for (off = 0x30; off < 0x60; off++) {
 			wc_msaa_put(dst, &index, 0xf0000000u | (tile << 10) |
 					      (bank << 8) | off);
@@ -1751,8 +1751,8 @@ static u32 wc_msaa_build_store_tile(__le32 *dst, u32 tile)
 		}
 		wc_msaa_put(dst, &index, 0xffffffff);
 
-		wc_msaa_put(dst, &index, 0x004000e2);
-		wc_msaa_put(dst, &index, 0x58000000);
+		wc_msaa_put(dst, &index, WC_CG_PACKET_HEADER(226));
+		wc_msaa_put(dst, &index, WC_CG_WRITE_GRAPHICS_MEMORY);
 		for (off = 0x90; off < 0x100; off++) {
 			wc_msaa_put(dst, &index, 0xf0000000u | (tile << 10) |
 					      (bank << 8) | off);
@@ -1787,13 +1787,13 @@ static int wc_msaa_init_store_locked(struct wildcat_device *wc, u32 base_tile,
 	int ret;
 
 	/* CGInitMSBuffer: open PassThrough, route both, load the paired bases. */
-	wc_msaa_put(dst, &i, 0x00400004);
-	wc_msaa_put(dst, &i, 0x5b000002);
-	wc_msaa_put(dst, &i, 0x5a000000);
-	wc_msaa_put(dst, &i, 0x54ff00ff);
-	wc_msaa_put(dst, &i, 0x5c0000ff);
-	wc_msaa_put(dst, &i, 0x00400003);
-	wc_msaa_put(dst, &i, 0x64003000);
+	wc_msaa_put(dst, &i, WC_CG_PACKET_HEADER(4));
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_OPEN);
+	wc_msaa_put(dst, &i, WC_CG_ROUTING_BROADCAST);
+	wc_msaa_put(dst, &i, WC_CG_LOAD_ROUTING_ALL);
+	wc_msaa_put(dst, &i, WC_CG_PACKET_HEADER(3));
+	wc_msaa_put(dst, &i, WC_CG_LOAD_RANGE(0x64, CG_MSBUFRDBASE, CG_MSBUFWRTBASE));
 	wc_msaa_put(dst, &i, msbase);
 	wc_msaa_put(dst, &i, msbase);
 
@@ -1818,13 +1818,13 @@ static int wc_msaa_init_store_locked(struct wildcat_device *wc, u32 base_tile,
 		i = 0;
 	}
 	/* Exact 64-word shuffle upload, then close the long PassThrough frame. */
-	wc_msaa_put(dst, &i, 0x00400041);
+	wc_msaa_put(dst, &i, WC_CG_PACKET_HEADER(65));
 	wc_msaa_put(dst, &i, 0x6b020000);
 	for (j = 0; j < ARRAY_SIZE(wc_msaa_shuffle); j++)
 		wc_msaa_put(dst, &i, wc_msaa_shuffle[j]);
-	wc_msaa_put(dst, &i, 0x00400002);
-	wc_msaa_put(dst, &i, 0x5a000001);
-	wc_msaa_put(dst, &i, 0x5b000001);
+	wc_msaa_put(dst, &i, WC_CG_PACKET_HEADER(2));
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_CLOSE);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
 					  i * sizeof(*dst), WC_TBUS_FIFO, 0);
 	if (ret)
@@ -1983,8 +1983,8 @@ static int wc_msaa_submit_exec_table_locked(struct wildcat_device *wc,
 	u32 i;
 	int ret;
 
-	if (function_id != 0x10 && function_id != 0x1a &&
-	    function_id != 0x1b && function_id != 0x21)
+	if (function_id != WC_TC_EXEC_TRI && function_id != WC_TC_EXEC_CULL &&
+	    function_id != WC_TC_EXEC_CULL_TEX && function_id != WC_TC_EXEC_STR_PACKED)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = function_id;
@@ -2025,92 +2025,92 @@ static u32 wc_msaa_build_triangle_client(__le32 *dst, u32 panels,
 	};
 	u32 i = 0, j, panel;
 
-	wc_msaa_put(dst, &i, 0x1d000010);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_TRANSFORM_MATRIX);
 	for (j = 0; j < 16; j++)
-		wc_msaa_put(dst, &i, (j % 5) == 0 ? 0x3f800000 : 0);
+		wc_msaa_put(dst, &i, (j % 5) == 0 ? WC_F32_ONE : 0);
 
-	wc_msaa_put(dst, &i, 0x10808006);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_VIEWPORT);
 	wc_msaa_put(dst, &i, 0x44000000);
 	wc_msaa_put(dst, &i, 0x4590000a);
 	wc_msaa_put(dst, &i, 0x43c00000);
 	wc_msaa_put(dst, &i, 0x458c000a);
 	wc_msaa_put(dst, &i, 0x4effffff);
 	wc_msaa_put(dst, &i, 0x4effffff);
-	wc_msaa_put(dst, &i, 0x0040000b);
-	wc_msaa_put(dst, &i, 0x5b000002);
-	wc_msaa_put(dst, &i, 0x5a000000);
-	wc_msaa_put(dst, &i, 0x61000006);
+	wc_msaa_put(dst, &i, WC_CG_PACKET_HEADER(11));
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_OPEN);
+	wc_msaa_put(dst, &i, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF));
 	wc_msaa_put(dst, &i, 0xfffffc00);
 	wc_msaa_put(dst, &i, 0xfffffc00);
-	wc_msaa_put(dst, &i, 0x64000001);
+	wc_msaa_put(dst, &i, WC_CG_LOAD(0x64, CG_WNDORG));
 	wc_msaa_put(dst, &i, 0x02ff0000);
-	wc_msaa_put(dst, &i, 0x61000001);
-	wc_msaa_put(dst, &i, 0x80201000);
-	wc_msaa_put(dst, &i, 0x5a000001);
-	wc_msaa_put(dst, &i, 0x5b000001);
+	wc_msaa_put(dst, &i, WC_CG_LOAD(0x61, CG_GCR));
+	wc_msaa_put(dst, &i, WC_CG_GEOMETRY_MODE_BASE);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_CLOSE);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_CLOSE_TOKEN);
 
-	wc_msaa_put(dst, &i, 0x1c010001);
-	wc_msaa_put(dst, &i, 0x000000da);
-	wc_msaa_put(dst, &i, 0x1c012801);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_CLIP_MODE);
+	wc_msaa_put(dst, &i, WC_TC_CLIP_MODE_DISABLED);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_CULL_MODE);
 	wc_msaa_put(dst, &i, 0x00000000);
-	wc_msaa_put(dst, &i, 0x1c811003);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_TRI_FUNCTIONS);
 	wc_msaa_put(dst, &i, 0x000000d0);
 	wc_msaa_put(dst, &i, 0x000000d1);
 	wc_msaa_put(dst, &i, 0x000000d1);
-	wc_msaa_put(dst, &i, 0x1c014001);
-	wc_msaa_put(dst, &i, 0x00000048);
-	wc_msaa_put(dst, &i, 0x1c01d801);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_PACKED_TRI_FUNCTIONS);
+	wc_msaa_put(dst, &i, WC_TC_PACKED_TRI_FUNCTIONS);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_POLYGON_OFFSET_FACTOR);
 	wc_msaa_put(dst, &i, 0x00000000);
-	wc_msaa_put(dst, &i, 0x1c41c002);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_POLYGON_RASTER_MODE);
 	wc_msaa_put(dst, &i, 0x00000000);
 	wc_msaa_put(dst, &i, 0x00000000);
-	wc_msaa_put(dst, &i, 0x1c421002);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_POINT);
 	wc_msaa_put(dst, &i, 0x3f000000);
 	wc_msaa_put(dst, &i, 0x0000000c);
-	wc_msaa_put(dst, &i, 0x1080b005);
-	wc_msaa_put(dst, &i, 0x20004302);
-	wc_msaa_put(dst, &i, 0x20004302);
-	wc_msaa_put(dst, &i, 0x20004302);
-	wc_msaa_put(dst, &i, 0x20004302);
-	wc_msaa_put(dst, &i, 0x20004300);
-	wc_msaa_put(dst, &i, 0x1c016801);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_VERTEX_MODES);
+	wc_msaa_put(dst, &i, (WC_TC_VERTEX_MODE_BASE | WC_TC_VERTEX_MODE_FILL));
+	wc_msaa_put(dst, &i, (WC_TC_VERTEX_MODE_BASE | WC_TC_VERTEX_MODE_FILL));
+	wc_msaa_put(dst, &i, (WC_TC_VERTEX_MODE_BASE | WC_TC_VERTEX_MODE_FILL));
+	wc_msaa_put(dst, &i, (WC_TC_VERTEX_MODE_BASE | WC_TC_VERTEX_MODE_FILL));
+	wc_msaa_put(dst, &i, WC_TC_VERTEX_MODE_BASE);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
 	wc_msaa_put(dst, &i, 0x000000bc);
-	wc_msaa_put(dst, &i, 0x1c40e002);
-	wc_msaa_put(dst, &i, multisample ? 0x000000b7 : 0x000000b4);
-	wc_msaa_put(dst, &i, multisample ? 0x000000b7 : 0x000000b4);
-	wc_msaa_put(dst, &i, 0x1c40f002);
-	wc_msaa_put(dst, &i, multisample ? 0x0000009e : 0x0000008f);
-	wc_msaa_put(dst, &i, multisample ? 0x0000009e : 0x0000008f);
-	wc_msaa_put(dst, &i, 0x1c01d001);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS);
+	wc_msaa_put(dst, &i, multisample ? WC_TC_RASTER_OUTPUT_FN_MSAA : WC_TC_RASTER_OUTPUT_FN);
+	wc_msaa_put(dst, &i, multisample ? WC_TC_RASTER_OUTPUT_FN_MSAA : WC_TC_RASTER_OUTPUT_FN);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
+	wc_msaa_put(dst, &i, multisample ? WC_TC_CLIP_OUTPUT_FN_MSAA : WC_TC_CLIP_OUTPUT_FN);
+	wc_msaa_put(dst, &i, multisample ? WC_TC_CLIP_OUTPUT_FN_MSAA : WC_TC_CLIP_OUTPUT_FN);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_EXEC_FUNCTION);
 	wc_msaa_put(dst, &i, 0x0000001a);
-	wc_msaa_put(dst, &i, 0x1c413002);
-	wc_msaa_put(dst, &i, 0x000000c4);
-	wc_msaa_put(dst, &i, 0x000000c4);
+	wc_msaa_put(dst, &i, WC_TC_LOAD_CULL_FUNCTIONS);
+	wc_msaa_put(dst, &i, WC_TC_CULL_FN_UNTEXTURED);
+	wc_msaa_put(dst, &i, WC_TC_CULL_FN_UNTEXTURED);
 
 	for (panel = 0; panel < 2; panel++) {
 		if (!(panels & BIT(panel)))
 			continue;
-		wc_msaa_put(dst, &i, 0x6201433a);
+		wc_msaa_put(dst, &i, WC_TC_BEGIN_TRIANGLES);
 		wc_msaa_put(dst, &i,
 			    multisample ? 0x76803403 : 0x74003403);
 		for (j = 0; j < 3; j++) {
-			wc_msaa_put(dst, &i, 0x3f800000);
-			wc_msaa_put(dst, &i, 0x3f800000);
-			wc_msaa_put(dst, &i, 0x3f800000);
+			wc_msaa_put(dst, &i, WC_F32_ONE);
+			wc_msaa_put(dst, &i, WC_F32_ONE);
+			wc_msaa_put(dst, &i, WC_F32_ONE);
 			wc_msaa_put(dst, &i, panel_x[panel][j]);
 			wc_msaa_put(dst, &i, vertex_y[j]);
 			wc_msaa_put(dst, &i, 0x00000000);
 		}
-		wc_msaa_put(dst, &i, 0x61c00000);
+		wc_msaa_put(dst, &i, WC_TC_PRIMITIVE_TERMINATOR);
 	}
 
-	wc_msaa_put(dst, &i, 0x00400006);
-	wc_msaa_put(dst, &i, 0x5b000002);
-	wc_msaa_put(dst, &i, 0x5a000000);
+	wc_msaa_put(dst, &i, WC_CG_PACKET_HEADER(6));
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_OPEN);
 	wc_msaa_put(dst, &i, 0x63800000);
 	wc_msaa_put(dst, &i, 0x00000000);
-	wc_msaa_put(dst, &i, 0x5a000001);
-	wc_msaa_put(dst, &i, 0x5b000001);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_CLOSE);
+	wc_msaa_put(dst, &i, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	return i;
 }
 
@@ -2161,7 +2161,7 @@ static u32 wc_msaa_build_ms_client(__le32 *dst,
 				   WC_MSAA_PROBE_WIDTH / 2,
 				   WC_MSAA_PROBE_HEIGHT) ||
 	    wc3d_build_preamble(&writer, target, false) ||
-	    wc3d_build_msaa_state(&writer, 0x54ff00ff,
+	    wc3d_build_msaa_state(&writer, WC_CG_ROUTING_BROADCAST,
 				     WC_MSAA_MODE_4X, NULL) ||
 	    writer.count != emit.index)
 		return 0;
@@ -2320,8 +2320,8 @@ static int wc_msaa_probe_phase1_run(struct seq_file *m,
 		WC_CG_MSLINK0, WC_CG_MSLINK1, WC_CG_MSLINK2, WC_CG_MSLINK3,
 	};
 	u32 restore[10] = {
-		0x00400009, 0x5b000002, 0x5a000000, 0x63010000, 0,
-		0x64003000, 0, 0, 0x5a000001, 0x5b000001,
+		WC_CG_PACKET_HEADER(9), WC_CG_ENVELOPE_OPEN_TOKEN, WC_CG_ENVELOPE_OPEN, WC_CG_LOAD(0x63, CG_MSCTRL), 0,
+		WC_CG_LOAD_RANGE(0x64, CG_MSBUFRDBASE, CG_MSBUFWRTBASE), 0, 0, WC_CG_ENVELOPE_CLOSE, WC_CG_ENVELOPE_CLOSE_TOKEN,
 	};
 	u32 saved_link[4] = { 0 }, active_link[4] = { 0 };
 	u32 restored_link[4] = { 0 };
@@ -2528,8 +2528,8 @@ int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
 		WC_CG_MSLINK0, WC_CG_MSLINK1, WC_CG_MSLINK2, WC_CG_MSLINK3,
 	};
 	u32 restore[10] = {
-		0x00400009, 0x5b000002, 0x5a000000, 0x63010000, 0,
-		0x64003000, 0, 0, 0x5a000001, 0x5b000001,
+		WC_CG_PACKET_HEADER(9), WC_CG_ENVELOPE_OPEN_TOKEN, WC_CG_ENVELOPE_OPEN, WC_CG_LOAD(0x63, CG_MSCTRL), 0,
+		WC_CG_LOAD_RANGE(0x64, CG_MSBUFRDBASE, CG_MSBUFWRTBASE), 0, 0, WC_CG_ENVELOPE_CLOSE, WC_CG_ENVELOPE_CLOSE_TOKEN,
 	};
 	__le32 *command_storage = NULL;
 	__le32 *normal_client = NULL, *ms_client = NULL, *cleanup = NULL;
@@ -3062,7 +3062,7 @@ static int wc_msaa_submit_state_locked(struct wildcat_device *wc, u32 msctrl)
 	};
 	int ret;
 
-	if (wc3d_build_msaa_state(&writer, 0x54ff00ff, msctrl, NULL) ||
+	if (wc3d_build_msaa_state(&writer, WC_CG_ROUTING_BROADCAST, msctrl, NULL) ||
 	    writer.count != emit.index ||
 	    writer.count != WC3D_MSAA_STATE_WORDS)
 		return -EIO;
@@ -3077,12 +3077,12 @@ static int wc_msaa_submit_state_locked(struct wildcat_device *wc, u32 msctrl)
 static int wc_msaa_restore_registers_locked(struct wildcat_device *wc)
 {
 	u32 restore[10] = {
-		0x00400009, 0x5b000002, 0x5a000000, 0x63010000,
+		WC_CG_PACKET_HEADER(9), WC_CG_ENVELOPE_OPEN_TOKEN, WC_CG_ENVELOPE_OPEN, WC_CG_LOAD(0x63, CG_MSCTRL),
 		wc->context3d.msaa_saved_msctrl,
-		0x64003000,
+		WC_CG_LOAD_RANGE(0x64, CG_MSBUFRDBASE, CG_MSBUFWRTBASE),
 		wc->context3d.msaa_saved_rd_base,
 		wc->context3d.msaa_saved_wr_base,
-		0x5a000001, 0x5b000001,
+		WC_CG_ENVELOPE_CLOSE, WC_CG_ENVELOPE_CLOSE_TOKEN,
 	};
 	int ret;
 
@@ -3415,8 +3415,8 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 			for (column = 0; column < w; column++)
 				bounce[i++] = wc_xrgb_to_dma(source[column]);
 		}
-		bounce[i++] = cpu_to_le32(0x5a000001);
-		bounce[i++] = cpu_to_le32(0x5b000001);
+		bounce[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+		bounce[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 		if (WARN_ON_ONCE(i > max_words)) {
 			ret = -E2BIG;
 			goto out;
@@ -4033,8 +4033,8 @@ static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
 					 wc->num_cougars, &command_words);
 	if (ret)
 		return ret;
-	*drain = cpu_to_le32(0xa5a5a5a5);
-	*result = cpu_to_le32(0xa5a5a5a5);
+	*drain = cpu_to_le32(WC_POISON_WORD);
+	*result = cpu_to_le32(WC_POISON_WORD);
 
 	wc_dma_build_cb(cb0, wc->dmabuf_bus,
 			command_words * sizeof(__le32),
@@ -4108,7 +4108,7 @@ static int wc_3d_render_finish_locked(struct wildcat_device *wc)
 					 wc->num_cougars, &command_words);
 	if (ret)
 		return ret;
-	*drain = cpu_to_le32(0xa5a5a5a5);
+	*drain = cpu_to_le32(WC_POISON_WORD);
 
 	wc_dma_build_cb(cb0, wc->dmabuf_bus,
 			command_words * sizeof(__le32),
@@ -4336,7 +4336,7 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 	ret = wc_3d_build_tex_close(close, WC3D_TEX_CLOSE_WORDS, &close_words);
 	if (ret)
 		return ret;
-	memset(data, 0xa5, texel_bytes);
+	memset(data, WC_POISON_BYTE, texel_bytes);
 
 	wc_dma_build_cb(cb0, wc->dmabuf_bus + WC_TEX_CMD_OFFSET,
 			cmd_words * sizeof(__le32), WC_TBUS_FIFO, 0, cb1_bus);
@@ -4543,12 +4543,12 @@ static int wc_fbmem_upload_locked(struct wildcat_device *wc, u32 cougar,
 	u32 route, mask_word, i, words = 2u * word_count + 11u;
 
 	wc_fb_route_words(cougar, &route, &mask_word);
-	cmd[0] = cpu_to_le32(0x00400000u | (words - 1u));
-	cmd[1] = cpu_to_le32(0x5b000002u);
-	cmd[2] = cpu_to_le32(0x5a000000u);
+	cmd[0] = cpu_to_le32(WC_CG_PACKET_HEADER(words - 1u));
+	cmd[1] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	cmd[2] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
 	cmd[3] = cpu_to_le32(route);
 	cmd[4] = cpu_to_le32(mask_word);
-	cmd[5] = cpu_to_le32(0x58000000u);
+	cmd[5] = cpu_to_le32(WC_CG_WRITE_GRAPHICS_MEMORY);
 	cmd[6] = cpu_to_le32(address);
 	cmd[7] = cpu_to_le32(2u * word_count + 1u);
 	for (i = 0; i < word_count; i++) {
@@ -4556,8 +4556,8 @@ static int wc_fbmem_upload_locked(struct wildcat_device *wc, u32 cougar,
 		cmd[9 + 2 * i] = cpu_to_le32(data[i]);
 	}
 	cmd[8 + 2 * word_count] = cpu_to_le32(0xffffffffu);
-	cmd[9 + 2 * word_count] = cpu_to_le32(0x5a000001u);
-	cmd[10 + 2 * word_count] = cpu_to_le32(0x5b000001u);
+	cmd[9 + 2 * word_count] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	cmd[10 + 2 * word_count] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 
 	wc_dma_build_cb(wc->cb, wc->dmabuf_bus, words * sizeof(*cmd),
 			WC_TBUS_FIFO, WC_CB_INT_EN, 0);
@@ -4580,17 +4580,17 @@ static int wc_fbmem_readback_locked(struct wildcat_device *wc, u32 cougar,
 	int ret;
 
 	wc_fb_route_words(cougar, &route, &mask_word);
-	cmd[0] = cpu_to_le32(0x00400009u);
-	cmd[1] = cpu_to_le32(0x5b000002u);
-	cmd[2] = cpu_to_le32(0x5a000000u);
+	cmd[0] = cpu_to_le32(WC_CG_PACKET_HEADER(9));
+	cmd[1] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	cmd[2] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
 	cmd[3] = cpu_to_le32(route);
 	cmd[4] = cpu_to_le32(mask_word);
 	cmd[5] = cpu_to_le32(0x59000000u);
 	cmd[6] = cpu_to_le32(address);
 	cmd[7] = cpu_to_le32(word_count);
-	cmd[8] = cpu_to_le32(0x5a000001u);
-	cmd[9] = cpu_to_le32(0x5b000001u);
-	memset(data, 0xa5, word_count * sizeof(*data));
+	cmd[8] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	cmd[9] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
+	memset(data, WC_POISON_BYTE, word_count * sizeof(*data));
 
 	wc_dma_build_cb(cb0, wc->dmabuf_bus, 10 * sizeof(*cmd),
 			WC_TBUS_FIFO, 0, cb1_bus);
@@ -5357,7 +5357,7 @@ static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 		if (ret)
 			return ret;
 
-		memset(pixel, 0xa5, pixel_bytes);
+		memset(pixel, WC_POISON_BYTE, pixel_bytes);
 		wc_dma_build_cb(cb0,
 				wc->dmabuf_bus + WC_DEPTH_READBACK_SETUP_OFFSET,
 				setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
@@ -5515,7 +5515,7 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 		if (ret)
 			return ret;
 
-		memset(pixel, 0xa5, pixel_bytes);
+		memset(pixel, WC_POISON_BYTE, pixel_bytes);
 		wc_dma_build_cb(cb0,
 				wc->dmabuf_bus + WC_COLOR_READBACK_SETUP_OFFSET,
 				setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
@@ -5706,7 +5706,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 		return ret;
 	}
 
-	memset(pixel, 0xa5, pixel_bytes);
+	memset(pixel, WC_POISON_BYTE, pixel_bytes);
 	wc_dma_build_cb(cb0,
 			wc->dmabuf_bus + WC_READBACK_SETUP_OFFSET,
 			setup_words * sizeof(__le32), WC_TBUS_FIFO, 0,
@@ -5734,8 +5734,8 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 	for (i = 0; i < pixel_count; i++) {
 		const u8 *sample = pixel + i * 4;
 
-		if (sample[0] == 0xa5 && sample[1] == 0xa5 &&
-		    sample[2] == 0xa5 && sample[3] == 0xa5)
+		if (sample[0] == WC_POISON_BYTE && sample[1] == WC_POISON_BYTE &&
+		    sample[2] == WC_POISON_BYTE && sample[3] == WC_POISON_BYTE)
 			untouched++;
 		for (component = 0; component < 4; component++) {
 			minimum[component] =
@@ -6046,8 +6046,8 @@ void wc_dma_bench(struct wildcat_device *wc)
 				for (c = 0; c < w; c++)
 					b[i++] = wc_xrgb_to_dma(s[c]);
 			}
-			b[i++] = cpu_to_le32(0x5a000001);
-			b[i++] = cpu_to_le32(0x5b000001);
+			b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+			b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 			dma_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 
 			t1 = ktime_get();
@@ -6246,8 +6246,8 @@ void wc_dma_wide_test(struct wildcat_device *wc)
 	for (r = 0; r < h; r++)
 		for (c = 0; c < w; c++)
 			b[i++] = cpu_to_le32((r << 16) | c);
-	b[i++] = cpu_to_le32(0x5a000001);
-	b[i++] = cpu_to_le32(0x5b000001);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 	ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
 	wc_rop_wait(wc->regs);
 
@@ -6272,8 +6272,8 @@ void wc_dma_wide_test(struct wildcat_device *wc)
 	i = wc_image_write_hdr(b, 0, y0, w, h, 0xffffffff);
 	for (r = 0; r < h * w; r++)
 		b[i++] = 0;
-	b[i++] = cpu_to_le32(0x5a000001);
-	b[i++] = cpu_to_le32(0x5b000001);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4, WC_TBUS_FIFO, 0);
 	wc_rop_wait(wc->regs);
 

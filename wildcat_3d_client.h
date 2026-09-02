@@ -75,6 +75,8 @@
  * The capacity is a runtime field precisely so that clamp costs nothing.
  */
 #define WC3C_MAX_ENTRIES		1024u
+/* A target wider or taller than this is a corrupt argument, not a surface. */
+#define WC3C_MAX_TARGET_EXTENT		0x10000u
 #define WC3C_MAX_ENTRIES_ABI_1_22	64u
 /*
  * Vertex execution functions, i.e. the geometry-program entry point the begin
@@ -98,17 +100,17 @@
  * The packed-vertex selector uses table[mask | 0x40], which is 0x1a for
  * untextured, 0x1b for 2D, and 0x21 for native 3D/cube.
  */
-#define WC3C_EXEC_FUNCTION		0x10u
-#define WC3C_EXEC_FUNCTION_CULL		0x1au
-#define WC3C_EXEC_FUNCTION_CULL_TEX	0x1bu
-#define WC3C_EXEC_FUNCTION_STR		0x20u
-#define WC3C_EXEC_FUNCTION_STR_POINT	0x21u
-#define WC3C_EXEC_FUNCTION_CULL_STR	0x22u
+#define WC3C_EXEC_FUNCTION		WC_TC_EXEC_TRI		/* 0x10 */
+#define WC3C_EXEC_FUNCTION_CULL		WC_TC_EXEC_CULL		/* 0x1a */
+#define WC3C_EXEC_FUNCTION_CULL_TEX	WC_TC_EXEC_CULL_TEX	/* 0x1b */
+#define WC3C_EXEC_FUNCTION_STR		WC_TC_EXEC_STR		/* 0x20 */
+#define WC3C_EXEC_FUNCTION_STR_POINT	WC_TC_EXEC_STR_PACKED	/* 0x21 */
+#define WC3C_EXEC_FUNCTION_CULL_STR	WC_TC_EXEC_STR_CULL	/* 0x22 */
 /* ABI 1.42: every primitive class while a user clip plane is enabled
  * (__TC3ValidateFunctions@00139acc overwrites all five exec addresses with
  * 0x79000401 = 0x24 << 22 | 0x70000401 and publishes the per-class ids it
  * displaced through register 41, 0x1c014801). */
-#define WC3C_EXEC_FUNCTION_CLIP		0x24u
+#define WC3C_EXEC_FUNCTION_CLIP		WC_TC_EXEC_CLIP		/* 0x24 */
 
 /* RHEL3 WCRendInitializeContext + __C3ValidateRasterizationRegisters. */
 #define WC3C_MSAA_MODE_DISABLED		0x800021edu
@@ -681,7 +683,7 @@ static inline int wc3c_polygon_has(const struct wc3c_cull_state *cull,
 static inline uint32_t wc3c_polygon_term(uint32_t mode)
 {
 	return mode == WC3C_POLYGON_LINE ? 0x00800001u :
-	       mode == WC3C_POLYGON_POINT ? 0x00800000u : 0x00000002u;
+	       mode == WC3C_POLYGON_POINT ? WC_TC_VERTEX_MODE_POINT : WC_TC_VERTEX_MODE_FILL;
 }
 
 static inline uint32_t wc3c_cull_control(const struct wc3c_cull_state *cull)
@@ -777,9 +779,9 @@ static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
 	if (!cull || !cull->enabled)
 		return;
 	if (!cull->front_ccw == !cull->cull_front)
-		fn[0] = 0xc6u;		/* front */
+		fn[0] = WC_TC_CULL_FN_DISCARD;		/* front */
 	else
-		fn[1] = 0xc6u;		/* back */
+		fn[1] = WC_TC_CULL_FN_DISCARD;		/* back */
 }
 
 /*
@@ -995,8 +997,8 @@ static inline int wc3c_polygon_stipple_live(
 static inline uint32_t wc3c_polygon_raster_mode(int stipple_live,
 						int offset_armed)
 {
-	return (stipple_live ? 0x400ffc00u : 0u) |
-	       (offset_armed ? 0x00800000u : 0u);
+	return (stipple_live ? WC_CG_PLYGNCTRL_STIPPLE : 0u) |
+	       (offset_armed ? WC_CG_PLYGNCTRL_POLYGON_OFFSET : 0u);
 }
 
 /* Zero remains the historical 2D target so old zero-initialised state is safe. */
@@ -1156,7 +1158,7 @@ static inline uint32_t wc3c_tex_min_filter_bits(uint32_t code)
  * 0x7c008400 -- which is also the value this driver emitted unconditionally
  * before mipmapping existed.
  */
-#define WC3C_TEX_LOD_OPEN		0x7c008400u
+#define WC3C_TEX_LOD_OPEN		WC_CG_TEX_LOD_OPEN
 
 static inline uint32_t wc3c_tex_lod_fixed(float lod)
 {
@@ -1397,11 +1399,11 @@ static inline uint32_t wc3c_tex_vertex_bits(uint32_t target)
 {
 	switch (target) {
 	case WC3C_TEX_TARGET_2D:
-		return 0x00060000u;
+		return WC_TC_VERTEX_MODE_TARGET_2D;
 	case WC3C_TEX_TARGET_3D:
-		return 0x00070000u;
+		return WC_TC_VERTEX_MODE_TARGET_3D;
 	case WC3C_TEX_TARGET_CUBE:
-		return 0x00030000u;
+		return WC_TC_VERTEX_MODE_TARGET_CUBE;
 	default:
 		return 0;
 	}
@@ -1507,18 +1509,18 @@ static inline uint32_t wc3c_vertex_mode_units(int depth_output, int alpha_output
 					      uint32_t texture_bits,
 					      uint32_t units)
 {
-	uint32_t mode = 0x20004300;
+	uint32_t mode = WC_TC_VERTEX_MODE_BASE;
 
 	if (texture_bits == 1u)
-		texture_bits = 0x00060000u;
+		texture_bits = WC_TC_VERTEX_MODE_TARGET_2D;
 
 	if (depth_output)
-		mode |= 0x00000800;
+		mode |= WC_TC_VERTEX_MODE_DEPTH_OUTPUT;
 	if (alpha_output)
-		mode |= 0x00008000;
+		mode |= WC_TC_VERTEX_MODE_ALPHA_OUTPUT;
 	mode |= texture_bits;
 	if (units > 1u)
-		mode |= 0x00000020;
+		mode |= WC_TC_VERTEX_MODE_TWO_UNITS;
 	return mode;
 }
 
@@ -1545,25 +1547,25 @@ static inline uint32_t wc3c_vertex_mode(int depth_output, int alpha_output,
  */
 static inline uint32_t wc3c_route_word(uint32_t units)
 {
-	return units > 1u ? 0x540800ffu : 0x54ff00ffu;
+	return units > 1u ? WC_CG_ROUTING_TWO_UNITS : WC_CG_ROUTING_BROADCAST;
 }
 
 static inline uint32_t wc3c_geometry_mode_stencil(int depth_test, int alpha_test,
 						 int blend, int texture,
 						 int scissor, int stencil)
 {
-	uint32_t mode = 0x80201000;
+	uint32_t mode = WC_CG_GEOMETRY_MODE_BASE;
 
 	if (depth_test)
-		mode |= 0x02000000;
+		mode |= WC_CG_GEOMETRY_MODE_DEPTH_TEST;
 	if (alpha_test)
-		mode |= 0x00800000;
+		mode |= WC_CG_GEOMETRY_MODE_ALPHA_TEST;
 	if (blend)
-		mode |= 0x0c000000;
+		mode |= WC_CG_GEOMETRY_MODE_BLEND;
 	if (texture)
-		mode |= 0x00020000;
+		mode |= WC_CG_GEOMETRY_MODE_TEXTURING;
 	if (scissor)
-		mode |= 0x00100000;
+		mode |= WC_CG_GEOMETRY_MODE_SCISSOR;
 	/*
 	 * ABI 1.34: bit 24 is the stencil-test enable, and it is the ONLY thing
 	 * that gates the unit -- __CGValidateFragmentRegisters' disabled arm does
@@ -1576,7 +1578,7 @@ static inline uint32_t wc3c_geometry_mode_stencil(int depth_test, int alpha_test
 	 * bit is unproven and must not be written.
 	 */
 	if (stencil)
-		mode |= 0x01000000;
+		mode |= WC_CG_GEOMETRY_MODE_STENCIL;
 	return mode;
 }
 
@@ -1687,7 +1689,7 @@ static inline void wc3c_put_vertex_modes(struct wc3c_stream *s, uint32_t base,
 	uint32_t back = base | wc3c_polygon_term(polygon_back);
 
 	wc3c_begin(s, WC3C_CMD_STATE_VMODES);
-	wc3c_put(s, 0x1080b005);
+	wc3c_put(s, WC_TC_LOAD_VERTEX_MODES);
 	wc3c_put(s, front);
 	wc3c_put(s, back);
 	wc3c_put(s, front & 0xff7fffffu);
@@ -1709,19 +1711,19 @@ static inline void wc3c_emit_multisample_control(struct wc3c_stream *s,
 	uint32_t i;
 
 	wc3c_begin(s, WC3C_CMD_STATE_MULTISAMPLE);
-	wc3c_put(s, 0x00400027);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
+	wc3c_put(s, WC_CG_PACKET_HEADER(39));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
 	wc3c_put(s, wc3c_route_word(units));
-	wc3c_put(s, 0x63010000);
+	wc3c_put(s, WC_CG_LOAD(0x63, CG_MSCTRL));
 	wc3c_put(s, msctrl);
 	wc3c_put(s, 0x6c000000);
 	for (i = 0; i < 32u; i++)
 		wc3c_put(s, 0x00000000);
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 }
 
@@ -1770,13 +1772,13 @@ static inline void wc3c_emit_clip_state(struct wc3c_stream *s,
 
 	if (!clip || !clip->enabled || !(clip->enable_mask & 0x3fu)) {
 		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode: off */
-		wc3c_put(s, 0x1c010001);
-		wc3c_put(s, 0x000000da);
+		wc3c_put(s, WC_TC_LOAD_CLIP_MODE);
+		wc3c_put(s, WC_TC_CLIP_MODE_DISABLED);
 		wc3c_end(s);
 		return;
 	}
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPPLANES);	/* registers 168..191 */
-	wc3c_put(s, 0x10854018);
+	wc3c_put(s, WC_TC_LOAD_CLIP_PLANES);
 	for (i = 0; i < 6; i++) {
 		if (!(clip->enable_mask & (1u << i)))
 			continue;
@@ -1795,17 +1797,17 @@ static inline void wc3c_emit_clip_state(struct wc3c_stream *s,
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode: user planes */
-	wc3c_put(s, 0x1c010001);
-	wc3c_put(s, 0x000000e4);
+	wc3c_put(s, WC_TC_LOAD_CLIP_MODE);
+	wc3c_put(s, WC_TC_CLIP_MODE_PLANES);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* plane count */
-	wc3c_put(s, 0x1c010801);
+	wc3c_put(s, WC_TC_LOAD_CLIP_PLANE_ENABLE);
 	wc3c_put(s, n);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* displaced per-class ids */
-	wc3c_put(s, 0x1c014801);
+	wc3c_put(s, WC_TC_LOAD_CLIP_VERTEX_FUNCTION);
 	wc3c_put(s, packed_ids);
 	wc3c_end(s);
 }
@@ -1824,24 +1826,24 @@ static inline void wc3c_emit_multisample_functions(
 		s->failed = 1;
 		return;
 	}
-	raster_output = offset_routines ? 0xb9u :
-		(raster && raster->flatshade ? 0xb8u : 0xb7u);
-	clip_output = offset_routines ? 0x9fu : 0x9eu;
+	raster_output = offset_routines ? WC_TC_RASTER_OUTPUT_FN_MSAA_OFFSET :
+		(raster && raster->flatshade ? WC_TC_RASTER_OUTPUT_FN_MSAA_FLAT : WC_TC_RASTER_OUTPUT_FN_MSAA);
+	clip_output = offset_routines ? WC_TC_CLIP_OUTPUT_FN_MSAA_OFFSET : WC_TC_CLIP_OUTPUT_FN_MSAA;
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c40e002);
+	wc3c_put(s, WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS);
 	wc3c_put(s, raster_output);
 	wc3c_put(s, raster_output);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
 	wc3c_put(s, clip_output);
 	wc3c_put(s, clip_output);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
 	wc3c_put(s, exec_function);
 	wc3c_end(s);
 }
@@ -1869,7 +1871,7 @@ static inline void wc3c_emit_transform(struct wc3c_stream *s, const float *m)
 	unsigned i;
 
 	wc3c_begin(s, WC3C_CMD_STATE_TRANSFORM);
-	wc3c_put(s, 0x1d000010);
+	wc3c_put(s, WC_TC_LOAD_TRANSFORM_MATRIX);
 	for (i = 0; i < 16; i++)
 		wc3c_put_f(s, m[i]);
 	wc3c_end(s);
@@ -1893,7 +1895,7 @@ static inline void wc3c_emit_modelview(struct wc3c_stream *s, const float *m)
 	unsigned i;
 
 	wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
-	wc3c_put(s, 0x1d022010);
+	wc3c_put(s, WC_TC_LOAD_MODELVIEW_MATRIX);
 	for (i = 0; i < 16; i++)
 		wc3c_put_f(s, m[i]);
 	wc3c_end(s);
@@ -1924,7 +1926,7 @@ static inline void wc3c_emit_normal_matrix(struct wc3c_stream *s,
 	unsigned i;
 
 	wc3c_begin(s, WC3C_CMD_STATE_NORMALMATRIX);
-	wc3c_put(s, 0x1082a009);
+	wc3c_put(s, WC_TC_LOAD_NORMAL_MATRIX);
 	for (i = 0; i < 9; i++)
 		wc3c_put_f(s, it[order[i]]);
 	wc3c_end(s);
@@ -1967,16 +1969,16 @@ static inline void wc3c_emit_primitive_raster_state_cull(
 		mode = raster->point_smooth ? 0u :
 			wc3c_point_integer(wc3c_point_size(raster)) - 1u;
 		wc3c_begin(s, WC3C_CMD_STATE_PRIM_RASTER);
-		wc3c_put(s, 0x00400006);
-		wc3c_put(s, 0x5b000002);
-		wc3c_put(s, 0x5a000000);
-		wc3c_put(s, 0x53000000);
-		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, WC_CG_PACKET_HEADER(6));
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+		wc3c_put(s, WC_CG_WAIT);
+		wc3c_put(s, WC_CG_ROUTING_BROADCAST);
 		wc3c_put(s, WC_CG_LOAD(0x61, CG_PTCTRL));
 		wc3c_put(s, mode);
-		wc3c_put(s, 0x00400002);
-		wc3c_put(s, 0x5a000001);
-		wc3c_put(s, 0x5b000001);
+		wc3c_put(s, WC_CG_PACKET_HEADER(2));
+		wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+		wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 		wc3c_end(s);
 		return;
 	}
@@ -1998,11 +2000,11 @@ static inline void wc3c_emit_primitive_raster_state_cull(
 		mode |= (factor - 1u) * 0x2000u | 0x40000f00u;
 	}
 	wc3c_begin(s, WC3C_CMD_STATE_PRIM_RASTER);
-	wc3c_put(s, 0x00400009);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
-	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, WC_CG_PACKET_HEADER(9));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
+	wc3c_put(s, WC_CG_ROUTING_BROADCAST);
 	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_LNCTRL, CG_LNSTPAT));
 	wc3c_put(s, mode);
 	wc3c_put(s, raster->line_stipple_pattern & 0xffffu);
@@ -2037,9 +2039,9 @@ static inline void wc3c_emit_primitive_raster_state_cull(
 	 */
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_LNSMTHFILTER));
 	wc3c_put(s, 0x00000000);
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 }
 
@@ -2061,7 +2063,7 @@ static inline void wc3c_emit_transform_identity(struct wc3c_stream *s)
 	unsigned i;
 
 	wc3c_begin(s, WC3C_CMD_STATE_TRANSFORM);
-	wc3c_put(s, 0x1d000010);
+	wc3c_put(s, WC_TC_LOAD_TRANSFORM_MATRIX);
 	for (i = 0; i < 16; i++)
 		wc3c_put_f(s, (i % 5) == 0 ? 1.0f : 0.0f);
 	wc3c_end(s);
@@ -2108,25 +2110,25 @@ static inline void wc3c_emit_viewport(struct wc3c_stream *s,
 	float zscale = (float)(0.5 * 4294967040.0);
 
 	wc3c_begin(s, WC3C_CMD_STATE_VIEWPORT);
-	wc3c_put(s, 0x10808006);
+	wc3c_put(s, WC_TC_LOAD_VIEWPORT);
 	wc3c_put_f(s, xscale);
 	wc3c_put_f(s, (float)((double)xscale + 4096.005));
 	wc3c_put_f(s, yscale);
 	wc3c_put_f(s, (float)((double)yscale + 4096.005));
 	wc3c_put_f(s, zscale);
 	wc3c_put_f(s, zscale);
-	wc3c_put(s, 0x0040000b);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, WC_CG_PACKET_HEADER(11));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
 	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF));
 	wc3c_put(s, 0xfffffc00);
 	wc3c_put(s, 0xfffffc00);
 	wc3c_put(s, WC_CG_LOAD(0x64, CG_WNDORG));
 	wc3c_put(s, (height - 1) << 16);
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
-	wc3c_put(s, 0x80201000);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_GEOMETRY_MODE_BASE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 }
 
@@ -2144,9 +2146,9 @@ static inline void wc3c_emit_default_state_cull_live(
 	const struct wc3c_primitive_raster_state *raster,
 	uint32_t live_texture_bits)
 {
-	uint32_t default_vertex_mode = 0x20004300u | live_texture_bits;
+	uint32_t default_vertex_mode = WC_TC_VERTEX_MODE_BASE | live_texture_bits;
 	uint32_t trifn[3];
-	uint32_t raster_output = 0xb4u;
+	uint32_t raster_output = WC_TC_RASTER_OUTPUT_FN;
 	uint32_t clip_output = wc3c_clip_output_function(raster, 0);
 	float point_diameter = 0.5f;
 
@@ -2159,7 +2161,7 @@ static inline void wc3c_emit_default_state_cull_live(
 			size = limit;
 		point_diameter = size * 0.5f;
 		if (raster->point_smooth)
-			raster_output = 0xb6u;
+			raster_output = WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS;
 	} else if (raster && raster->primitive == WC3C_PRIMITIVE_TRIANGLES &&
 		   wc3c_polygon_has(cull, WC3C_POLYGON_POINT)) {
 		/*
@@ -2176,42 +2178,42 @@ static inline void wc3c_emit_default_state_cull_live(
 	}
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode disabled */
-	wc3c_put(s, 0x1c010001);
-	wc3c_put(s, 0x000000da);
+	wc3c_put(s, WC_TC_LOAD_CLIP_MODE);
+	wc3c_put(s, WC_TC_CLIP_MODE_DISABLED);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* cull control */
-	wc3c_put(s, 0x1c012801);
+	wc3c_put(s, WC_TC_LOAD_CULL_MODE);
 	wc3c_put(s, wc3c_cull_control(cull));
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* triangle functions */
-	wc3c_put(s, 0x1c811003);
+	wc3c_put(s, WC_TC_LOAD_TRI_FUNCTIONS);
 	wc3c_put(s, trifn[0]);
 	wc3c_put(s, trifn[1]);
 	wc3c_put(s, trifn[2]);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed triangle functions */
-	wc3c_put(s, 0x1c014001);
+	wc3c_put(s, WC_TC_LOAD_PACKED_TRI_FUNCTIONS);
 	wc3c_put(s, wc3c_cull_packed_functions(trifn));
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* polygon offset factor */
-	wc3c_put(s, 0x1c01d801);
+	wc3c_put(s, WC_TC_LOAD_POLYGON_OFFSET_FACTOR);
 	wc3c_put(s, 0x00000000);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* polygon mode */
-	wc3c_put(s, 0x1c41c002);
+	wc3c_put(s, WC_TC_LOAD_POLYGON_RASTER_MODE);
 	wc3c_put(s, 0x00000000);
 	wc3c_put(s, 0x00000000);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* point half-diameter + mode */
-	wc3c_put(s, 0x1c421002);
+	wc3c_put(s, WC_TC_LOAD_POINT);
 	wc3c_put_f(s, point_diameter);
-	wc3c_put(s, 0x0000000c);
+	wc3c_put(s, WC_TC_POINT_MODE_NON_SMOOTH);
 	wc3c_end(s);
 
 	/* vertex modes */
@@ -2220,31 +2222,31 @@ static inline void wc3c_emit_default_state_cull_live(
 			      cull ? cull->polygon_back : 0u);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output fn */
-	wc3c_put(s, 0x1c016801);
-	wc3c_put(s, 0x000000bc);
+	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
+	wc3c_put(s, WC_TC_VERTEX_OUTPUT_FN_PLAIN);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* raster output fn */
-	wc3c_put(s, 0x1c40e002);
+	wc3c_put(s, WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS);
 	wc3c_put(s, raster_output);
 	wc3c_put(s, raster_output);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
-	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
 	wc3c_put(s, clip_output);
 	wc3c_put(s, clip_output);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
-	wc3c_put(s, 0x1c01d001);
-	wc3c_put(s, 0x0000001a);
+	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
+	wc3c_put(s, WC_TC_EXEC_CULL);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* front/back cull functions */
-	wc3c_put(s, 0x1c413002);
-	wc3c_put(s, 0x000000c4);
-	wc3c_put(s, 0x000000c4);
+	wc3c_put(s, WC_TC_LOAD_CULL_FUNCTIONS);
+	wc3c_put(s, WC_TC_CULL_FN_UNTEXTURED);
+	wc3c_put(s, WC_TC_CULL_FN_UNTEXTURED);
 	wc3c_end(s);
 }
 
@@ -2317,24 +2319,24 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 	alpha_depth = depth_write ? 0x80000000 : 0;
 	if (depth_test)
 		alpha_depth |= function << 16;
-	geometry_mode = 0x80201000 | (depth_test ? 0x02000000 : 0);
+	geometry_mode = WC_CG_GEOMETRY_MODE_BASE | (depth_test ? WC_CG_GEOMETRY_MODE_DEPTH_TEST : 0);
 	depth_output = depth_test && function != 0 &&
 		       (depth_write || function != 7);
-	vertex_mode = 0x20004300 | (depth_output ? 0x00000800 : 0);
+	vertex_mode = WC_TC_VERTEX_MODE_BASE | (depth_output ? WC_TC_VERTEX_MODE_DEPTH_OUTPUT : 0);
 
 	wc3c_begin(s, WC3C_CMD_STATE_DEPTH);
-	wc3c_put(s, 0x00400008);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
-	wc3c_put(s, 0x54ff00ff);
+	wc3c_put(s, WC_CG_PACKET_HEADER(8));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
+	wc3c_put(s, WC_CG_ROUTING_BROADCAST);
 	wc3c_put(s, WC_CG_LOAD(0x63, CG_ADTSTCTRL));
 	wc3c_put(s, alpha_depth);
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 	wc3c_put(s, geometry_mode);
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 
 	/* The pre-1.6 depth-only path: polygon mode needs FEATURE_BLEND anyway. */
@@ -2490,7 +2492,7 @@ static const uint32_t wc3c_fog_ramp_exp[32] = {
 static const uint32_t wc3c_fog_ramp_exp2[32] = {
 	0x000503ff, 0x001303fa, 0x001e03e7, 0x002803c9,
 	0x003203a1, 0x0039036f, 0x003f0336, 0x004202f7,
-	0x004402b5, 0x00450271, 0x0043022c, 0x004001e9,
+	0x004402b5, 0x00450271, 0x0043022c, WC_CG_PACKET_HEADER(489),
 	0x003c01a9, 0x0037016d, 0x00330136, 0x002c0103,
 	0x002800d7, 0x002100af, 0x001d008e, 0x00180071,
 	0x00140059, 0x00100045, 0x000c0035, 0x000b0029,
@@ -2585,7 +2587,7 @@ wc3c_emit_light_function(struct wc3c_stream *s,
 	if (!state->light_function_emit)
 		return;
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* register 50: light function */
-	wc3c_put(s, 0x1c019001);
+	wc3c_put(s, WC_TC_LOAD_LIGHT_FUNCTION);
 	wc3c_put(s, function);
 	wc3c_end(s);
 }
@@ -2646,8 +2648,8 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	     * only for equal targets, and wc_vertex_mode_stride returns 0 -- an
 	     * outright refusal -- for 0x20 with any other target. */
 	    (state->texture_units == 2u &&
-	     (state->texture == 1u ? 0x00060000u : state->texture) !=
-		     0x00060000u) ||
+	     (state->texture == 1u ? WC_TC_VERTEX_MODE_TARGET_2D : state->texture) !=
+		     WC_TC_VERTEX_MODE_TARGET_2D) ||
 	    (state->texture_units && !state->texture) ||
 	    (state->destination_alpha &&
 	     (!wc3c_color_write_mask_valid(state->color_write_mask) ||
@@ -2662,16 +2664,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		case WC3C_BLEND_ADD:
 			break;
 		case WC3C_BLEND_SUBTRACT:
-			blend_control = 0x10100000;
+			blend_control = WC_CG_BLEND_EQUATION_SUBTRACT;
 			break;
 		case WC3C_BLEND_REVERSE_SUBTRACT:
-			blend_control = 0x20200000;
+			blend_control = WC_CG_BLEND_EQUATION_REVERSE_SUBTRACT;
 			break;
 		case WC3C_BLEND_MIN:
-			blend_control = 0x30301111;
+			blend_control = WC_CG_BLEND_EQUATION_MIN;
 			break;
 		case WC3C_BLEND_MAX:
-			blend_control = 0x40401111;
+			blend_control = WC_CG_BLEND_EQUATION_MAX;
 			break;
 		}
 		if (state->blend_func <= WC3C_BLEND_REVERSE_SUBTRACT) {
@@ -2752,7 +2754,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		/* ABI 1.52: the Cougar and Tomcat halves of separate specular,
 		 * both shared registers, both OR'd the way fog's are. */
 		geometry_mode |= 0x00040000u;
-		vertex_mode |= 0x00100000u;
+		vertex_mode |= WC_TC_VERTEX_MODE_SEPARATE_SPECULAR;
 	}
 	if (state->fog) {
 		/*
@@ -2761,8 +2763,8 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		 * enable, vertex-mode bit 0x400000 is what
 		 * __TC3ValidateFunctions sets from the same bFogEnabled.
 		 */
-		geometry_mode |= 0x00080000u;
-		vertex_mode |= 0x00400000u;
+		geometry_mode |= WC_CG_GEOMETRY_MODE_FOG;
+		vertex_mode |= WC_TC_VERTEX_MODE_FOG;
 	}
 
 	/*
@@ -2771,7 +2773,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * framebuffer write-mask and abstract framebuffer-mode pairs.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_FRAGMENT);
-	wc3c_put(s, 0x00400008u + (state->blend ? 2u : 0u) +
+	wc3c_put(s, WC_CG_PACKET_HEADER(8) + (state->blend ? 2u : 0u) +
 		    (blend_constant ? 2u : 0u) +
 		    (state->scissor ? 3u : 0u) +
 		    (state->destination_alpha ? 4u : 0u) +
@@ -2779,9 +2781,9 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		    (state->fog_ramp_reload ? 33u : 0u) +
 		    (state->stencil ? 4u : 0u) +
 		    (logicop_word ? 2u : 0u));
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
 	wc3c_put(s, wc3c_route_word(state->texture_units));
 	/*
 	 * Fog leads, because the producer's 0x1000 (colour) and 0x3e000 (ramp)
@@ -2800,7 +2802,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 			s->failed = 1;
 			return;
 		}
-		wc3c_put(s, 0x68000000);
+		wc3c_put(s, WC_CG_OPCODE(WC_CG_OP_LOAD_FOG_TABLE));
 		for (i = 0; i < 32; i++)
 			wc3c_put(s, ramp[i]);
 	}
@@ -2873,9 +2875,9 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	}
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 	wc3c_put(s, geometry_mode);
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 
 	wc3c_put_vertex_modes(s, vertex_mode, state->polygon_front,
@@ -2900,13 +2902,13 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * arm (`flFogOffset = 0; flFogDerivedBias = flFogBias`).
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* fog scale + derived bias */
-	wc3c_put(s, 0x1c41a002);
+	wc3c_put(s, WC_TC_LOAD_FOG_SCALE);
 	wc3c_put_f(s, state->fog_scale);
 	wc3c_put_f(s, state->fog_bias);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* fog offset + bias */
-	wc3c_put(s, 0x1c41b002);
+	wc3c_put(s, WC_TC_LOAD_FOG_OFFSET);
 	wc3c_put_f(s, 0.0f);
 	wc3c_put_f(s, state->fog_bias);
 	wc3c_end(s);
@@ -2928,7 +2930,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * fog", so either fog form asks for the same packed-vertex selector.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
-	wc3c_put(s, 0x1c016801);
+	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
 	wc3c_put(s, state->texture ? 0x000000bfu : 0x000000bdu);
 	wc3c_end(s);
 
@@ -2941,13 +2943,13 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * selector pin rejected the draw.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
-	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
 	/* A22: two units set vertex-state mask bit 0x80 exactly as a 3D/cube
 	 * target does (__TC3ValidateFunctions: `(ef & 0x300) && (ef &
 	 * 0x80600)`), so their row is 0x21 too. */
-	wc3c_put(s, (state->texture == 0x00070000u ||
-		     state->texture == 0x00030000u ||
-		     state->texture_units == 2u) ? 0x00000021u : 0x0000001bu);
+	wc3c_put(s, (state->texture == WC_TC_VERTEX_MODE_TARGET_3D ||
+		     state->texture == WC_TC_VERTEX_MODE_TARGET_CUBE ||
+		     state->texture_units == 2u) ? WC_TC_EXEC_STR_PACKED : WC_TC_EXEC_CULL_TEX);
 	wc3c_end(s);
 
 	wc3c_emit_light_function(s, state, 0x88u);
@@ -3043,7 +3045,7 @@ wc3c_emit_texture_state_units(
 	enabled = tex->enabled ? 1 : 0;
 	texture_bits = enabled ? wc3c_tex_vertex_bits(tex->target) : 0;
 	if (!wc3c_tex_target_valid(tex->target) ||
-	    (frag && (frag->texture == 1u ? 0x00060000u : frag->texture) !=
+	    (frag && (frag->texture == 1u ? WC_TC_VERTEX_MODE_TARGET_2D : frag->texture) !=
 	     texture_bits) ||
 	    /*
 	     * The unit COUNT has to agree as well, for the same reason the target
@@ -3185,7 +3187,7 @@ wc3c_emit_texture_state_units(
 		 * vertex mode bit 0x100000, and the clip-output row with the
 		 * specular term (__TC3ClipOutputFunctionsTable[5 | 2]). */
 		geometry_mode |= 0x00040000u;
-		vertex_mode |= 0x00100000u;
+		vertex_mode |= WC_TC_VERTEX_MODE_SEPARATE_SPECULAR;
 		clip_output = 0x00000094u;
 	}
 	/*
@@ -3215,13 +3217,13 @@ wc3c_emit_texture_state_units(
 		 * 38-word entry is exactly how this first failed, and the
 		 * kernel rejected the whole submission for it.
 		 */
-		wc3c_put(s, tex1 ? 0x00400025u :
-			 0x00400000u | (26u + (map_count == 6 ? 6u :
+		wc3c_put(s, tex1 ? WC_CG_PACKET_HEADER(37) :
+			 WC_CG_PACKET_HEADER(26u + (map_count == 6 ? 6u :
 					       (tex->levels > 1u ?
 						tex->levels : 1u))));
-		wc3c_put(s, 0x5b000002);
-		wc3c_put(s, 0x5a000000);
-		wc3c_put(s, 0x53000000);
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+		wc3c_put(s, WC_CG_WAIT);
 		/*
 		 * Word 4 is dwTcStateWord00, whose bits [23:16] are a route/mode
 		 * code: 0xff broadcast, 0x08 multitexture.  __C3ValidateTexturing
@@ -3230,7 +3232,7 @@ wc3c_emit_texture_state_units(
 		 * C3FillTextureFrame@00026220 independently picks 0x54080000 on its
 		 * loadType & 0x1000 arm.  Two witnesses, one substitution.
 		 */
-		wc3c_put(s, tex1 ? 0x540800ffu : 0x54ff00ffu);
+		wc3c_put(s, tex1 ? WC_CG_ROUTING_TWO_UNITS : WC_CG_ROUTING_BROADCAST);
 		/*
 		 * The two five-word texture-environment records.
 		 * __C3ValidateTexturing emits BOTH unconditionally, ahead of the
@@ -3276,7 +3278,7 @@ wc3c_emit_texture_state_units(
 		 * allocator has one address space), so each Cougar can serve
 		 * whichever image its unit names.
 		 */
-		wc3c_put(s, tex1 ? 0x5c000001u : 0x5c000003u);
+		wc3c_put(s, tex1 ? WC_CG_LOAD_ROUTING_COUGAR(0) : 0x5c000003u);
 		wc3c_put(s, WC_CG_TEX_SAMPLER_GROUP);		/* 6 sampler registers */
 		wc3c_put(s, target_mode);		/* target + min/mag filter */
 		/* configuration: log2 extents + format + wrap.  See
@@ -3334,7 +3336,7 @@ wc3c_emit_texture_state_units(
 				wc3c_put(s, tex->level_address[i]);
 		}
 		if (tex1) {
-			wc3c_put(s, 0x5c000002);		/* unit 1 == Cougar 1 */
+			wc3c_put(s, WC_CG_LOAD_ROUTING_COUGAR(1));		/* unit 1 == Cougar 1 */
 			wc3c_put(s, WC_CG_TEX_SAMPLER_GROUP);
 			wc3c_put(s, target_mode1);
 			wc3c_put(s, wc3c_tex_configuration(tex1->width,
@@ -3348,7 +3350,7 @@ wc3c_emit_texture_state_units(
 			wc3c_put(s, WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD));
 			wc3c_put(s, tex1->address);
 		}
-		wc3c_put(s, 0x5c0000ff);
+		wc3c_put(s, WC_CG_LOAD_ROUTING_ALL);
 		wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 		wc3c_put(s, geometry_mode);
 	} else if (tex->prev_enabled) {
@@ -3369,11 +3371,11 @@ wc3c_emit_texture_state_units(
 		 * different thing entirely -- the vendor's gate never opens there,
 		 * and doing it anyway stopped the triangle painting at all.
 		 */
-		wc3c_put(s, 0x00400010);
-		wc3c_put(s, 0x5b000002);
-		wc3c_put(s, 0x5a000000);
-		wc3c_put(s, 0x53000000);
-		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, WC_CG_PACKET_HEADER(16));
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+		wc3c_put(s, WC_CG_WAIT);
+		wc3c_put(s, WC_CG_ROUTING_BROADCAST);
 		wc3c_put(s, 0x6d00000f);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
@@ -3392,18 +3394,18 @@ wc3c_emit_texture_state_units(
 		 * __C3ValidateTexturing does not run and no 0x6d record is sent.
 		 * Hardware-proved untextured stream; keep it byte-identical.
 		 */
-		wc3c_put(s, 0x00400006);
-		wc3c_put(s, 0x5b000002);
-		wc3c_put(s, 0x5a000000);
-		wc3c_put(s, 0x53000000);
-		wc3c_put(s, 0x54ff00ff);
+		wc3c_put(s, WC_CG_PACKET_HEADER(6));
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+		wc3c_put(s, WC_CG_WAIT);
+		wc3c_put(s, WC_CG_ROUTING_BROADCAST);
 		wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 		wc3c_put(s, geometry_mode);
 	}
 
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 
 	/*
@@ -3435,18 +3437,18 @@ wc3c_emit_texture_state_units(
 	 */
 	if (tex1) {
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
-		wc3c_put(s, 0x1d02f010);		/* registers 94..109 */
+		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX);		/* registers 94..109 */
 		for (i = 0; i < 16; i++)
 			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
-		wc3c_put(s, 0x10837004);		/* registers 110..113 */
+		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS);		/* registers 110..113 */
 		for (i = 0; i < 4; i++)
-			wc3c_put(s, 0x000000a8);
-		wc3c_put(s, 0x1d041010);		/* registers 130..145 */
+			wc3c_put(s, WC_TC_TEXGEN_OFF);
+		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX_UNIT1);		/* registers 130..145 */
 		for (i = 0; i < 16; i++)
 			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
-		wc3c_put(s, 0x10849004);		/* registers 146..149 */
+		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1);		/* registers 146..149 */
 		for (i = 0; i < 4; i++)
-			wc3c_put(s, 0x000000a8);
+			wc3c_put(s, WC_TC_TEXGEN_OFF);
 		wc3c_end(s);
 	} else if (enabled && tex->texgen_codes) {
 		/*
@@ -3459,10 +3461,10 @@ wc3c_emit_texture_state_units(
 		 * vendor's own plane count n is zero.
 		 */
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
-		wc3c_put(s, 0x1d02f010);		/* registers 94..109 */
+		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX);		/* registers 94..109 */
 		for (i = 0; i < 16; i++)
 			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
-		wc3c_put(s, 0x10837004);		/* registers 110..113 */
+		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS);		/* registers 110..113 */
 		for (i = 0; i < 4; i++)
 			wc3c_put(s, (tex->texgen_codes >> (8u * i)) & 0xffu);
 		wc3c_end(s);
@@ -3475,12 +3477,12 @@ wc3c_emit_texture_state_units(
 		 * logic-op leak's class, so the codes are put back explicitly.
 		 */
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
-		wc3c_put(s, 0x1d02f010);
+		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX);
 		for (i = 0; i < 16; i++)
 			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
-		wc3c_put(s, 0x10837004);
+		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS);
 		for (i = 0; i < 4; i++)
-			wc3c_put(s, 0x000000a8);
+			wc3c_put(s, WC_TC_TEXGEN_OFF);
 		wc3c_end(s);
 	}
 
@@ -3493,7 +3495,7 @@ wc3c_emit_texture_state_units(
 	 */
 	if (enabled) {
 		wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-		wc3c_put(s, 0x1c453002);
+		wc3c_put(s, WC_TC_LOAD_TEXTURE_WRAP_CONTROL);
 		wc3c_put(s, wrap);
 		wc3c_put(s, 0x00000008);
 		wc3c_end(s);
@@ -3507,7 +3509,7 @@ wc3c_emit_texture_state_units(
 	 */
 	if (enabled || tex->prev_enabled) {
 		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-		wc3c_put(s, 0x1c019801);
+		wc3c_put(s, WC_TC_LOAD_TEXCOORD_FUNCTION);
 		/*
 		 * 0xa6 for two units, from __TC3ValidateTexturing's own `else`:
 		 * once dwTextureControl1 & 0x300 is set it writes 0xa6 with no
@@ -3534,12 +3536,12 @@ wc3c_emit_texture_state_units(
 			      frag ? frag->polygon_back : 0u);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
-	wc3c_put(s, 0x1c016801);
-	wc3c_put(s, enabled ? 0x000000be : 0x000000bc);
+	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
+	wc3c_put(s, enabled ? WC_TC_VERTEX_OUTPUT_FN_TEX : WC_TC_VERTEX_OUTPUT_FN_PLAIN);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
-	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
 	wc3c_put(s, clip_output);
 	wc3c_put(s, clip_output);
 	wc3c_end(s);
@@ -3554,11 +3556,11 @@ wc3c_emit_texture_state_units(
 	 * texgen draw takes 0x21 whatever the target.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
-	wc3c_put(s, 0x1c01d001);
-	wc3c_put(s, !enabled ? 0x0000001a :
+	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
+	wc3c_put(s, !enabled ? WC_TC_EXEC_CULL :
 		 (!tex1 && !tex->texgen_codes &&
-		  tex->target == WC3C_TEX_TARGET_2D) ? 0x0000001b :
-		 0x00000021);
+		  tex->target == WC3C_TEX_TARGET_2D) ? WC_TC_EXEC_CULL_TEX :
+		 WC_TC_EXEC_STR_PACKED);
 	wc3c_end(s);
 
 	/*
@@ -3575,7 +3577,7 @@ wc3c_emit_texture_state_units(
 	if (enabled != !!tex->prev_enabled ||
 	    (enabled && wrap != tex->prev_wrap)) {
 		wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-		wc3c_put(s, 0x1c00d801);
+		wc3c_put(s, WC_TC_LOAD_GEOMETRY_LIGHTING_CONTROL);
 		wc3c_put(s, wrap & 0xf0u);
 		wc3c_end(s);
 	}
@@ -3585,9 +3587,9 @@ wc3c_emit_texture_state_units(
 	 * wc3c_emit_cull_functions, which is why this one stays unconditional and
 	 * every single-unit stream is byte-identical. */
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c413002);
-	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
-	wc3c_put(s, enabled ? 0x000000c5 : 0x000000c4);
+	wc3c_put(s, WC_TC_LOAD_CULL_FUNCTIONS);
+	wc3c_put(s, enabled ? WC_TC_CULL_FN_TEXTURED : WC_TC_CULL_FN_UNTEXTURED);
+	wc3c_put(s, enabled ? WC_TC_CULL_FN_TEXTURED : WC_TC_CULL_FN_UNTEXTURED);
 	wc3c_end(s);
 }
 
@@ -3607,7 +3609,7 @@ static inline void wc3c_emit_cull_functions(struct wc3c_stream *s,
 
 	wc3c_cull_functions(cull, textured, fn);
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c413002);
+	wc3c_put(s, WC_TC_LOAD_CULL_FUNCTIONS);
 	wc3c_put(s, fn[0]);
 	wc3c_put(s, fn[1]);
 	wc3c_end(s);
@@ -3682,49 +3684,49 @@ static inline void wc3c_emit_polygon_offset_state_units(
 		if (!po->prev_armed)
 			return;
 		wc3c_begin(s, WC3C_CMD_STATE_POLYOFFSET);
-		wc3c_put(s, 0x00400006);
-		wc3c_put(s, 0x5b000002);
-		wc3c_put(s, 0x5a000000);
-		wc3c_put(s, 0x53000000);
+		wc3c_put(s, WC_CG_PACKET_HEADER(6));
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+		wc3c_put(s, WC_CG_WAIT);
 		wc3c_put(s, wc3c_route_word(units));
 		wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
 		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x00400002);
-		wc3c_put(s, 0x5a000001);
-		wc3c_put(s, 0x5b000001);
+		wc3c_put(s, WC_CG_PACKET_HEADER(2));
+		wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+		wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 		wc3c_end(s);
 		return;
 	}
 
 	wc3c_begin(s, WC3C_CMD_STATE_POLYOFFSET);
-	wc3c_put(s, 0x00400009);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
+	wc3c_put(s, WC_CG_PACKET_HEADER(9));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
 	wc3c_put(s, wc3c_route_word(units));
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
-	wc3c_put(s, 0x00800000);
+	wc3c_put(s, WC_CG_PLYGNCTRL_POLYGON_OFFSET);
 	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e));
 	wc3c_put_f(s, po->factor);
 	wc3c_put(s, (uint32_t)(int32_t)((double)po->units * 256.0));
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-	wc3c_put(s, 0x1c01d801);
+	wc3c_put(s, WC_TC_LOAD_POLYGON_OFFSET_FACTOR);
 	wc3c_put_f(s, po->factor);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c40e002);
-	wc3c_put(s, routines ? 0x000000b9u : 0x000000b4u);
-	wc3c_put(s, 0x000000b4);
+	wc3c_put(s, WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS);
+	wc3c_put(s, routines ? 0x000000b9u : WC_TC_RASTER_OUTPUT_FN);
+	wc3c_put(s, WC_TC_RASTER_OUTPUT_FN);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c40f002);
+	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
 	wc3c_put(s, routines ? 0x0000009bu : base);
 	wc3c_put(s, base);
 	wc3c_end(s);
@@ -3783,10 +3785,10 @@ static inline void wc3c_emit_polygon_stipple_state_units(
 		return;
 
 	wc3c_begin(s, WC3C_CMD_STATE_POLYSTIPPLE);
-	wc3c_put(s, live ? 0x00400027u : 0x00400006u);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
+	wc3c_put(s, live ? WC_CG_PACKET_HEADER(39) : WC_CG_PACKET_HEADER(6));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
 	wc3c_put(s, wc3c_route_word(units));
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
 	wc3c_put(s, mode);
@@ -3795,13 +3797,13 @@ static inline void wc3c_emit_polygon_stipple_state_units(
 		for (i = 0; i < 32; i++)
 			wc3c_put(s, stip->mask[i]);
 	}
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* polygon mode */
-	wc3c_put(s, 0x1c41c002);
+	wc3c_put(s, WC_TC_LOAD_POLYGON_RASTER_MODE);
 	wc3c_put(s, 0x00000000);
 	wc3c_put(s, mode);
 	wc3c_end(s);
@@ -3833,7 +3835,7 @@ static inline void wc3c_emit_primitive_iva(struct wc3c_stream *s,
 					   uint32_t type, uint32_t header,
 					   uint32_t quantum, uint32_t maximum)
 {
-	uint32_t exec_word = (exec_function << 22) | 0x70000401;
+	uint32_t exec_word = WC_TC_VERTEX_EXEC_WORD(exec_function);
 	uint32_t begin;
 	uint32_t i;
 
@@ -3841,7 +3843,7 @@ static inline void wc3c_emit_primitive_iva(struct wc3c_stream *s,
 		s->failed = 1;
 		return;
 	}
-	begin = (exec_word & 0x8ffffbfe) | iva | n_vertices;
+	begin = (exec_word & WC_TC_VERTEX_EXEC_KEEP_MASK) | iva | n_vertices;
 	i = n_vertices * floats_per_vertex;
 
 	wc3c_begin(s, type);
@@ -3865,7 +3867,7 @@ static inline void wc3c_emit_primitive_iva(struct wc3c_stream *s,
 		memcpy(&s->words[s->count], vertices,
 		       (size_t)i * sizeof(uint32_t));
 	s->count += i;
-	wc3c_put(s, 0x61c00000);
+	wc3c_put(s, WC_TC_PRIMITIVE_TERMINATOR);
 	wc3c_end(s);
 }
 
@@ -3876,7 +3878,7 @@ static inline void wc3c_emit_triangles_iva(struct wc3c_stream *s,
 					   uint32_t iva, uint32_t exec_function)
 {
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
-		iva, exec_function, WC3C_CMD_PRIM_TRIANGLES, 0x6201433a,
+		iva, exec_function, WC3C_CMD_PRIM_TRIANGLES, WC_TC_BEGIN_TRIANGLES,
 		3u, WC3C_MAX_PRIM_TRI_VERTICES);
 }
 
@@ -3893,7 +3895,7 @@ static inline void wc3c_emit_quads_iva(struct wc3c_stream *s,
 				       uint32_t iva, uint32_t exec_function)
 {
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
-		iva, exec_function, WC3C_CMD_PRIM_QUADS, 0x6201736f,
+		iva, exec_function, WC3C_CMD_PRIM_QUADS, WC_TC_BEGIN_QUADS,
 		4u, 508u);
 }
 
@@ -3908,7 +3910,7 @@ static inline void wc3c_emit_quad_strip_iva(struct wc3c_stream *s,
 		return;
 	}
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
-		iva, exec_function, WC3C_CMD_PRIM_QUAD_STRIP, 0x61818377,
+		iva, exec_function, WC3C_CMD_PRIM_QUAD_STRIP, WC_TC_BEGIN_QUAD_STRIP,
 		2u, WC3C_MAX_PRIM_TRI_VERTICES);
 }
 
@@ -3923,7 +3925,7 @@ static inline void wc3c_emit_polygon_iva(struct wc3c_stream *s,
 		return;
 	}
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
-		iva, exec_function, WC3C_CMD_PRIM_POLYGON, 0x62019252,
+		iva, exec_function, WC3C_CMD_PRIM_POLYGON, WC_TC_BEGIN_POLYGON,
 		1u, 511u);
 }
 
@@ -3975,25 +3977,25 @@ static inline int wc3c_vertex_layout(uint32_t texcoords, int rgba,
 	if (texcoords == 0) {
 		*floats = rgba ? WC3C_RGBA_FLOATS_PER_VERTEX :
 				 WC3C_FLOATS_PER_VERTEX;
-		*iva = rgba ? 0x70004400u : 0x70003400u;
+		*iva = rgba ? WC_TC_IVA_RGBA_XYZ : WC_TC_IVA_XYZ;
 		return 1;
 	}
 	if (texcoords == 2) {
 		*floats = rgba ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
 				 WC3C_ST_FLOATS_PER_VERTEX;
-		*iva = rgba ? 0x70014400u : 0x70013400u;
+		*iva = rgba ? WC_TC_IVA_ST_RGBA_XYZ : WC_TC_IVA_ST_XYZ;
 		return 1;
 	}
 	if (texcoords == 3) {
 		*floats = rgba ? WC3C_STR_RGBA_FLOATS_PER_VERTEX :
 				 WC3C_STR_FLOATS_PER_VERTEX;
-		*iva = rgba ? 0x7001c400u : 0x7001b400u;
+		*iva = rgba ? WC_TC_IVA_STR_RGBA_XYZ : WC_TC_IVA_STR_XYZ;
 		return 1;
 	}
 	if (texcoords == 4) {		/* ABI 1.24: two units, [s0,t0,s1,t1] */
 		*floats = rgba ? WC3C_ST2_RGBA_FLOATS_PER_VERTEX :
 				 WC3C_ST2_FLOATS_PER_VERTEX;
-		*iva = rgba ? 0x70024400u : 0x70023400u;
+		*iva = rgba ? WC_TC_IVA_ST2_RGBA_XYZ : WC_TC_IVA_ST2_XYZ;
 		return 1;
 	}
 	return 0;
@@ -4052,7 +4054,7 @@ static inline void wc3c_emit_points_layout_exec(
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats, iva,
 		exec_function,
 		WC3C_CMD_PRIM_POINTS,
-		0x62810300, 1u, WC3C_MAX_PRIM_VERTICES);
+		WC_TC_BEGIN_POINTS, 1u, WC3C_MAX_PRIM_VERTICES);
 }
 
 static inline void wc3c_emit_points_layout(
@@ -4079,7 +4081,7 @@ static inline void wc3c_emit_lines_layout_exec(struct wc3c_stream *s,
 
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats, iva,
 		exec_function,
-		WC3C_CMD_PRIM_LINES, 0x62811315,
+		WC3C_CMD_PRIM_LINES, WC_TC_BEGIN_LINES,
 		2u, WC3C_MAX_PRIM_TRI_VERTICES);
 }
 
@@ -4097,7 +4099,7 @@ static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
 					  uint32_t n_vertices)
 {
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
-				WC3C_ST_FLOATS_PER_VERTEX, 0x70013400,
+				WC3C_ST_FLOATS_PER_VERTEX, WC_TC_IVA_ST_XYZ,
 				WC3C_EXEC_FUNCTION);
 }
 
@@ -4118,7 +4120,7 @@ static inline void wc3c_emit_triangles_st_rgba(struct wc3c_stream *s,
 					       uint32_t n_vertices)
 {
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
-				WC3C_ST_RGBA_FLOATS_PER_VERTEX, 0x70014400,
+				WC3C_ST_RGBA_FLOATS_PER_VERTEX, WC_TC_IVA_ST_RGBA_XYZ,
 				WC3C_EXEC_FUNCTION);
 }
 
@@ -4136,7 +4138,7 @@ static inline void wc3c_emit_triangles_st2(struct wc3c_stream *s,
 					   uint32_t n_vertices)
 {
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
-				WC3C_ST2_FLOATS_PER_VERTEX, 0x70023400,
+				WC3C_ST2_FLOATS_PER_VERTEX, WC_TC_IVA_ST2_XYZ,
 				WC3C_EXEC_FUNCTION_STR);
 }
 
@@ -4145,7 +4147,7 @@ static inline void wc3c_emit_triangles_st2_rgba(struct wc3c_stream *s,
 						uint32_t n_vertices)
 {
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
-				WC3C_ST2_RGBA_FLOATS_PER_VERTEX, 0x70024400,
+				WC3C_ST2_RGBA_FLOATS_PER_VERTEX, WC_TC_IVA_ST2_RGBA_XYZ,
 				WC3C_EXEC_FUNCTION_STR);
 }
 
@@ -4223,8 +4225,8 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 						uint32_t n_vertices, int rgba,
 						uint32_t exec_function)
 {
-	uint32_t exec_word = (exec_function << 22) | 0x70000401;
-	uint32_t vertex_cmd = (exec_word & 0x8ffffbfe) | 0x70000401 | 1;
+	uint32_t exec_word = WC_TC_VERTEX_EXEC_WORD(exec_function);
+	uint32_t vertex_cmd = (exec_word & WC_TC_VERTEX_EXEC_KEEP_MASK) | WC_TC_VERTEX_EXEC_TEMPLATE | 1;
 	uint32_t color_cmd = rgba ? 0x30004004u : 0x30004003u;
 	uint32_t color_n = rgba ? 4u : 3u;
 	uint32_t stride = 4u + color_n + 3u;
@@ -4253,7 +4255,7 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 	w = wc3c_reserve(s, need);
 	if (!w)
 		return;
-	*w++ = 0x6201433a;
+	*w++ = WC_TC_BEGIN_TRIANGLES;
 	for (v = 0; v < n_vertices; v++) {
 		const float *p = vertices + (size_t)v * stride;
 		uint32_t i;
@@ -4271,7 +4273,7 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 		for (i = 0; i < 3u; i++)
 			*w++ = wc3c_float_bits(p[4 + color_n + i]);
 	}
-	*w++ = 0x61c00000;
+	*w++ = WC_TC_PRIMITIVE_TERMINATOR;
 	wc3c_commit(s, need);
 	wc3c_end(s);
 }
@@ -4301,7 +4303,7 @@ static inline void wc3c_emit_triangles(struct wc3c_stream *s,
 				       uint32_t n_vertices)
 {
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
-				WC3C_FLOATS_PER_VERTEX, 0x70003400,
+				WC3C_FLOATS_PER_VERTEX, WC_TC_IVA_XYZ,
 				WC3C_EXEC_FUNCTION);
 }
 
@@ -4315,7 +4317,7 @@ static inline void wc3c_emit_triangles_rgba(struct wc3c_stream *s,
 					    uint32_t n_vertices)
 {
 	wc3c_emit_triangles_iva(s, vertices, n_vertices,
-				WC3C_RGBA_FLOATS_PER_VERTEX, 0x70004400,
+				WC3C_RGBA_FLOATS_PER_VERTEX, WC_TC_IVA_RGBA_XYZ,
 				WC3C_EXEC_FUNCTION);
 }
 
@@ -4327,13 +4329,13 @@ static inline void wc3c_emit_triangles_rgba(struct wc3c_stream *s,
 static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
 {
 	wc3c_begin(s, WC3C_CMD_FLUSH_TRAILER);
-	wc3c_put(s, 0x00400006);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
+	wc3c_put(s, WC_CG_PACKET_HEADER(6));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
 	wc3c_put(s, WC_CG_LOAD(0x63, 0x20c7));
 	wc3c_put(s, 0x00000000);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 }
 
@@ -4539,19 +4541,19 @@ static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units,
 					 int separate_specular)
 {
 	wc3c_begin(s, WC3C_CMD_STATE_LIGHTSTAGE);
-	wc3c_put(s, 0x00400009);
-	wc3c_put(s, 0x5b000002);
-	wc3c_put(s, 0x5a000000);
-	wc3c_put(s, 0x53000000);
+	wc3c_put(s, WC_CG_PACKET_HEADER(9));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
 	wc3c_put(s, wc3c_route_word(units));
 	wc3c_put(s, 0x6d02000fu);
 	wc3c_put(s, separate_specular ? 0x80000600u : 0x00000600u);
 	wc3c_put(s, 0x00008281u);
 	wc3c_put(s, 0x00000081u);
 	wc3c_put(s, 0x00000000u);
-	wc3c_put(s, 0x00400002);
-	wc3c_put(s, 0x5a000001);
-	wc3c_put(s, 0x5b000001);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
 }
 
@@ -4567,7 +4569,7 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	if (!light->enabled) {
 		if (light->prev_enabled) {
 			wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-			wc3c_put(s, 0x1c00d801);
+			wc3c_put(s, WC_TC_LOAD_GEOMETRY_LIGHTING_CONTROL);
 			wc3c_put(s, wrap_nibble & 0xf0u);
 			wc3c_end(s);
 		}
@@ -4586,7 +4588,7 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	/* Registers 42..44: the model ambient; 46..48: model + sum of the
 	 * active lights' ambient (__TC3ValidateLighting@0013814c). */
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c815003);
+	wc3c_put(s, WC_TC_LOAD_MODEL_AMBIENT);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->model_ambient[i]);
 	wc3c_end(s);
@@ -4596,7 +4598,7 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 			scene[i] += light->lights[l].ambient[i];
 	}
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
-	wc3c_put(s, 0x1c817003);
+	wc3c_put(s, WC_TC_LOAD_SCENE_AMBIENT);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, scene[i]);
 	wc3c_end(s);
@@ -4607,7 +4609,7 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	if (light->count & 1u)
 		n += 22u;
 	wc3c_begin(s, WC3C_CMD_STATE_LIGHTS);
-	wc3c_put(s, 0x10860000u | n);
+	wc3c_put(s, WC_TC_LOAD_LIGHTS(n));
 	for (l = 0; l < light->count; l++) {
 		const struct wc3c_light *lt = &light->lights[l];
 
@@ -4656,12 +4658,12 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	 * the identities explicitly.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
-	wc3c_put(s, 0x1d022010);
+	wc3c_put(s, WC_TC_LOAD_MODELVIEW_MATRIX);
 	for (i = 0; i < 16; i++)
 		wc3c_put_f(s, (i % 5u) ? 0.0f : 1.0f);
 	wc3c_end(s);
 	wc3c_begin(s, WC3C_CMD_STATE_NORMALMATRIX);
-	wc3c_put(s, 0x1082a009);
+	wc3c_put(s, WC_TC_LOAD_NORMAL_MATRIX);
 	for (i = 0; i < 9; i++)
 		wc3c_put_f(s, (i % 4u) ? 0.0f : 1.0f);
 	wc3c_end(s);
@@ -4669,7 +4671,7 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	/* Register 27: the count in bits [15:11] beside the wrap nibble;
 	 * bit 0 is the engine's normalize (ABI 1.48). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-	wc3c_put(s, 0x1c00d801);
+	wc3c_put(s, WC_TC_LOAD_GEOMETRY_LIGHTING_CONTROL);
 	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11) |
 		    (light->normalize ? 1u : 0u) |
 		    (light->local_viewer ? 4u : 0u) |
@@ -4684,20 +4686,20 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		       light->lights[l].spot) ? 2u : 0u) |
 		     (light->lights[l].positional ? 1u : 0u);
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-	wc3c_put(s, 0x1c019001);
+	wc3c_put(s, WC_TC_LOAD_LIGHT_FUNCTION);
 	wc3c_put(s, ((i & 2u) || light->local_viewer) ? 0x00000085u :
 		    (i & 1u) ? 0x00000083u : 0x00000081u);
 	wc3c_end(s);
 
 	/* Register 45: lit is 0xbd, textured lit 0xbf (A5/A7 rule, lit term). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-	wc3c_put(s, 0x1c016801);
+	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
 	wc3c_put(s, textured ? 0x000000bfu : 0x000000bdu);
 	wc3c_end(s);
 
 	/* Register 58: __TC3VertexFunctionTable[mask | 0x40], lit rows. */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
-	wc3c_put(s, 0x1c01d001);
+	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
 	wc3c_put(s, textured ? 0x0000001du : 0x0000001cu);
 	wc3c_end(s);
 
@@ -4715,7 +4717,7 @@ static inline int wc3c_append_state_block_hw_primitive_live_mv(
 	const struct wc3c_primitive_raster_state *raster,
 	uint32_t live_texture_bits)
 {
-	if (!width || !height || width > 0x10000 || height > 0x10000)
+	if (!width || !height || width > WC3C_MAX_TARGET_EXTENT || height > WC3C_MAX_TARGET_EXTENT)
 		return -1;
 
 	if (mvp)

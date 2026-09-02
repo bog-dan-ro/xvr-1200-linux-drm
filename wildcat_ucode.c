@@ -44,8 +44,8 @@
 #define WC_UCODE_CHUNK_UNITS	0x180		/* 12KB of code per DMA */
 
 static const u32 wc_ucode_tail[9] = {
-	0x00400008, 0x5b000002, 0x5a000000, 0x54ff01ff, 0x5c0000ff,
-	0x63010000, 0x00000000, 0x5a000001, 0x5b000001,
+	WC_CG_PACKET_HEADER(8), WC_CG_ENVELOPE_OPEN_TOKEN, WC_CG_ENVELOPE_OPEN, WC_CG_SET_PIPELINE_ROUTING(0xff01ffu), WC_CG_LOAD_ROUTING_ALL,
+	WC_CG_LOAD(0x63, CG_MSCTRL), 0x00000000, WC_CG_ENVELOPE_CLOSE, WC_CG_ENVELOPE_CLOSE_TOKEN,
 };
 
 /*
@@ -98,7 +98,7 @@ static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
 		n = min_t(u32, units, WC_UCODE_CHUNK_UNITS);
 		i = 0;
 		if (prefix) {		/* once, before the first frame */
-			b[i++] = cpu_to_le32(0x13c00001);
+			b[i++] = cpu_to_le32(WC_TC_LOAD_WCS_SYNC);
 			b[i++] = 0;
 			prefix = false;
 		}
@@ -166,7 +166,7 @@ static int wc_ucode_load_pt(struct wildcat_device *wc)
 	/* the blob ships with the {0x13c00001, 0} processor-select prefix,
 	 * but every jfb_load_pt_ucode call site passes "no prefix" (attach,
 	 * reset, pipe-config all: o1 = 0) — send from the frame word on */
-	if (get_unaligned_le32(fw->data) == 0x13c00001) {
+	if (get_unaligned_le32(fw->data) == WC_TC_LOAD_WCS_SYNC) {
 		memcpy(b, fw->data + 8, fw->size - 8);
 		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, fw->size - 8,
 					 WC_TBUS_FIFO, 0);

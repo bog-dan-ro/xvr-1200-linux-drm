@@ -791,28 +791,28 @@ static inline void wc_cmd_set_word(u32 *cmd, u32 idx, u32 value)
 }
 
 static const u32 wc_flush_trailer[] = {
-	0x00400006,
-	0x5b000002,
-	0x5a000000,
+	WC_CG_PACKET_HEADER(6),
+	WC_CG_ENVELOPE_OPEN_TOKEN,
+	WC_CG_ENVELOPE_OPEN,
 	WC_CG_LOAD(0x63, 0x20c7),
 	0x00000000,
-	0x5a000001,
-	0x5b000001,
+	WC_CG_ENVELOPE_CLOSE,
+	WC_CG_ENVELOPE_CLOSE_TOKEN,
 };
 
 static const u32 wc_sol9_viewport_companion[] = {
-	0x0040000b,
-	0x5b000002,
-	0x5a000000,
+	WC_CG_PACKET_HEADER(11),
+	WC_CG_ENVELOPE_OPEN_TOKEN,
+	WC_CG_ENVELOPE_OPEN,
 	WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF),
 	0xfffffc00,
 	0xfffffc00,
 	WC_CG_LOAD(0x64, CG_WNDORG),
 	0x00000000,	/* target-dependent window extent */
 	WC_CG_LOAD(0x61, CG_GCR),
-	0x80201000,
-	0x5a000001,
-	0x5b000001,
+	WC_CG_GEOMETRY_MODE_BASE,
+	WC_CG_ENVELOPE_CLOSE,
+	WC_CG_ENVELOPE_CLOSE_TOKEN,
 };
 
 struct wc_cmd_validation {
@@ -954,15 +954,15 @@ struct wc_cmd_validation {
  */
 static u32 wc_vertex_mode_stride(u32 vertex_mode)
 {
-	u32 stride = 6 + ((vertex_mode & 0x00008000) ? 1 : 0);
+	u32 stride = 6 + ((vertex_mode & WC_TC_VERTEX_MODE_ALPHA_OUTPUT) ? 1 : 0);
 
-	switch (vertex_mode & 0x00070000) {
+	switch (vertex_mode & WC_TC_VERTEX_MODE_TARGET_MASK) {
 	case 0:
 		return (vertex_mode & 0x20) ? 0 : stride;
-	case 0x00060000:
+	case WC_TC_VERTEX_MODE_TARGET_2D:
 		return stride + ((vertex_mode & 0x20) ? 4 : 2);
-	case 0x00070000:
-	case 0x00030000:
+	case WC_TC_VERTEX_MODE_TARGET_3D:
+	case WC_TC_VERTEX_MODE_TARGET_CUBE:
 		/* Two units are 2D-only: the target term is only idempotent for
 		 * equal targets and the layout assumes 2+2 coordinates. */
 		return (vertex_mode & 0x20) ? 0 : stride + 3;
@@ -1005,7 +1005,7 @@ static u32 wc_vertex_mode_stride(u32 vertex_mode)
  */
 static u32 wc_cmd_route_word(const struct wc_cmd_validation *validation)
 {
-	return validation->texture_units == 2 ? 0x540800ffu : 0x54ff00ffu;
+	return validation->texture_units == 2 ? WC_CG_ROUTING_TWO_UNITS : WC_CG_ROUTING_BROADCAST;
 }
 
 static u32 wc_cmd_unit1_mode_bit(const struct wc_cmd_validation *validation)
@@ -1017,14 +1017,14 @@ static u32 wc_cmd_msaa_execute_function(
 	const struct wc_cmd_validation *validation)
 {
 	if (validation->texture_units == 2 ||
-	    validation->texture_vertex_mode == 0x00070000 ||
-	    validation->texture_vertex_mode == 0x00030000)
-		return 0x21;
+	    validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D ||
+	    validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_CUBE)
+		return WC_TC_EXEC_STR_PACKED;
 	/* __TC3ValidateFunctions' ordinary-texture mask bit is also the fog bit:
 	 * `(ef & 0x300) || bFogEnabled`.  MSAA forces bit 0x40 in addition, so
 	 * an untextured fogged draw selects the same 0x1b entry as one ordinary
 	 * texture, not the simple untextured 0x1a entry. */
-	return validation->texture_bound || validation->fog ? 0x1b : 0x1a;
+	return validation->texture_bound || validation->fog ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL;
 }
 
 static int wc_cmd_validate_msaa_primitive(
@@ -1062,11 +1062,11 @@ static int wc_cmd_validate_msaa_primitive(
 		    validation->raster_output_front !=
 			validation->raster_output_back ||
 		    validation->clip_output_front != validation->clip_output_back ||
-		    (validation->raster_output_front != 0xb7 &&
-		     validation->raster_output_front != 0xb8 &&
-		     validation->raster_output_front != 0xb9) ||
+		    (validation->raster_output_front != WC_TC_RASTER_OUTPUT_FN_MSAA &&
+		     validation->raster_output_front != WC_TC_RASTER_OUTPUT_FN_MSAA_FLAT &&
+		     validation->raster_output_front != WC_TC_RASTER_OUTPUT_FN_MSAA_OFFSET) ||
 		    validation->clip_output_front !=
-			(validation->raster_output_front == 0xb9 ? 0x9f : 0x9e))
+			(validation->raster_output_front == WC_TC_RASTER_OUTPUT_FN_MSAA_OFFSET ? WC_TC_CLIP_OUTPUT_FN_MSAA_OFFSET : WC_TC_CLIP_OUTPUT_FN_MSAA))
 			return -EINVAL;
 	}
 required:
@@ -1108,7 +1108,7 @@ required:
 		if (validation->multisample_enabled ||
 		    validation->clip_mode == 0xe4u || validation->lit)
 			return -EINVAL;
-		function = 0x25u;
+		function = WC_TC_EXEC_POLYGON;
 	}
 	if (validation->required_execute_function &&
 	    validation->required_execute_function != function)
@@ -1146,11 +1146,11 @@ static bool wc_blend_control_valid(u32 control, bool *needs_blend_color)
 
 	*needs_blend_color = false;
 	/* MIN and MAX force every factor field to ONE, so they read nothing. */
-	if (control == 0x30301111 || control == 0x40401111)
+	if (control == WC_CG_BLEND_EQUATION_MIN || control == WC_CG_BLEND_EQUATION_MAX)
 		return true;
 	if (equation != 0x00000000 &&
-	    equation != 0x10100000 &&
-	    equation != 0x20200000)
+	    equation != WC_CG_BLEND_EQUATION_SUBTRACT &&
+	    equation != WC_CG_BLEND_EQUATION_REVERSE_SUBTRACT)
 		return false;
 
 	for (i = 0; i < 4; i++) {
@@ -1392,7 +1392,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 
 	switch (e->type) {
 	case DRM_WILDCAT_CMD_STATE_TRANSFORM:		/* combined MVP */
-		if (hdr != 0x1d000010 || n != 17)
+		if (hdr != WC_TC_LOAD_TRANSFORM_MATRIX || n != 17)
 			return -EINVAL;
 		if (validation->msaa_visual) {
 			/* A transform starts the next vendor state block.  Its live
@@ -1403,7 +1403,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		}
 		break;
 	case DRM_WILDCAT_CMD_STATE_MODELVIEW:		/* eye-space fog matrix */
-		if (hdr != 0x1d022010 || n != 17)
+		if (hdr != WC_TC_LOAD_MODELVIEW_MATRIX || n != 17)
 			return -EINVAL;
 		/*
 		 * Repeats are allowed: one submission can carry several state
@@ -1414,7 +1414,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		validation->modelview = true;
 		break;
 	case DRM_WILDCAT_CMD_STATE_VIEWPORT:
-		if (hdr != 0x10808006 ||
+		if (hdr != WC_TC_LOAD_VIEWPORT ||
 		    !target->valid ||
 		    n != 7 + ARRAY_SIZE(wc_sol9_viewport_companion))
 			return -EINVAL;
@@ -1435,25 +1435,25 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * sits below the 0x1c01 range only because bit 16 of the register
 		 * field is clear.
 		 */
-		if (((hdr >> 16) != 0x1c01 && hdr != 0x1c00d801) ||
+		if (((hdr >> 16) != 0x1c01 && hdr != WC_TC_LOAD_GEOMETRY_LIGHTING_CONTROL) ||
 		    n != 1 + (hdr & 0xff))
 			return -EINVAL;
-		if (hdr == 0x1c01d001) {
+		if (hdr == WC_TC_LOAD_EXEC_FUNCTION) {
 			u32 selector = wc_cmd_word(cmd, off + 1);
 
 			/* ABI 1.44: 0x1c / 0x1d are the lit rows of the table. */
-			if (selector != 0x1a && selector != 0x1b &&
-			    selector != 0x21 && selector != 0x1c &&
-			    selector != 0x1d)
+			if (selector != WC_TC_EXEC_CULL && selector != WC_TC_EXEC_CULL_TEX &&
+			    selector != WC_TC_EXEC_STR_PACKED && selector != WC_TC_EXEC_LIT_PACKED &&
+			    selector != WC_TC_EXEC_LIT_CULL_TEX)
 				return -EINVAL;
 			validation->vertex_selector = selector;
-		} else if (hdr == 0x1c016801) {
+		} else if (hdr == WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION) {
 			u32 output = wc_cmd_word(cmd, off + 1);
 
 			if (output < 0xbcu || output > 0xbfu)
 				return -EINVAL;
 			validation->vertex_output = output;
-		} else if (hdr == 0x1c019001) {
+		} else if (hdr == WC_TC_LOAD_LIGHT_FUNCTION) {
 			u32 function = wc_cmd_word(cmd, off + 1);
 
 			/* ABI 1.44: 0x81 = __TC3LightFunctionsTable[3], infinite
@@ -1468,23 +1468,23 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			validation->light_function = function;
 			validation->light_function_seen = true;
-		} else if (hdr == 0x1c010001) {
+		} else if (hdr == WC_TC_LOAD_CLIP_MODE) {
 			u32 mode = wc_cmd_word(cmd, off + 1);
 
 			/* ABI 1.42: register 32, dwClipModeFunction. */
 			if (mode != 0xdau && mode != 0xe4u)
 				return -EINVAL;
 			validation->clip_mode = mode;
-		} else if (hdr == 0x1c010801) {
+		} else if (hdr == WC_TC_LOAD_CLIP_PLANE_ENABLE) {
 			u32 planes = wc_cmd_word(cmd, off + 1);
 
 			if (planes > 6u)
 				return -EINVAL;
 			validation->clip_count = planes;
-		} else if (hdr == 0x1c014801) {
+		} else if (hdr == WC_TC_LOAD_CLIP_VERTEX_FUNCTION) {
 			validation->packed_clip_ids = wc_cmd_word(cmd, off + 1);
 			validation->packed_clip_seen = true;
-		} else if (hdr == 0x1c00d801) {
+		} else if (hdr == WC_TC_LOAD_GEOMETRY_LIGHTING_CONTROL) {
 			u32 glc = wc_cmd_word(cmd, off + 1);
 
 			/*
@@ -1517,24 +1517,24 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		top = hdr >> 16;
 		if ((top != 0x1c40 && top != 0x1c41 &&
 		     top != 0x1c42 && top != 0x1c81 &&
-		     hdr != 0x1c453002) ||	/* register 166: texture wrap control */
+		     hdr != WC_TC_LOAD_TEXTURE_WRAP_CONTROL) ||	/* register 166: texture wrap control */
 		    n != 1 + (hdr & 0xff))
 			return -EINVAL;
-		if (hdr == 0x1c421002) {
+		if (hdr == WC_TC_LOAD_POINT) {
 			validation->point_diameter = wc_cmd_word(cmd, off + 1);
 			validation->point_tomcat_mode = wc_cmd_word(cmd, off + 2);
 			validation->point_tomcat_seen = true;
-		} else if (hdr == 0x1c40e002) {
+		} else if (hdr == WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS) {
 			validation->raster_output_front = wc_cmd_word(cmd, off + 1);
 			validation->raster_output_back = wc_cmd_word(cmd, off + 2);
 			validation->raster_output_seen = true;
-		} else if (hdr == 0x1c40f002) {
+		} else if (hdr == WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS) {
 			validation->clip_output_front = wc_cmd_word(cmd, off + 1);
 			validation->clip_output_back = wc_cmd_word(cmd, off + 2);
 			validation->clip_output_seen = true;
-		} else if (hdr == 0x1c815003) {
+		} else if (hdr == WC_TC_LOAD_MODEL_AMBIENT) {
 			validation->model_ambient_seen = true;	/* ABI 1.44 */
-		} else if (hdr == 0x1c817003) {
+		} else if (hdr == WC_TC_LOAD_SCENE_AMBIENT) {
 			validation->scene_ambient_seen = true;	/* ABI 1.44 */
 		}
 		break;
@@ -1545,7 +1545,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * texture target class: 0x60000 is 2D, 0x70000 is 3D, and
 		 * 0x30000 is cube.  Everything else must match the proved base.
 		 */
-		if (hdr != 0x1080b005 || n != 6)
+		if (hdr != WC_TC_LOAD_VERTEX_MODES || n != 6)
 			return -EINVAL;
 		vertex_mode = wc_cmd_word(cmd, off + 5);
 		/*
@@ -1565,12 +1565,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/* ABI 1.52: bit 0x100000 is separate specular's Tomcat half
 		 * (__TC3ValidateFunctions, textured only); paired at the
 		 * primitive with the other three words. */
-		if ((vertex_mode & ~0x00578820u) != 0x20004300)
+		if ((vertex_mode & ~(WC_TC_VERTEX_MODE_FOG | WC_TC_VERTEX_MODE_SEPARATE_SPECULAR | WC_TC_VERTEX_MODE_TARGET_MASK | WC_TC_VERTEX_MODE_ALPHA_OUTPUT | WC_TC_VERTEX_MODE_DEPTH_OUTPUT | WC_TC_VERTEX_MODE_TWO_UNITS)) != WC_TC_VERTEX_MODE_BASE)
 			return -EINVAL;
-		validation->sepspec_vmode = !!(vertex_mode & 0x00100000u);
-		top = vertex_mode & 0x00070000;
-		if (top != 0 && top != 0x00060000 &&
-		    top != 0x00070000 && top != 0x00030000)
+		validation->sepspec_vmode = !!(vertex_mode & WC_TC_VERTEX_MODE_SEPARATE_SPECULAR);
+		top = vertex_mode & WC_TC_VERTEX_MODE_TARGET_MASK;
+		if (top != 0 && top != WC_TC_VERTEX_MODE_TARGET_2D &&
+		    top != WC_TC_VERTEX_MODE_TARGET_3D && top != WC_TC_VERTEX_MODE_TARGET_CUBE)
 			return -EINVAL;
 		if (top != validation->texture_vertex_mode ||
 		    (!!top != validation->texture_bound))
@@ -1609,7 +1609,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    validation->expected_vertex_mode !=
 		    (vertex_mode & ~0x00100000u))
 			return -EINVAL;
-		if ((vertex_mode & 0x00400000) &&
+		if ((vertex_mode & WC_TC_VERTEX_MODE_FOG) &&
 		    validation->expected_vertex_mode !=
 		    (vertex_mode & ~0x00100000u))
 			return -EINVAL;
@@ -1658,7 +1658,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * 0x5c000002 is far outside anything the allocator can return.
 		 */
 		unit1 = n == 41 &&
-			wc_cmd_word(cmd, off + 25) == 0x5c000002;
+			wc_cmd_word(cmd, off + 25) == WC_CG_LOAD_ROUTING_COUGAR(1);
 		/*
 		 * 20 words is the enabled->disabled teardown: both 0x6d records
 		 * re-sent zeroed, which is what actually stops the unit sampling
@@ -1671,10 +1671,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * 41->0x25), written as the arithmetic they encode so a chain of
 		 * any length is covered by the same check.
 		 */
-		if (hdr != (0x00400000u | (n - 4u)) ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		if (hdr != WC_CG_PACKET_HEADER(n - 4u) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    /*
 		     * dwTcStateWord00's route/mode field: 0xff broadcast, 0x08
 		     * multitexture.  __C3ValidateTexturing rewrites the context copy
@@ -1682,10 +1682,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     * C3FillTextureFrame independently picks 0x54080000 on its
 		     * loadType & 0x1000 arm.
 		     */
-		    wc_cmd_word(cmd, off + 4) != (unit1 ? 0x540800ff : 0x54ff00ff) ||
-		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+		    wc_cmd_word(cmd, off + 4) != (unit1 ? WC_CG_ROUTING_TWO_UNITS : WC_CG_ROUTING_BROADCAST) ||
+		    wc_cmd_word(cmd, off + n - 3) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + n - 2) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + n - 1) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		if (n == 20) {
 			u32 w;
@@ -1722,17 +1722,17 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			switch (top) {
 			case 0x20001000:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
-				texture_vertex_mode = 0x00060000;
+				texture_vertex_mode = WC_TC_VERTEX_MODE_TARGET_2D;
 				map_count = 1;
 				break;
 			case 0x20002000:
 				texture_target = DRM_WILDCAT_TEX_TARGET_3D;
-				texture_vertex_mode = 0x00070000;
+				texture_vertex_mode = WC_TC_VERTEX_MODE_TARGET_3D;
 				map_count = 1;
 				break;
 			case 0x10001000:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
-				texture_vertex_mode = 0x00030000;
+				texture_vertex_mode = WC_TC_VERTEX_MODE_TARGET_CUBE;
 				map_count = 6;
 				break;
 			default:
@@ -1740,7 +1740,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			}
 			/* Two units are 2D-only: see wc_vertex_mode_stride. */
 			if (unit1 && (map_count != 1 ||
-				      texture_vertex_mode != 0x00060000))
+				      texture_vertex_mode != WC_TC_VERTEX_MODE_TARGET_2D))
 				return -EINVAL;
 
 			/*
@@ -1840,7 +1840,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			}
 			mutex_unlock(&wc->dma_mutex);
 			if (!maps_valid || !tex_width || !tex_height || !tex_depth ||
-			    (texture_vertex_mode != 0x00070000 && tex_depth != 1) ||
+			    (texture_vertex_mode != WC_TC_VERTEX_MODE_TARGET_3D && tex_depth != 1) ||
 			    (map_count == 6 && tex_width != tex_height))
 				return -EINVAL;
 			/*
@@ -1910,7 +1910,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * All four vendor wrap selectors are valid, including border.
 			 */
 			configuration = wc_cmd_word(cmd, off + 18);
-			if (texture_vertex_mode == 0x00070000) {
+			if (texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D) {
 				if ((configuration & ~0x00db0000u) !=
 				    (ilog2(tex_width) | (ilog2(tex_height) << 4) |
 				     (ilog2(tex_depth) << 8)))
@@ -1936,24 +1936,24 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * 0x5c000002.
 			 */
 			if (wc_cmd_word(cmd, off + 15) !=
-				    (unit1 ? 0x5c000001 : 0x5c000003) ||
+				    (unit1 ? WC_CG_LOAD_ROUTING_COUGAR(0) : WC_CG_SET_PIPELINE_LOAD_ROUTING(3)) ||
 			    wc_cmd_word(cmd, off + 16) != WC_CG_TEX_SAMPLER_GROUP ||
 			    !wc_tex_lod_clamp_valid(wc_cmd_word(cmd, off + 19)) ||
 			    wc_cmd_word(cmd, off + 20) != 0x00000000 ||
 			    wc_cmd_word(cmd, off + 21) != 0x00000000 ||
 			    (map_count == 6 && addr_header != WC_CG_TEX_CUBE_ADDR_HEADER) ||
-			    wc_cmd_word(cmd, off + tail) != 0x5c0000ff ||
+			    wc_cmd_word(cmd, off + tail) != WC_CG_LOAD_ROUTING_ALL ||
 			    wc_cmd_word(cmd, off + tail + 1) != WC_CG_LOAD(0x61, CG_GCR))
 				return -EINVAL;
 			if (unit1) {
 				const struct wc_tex_alloc *al;
 				u32 w1, h1, cfg1;
 
-				if (wc_cmd_word(cmd, off + 25) != 0x5c000002 ||
+				if (wc_cmd_word(cmd, off + 25) != WC_CG_LOAD_ROUTING_COUGAR(1) ||
 				    wc_cmd_word(cmd, off + 26) != WC_CG_TEX_SAMPLER_GROUP ||
 				    (wc_cmd_word(cmd, off + 27) & ~0x900u) !=
 					    0x20001000 ||
-				    wc_cmd_word(cmd, off + 29) != 0x7c008400 ||
+				    wc_cmd_word(cmd, off + 29) != WC_CG_TEX_LOD_OPEN ||
 				    wc_cmd_word(cmd, off + 30) != 0x00000000 ||
 				    wc_cmd_word(cmd, off + 31) != 0x00000000 ||
 				    wc_cmd_word(cmd, off + 33) != WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD))
@@ -2000,7 +2000,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/* ABI 1.52: bit 0x40000 is separate specular's Cougar half
 		 * (__C3ValidateSystem, textured only). */
 		if ((geometry_mode & ~0x0e940000u) !=
-		    (texture ? 0x80221000 : 0x80201000) ||
+		    (texture ? (WC_CG_GEOMETRY_MODE_BASE | WC_CG_GEOMETRY_MODE_TEXTURING) : WC_CG_GEOMETRY_MODE_BASE) ||
 		    ((geometry_mode & 0x00040000u) && !texture))
 			return -EINVAL;
 		validation->sepspec_geometry = !!(geometry_mode & 0x00040000u);
@@ -2052,12 +2052,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				u32 expect;
 
 				if (i == 0)
-					expect = 0x1d02f010;
+					expect = WC_TC_LOAD_TEXTURE_MATRIX;
 				else if (i < 17)
 					expect = ((i - 1) % 5) ? 0u :
 						 0x3f800000u;
 				else
-					expect = 0x10837004;
+					expect = WC_TC_LOAD_TEXGEN_FUNCTIONS;
 				if (w != expect)
 					return -EINVAL;
 			}
@@ -2065,7 +2065,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				u32 w = wc_cmd_word(cmd, off + i);
 				u32 coord = i - 18;
 
-				if (w == 0xa8u)
+				if (w == WC_TC_TEXGEN_OFF)
 					continue;
 				if (coord == 3)
 					return -EINVAL;
@@ -2085,21 +2085,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			u32 expect;
 
 			if (i == 0)
-				expect = 0x1d02f010;
+				expect = WC_TC_LOAD_TEXTURE_MATRIX;
 			else if (i < 17)
 				expect = ((i - 1) % 5) ? 0u : 0x3f800000u;
 			else if (i == 17)
-				expect = 0x10837004;
+				expect = WC_TC_LOAD_TEXGEN_FUNCTIONS;
 			else if (i < 22)
-				expect = 0x000000a8;
+				expect = WC_TC_TEXGEN_OFF;
 			else if (i == 22)
-				expect = 0x1d041010;
+				expect = WC_TC_LOAD_TEXTURE_MATRIX_UNIT1;
 			else if (i < 39)
 				expect = ((i - 23) % 5) ? 0u : 0x3f800000u;
 			else if (i == 39)
-				expect = 0x10849004;
+				expect = WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1;
 			else
-				expect = 0x000000a8;
+				expect = WC_TC_TEXGEN_OFF;
 			if (w != expect)
 				return -EINVAL;
 		}
@@ -2120,32 +2120,32 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * every other geometry-mode bit remain unavailable to clients.
 		 */
 		if (n != 12 ||
-		    hdr != 0x00400008 ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    hdr != WC_CG_PACKET_HEADER(8) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x63, CG_ADTSTCTRL) ||
 		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
 		    wc_cmd_word(cmd, off + 7) != WC_CG_LOAD(0x61, CG_GCR) ||
 		    (wc_cmd_word(cmd, off + 8) & ~0x02040000u) !=
-		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
+		    (validation->texture_bound ? (WC_CG_GEOMETRY_MODE_BASE | WC_CG_GEOMETRY_MODE_TEXTURING) : WC_CG_GEOMETRY_MODE_BASE) ||
 		    ((wc_cmd_word(cmd, off + 8) & 0x00040000u) &&
 		     !validation->texture_bound) ||
-		    wc_cmd_word(cmd, off + 9) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + 10) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + 11) != 0x5b000001)
+		    wc_cmd_word(cmd, off + 9) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + 10) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + 11) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		alpha_depth = wc_cmd_word(cmd, off + 6);
 		geometry_mode = wc_cmd_word(cmd, off + 8);
-		depth_test = geometry_mode & 0x02000000;
+		depth_test = geometry_mode & WC_CG_GEOMETRY_MODE_DEPTH_TEST;
 		depth_func = (alpha_depth >> 16) & 7;
 		if (!depth_test && depth_func)
 			return -EINVAL;
 		depth_output = depth_test && depth_func != 0 &&
 			       ((alpha_depth & 0x80000000) || depth_func != 7);
 		wc_cmd_require_vertex_mode(validation,
-			0x20004300 | (depth_output ? 0x00000800 : 0) |
+			WC_TC_VERTEX_MODE_BASE | (depth_output ? 0x00000800 : 0) |
 			validation->texture_vertex_mode |
 			wc_cmd_unit1_mode_bit(validation));
 		break;
@@ -2197,9 +2197,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * position that ABI 1.20 moved to the front of the frame.
 		 */
 		if (n < 12 ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation))
 			return -EINVAL;
 		i = 5;
@@ -2222,7 +2222,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			fog = true;
 			i += 2;
 		}
-		if (i + 33 <= n && wc_cmd_word(cmd, off + i) == 0x68000000) {
+		if (i + 33 <= n && wc_cmd_word(cmd, off + i) == WC_CG_OPCODE(WC_CG_OP_LOAD_FOG_TABLE)) {
 			u32 k;
 
 			/* The ramp only means anything with fog armed, and the
@@ -2400,7 +2400,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * parser skipped, or one word of padding, fails here.
 		 */
 		if (i + 5 != n ||
-		    hdr != 0x00400008u + (blend ? 2u : 0u) +
+		    hdr != WC_CG_PACKET_HEADER(8) + (blend ? 2u : 0u) +
 			   (blend_color_present ? 2u : 0u) +
 			   (scissor ? 3u : 0u) +
 			   (destination_alpha ? 4u : 0u) +
@@ -2409,9 +2409,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			   (logicop_present ? 2u : 0u) ||
 		    (scissor_leading && !destination_alpha) ||
 		    wc_cmd_word(cmd, off + i) != WC_CG_LOAD(0x61, CG_GCR) ||
-		    wc_cmd_word(cmd, off + i + 2) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + i + 3) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + i + 4) != 0x5b000001)
+		    wc_cmd_word(cmd, off + i + 2) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + i + 3) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + i + 4) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		geometry_mode = wc_cmd_word(cmd, off + i + 1);
 		/*
@@ -2421,12 +2421,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * bit is unproven and a client must not be able to set it.
 		 */
 		if ((geometry_mode & ~0x0f9c0000u) !=
-		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
+		    (validation->texture_bound ? (WC_CG_GEOMETRY_MODE_BASE | WC_CG_GEOMETRY_MODE_TEXTURING) : WC_CG_GEOMETRY_MODE_BASE) ||
 		    ((geometry_mode & 0x00040000u) &&
 		     !validation->texture_bound) ||
-		    (geometry_mode & 0x0c000000) !=
-		    (blend ? 0x0c000000 : 0) ||
-		    (geometry_mode & 0x00100000) !=
+		    (geometry_mode & WC_CG_GEOMETRY_MODE_BLEND) !=
+		    (blend ? WC_CG_GEOMETRY_MODE_BLEND : 0) ||
+		    (geometry_mode & WC_CG_GEOMETRY_MODE_SCISSOR) !=
 		    (scissor ? 0x00100000u : 0) ||
 		    /*
 		     * The enable and the registers must agree in both
@@ -2434,7 +2434,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     * comparison against the previous frame's mask, and them
 		     * without the bit is dead words.
 		     */
-		    (geometry_mode & 0x01000000) !=
+		    (geometry_mode & WC_CG_GEOMETRY_MODE_STENCIL) !=
 		    (stencil ? 0x01000000u : 0) ||
 		    /*
 		     * ABI 1.31: bit 19 is the fog enable, and it must agree with
@@ -2442,7 +2442,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     * a colour would blend towards whatever the register held
 		     * last; a colour without the bit would be dead state.
 		     */
-		    (geometry_mode & 0x00080000) != (fog ? 0x00080000u : 0) ||
+		    (geometry_mode & WC_CG_GEOMETRY_MODE_FOG) != (fog ? WC_CG_GEOMETRY_MODE_FOG : 0) ||
 		    /*
 		     * ABI 1.37 closed textured fog for the pre-lit single-unit 2D
 		     * state; ABI 1.41 adds the 3D and cube targets.  The vendor's
@@ -2468,8 +2468,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EOPNOTSUPP;
 		validation->fog = fog;
 
-		depth_test = geometry_mode & 0x02000000;
-		alpha_test = geometry_mode & 0x00800000;
+		depth_test = geometry_mode & WC_CG_GEOMETRY_MODE_DEPTH_TEST;
+		alpha_test = geometry_mode & WC_CG_GEOMETRY_MODE_ALPHA_TEST;
 		depth_func = (alpha_depth >> 16) & 7;
 		alpha_func = (alpha_depth >> 8) & 7;
 		if ((!depth_test && depth_func) ||
@@ -2494,10 +2494,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 validation->multisample_enabled &&
 			 (validation->msctrl & BIT(26)));
 		wc_cmd_require_vertex_mode(validation,
-			0x20004300 |
+			WC_TC_VERTEX_MODE_BASE |
 			(depth_output ? 0x00000800 : 0) |
-			(alpha_output ? 0x00008000 : 0) |
-			(fog ? 0x00400000u : 0) |
+			(alpha_output ? WC_TC_VERTEX_MODE_ALPHA_OUTPUT : 0) |
+			(fog ? WC_TC_VERTEX_MODE_FOG : 0) |
 			validation->texture_vertex_mode |
 			wc_cmd_unit1_mode_bit(validation));
 		break;
@@ -2517,18 +2517,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 */
 		if (n != 13 && n != 10)
 			return -EINVAL;
-		if (hdr != (n == 13 ? 0x00400009 : 0x00400006) ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		if (hdr != (n == 13 ? WC_CG_PACKET_HEADER(9) : WC_CG_PACKET_HEADER(6)) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_PLYGNCTRL) ||
-		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+		    wc_cmd_word(cmd, off + n - 3) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + n - 2) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + n - 1) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		top = wc_cmd_word(cmd, off + 6);
-		if (top != 0 && top != 0x00800000)
+		if (top != 0 && top != WC_CG_PLYGNCTRL_POLYGON_OFFSET)
 			return -EINVAL;
 		if (n == 13 && wc_cmd_word(cmd, off + 7) != WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e))
 			return -EINVAL;
@@ -2558,15 +2558,15 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 */
 		if (n != 43 && n != 10)
 			return -EINVAL;
-		if (hdr != (n == 43 ? 0x00400027 : 0x00400006) ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		if (hdr != (n == 43 ? WC_CG_PACKET_HEADER(39) : WC_CG_PACKET_HEADER(6)) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_PLYGNCTRL) ||
-		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+		    wc_cmd_word(cmd, off + n - 3) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + n - 2) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + n - 1) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		top = wc_cmd_word(cmd, off + 6);
 		if ((top & ~0x00800000u) !=
@@ -2580,7 +2580,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_CLIPPLANES:		/* ABI 1.42 */
-		if (hdr != 0x10854018 || n != 25)
+		if (hdr != WC_TC_LOAD_CLIP_PLANES || n != 25)
 			return -EINVAL;
 		validation->clip_planes_seen = true;
 		break;
@@ -2592,16 +2592,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * dither table is fixed zero for this RGBA8 ABI and the control word
 		 * may vary only in the closed GL multisample state fields. */
 		if (!validation->msaa_visual || n != WC3D_MSAA_STATE_WORDS ||
-		    hdr != 0x00400027 ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    hdr != WC_CG_PACKET_HEADER(39) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
-		    wc_cmd_word(cmd, off + 5) != 0x63010000 ||
+		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x63, CG_MSCTRL) ||
 		    wc_cmd_word(cmd, off + 7) != 0x6c000000 ||
-		    wc_cmd_word(cmd, off + 40) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + 41) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + 42) != 0x5b000001)
+		    wc_cmd_word(cmd, off + 40) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + 41) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + 42) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		msctrl = wc_cmd_word(cmd, off + 6);
 		if ((msctrl & ~variable) != WC3D_MSAA_MODE_DISABLED)
@@ -2628,10 +2628,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * primitive ABI.
 		 */
 		if ((n != 10 && n != 13) ||
-		    hdr != (n == 10 ? 0x00400006 : 0x00400009) ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    hdr != (n == 10 ? WC_CG_PACKET_HEADER(6) : WC_CG_PACKET_HEADER(9)) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    /*
 		     * Broadcast, always.  This block precedes the STATE_TEXTURE
 		     * that establishes the units, so whatever route it leaves is
@@ -2639,10 +2639,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     * triangle-list only, while this block exists only for points
 		     * and lines.
 		     */
-		    wc_cmd_word(cmd, off + 4) != 0x54ff00ff ||
-		    wc_cmd_word(cmd, off + n - 3) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + n - 2) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + n - 1) != 0x5b000001)
+		    wc_cmd_word(cmd, off + 4) != WC_CG_ROUTING_BROADCAST ||
+		    wc_cmd_word(cmd, off + n - 3) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + n - 2) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + n - 1) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		if (n == 10) {
 			if (wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x61, CG_PTCTRL) ||
@@ -2702,13 +2702,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_PRIM_QUAD_STRIP:	/* vendor's own begin header */
 	case DRM_WILDCAT_CMD_PRIM_POLYGON:	/* per class (00233a1c) */
 		if (n < 3 ||
-		    hdr != (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? 0x6201433a :
-			   e->type == DRM_WILDCAT_CMD_PRIM_POINTS ? 0x62810300 :
-			   e->type == DRM_WILDCAT_CMD_PRIM_QUADS ? 0x6201736f :
-			   e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ? 0x61818377 :
-			   e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ? 0x62019252 :
-			   0x62811315) ||
-		    wc_cmd_word(cmd, off + n - 1) != 0x61c00000)
+		    hdr != (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? WC_TC_BEGIN_TRIANGLES :
+			   e->type == DRM_WILDCAT_CMD_PRIM_POINTS ? WC_TC_BEGIN_POINTS :
+			   e->type == DRM_WILDCAT_CMD_PRIM_QUADS ? WC_TC_BEGIN_QUADS :
+			   e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ? WC_TC_BEGIN_QUAD_STRIP :
+			   e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ? WC_TC_BEGIN_POLYGON :
+			   WC_TC_BEGIN_LINES) ||
+		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
 			return -EINVAL;
 		begin = wc_cmd_word(cmd, off + 1);
 		count = begin & 0x1ff;
@@ -2722,27 +2722,27 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 */
 		exec_fn = (begin >> 22) & 0x3f;
 		switch (top & ~0x0fc00000u) {
-		case 0x70003400:
+		case WC_TC_IVA_XYZ:
 			stride = 6;	/* RGB3  + XYZ3 */
 			texcoords = 0;
 			break;
-		case 0x70004400:
+		case WC_TC_IVA_RGBA_XYZ:
 			stride = 7;	/* RGBA4 + XYZ3 */
 			texcoords = 0;
 			break;
-		case 0x70013400:
+		case WC_TC_IVA_ST_XYZ:
 			stride = 8;	/* ST2 + RGB3  + XYZ3 */
 			texcoords = 2;
 			break;
-		case 0x70014400:
+		case WC_TC_IVA_ST_RGBA_XYZ:
 			stride = 9;	/* ST2 + RGBA4 + XYZ3 */
 			texcoords = 2;
 			break;
-		case 0x7001b400:
+		case WC_TC_IVA_STR_XYZ:
 			stride = 9;	/* STR3 + RGB3  + XYZ3 */
 			texcoords = 3;
 			break;
-		case 0x7001c400:
+		case WC_TC_IVA_STR_RGBA_XYZ:
 			stride = 10;	/* STR3 + RGBA4 + XYZ3 */
 			texcoords = 3;
 			break;
@@ -2754,11 +2754,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * findings/phase7_dri/multitexture_call_chain_2026-08-17.md
 		 * section 9.  Accepted only with both units bound.
 		 */
-		case 0x70023400:
+		case WC_TC_IVA_ST2_XYZ:
 			stride = 10;	/* S0T0S1T1 + RGB3  + XYZ3 */
 			texcoords = 4;
 			break;
-		case 0x70024400:
+		case WC_TC_IVA_ST2_RGBA_XYZ:
 			stride = 11;	/* S0T0S1T1 + RGBA4 + XYZ3 */
 			texcoords = 4;
 			break;
@@ -2943,7 +2943,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * exception is the non-FILL polygon: routine 0x25.
 			 */
 			if (validation->ngon_polygon_25) {
-				if (tri_fn != 0x25u)
+				if (tri_fn != WC_TC_EXEC_POLYGON)
 					return -EINVAL;
 				goto ngon_count;
 			}
@@ -2960,9 +2960,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				u32 packed = validation->packed_clip_ids;
 				u32 pl = (validation->texture_units == 2 ||
 					  validation->texture_vertex_mode ==
-						  0x00070000 ||
+						  WC_TC_VERTEX_MODE_TARGET_3D ||
 					  validation->texture_vertex_mode ==
-						  0x00030000) ? 0x20u : 0x10u;
+						  WC_TC_VERTEX_MODE_TARGET_CUBE) ? WC_TC_EXEC_STR : WC_TC_EXEC_TRI;
 
 				if (exec_fn != 0x24u ||
 				    (packed & 0x3fu) != pl ||
@@ -3024,16 +3024,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				     * two-sided draw needs the facing test the
 				     * cull-class routines carry (A15 s9.9). */
 				    (((validation->lights_two_sided ?
-				       tri_fn != 0x22 :
-				       tri_fn != 0x20 && tri_fn != 0x22)) ||
+				       tri_fn != WC_TC_EXEC_STR_CULL :
+				       tri_fn != WC_TC_EXEC_STR && tri_fn != WC_TC_EXEC_STR_CULL)) ||
 				     texcoords != 3u) :
 				    (validation->texture_bound ?
 				     (validation->lights_two_sided ?
-				      tri_fn != 0x1d :
-				      tri_fn != 0x13 && tri_fn != 0x1d) :
+				      tri_fn != WC_TC_EXEC_LIT_CULL_TEX :
+				      tri_fn != WC_TC_EXEC_LIT_TEX && tri_fn != WC_TC_EXEC_LIT_CULL_TEX) :
 				     (validation->lights_two_sided ?
-				      tri_fn != 0x18 :
-				      tri_fn != 0x12 && tri_fn != 0x18)))
+				      tri_fn != WC_TC_EXEC_LIT_CULL :
+				      tri_fn != WC_TC_EXEC_LIT && tri_fn != WC_TC_EXEC_LIT_CULL)))
 					return -EINVAL;
 			} else if (validation->msaa_visual &&
 			    validation->multisample_enabled) {
@@ -3048,13 +3048,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * SAME microcode routine the STR path already
 				 * proves on hardware, and [0x8c] = 0x22 with cull.
 				 */
-				if (tri_fn != 0x20 && tri_fn != 0x22)
+				if (tri_fn != WC_TC_EXEC_STR && tri_fn != WC_TC_EXEC_STR_CULL)
 					return -EINVAL;
-			} else if (validation->texture_vertex_mode == 0x00070000 ||
-			    validation->texture_vertex_mode == 0x00030000) {
-				if (tri_fn != 0x20 && tri_fn != 0x22)
+			} else if (validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D ||
+			    validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_CUBE) {
+				if (tri_fn != WC_TC_EXEC_STR && tri_fn != WC_TC_EXEC_STR_CULL)
 					return -EINVAL;
-			} else if (validation->texture_vertex_mode == 0x00060000) {
+			} else if (validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_2D) {
 				/*
 				 * ABI 1.50: one 2D unit with texgen sets
 				 * vertex-state mask bit 0x80 exactly as a
@@ -3065,11 +3065,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * client emits beside it.
 				 */
 				if (validation->texgen ?
-				    (tri_fn != 0x20 && tri_fn != 0x22) :
-				    (tri_fn != 0x10 && tri_fn != 0x1b))
+				    (tri_fn != WC_TC_EXEC_STR && tri_fn != WC_TC_EXEC_STR_CULL) :
+				    (tri_fn != WC_TC_EXEC_TRI && tri_fn != WC_TC_EXEC_CULL_TEX))
 					return -EINVAL;
-			} else if (tri_fn != 0x10 &&
-				   tri_fn != (validation->fog ? 0x1bu :
+			} else if (tri_fn != WC_TC_EXEC_TRI &&
+				   tri_fn != (validation->fog ? WC_TC_EXEC_CULL_TEX :
 							       0x1au)) {
 				/*
 				 * ABI 1.31.  Untextured: table[0] = table[4] =
@@ -3120,10 +3120,10 @@ ngon_count:
 					return -EINVAL;
 				if (point && (!validation->point_raster_seen ||
 					      !validation->point_tomcat_seen ||
-					      validation->point_tomcat_mode != 0x0c ||
+					      validation->point_tomcat_mode != WC_TC_POINT_MODE_NON_SMOOTH ||
 					      !validation->raster_output_seen ||
-					      validation->raster_output_front == 0xb6 ||
-					      validation->raster_output_back == 0xb6 ||
+					      validation->raster_output_front == WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS ||
+					      validation->raster_output_back == WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS ||
 					      !wc_positive_float_le(
 						      validation->point_diameter,
 						      0x43000000u)))
@@ -3131,9 +3131,9 @@ ngon_count:
 				if (validation->polygon_front !=
 				    validation->polygon_back &&
 				    (validation->texture_units == 2 ||
-				     validation->texture_vertex_mode == 0x00070000 ||
-				     validation->texture_vertex_mode == 0x00030000 ||
-				     tri_fn == 0x10 || tri_fn == 0x20))
+				     validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D ||
+				     validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_CUBE ||
+				     tri_fn == WC_TC_EXEC_TRI || tri_fn == WC_TC_EXEC_STR))
 					return -EINVAL;
 			}
 		} else if (validation->clip_mode == 0xe4u) {
@@ -3141,12 +3141,12 @@ ngon_count:
 			return -EINVAL;
 		} else if (e->type == DRM_WILDCAT_CMD_PRIM_POINTS) {
 			u32 plain_exec = texcoords == 3 ? 0x20 : 0x10;
-			u32 smooth_exec = texcoords == 3 ? 0x21 :
-				(validation->texture_bound ? 0x1b : 0x1a);
+			u32 smooth_exec = texcoords == 3 ? WC_TC_EXEC_STR_PACKED :
+				(validation->texture_bound ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL);
 
 			if (!validation->point_raster_seen ||
 			    !validation->point_tomcat_seen ||
-			    validation->point_tomcat_mode != 0x0c ||
+			    validation->point_tomcat_mode != WC_TC_POINT_MODE_NON_SMOOTH ||
 			    !count || count > 511)
 				return -EINVAL;
 			if (validation->msaa_visual &&
@@ -3160,8 +3160,8 @@ ngon_count:
 					return -EINVAL;
 				if (!wc_positive_float_le(validation->point_diameter,
 							  0x43000000u) ||
-				    validation->raster_output_front != 0xb4 ||
-				    validation->raster_output_back != 0xb4)
+				    validation->raster_output_front != WC_TC_RASTER_OUTPUT_FN ||
+				    validation->raster_output_back != WC_TC_RASTER_OUTPUT_FN)
 					return -EINVAL;
 			} else {
 				if (!validation->raster_output_seen)
@@ -3170,8 +3170,8 @@ ngon_count:
 				    validation->point_raster_mode != 0 ||
 				    !wc_positive_float_le(validation->point_diameter,
 							  0x3fc00000u) ||
-				    validation->raster_output_front != 0xb6 ||
-				    validation->raster_output_back != 0xb6)
+				    validation->raster_output_front != WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS ||
+				    validation->raster_output_back != WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS)
 					return -EINVAL;
 			}
 		} else {
@@ -3188,7 +3188,7 @@ ngon_count:
 		if (validation->texture_bound) {
 			u32 expected_texcoords =
 				validation->texture_units == 2 ? 4 :
-				validation->texture_vertex_mode == 0x00060000 ? 2 : 3;
+				validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_2D ? 2 : 3;
 
 			if (texcoords != expected_texcoords &&
 			    /* ABI 1.48: one 2D unit rides the complex STR
@@ -3231,7 +3231,7 @@ ngon_count:
 		     * words even untextured. */
 		    (lit ? (validation->texture_bound ? 0x1du : 0x1cu) :
 		     texcoords >= 3 ? 0x21 :
-		     (texcoords || validation->fog) ? 0x1b : 0x1a))
+		     (texcoords || validation->fog) ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL))
 			return -EINVAL;
 		/*
 		 * Register 45 is the selector A7 closed.  Every state block starts
@@ -3301,8 +3301,8 @@ ngon_count:
 		 */
 		u32 vstride, nverts, color_n, v, attr_exec_fn = 0;
 
-		if (n < 2 + 14 || hdr != 0x6201433a ||
-		    wc_cmd_word(cmd, off + n - 1) != 0x61c00000)
+		if (n < 2 + 14 || hdr != WC_TC_BEGIN_TRIANGLES ||
+		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
 			return -EINVAL;
 		switch (wc_cmd_word(cmd, off + 7)) {
 		case 0x30004003:
@@ -3333,7 +3333,7 @@ ngon_count:
 		if (validation->texture_units != 2 ||
 		    !validation->texture_bound ||
 		    !validation->texcoord_seen ||
-		    validation->vertex_selector != 0x21 ||
+		    validation->vertex_selector != WC_TC_EXEC_STR_PACKED ||
 		    /* ABI 1.53: fog moves the vertex output to 0xbf and needs
 		     * register 50 = 0x88, the complex routine's fog function
 		     * (unfogged, the register must read 0 if sent). */
@@ -3388,7 +3388,7 @@ ngon_count:
 			     ((validation->msaa_visual &&
 			       validation->multisample_enabled) ?
 			      pos_fn != msaa_exec :
-			      (pos_fn != 0x20 && pos_fn != 0x22))))
+			      (pos_fn != WC_TC_EXEC_STR && pos_fn != WC_TC_EXEC_STR_CULL))))
 				return -EINVAL;
 			if (v == 0)
 				attr_exec_fn = pos_fn;
@@ -3466,10 +3466,10 @@ ngon_count:
 	case DRM_WILDCAT_CMD_STATE_LIGHTSTAGE:
 		/* ABI 1.44: the Cougar lighting stage, see wildcat_drm.h. */
 		if (n != 13 ||
-		    hdr != 0x00400009 ||
-		    wc_cmd_word(cmd, off + 1) != 0x5b000002 ||
-		    wc_cmd_word(cmd, off + 2) != 0x5a000000 ||
-		    wc_cmd_word(cmd, off + 3) != 0x53000000 ||
+		    hdr != WC_CG_PACKET_HEADER(9) ||
+		    wc_cmd_word(cmd, off + 1) != WC_CG_ENVELOPE_OPEN_TOKEN ||
+		    wc_cmd_word(cmd, off + 2) != WC_CG_ENVELOPE_OPEN ||
+		    wc_cmd_word(cmd, off + 3) != WC_CG_WAIT ||
 		    wc_cmd_word(cmd, off + 4) != wc_cmd_route_word(validation) ||
 		    wc_cmd_word(cmd, off + 5) != 0x6d02000fu ||
 		    (wc_cmd_word(cmd, off + 6) != 0x00000600u &&
@@ -3478,16 +3478,16 @@ ngon_count:
 		    wc_cmd_word(cmd, off + 7) != 0x00008281u ||
 		    wc_cmd_word(cmd, off + 8) != 0x00000081u ||
 		    wc_cmd_word(cmd, off + 9) != 0 ||
-		    wc_cmd_word(cmd, off + 10) != 0x00400002 ||
-		    wc_cmd_word(cmd, off + 11) != 0x5a000001 ||
-		    wc_cmd_word(cmd, off + 12) != 0x5b000001)
+		    wc_cmd_word(cmd, off + 10) != WC_CG_PACKET_HEADER(2) ||
+		    wc_cmd_word(cmd, off + 11) != WC_CG_ENVELOPE_CLOSE ||
+		    wc_cmd_word(cmd, off + 12) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		validation->sepspec_stage =
 			wc_cmd_word(cmd, off + 6) == 0x80000600u;
 		break;
 	case DRM_WILDCAT_CMD_STATE_NORMALMATRIX:
 		/* ABI 1.44: registers 84..92, nine floats, any values. */
-		if (hdr != 0x1082a009u || n != 10)
+		if (hdr != WC_TC_LOAD_NORMAL_MATRIX || n != 10)
 			return -EINVAL;
 		/* ABI 1.50: a texgen primitive requires this witness -- the
 		 * accepted codes all transform the normal through it. */
@@ -3707,7 +3707,7 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	wc_3d_fastclear_retire(wc);
 	ret = wc_3d_submit(wc, file, cmd, words, target_generation,
 			   validation.msaa_visual,
-			   validation.required_execute_function ?: 0x10,
+			   validation.required_execute_function ?: WC_TC_EXEC_TRI,
 			   validation.msctrl, seq);
 	if (ret) {
 		wc->draw_reject_build++;
@@ -5775,7 +5775,7 @@ static const char *wc_cougar_opcode_name(u8 op)
 	case 0x42: return "WriteColorImage";
 	case 0x43: return "ReadDepthImage";
 	case 0x44: return "ReadStencilImage";
-	case 0x51: return "Noop";
+	case WC_CG_OP_NOOP: return "Noop";
 	case 0x52: return "Interlock";
 	case 0x53: return "Wait";
 	case 0x54: return "SetPipelineRouting";
@@ -5796,8 +5796,8 @@ static const char *wc_cougar_opcode_name(u8 op)
 	case 0x67: return "LoadPolygonStipple";
 	case 0x68: return "LoadFogTable";
 	case 0x6a: return "LoadJitterOffsetTable";
-	case 0x6d: return "LoadTexStageRegisters";
-	case 0x6e: return "LoadFastClearGradientRegs";
+	case WC_CG_OP_LOAD_TEX_STAGE_REGISTERS: return "LoadTexStageRegisters";
+	case WC_CG_OP_LOAD_FAST_CLEAR_GRADIENT_REGS: return "LoadFastClearGradientRegs";
 	}
 	return NULL;
 }
@@ -5826,7 +5826,7 @@ static void wc_decode_cmd_header(struct seq_file *m, u32 hdr)
 	switch (op) {
 	case 0x40:
 		seq_printf(m, WC_DBG_PAD "packet header, %u body word(s)\n",
-			   hdr & 0xffffff);
+			   hdr & ~WC_CG_OPCODE_MASK);
 		return;
 	case 0x51:
 		seq_printf(m, WC_DBG_PAD "%u word(s)\n", (hdr & 0xff) + 1);
@@ -5852,18 +5852,18 @@ static void wc_decode_cmd_header(struct seq_file *m, u32 hdr)
 		return;
 	case 0x6e:
 		seq_printf(m, WC_DBG_PAD "%u word(s), mask 0x%06x\n",
-			   hweight32(hdr & 0xffffff) + 1, hdr & 0xffffff);
+			   hweight32(hdr & ~WC_CG_OPCODE_MASK) + 1, hdr & ~WC_CG_OPCODE_MASK);
 		return;
 	default:
 		return;
 	}
 
 	seq_printf(m, WC_DBG_PAD "%u word(s), reg",
-		   hweight32(hdr & 0xffffff) + 1);
+		   hweight32(hdr & ~WC_CG_OPCODE_MASK) + 1);
 	for (i = 0; i < 24; i++)
 		if (hdr & BIT(i))
 			seq_printf(m, " 0x%04x", base + i);
-	if (!(hdr & 0xffffff))
+	if (!(hdr & ~WC_CG_OPCODE_MASK))
 		seq_puts(m, " (none -- empty mask)");
 	seq_puts(m, "\n");
 }
@@ -5971,7 +5971,7 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 		return 0;
 	}
 	for (i = 0; i < wc->num_cougars; i++) {
-		u32 route = (0x101u << i) | 0x10f0000;
+		u32 route = WC_GSR_ROUTE_COUGAR(i) | WC_GSR_ROUTE_BASE;
 
 		/* Per-cougar routings write-enable ONE cougar; the routed
 		 * subsystem IRQ must be masked while they are installed, or the

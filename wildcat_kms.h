@@ -733,6 +733,14 @@ extern int param_lifecycle;
  * value through an uninitialised local (tmp8/tmp16) and overwrite the safe
  * preset with stack garbage on a fault.
  */
+/* IEEE-754 single-precision bit patterns, for command words built without
+ * floating point in the kernel. */
+#define WC_F32_ONE		0x3f800000u
+
+/* The driver's own poison for buffers it expects the engine to overwrite. */
+#define WC_POISON_BYTE		0xa5
+#define WC_POISON_WORD		0xa5a5a5a5u
+
 #define WC_MARK_CLEAR	0x00	/* clean shutdown; board believed sane */
 #define WC_MARK_ACTIVE	0x5a	/* driving the engine right now */
 #define WC_MARK_WEDGED	0x5b	/* engine wedged; only a power cycle recovers */

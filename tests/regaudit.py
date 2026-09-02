@@ -47,6 +47,9 @@ NOT_A_BANK_LOAD = {
     0x6201433A: "geometry BEGIN word for triangles (vertex mode + exec fn)",
     0x62810300: "geometry BEGIN word for points",
     0x62811315: "geometry BEGIN word for lines",
+    0x6201736F: "geometry BEGIN word for quads (ABI 1.51)",
+    0x61818377: "geometry BEGIN word for quad strips (ABI 1.51)",
+    0x62019252: "geometry BEGIN word for polygons (ABI 1.51)",
     0x64626D65: "ASCII pattern in tests/probe/wcmembench.c, not a command word",
 }
 
@@ -158,10 +161,13 @@ class Map(object):
         code = strip_noncode(raw, False)
         self.name_of = {}
         self.off_of = {}
+        self.op_of = {}
         for m in re.finditer(r"\b(CG_[A-Z0-9_]+)\s*=\s*(0x[0-9a-fA-F]+)", code):
             off = int(m.group(2), 16)
             self.off_of[m.group(1)] = off
             self.name_of.setdefault(off, m.group(1))
+        for m in re.finditer(r"#define\s+(WC_CG_OP_[A-Z0-9_]+)\s+(0x[0-9a-fA-F]+)", code):
+            self.op_of[m.group(1)] = int(m.group(2), 16)
         for m in re.finditer(r"#define\s+(CG_[A-Z0-9_]+)\s+(CG_[A-Z0-9_]+)\b", code):
             if m.group(2) in self.off_of:
                 self.off_of[m.group(1)] = self.off_of[m.group(2)]
@@ -243,12 +249,15 @@ def _args(text, open_paren):
 
 
 def _offset(expr, m):
-    """Resolve an offset argument to an int, or None if it is not constant."""
+    """Resolve an offset (or opcode) argument to an int, or None if it is not
+    constant.  Opcode arguments may be spelled by their WC_CG_OP_* name."""
     e = expr.strip()
     if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", e):
         return int(e, 0)
     if e in m.off_of:
         return m.off_of[e]
+    if e in m.op_of:
+        return m.op_of[e]
     return None
 
 
@@ -291,6 +300,8 @@ def decode_terms(text, m, allow_named=True):
         op = _offset(args[0], m)
         base = m.base(op) if op is not None else None
         if base is None:
+            if kind == "WC_CG_OPCODE" and op is not None:
+                continue                                 # a named non-bank opcode
             unknown.append((None, mt.start()))
             continue
         if kind == "WC_CG_OPCODE":

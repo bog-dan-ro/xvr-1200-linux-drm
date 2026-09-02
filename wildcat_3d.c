@@ -165,17 +165,17 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 	 * ABI 1.42 adds 0x24, the user-clip routine __TC3ValidateFunctions
 	 * installs in all five slots (0x79000401) while a plane is enabled.
 	 */
-	if (execute_function != 0x10 && execute_function != 0x1a &&
-	    execute_function != 0x1b && execute_function != 0x21 &&
-	    execute_function != 0x24 &&
+	if (execute_function != WC_TC_EXEC_TRI && execute_function != WC_TC_EXEC_CULL &&
+	    execute_function != WC_TC_EXEC_CULL_TEX && execute_function != WC_TC_EXEC_STR_PACKED &&
+	    execute_function != WC_TC_EXEC_CLIP &&
 	    /* ABI 1.44: the lit rows */
-	    execute_function != 0x12 && execute_function != 0x13 &&
-	    execute_function != 0x18 && execute_function != 0x1d &&
+	    execute_function != WC_TC_EXEC_LIT && execute_function != WC_TC_EXEC_LIT_TEX &&
+	    execute_function != WC_TC_EXEC_LIT_CULL && execute_function != WC_TC_EXEC_LIT_CULL_TEX &&
 	    /* ABI 1.48: the complex lit routines' own table images. */
-	    execute_function != 0x20 && execute_function != 0x22 &&
+	    execute_function != WC_TC_EXEC_STR && execute_function != WC_TC_EXEC_STR_CULL &&
 	    /* ABI 1.51: the non-FILL GL_POLYGON routine, whole-submission
 	     * like 0x24 (__TC3FillVertexExecAddressTable's 0x79400401). */
-	    execute_function != 0x25)
+	    execute_function != WC_TC_EXEC_POLYGON)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = execute_function;

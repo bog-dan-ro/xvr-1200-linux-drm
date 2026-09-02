@@ -376,6 +376,376 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
 
 /*
  * ---------------------------------------------------------------------------
+ * The Cougar opcode space
+ * ---------------------------------------------------------------------------
+ * Every opcode jfbdaemon::process_cougar@0x16ed8 (the Solaris debug build's
+ * command-stream validator) accepts, with the vendor's own name for it --
+ * findings/phase3_command_stream/phase3_opcode_table.tsv, transcribed verbatim.
+ * An opcode is the top byte of its word (WC_CG_OPCODE); the low bits are
+ * per-opcode operands.  Only the operand forms this tree actually emits get a
+ * word macro below, each with the evidence for its operand.
+ */
+#define WC_CG_OP_RECTANGLE_2D			0x11
+#define WC_CG_OP_RECTANGLE_2D_FAST_FILL		0x12
+#define WC_CG_OP_BITMAP				0x13
+#define WC_CG_OP_LINE				0x14
+#define WC_CG_OP_POINT				0x15
+#define WC_CG_OP_TRIANGLE			0x16
+#define WC_CG_OP_IMAGE				0x21
+#define WC_CG_OP_IMAGE_FROM_TEXTURE		0x22
+#define WC_CG_OP_IMAGE_FROM_HOST_CPU		0x23
+#define WC_CG_OP_IMAGE_TO_HOST_CPU		0x24
+#define WC_CG_OP_IMAGE_SCALE			0x25
+#define WC_CG_OP_COPY				0x26
+#define WC_CG_OP_RASTERIZE_TRIANGLE		0x31
+#define WC_CG_OP_RASTERIZE_LINE			0x32
+#define WC_CG_OP_RASTERIZE_POINT		0x33
+#define WC_CG_PACKET_HEADER_TAG			0x40	/* bits [23:16] of the DMA chunk prefix, see WC_CG_PACKET_HEADER */
+#define WC_CG_OP_READ_COLOR_IMAGE		0x41
+#define WC_CG_OP_WRITE_COLOR_IMAGE		0x42
+#define WC_CG_OP_READ_DEPTH_IMAGE		0x43
+#define WC_CG_OP_READ_STENCIL_IMAGE		0x44
+#define WC_CG_OP_NOOP				0x51	/* low byte = extra padding words */
+#define WC_CG_OP_INTERLOCK			0x52
+#define WC_CG_OP_WAIT				0x53
+#define WC_CG_OP_SET_PIPELINE_ROUTING		0x54
+#define WC_CG_OP_WRITE_TEXTURE_MEMORY		0x55
+#define WC_CG_OP_READ_TEXTURE_MEMORY		0x56
+#define WC_CG_OP_GENERATE_TEXTURE_MIPMAP	0x57
+#define WC_CG_OP_WRITE_GRAPHICS_MEMORY		0x58	/* ends at the sentinel below */
+#define WC_CG_OP_READ_GRAPHICS_MEMORY		0x59
+#define WC_CG_OP_PASS_THROUGH			0x5a
+#define WC_CG_OP_PASS_TOKEN			0x5b
+#define WC_CG_OP_SET_PIPELINE_LOAD_ROUTING	0x5c
+/* The four register banks.  WC_CG_LOAD() spells these as the literal 0x61..0x64
+ * on purpose (see the bank-window section); the names exist for a `switch` on
+ * an opcode byte, not for building load words. */
+#define WC_CG_OP_LOAD_RASTERIZATION_REGISTERS	0x61
+#define WC_CG_OP_LOAD_TEXTURE_REGISTERS		0x62
+#define WC_CG_OP_LOAD_FRAGMENT_REGISTERS	0x63
+#define WC_CG_OP_LOAD_FRAGMENT_SYSTEM_REGISTERS	0x64
+/* 0x65..0x6a are the bulk table opcodes, defined with their lengths below. */
+#define WC_CG_OP_LOAD_TEX_STAGE_REGISTERS	0x6d	/* 16-bit mask */
+#define WC_CG_OP_LOAD_FAST_CLEAR_GRADIENT_REGS	0x6e
+
+/*
+ * The DMA chunk prefix the TSV calls PacketHeader: tag 0x40 in bits [23:16]
+ * and the body word count in the low half (0x00400008 = the firmware tail's
+ * 8-word body, 0x00400002 = an envelope pair).  Its top byte is 0, so it is in
+ * neither opcode space -- the request processor consumes it before dispatch.
+ */
+#define WC_CG_PACKET_HEADER(body_words) \
+	((unsigned int)WC_CG_PACKET_HEADER_TAG << 16 | (unsigned int)(body_words))
+#define WC_CG_NOOP(extra_words) \
+	(WC_CG_OPCODE(WC_CG_OP_NOOP) | (unsigned int)(extra_words))
+#define WC_CG_INTERLOCK			WC_CG_OPCODE(WC_CG_OP_INTERLOCK)
+#define WC_CG_WAIT			WC_CG_OPCODE(WC_CG_OP_WAIT)
+#define WC_CG_PASS_THROUGH(operand) \
+	(WC_CG_OPCODE(WC_CG_OP_PASS_THROUGH) | (unsigned int)(operand))
+#define WC_CG_PASS_TOKEN(operand) \
+	(WC_CG_OPCODE(WC_CG_OP_PASS_TOKEN) | (unsigned int)(operand))
+#define WC_CG_WRITE_GRAPHICS_MEMORY	WC_CG_OPCODE(WC_CG_OP_WRITE_GRAPHICS_MEMORY)
+#define WC_CG_WRITE_GRAPHICS_MEMORY_END	0xfffffffeu	/* the TSV's terminator */
+
+/*
+ * The PassThrough/routing envelope.  __C3ValidateSystem@00102964 (RHEL3) opens
+ * every Cougar register frame with PassToken 2 then PassThrough 0, and closes it
+ * with PassThrough 1 then PassToken 1 -- the annotated capture in
+ * findings/phase3_command_stream/phase3_command_buffer.md (rows 0x5B000002,
+ * 0x5A000000 ... 0x5A000001, 0x5B000001).  Cougar register loads outside the
+ * envelope wedge the engine (findings/phase8_go_wild/enablement/00_COMMON.md).
+ */
+#define WC_CG_ENVELOPE_OPEN_TOKEN	WC_CG_PASS_TOKEN(2)	/* 0x5b000002 */
+#define WC_CG_ENVELOPE_OPEN		WC_CG_PASS_THROUGH(0)	/* 0x5a000000 */
+#define WC_CG_ENVELOPE_CLOSE		WC_CG_PASS_THROUGH(1)	/* 0x5a000001 */
+#define WC_CG_ENVELOPE_CLOSE_TOKEN	WC_CG_PASS_TOKEN(1)	/* 0x5b000001 */
+
+/*
+ * SetPipelineRouting.  0x54ff00ff is the vendor's one-unit word, which
+ * broadcasts to both Cougars; 0x540800ff is what __C3ValidateSystem emits with
+ * two texture units enabled (ABI 1.24, wc3c_routing_word in the client emitter).
+ * The firmware tail's 0x54ff01ff is transcribed, not decoded.
+ */
+#define WC_CG_SET_PIPELINE_ROUTING(operand) \
+	(WC_CG_OPCODE(WC_CG_OP_SET_PIPELINE_ROUTING) | (unsigned int)(operand))
+#define WC_CG_ROUTING_BROADCAST		WC_CG_SET_PIPELINE_ROUTING(0xff00ffu)
+#define WC_CG_ROUTING_TWO_UNITS		WC_CG_SET_PIPELINE_ROUTING(0x0800ffu)
+/*
+ * SetPipeLineLoadRouting: bit n makes Cougar n the destination of the register
+ * loads that follow.  C3TexSetMasks takes allocMask = 1 << unit and
+ * __CGLoadTextureFrames routes unit 0 with 0x5c000001 and unit 1 with
+ * 0x5c000002 (the unit index IS the Cougar index); 0xff is the vendor's
+ * everything-selected word that every stream restores afterwards.
+ */
+#define WC_CG_SET_PIPELINE_LOAD_ROUTING(mask) \
+	(WC_CG_OPCODE(WC_CG_OP_SET_PIPELINE_LOAD_ROUTING) | (unsigned int)(mask))
+#define WC_CG_LOAD_ROUTING_COUGAR(n)	WC_CG_SET_PIPELINE_LOAD_ROUTING(1u << (n))
+#define WC_CG_LOAD_ROUTING_ALL		WC_CG_SET_PIPELINE_LOAD_ROUTING(0xffu)
+
+static_assert(WC_CG_ENVELOPE_OPEN_TOKEN == 0x5b000002u, "envelope open token");
+static_assert(WC_CG_ENVELOPE_OPEN == 0x5a000000u, "envelope open");
+static_assert(WC_CG_ENVELOPE_CLOSE == 0x5a000001u, "envelope close");
+static_assert(WC_CG_ENVELOPE_CLOSE_TOKEN == 0x5b000001u, "envelope close token");
+static_assert(WC_CG_WAIT == 0x53000000u, "Wait");
+static_assert(WC_CG_PACKET_HEADER(2) == 0x00400002u, "PacketHeader, 2 words");
+static_assert(WC_CG_ROUTING_BROADCAST == 0x54ff00ffu, "one-unit routing");
+static_assert(WC_CG_ROUTING_TWO_UNITS == 0x540800ffu, "two-unit routing");
+static_assert(WC_CG_LOAD_ROUTING_COUGAR(1) == 0x5c000002u, "load routing, Cougar 1");
+static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
+
+/*
+ * The Cougar GEOMETRY MODE word, the frame register loaded by 0x61000001
+ * (WC_CG_LOAD(0x61, CG_GCR)): proved base 0x80201000 --
+ * ogl_ifb_init_default_state@0x0016b0ac -- and the bits the vendor validators
+ * OR into it (wildcat_3d_client.h wc3c_geometry_mode, with the decompiled
+ * producers: __C3ValidateTexturing@001037d6 for the texturing bit).
+ */
+#define WC_CG_GEOMETRY_MODE_BASE	0x80201000u
+#define WC_CG_GEOMETRY_MODE_TEXTURING	0x00020000u
+#define WC_CG_GEOMETRY_MODE_FOG		0x00080000u	/* the vendor rewrites the context copy as (old & 0xff00ffff) | 0x00080000 */
+#define WC_CG_GEOMETRY_MODE_SCISSOR	0x00100000u	/* as wc3c_geometry_mode drives it for the vendor's 0x600000 scissor branch */
+#define WC_CG_GEOMETRY_MODE_ALPHA_TEST	0x00800000u
+#define WC_CG_GEOMETRY_MODE_STENCIL	0x01000000u
+#define WC_CG_GEOMETRY_MODE_DEPTH_TEST	0x02000000u
+#define WC_CG_GEOMETRY_MODE_BLEND	0x0c000000u
+
+/*
+ * The blend-equation words of the blend control register, one per
+ * GL_FUNC_* equation (wildcat_3d_client.h wc3c_emit_fragment_state;
+ * findings/phase8_go_wild/passI_rank6_A6_blend_equation_negative_2026-08-24.md).
+ * GL_FUNC_ADD is the register's zero.
+ */
+#define WC_CG_BLEND_EQUATION_ADD		0x00000000u
+#define WC_CG_BLEND_EQUATION_SUBTRACT		0x10100000u
+#define WC_CG_BLEND_EQUATION_REVERSE_SUBTRACT	0x20200000u
+#define WC_CG_BLEND_EQUATION_MIN		0x30301111u
+#define WC_CG_BLEND_EQUATION_MAX		0x40401111u
+
+/*
+ * WCRendInitializeContext@0004f042 (RHEL3) sets dwDepthMaxValue = 0xffffff00:
+ * the 24-bit depth range as a 32-bit word, from which the viewport's ZScale
+ * and ZCenter are derived (wildcat_3d_client.h, the viewport transaction).
+ */
+#define WC_CG_DEPTH_MAX_VALUE		0xffffff00u
+
+/*
+ * The texture LOD clamp word: signed 8.8 halves, +31.0 in the high half and
+ * -31.0 in the low half, i.e. fully open -- the only clamp this tree has ever
+ * emitted (wildcat_3d_client.h, the mipmap LOD discussion).
+ */
+#define WC_CG_TEX_LOD_OPEN		0x7c008400u
+
+/*
+ * ---------------------------------------------------------------------------
+ * The Tomcat opcode space
+ * ---------------------------------------------------------------------------
+ * jfbdaemon::process_tomcat@0x16928 dispatches on the top NIBBLE (same TSV).
+ */
+#define WC_TC_OPCODE(op)			((unsigned int)(op) << 28)
+#define WC_TC_OP_CONTROL_LOAD_REGISTERS		0x1	/* sub-opcode in bits [27:22] */
+#define WC_TC_OP_LOAD_TOMCAT_REGISTERS		0x2	/* popcount(low 22 bits) payload */
+#define WC_TC_OP_LOAD_TOMCAT_MATRIX		0x3	/* header + 16 floats */
+#define WC_TC_OP_LOAD_TOMCAT_LIGHTING_REGISTERS	0x4
+#define WC_TC_OP_LOAD_CLIP_PLANES		0x5
+#define WC_TC_OP_BEGIN_END			0x6
+#define WC_TC_OP_VERTEX				0x7	/* count * per_vertex + 1 */
+#define WC_TC_OP_INDEX_ARRAY			0x8
+#define WC_TC_OP_SYNC				0x9
+#define WC_TC_OP_LOAD_WCS			0xa
+#define WC_TC_OP_MISC_DEBUG			0xb
+
+/*
+ * The Control_LoadRegisters words this tree emits.  Each loads a run of Tomcat
+ * geometry registers; the run length is the word's low byte and the name is
+ * the vendor variable the RHEL3/Solaris validators write into that payload --
+ * findings/phase7_dri/gl_begin_state_reconstruction_2026-07-24.md (the
+ * annotated __TC3Validate* transaction), the A5/A7, A13, A14, A15 briefs in
+ * findings/phase8_go_wild/, and the emitter comments beside each use.  The
+ * encoding of the register INDEX inside the word is not derived anywhere in
+ * this project: these are proved words, not a formula, so they stay literal.
+ */
+#define WC_TC_LOAD_GEOMETRY_LIGHTING_CONTROL	0x1c00d801u	/* register 27, dwGeometryLightingControl */
+#define WC_TC_LOAD_CLIP_MODE			0x1c010001u	/* WC_TC_CLIP_MODE_* */
+#define WC_TC_LOAD_CLIP_PLANE_ENABLE		0x1c010801u	/* dwClipPlaneEnableMask */
+#define WC_TC_LOAD_CULL_MODE			0x1c012801u	/* 0 = no cull, the vendor default */
+#define WC_TC_LOAD_PACKED_TRI_FUNCTIONS		0x1c014001u	/* WC_TC_PACKED_TRI_FUNCTIONS */
+#define WC_TC_LOAD_CLIP_VERTEX_FUNCTION		0x1c014801u	/* register 41: the per-class exec ids a clip routine displaces (ABI 1.42) */
+#define WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION	0x1c016801u	/* register 45, WC_TC_VERTEX_OUTPUT_FN() */
+#define WC_TC_LOAD_LIGHT_FUNCTION		0x1c019001u	/* register 50, WC_TC_LIGHT_FN_* */
+#define WC_TC_LOAD_TEXCOORD_FUNCTION		0x1c019801u	/* register 51 */
+#define WC_TC_LOAD_EXEC_FUNCTION		0x1c01d001u	/* the execution function id (WC_TC_EXEC_*) */
+#define WC_TC_LOAD_POLYGON_OFFSET_FACTOR	0x1c01d801u	/* glimPolygonOffsetFactor */
+#define WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS	0x1c40e002u	/* front, back: WC_TC_RASTER_OUTPUT_FN_* */
+#define WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS	0x1c40f002u	/* front, back: WC_TC_CLIP_OUTPUT_FN_* */
+#define WC_TC_LOAD_CULL_FUNCTIONS		0x1c413002u	/* registers 122/123: dwFrontCullFunction, dwBackCullFunction */
+#define WC_TC_LOAD_FOG_SCALE			0x1c41a002u	/* fogScale, fogScale.hi */
+#define WC_TC_LOAD_FOG_OFFSET			0x1c41b002u	/* fogOffset, fogOffset.hi */
+#define WC_TC_LOAD_POLYGON_RASTER_MODE		0x1c41c002u	/* 0, dwPolygonRasterMode */
+#define WC_TC_LOAD_POINT			0x1c421002u	/* flPointDiameter, dwPointMode */
+#define WC_TC_LOAD_TEXTURE_WRAP_CONTROL		0x1c453002u
+#define WC_TC_LOAD_TRI_FUNCTIONS		0x1c811003u	/* v0, v1, v2 */
+#define WC_TC_LOAD_MODEL_AMBIENT		0x1c815003u	/* registers 42..44 */
+#define WC_TC_LOAD_SCENE_AMBIENT		0x1c817003u	/* registers 46..48: model + active lights' ambient */
+#define WC_TC_LOAD_VIEWPORT			0x10808006u	/* xscale, xoff, yscale, yoff, zscale, zcenter */
+#define WC_TC_LOAD_VERTEX_MODES			0x1080b005u	/* frame registers 22..26, WC_TC_VERTEX_MODE_* */
+#define WC_TC_LOAD_NORMAL_MATRIX		0x1082a009u	/* 9 floats (ABI 1.44) */
+#define WC_TC_LOAD_TEXGEN_FUNCTIONS		0x10837004u	/* registers 110..113: S,T,R,Q WC_TC_TEXGEN_* */
+#define WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1	0x10849004u	/* registers 146..149 */
+#define WC_TC_LOAD_CLIP_PLANES			0x10854018u	/* 24 floats (ABI 1.42) */
+#define WC_TC_LOAD_LIGHTS(n)			(0x10860000u | (unsigned int)(n))	/* n words (ABI 1.44) */
+#define WC_TC_LOAD_TRANSFORM_MATRIX		0x1d000010u	/* 16 floats; applied by WC_TC_EXEC_TRI and its cull variants */
+#define WC_TC_LOAD_MODELVIEW_MATRIX		0x1d022010u	/* 16 floats; the fog (eye-space z) matrix */
+#define WC_TC_LOAD_TEXTURE_MATRIX		0x1d02f010u	/* registers 94..109 */
+#define WC_TC_LOAD_TEXTURE_MATRIX_UNIT1		0x1d041010u	/* registers 130..145 */
+#define WC_TC_LOAD_WCS_SYNC			0x13c00001u	/* LoadWCSSync, sub-opcode 0x13c (TSV) */
+
+/*
+ * A Vertex packet's execution word: the routine id in bits [27:22] over the
+ * vendor's constant template (__TC3FillVertexExecAddressTable@001399ba, e.g.
+ * 0x79000401 = 0x24 << 22 | 0x70000401).  The primitive's begin word keeps the
+ * template's routine field and lets the format word (`iva`) and the vertex
+ * count supply the rest.
+ */
+#define WC_TC_VERTEX_EXEC_TEMPLATE		0x70000401u
+#define WC_TC_VERTEX_EXEC_WORD(exec_function) \
+	(((unsigned int)(exec_function) << 22) | WC_TC_VERTEX_EXEC_TEMPLATE)
+#define WC_TC_VERTEX_EXEC_KEEP_MASK		0x8ffffbfeu
+
+/*
+ * The Vertex packet's format word -- the emitter's "IVA" word -- one per
+ * vertex layout this tree packs.  Proved words: each row of the emitter's
+ * format table pairs the layout's float count with its word, and the kernel
+ * validator derives the stride from the same word.  The word's fields are NOT
+ * decoded here: bit 16 tracks a 2f texcoord and bit 17 a second unit, but the
+ * nibble at [15:12] moves 3 -> 4 (b -> c) when a colour is added, which is a
+ * field, not a flag -- so these stay proved words.
+ */
+#define WC_TC_IVA_XYZ			0x70003400u	/* [x,y,z] */
+#define WC_TC_IVA_RGBA_XYZ		0x70004400u	/* [r,g,b,a, x,y,z] */
+#define WC_TC_IVA_ST_XYZ		0x70013400u	/* [s,t, x,y,z] */
+#define WC_TC_IVA_ST_RGBA_XYZ		0x70014400u	/* [s,t, r,g,b,a, x,y,z] */
+#define WC_TC_IVA_STR_XYZ		0x7001b400u	/* [s,t,r, x,y,z] (3D/cube) */
+#define WC_TC_IVA_STR_RGBA_XYZ		0x7001c400u
+#define WC_TC_IVA_ST2_XYZ		0x70023400u	/* two units: [s0,t0,s1,t1, x,y,z] */
+#define WC_TC_IVA_ST2_RGBA_XYZ		0x70024400u
+
+/*
+ * The geometry BEGIN word of each primitive class (vertex mode + exec fn as
+ * the microcode reads it) and the primitive TERMINATOR that closes every
+ * primitive packet.  Both are consumed by the Tomcat geometry microcode, never
+ * by the Cougar bank decoder, although their top bytes look like bank
+ * opcodes (tests/regaudit.py NOT_A_BANK_LOAD).  Proved per class on hardware:
+ * triangles/points/lines by the 2026-07 bring-up, quads/quad strips/polygons
+ * by findings/phase8_go_wild/A18_ngon_quads_polygon_2026-09-01.md (ABI 1.51).
+ */
+#define WC_TC_BEGIN_TRIANGLES			0x6201433au
+#define WC_TC_BEGIN_POINTS			0x62810300u
+#define WC_TC_BEGIN_LINES			0x62811315u
+#define WC_TC_BEGIN_QUADS			0x6201736fu
+#define WC_TC_BEGIN_QUAD_STRIP			0x61818377u
+#define WC_TC_BEGIN_POLYGON			0x62019252u
+#define WC_TC_PRIMITIVE_TERMINATOR		0x61c00000u
+
+/*
+ * Execution function ids, __TC3VertexFunctionTable as proved in
+ * findings/phase8_go_wild/A15_lighting_re_2026-08-30.md (rows 0x00 / 0x08 =
+ * no cull / cull) and the client emitter's table excerpt: table[0] = table[4] =
+ * 0x10 either vertex layout, table[8] = 0x1a, table[0xc] = 0x1b, table[0x84] =
+ * 0x20, table[0x8c] = 0x22; the packed-vertex selector is table[mask | 0x40].
+ */
+#define WC_TC_EXEC_TRI				0x10u	/* no culling */
+#define WC_TC_EXEC_LIT				0x12u	/* lit, untextured */
+#define WC_TC_EXEC_LIT_TEX			0x13u
+#define WC_TC_EXEC_LIT_NORMALIZE		0x14u
+#define WC_TC_EXEC_LIT_TEX_NORMALIZE		0x15u
+#define WC_TC_EXEC_LIT_CULL			0x18u
+#define WC_TC_EXEC_CULL				0x1au	/* culling, untextured; also the packed selector for untextured */
+#define WC_TC_EXEC_CULL_TEX			0x1bu	/* culling, 2D textured; also the packed selector for 2D */
+#define WC_TC_EXEC_LIT_PACKED			0x1cu	/* packed selector, lit */
+#define WC_TC_EXEC_LIT_CULL_TEX			0x1du	/* cull row lit+tex; also the packed selector for lit+tex */
+#define WC_TC_EXEC_LIT_CULL_NORMALIZE		0x1eu
+#define WC_TC_EXEC_LIT_CULL_TEX_NORMALIZE	0x1fu
+#define WC_TC_EXEC_STR				0x20u	/* three texture coordinates (3D/cube) */
+#define WC_TC_EXEC_STR_PACKED			0x21u	/* the packed selector for 3D/cube */
+#define WC_TC_EXEC_STR_CULL			0x22u
+#define WC_TC_EXEC_CLIP				0x24u	/* user clip planes (ABI 1.42) */
+#define WC_TC_EXEC_POLYGON			0x25u	/* GL_POLYGON / quads (ABI 1.51) */
+
+/*
+ * Register payload codes.  Vertex output (register 45): `0xbc + 2*textured +
+ * (lit || fog)`, A5/A7 (findings/phase8_go_wild/A5_A7_vertex_output_selector_
+ * proved_2026-08-30.md).  Per-face cull functions (registers 122/123): the
+ * base follows the vertex output function, 0xc6 discards the face
+ * (findings/profile/multitex_cull_2026-08-18.md).  Raster and clip output
+ * functions: __TC3ValidateRasterization's table as the emitter selects them.
+ * Texgen codes per coordinate: A14/A17.  Light function (register 50): A15.
+ * Clip mode: gl_begin_state_reconstruction line "clip-mode DISABLED ... 0xe4
+ * if planes on".  Packed triangle functions: `(v0&3) | (v2&3)*8 | (v1&3)<<6`
+ * over the vendor's 0xd0/0xd1/0xd1 = 0x48 (same document).
+ */
+#define WC_TC_VERTEX_OUTPUT_FN(textured, lit_or_fog) \
+	(0xbcu + 2u * (unsigned int)(textured) + (unsigned int)(lit_or_fog))
+#define WC_TC_VERTEX_OUTPUT_FN_PLAIN		0xbcu	/* untextured, unlit, unfogged */
+#define WC_TC_VERTEX_OUTPUT_FN_TEX		0xbeu
+#define WC_TC_CULL_FN_UNTEXTURED		0xc4u	/* base when the vertex output function is 0xbc */
+#define WC_TC_CULL_FN_TEXTURED			0xc5u	/* base when it is 0xbe */
+#define WC_TC_CULL_FN_DISCARD			0xc6u	/* discard this face */
+#define WC_TC_RASTER_OUTPUT_FN			0xb4u	/* no multisampling, no point smoothing */
+#define WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE 0xb5u	/* a POINT polygon face with smoothing: not implemented, refused */
+#define WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS	0xb6u	/* GL_POINTS with point smoothing (refused under a POINT face) */
+#define WC_TC_RASTER_OUTPUT_FN_MSAA		0xb7u
+#define WC_TC_RASTER_OUTPUT_FN_MSAA_FLAT	0xb8u
+#define WC_TC_RASTER_OUTPUT_FN_MSAA_OFFSET	0xb9u	/* the polygon-offset routines */
+#define WC_TC_CLIP_OUTPUT_FN			0x8fu
+#define WC_TC_CLIP_OUTPUT_FN_MSAA		0x9eu
+#define WC_TC_CLIP_OUTPUT_FN_MSAA_OFFSET	0x9fu
+#define WC_TC_CLIP_MODE_DISABLED		0xdau
+#define WC_TC_CLIP_MODE_PLANES			0xe4u
+#define WC_TC_PACKED_TRI_FUNCTIONS		0x48u
+#define WC_TC_POINT_MODE_NON_SMOOTH		0x0cu	/* __TC3ValidateRasterization's non-smooth arm */
+#define WC_TC_TEXGEN_OFF			0xa8u
+#define WC_TC_TEXGEN_OBJECT_LINEAR		0xa9u
+#define WC_TC_TEXGEN_EYE_LINEAR			0xaau
+#define WC_TC_TEXGEN_SPHERE_MAP			0xabu
+#define WC_TC_TEXGEN_NORMAL_MAP			0xacu
+#define WC_TC_TEXGEN_REFLECTION_MAP		0xadu
+#define WC_TC_LIGHT_FN_NONE			0x00u	/* unlit, unfogged */
+#define WC_TC_LIGHT_FN_LIT_NO_LIGHT		0x82u
+#define WC_TC_LIGHT_FN_FOG			0x88u	/* fog only: the constant fog factor */
+
+/*
+ * The VERTEX MODE word (frame registers 22..26 via WC_TC_LOAD_VERTEX_MODES),
+ * __TC3ValidateFunctions@00139acc: base 0x20000300 | 0x4000 for the ordinary
+ * fresh-context term; the texture target field at bits [18:16] (the OR at
+ * 00139bd1); bit 0x20 "two units enabled" (ABI 1.24); polygon mode FILL adds
+ * 2, GL_LINE ORs 0x800001, GL_POINT ORs 0x800000; fog and separate specular
+ * (ABI 1.52) as the kernel validator pins them.  The literal types are those of
+ * the original sites on purpose (the two unsigned ones are OR-ed as unsigned in
+ * both emitter and validator): a type change alone re-schedules the validator.
+ */
+#define WC_TC_VERTEX_MODE_BASE			0x20004300
+#define WC_TC_VERTEX_MODE_FILL			0x00000002
+#define WC_TC_VERTEX_MODE_TWO_UNITS		0x00000020
+#define WC_TC_VERTEX_MODE_DEPTH_OUTPUT		0x00000800
+#define WC_TC_VERTEX_MODE_ALPHA_OUTPUT		0x00008000
+#define WC_TC_VERTEX_MODE_TARGET_MASK		0x00070000
+#define WC_TC_VERTEX_MODE_TARGET_CUBE		0x00030000
+#define WC_TC_VERTEX_MODE_TARGET_1D		0x00050000
+#define WC_TC_VERTEX_MODE_TARGET_2D		0x00060000
+#define WC_TC_VERTEX_MODE_TARGET_3D		0x00070000
+#define WC_TC_VERTEX_MODE_SEPARATE_SPECULAR	0x00100000u
+#define WC_TC_VERTEX_MODE_FOG			0x00400000u
+#define WC_TC_VERTEX_MODE_POINT			0x00800000
+#define WC_TC_VERTEX_MODE_LINE			0x00800001
+
+static_assert(WC_TC_VERTEX_EXEC_WORD(WC_TC_EXEC_CLIP) == 0x79000401u,
+	      "0x79000401 = the user-clip routine's execution word");
+static_assert(WC_TC_VERTEX_OUTPUT_FN(1, 0) == WC_TC_VERTEX_OUTPUT_FN_TEX,
+	      "textured, unlit vertex output function");
+static_assert(WC_TC_LOAD_LIGHTS(4) == 0x10860004u, "four light words");
+
+/*
+ * ---------------------------------------------------------------------------
  * The bulk table opcodes and their FIXED payload lengths
  * ---------------------------------------------------------------------------
  * Each is `opcode << 24` with a zero mask and exactly WC_CG_LEN_* payload
@@ -406,6 +776,21 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
 #define WC_CG_PLYGNCTRL_STIPPLE_ENABLE		0x40000000u
 #define WC_CG_PLYGNCTRL_STIPPLE_XMASK(n)	(((n) - 1u) << 10)
 #define WC_CG_PLYGNCTRL_STIPPLE_YMASK(n)	(((n) - 1u) << 15)
+
+/*
+ * CG_PLYGNCTRL (0x2087) as __C3ValidateRasterizationRegisters@001032c4
+ * composes it: the stipple field (bit 30 enable + the [19:10] index masks,
+ * see the stipple section below) and the polygon-offset armed bit are two
+ * fields of ONE word and every write carries both; polygon smoothing is the
+ * vendor's third field, which this tree never asks for.
+ */
+#define WC_CG_PLYGNCTRL_STIPPLE \
+	(WC_CG_PLYGNCTRL_STIPPLE_ENABLE | WC_CG_PLYGNCTRL_STIPPLE_XMASK(32) | \
+	 WC_CG_PLYGNCTRL_STIPPLE_YMASK(32))	/* 0x400ffc00 */
+#define WC_CG_PLYGNCTRL_POLYGON_OFFSET	0x00800000u
+#define WC_CG_PLYGNCTRL_POLYGON_SMOOTH	0x90000000u
+static_assert(WC_CG_PLYGNCTRL_STIPPLE == 0x400ffc00u, "the full 32x32 stipple field");
+
 
 /* CG_JTRSHFLTBLINDX/DATA (0x20ee/0x20ef) has NO known opcode: 0x69, 0x6b and
  * 0x6c are all absent from process_cougar's table.  An honest gap — either the

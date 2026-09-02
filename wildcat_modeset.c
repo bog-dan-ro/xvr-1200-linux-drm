@@ -439,16 +439,16 @@ int wc_modeset(struct wildcat_device *wc,
 	 * vendor.  findings/phase8_go_wild/V1b_0x31xx_header_echo_2026-08-29.md
 	 */
 	clksrc = readl(regs + WC_PY_CLKSRC);
-	ramdac = (clksrc & 8) ? 0x300000 : 0;	/* head-0 display present */
+	ramdac = (clksrc & WC_PY_CLKSRC_DISP0) ? 0x300000 : 0;	/* head-0 display present */
 	ramdac |= n == 1 ? 0x70000 : n == 2 ? 0x30000 : 0x10000;
 	ramdac |= 0x8000000;	/* internal RAMDAC PLL (WC4 never suppresses) */
 
 	/* CG_VTG_CONTROL (no sync-on-green/composite/interlace support) */
-	vtg = wc->vtg_bit18 ? 0x40002 : 2;
+	vtg = WC_VTG_CTRL_BASE | (wc->vtg_bit18 ? WC_VTG_CTRL_BIT18 : 0);
 	if (mode->flags & DRM_MODE_FLAG_PHSYNC)
-		vtg |= 0x1000000;
+		vtg |= WC_VTG_CTRL_HSYNC_POS;
 	if (mode->flags & DRM_MODE_FLAG_PVSYNC)
-		vtg |= 0x2000000;
+		vtg |= WC_VTG_CTRL_VSYNC_POS;
 	shift = n == 1 ? 5 : n * 4 + 0xd;
 	vtg_full = vtg | shift << 8;
 
@@ -542,7 +542,7 @@ int wc_modeset(struct wildcat_device *wc,
 
 	/* per-cougar RAMDAC reload, each under its own routing */
 	for (i = 0; i < n; i++) {
-		wc_write_gsr(wc, (0x101u << i) | 0x10f0000);
+		wc_write_gsr(wc, WC_GSR_ROUTE_COUGAR(i) | WC_GSR_ROUTE_BASE);
 		writel(ramdac | (u32)i << 12, regs + WC_CG_RAMDAC_CTRL);
 	}
 
@@ -574,7 +574,7 @@ int wc_modeset(struct wildcat_device *wc,
 	}
 	writel(0xffffffff, regs + WC_CG_UNBLANK0);	/* unblank regs are */
 	writel(0x03ffffff, regs + WC_CG_UNBLANK1);	/* enabled on WC4    */
-	wc_write_gsr(wc, 0x10f01ff);
+	wc_write_gsr(wc, WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_ALL);
 	writel(0, regs + WC_PY_INTERLACE);
 
 	/* ---- jfb_video_layout: buffer bases + direct-access config ----
@@ -602,7 +602,7 @@ int wc_modeset(struct wildcat_device *wc,
 	writel((h - 1) << 16 | (w - 1), regs + WC_RESOLUTION);
 
 	/* ---- jfb_multiview_init, single-head tail ---- */
-	wc_write_gsr(wc, 0x10f01ff);
+	wc_write_gsr(wc, WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_ALL);
 	writel(0x20, regs + WC_PY_MVIEW_MODE);
 	writel(0, regs + WC_CG_MVIEW_ALIGN);
 

@@ -136,6 +136,10 @@
 #define WC_CG_FIFO_CTRL		0x80d4	/* 0x2035 CG_PIXEL_FIFO_CONTROL */
 #define WC_CG_TIMING_LATCH	0x80dc	/* 0x2037 (unnamed) timing commit strobe */
 #define WC_CG_VTG_CTRL		0x80ec	/* 0x203b CG_VTG_CONTROL */
+#define WC_VTG_CTRL_BASE	0x2		/* the vendor's base word... */
+#define WC_VTG_CTRL_BIT18	0x40000		/* ...or 0x40002 on the boards that strap bit 18 (wc->vtg_bit18) */
+#define WC_VTG_CTRL_HSYNC_POS	0x1000000	/* DRM_MODE_FLAG_PHSYNC */
+#define WC_VTG_CTRL_VSYNC_POS	0x2000000	/* DRM_MODE_FLAG_PVSYNC */
 #define WC_CG_VIDEO_CLK_CTRL	0x80f4	/* 0x203d CG_VIDEO_CLOCK_CONTROL */
 #define WC_CG_HBLANK		0x80f8	/* 0x203e CG_HORIZONTAL_BLANK: total<<16|active, half-px */
 #define WC_CG_HSYNC		0x80fc	/* 0x203f CG_HORIZONTAL_SYNC: end<<16|start, half-px */
@@ -315,6 +319,14 @@
  * displaced kind, so the vendor machine-start sequence is NOT excluded by this
  * rule.  findings/phase5_display/phase5_truecolor_re.md §PANIC and the
  * 2026-08-29 GSR resolution. */
+/* The routing word's fixed upper part and its per-Cougar write-enable bits:
+ * every routing this tree installs is WC_GSR_ROUTE_BASE | <select>, where the
+ * debugfs instrument (wildcat_main.c) selects ONE Cougar with 0x101 << i and
+ * the vendor's post-modeset word selects everything with 0x1ff.  Which of the
+ * nine low bits means what is not decoded; see the aperture rule above. */
+#define WC_GSR_ROUTE_BASE	0x010f0000u
+#define WC_GSR_ROUTE_COUGAR(i)	(0x101u << (i))
+#define WC_GSR_ROUTE_ALL	0x1ffu
 #define WC_GSR_BOOT		0x010f0103
 
 /* ---- DMA engine + interrupts ---------------------------------------------
@@ -360,6 +372,7 @@
 #define WC_INTR_STATUS		0x3000	/* vendor PY_CSR */
 #define WC_PY_CSR		WC_INTR_STATUS
 #define WC_INTR_OURS		0x00000080	/* INT_ACTIVE */
+#define WC_INTR_ACK_MASK	0x00ffffffu	/* the status bits wc_irq() writes back W1C; bits 31:24 are never written */
 #define WC_INTR_GE_RST		0x00000004	/* GE_RST */
 #define WC_INTR_PCICLK_STOP	0x00000100	/* jfb: "Unexpected PCI clock stop" */
 #define WC_INTR_BUSERR		0x00010000	/* INT_BUS_ERROR */
@@ -443,6 +456,12 @@
 #define WC_ROP_SET	0x00ff0000
 #define WC_BLT_BACKWARDS_Y	(0x08 | 0x02)
 #define WC_BLT_BACKWARDS_X	(0x04 | 0x01)
+/* The screen-to-screen copy packet's two fixed words, from the DDX's
+ * WCSubsequentScreenToScreenCopy (findings/phase3_command_stream/
+ * phase3_ddx_2d_commands.md): the ImageFromTexture-class blit-mode prefix and
+ * the RasterizePoint-class dispatcher that takes the WC_BLT_* direction. */
+#define WC_JFB_BLIT_MODE	0x2200010d
+#define WC_JFB_BLIT		0x33f01000
 #define WC_COORDS(x, y)	(((u32)(y) << 16) | ((x) & 0xffff))
 
 /* RHEL3 CGSetMachineState(0, 0x80000010) transition to single-head 2D.
@@ -482,13 +501,13 @@ static inline void wc_2d_machine_state_jfb(void __iomem *regs)
 	void __iomem *reg = regs + WC_JFB_ENGINE;
 
 	/* CGSetMachineState bit31: enter PassThrough context. */
-	writel(0x00400002, reg);
-	writel(0x5b000002, reg);
-	writel(0x5a000000, reg);
+	writel(WC_CG_PACKET_HEADER(2), reg);
+	writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg);
+	writel(WC_CG_ENVELOPE_OPEN, reg);
 
-	writel(0x00400011, reg);
+	writel(WC_CG_PACKET_HEADER(17), reg);
 	writel(0x54ff03ff, reg);		/* HScreen[0].dwColorRouting */
-	writel(0x5c0000ff, reg);		/* HScreen[0].dwClipRouting */
+	writel(WC_CG_LOAD_ROUTING_ALL, reg);		/* HScreen[0].dwClipRouting */
 	writel(WC_CG_LOAD(0x61, CG_GCR), reg); writel(0, reg);
 	writel(WC_CG_2D_FRAGMENT_GROUP_STEN, reg);
 	writel(0, reg); writel(0, reg); writel(0x00330000, reg);
@@ -499,9 +518,9 @@ static inline void wc_2d_machine_state_jfb(void __iomem *regs)
 	writel(0x6dff0001, reg); writel(0, reg);
 
 	/* Close before the next independently framed PIO or DMA producer. */
-	writel(0x00400002, reg);
-	writel(0x5a000001, reg);
-	writel(0x5b000001, reg);
+	writel(WC_CG_PACKET_HEADER(2), reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg);
+	writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
 }
 
 /* Emit one full JFB 2D ROP packet: framing + SPR/SPLR routing + rop_common +
@@ -519,24 +538,24 @@ static inline void wc_rop_jfb(void __iomem *regs, int sx, int sy,
 			      int dx, int dy, int w, int h,
 			      u32 rop, u32 planemask)
 {
-	const u32 spr = 0x54ff0303, splr = 0x5c0000ff;
+	const u32 spr = WC_CG_SET_PIPELINE_ROUTING(0xff0303u), splr = WC_CG_LOAD_ROUTING_ALL;
 	void __iomem *reg = regs + WC_JFB_ENGINE;
 	int dir = 0;
 
 	if (sy < dy) { sy += h - 1; dy += h; dir |= WC_BLT_BACKWARDS_Y; }
 	if (sx < dx) { sx += w - 1; dx += w; dir |= WC_BLT_BACKWARDS_X; }
 
-	writel(0x00400016, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
+	writel(WC_CG_PACKET_HEADER(22), reg); writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
 	writel(spr, reg); writel(splr, reg);
 	writel(WC_CG_LOAD(0x61, CG_GCR), reg); writel(0, reg);
 	writel(WC_CG_2D_FRAGMENT_GROUP, reg);
 	writel(0x80000000, reg); writel(rop, reg); writel(planemask, reg);
 	writel(0, reg);
 	writel(WC_CG_2D_WINDOW_GROUP, reg); writel(WC_COORDS(0, 0), reg);
-	writel(0, reg); writel(0x00030000, reg); writel(0x2200010d, reg);
-	writel(0x33f01000 | dir, reg); writel(WC_COORDS(dx, dy), reg);
+	writel(0, reg); writel(0x00030000, reg); writel(WC_JFB_BLIT_MODE, reg);
+	writel(WC_JFB_BLIT | dir, reg); writel(WC_COORDS(dx, dy), reg);
 	writel(WC_COORDS(w, h), reg); writel(WC_COORDS(sx, sy), reg);
-	writel(0x5a000001, reg); writel(0x5b000001, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
 }
 
 /* Emit one JFB SOLID-FILL packet: load foreground colour + ROP + planemask,
@@ -555,18 +574,18 @@ static inline void wc_fill_jfb(void __iomem *regs, int x, int y, int w, int h,
 {
 	void __iomem *reg = regs + WC_JFB_ENGINE;
 
-	writel(0x0040000f, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
-	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);	/* spr / splr */
+	writel(WC_CG_PACKET_HEADER(15), reg); writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_SET_PIPELINE_ROUTING(0xff0303u), reg); writel(WC_CG_LOAD_ROUTING_ALL, reg);	/* spr / splr */
 	writel(WC_CG_LOAD(0x61, CG_PCI_FG_COLOR), reg);
 	writel(colour, reg);					/* foreground */
 	writel(WC_CG_LOAD(0x63, CG_DLCTRL), reg);
 	writel(rop, reg);					/* ROP */
 	writel(WC_CG_LOAD(0x63, CG_IMGWRTMASK), reg);
 	writel(planemask, reg);					/* planemask */
-	writel(0x11000000, reg);				/* Rectangle2D */
+	writel(WC_CG_OPCODE(WC_CG_OP_RECTANGLE_2D), reg);	/* Rectangle2D */
 	writel(WC_COORDS(x, y), reg);				/* dest origin */
 	writel(WC_COORDS(w, h), reg);				/* extent */
-	writel(0x5a000001, reg); writel(0x5b000001, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
 }
 
 /* Emit one JFB overlap-safe screen->screen COPY of a w*h rect from (sx,sy) to
@@ -601,17 +620,17 @@ static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
 		dy += h;
 	}
 
-	writel(0x0040000e, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
-	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);	/* spr / splr */
+	writel(WC_CG_PACKET_HEADER(14), reg); writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_SET_PIPELINE_ROUTING(0xff0303u), reg); writel(WC_CG_LOAD_ROUTING_ALL, reg);	/* spr / splr */
 	writel(WC_CG_LOAD(0x63, CG_DLCTRL), reg);
 	writel(WC_ROP_COPY, reg);				/* ROP = copy */
 	writel(WC_CG_LOAD(0x63, CG_IMGWRTMASK), reg);
 	writel(planemask, reg);					/* planemask */
-	writel(0x33f01000 | dir, reg);				/* copy primitive */
+	writel(WC_JFB_BLIT | dir, reg);				/* copy primitive */
 	writel(WC_COORDS(dx, dy), reg);				/* dest */
 	writel(WC_COORDS(w, h), reg);				/* extent */
 	writel(WC_COORDS(sx, sy), reg);				/* source */
-	writel(0x5a000001, reg); writel(0x5b000001, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
 }
 
 /* Engine FAST-CLEAR — (re)initialises the hidden per-pixel sample/WID/buffer
@@ -644,8 +663,8 @@ static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
 	u32 fifow = hdisplay <= 1024 ? 0x400 : hdisplay <= 2048 ? 0x800 : 0x1000;
 	u32 w = ((fifow + ncougars - 1) / ncougars + 0x1f) >> 5;
 
-	writel(0x00400011, reg); writel(0x5b000002, reg); writel(0x5a000000, reg);
-	writel(0x54ff0303, reg); writel(0x5c0000ff, reg);
+	writel(WC_CG_PACKET_HEADER(17), reg); writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_SET_PIPELINE_ROUTING(0xff0303u), reg); writel(WC_CG_LOAD_ROUTING_ALL, reg);
 	writel(WC_CG_LOAD(0x61, CG_DEPTH) | WC_CG_LOAD(0x61, CG_PCI_FG_COLOR), reg);
 	writel(0, reg); writel(0, reg);
 	writel(WC_CG_LOAD_RANGE(0x64, CG_PLSCTRL, CG_ACCUMBUFBASE), reg);
@@ -654,7 +673,7 @@ static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
 	writel(0x11000000, reg); writel(0, reg);
 	writel(((u32)vdisplay << 16) | (w * ncougars * 64), reg);
 	writel(WC_CG_LOAD(0x64, CG_PLSCTRL), reg); writel(0x02000104, reg);
-	writel(0x5a000001, reg); writel(0x5b000001, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
 }
 
 /* The 8bpp overlay treats pixel value 0xff as a TRANSPARENCY KEY — the RAMDAC
