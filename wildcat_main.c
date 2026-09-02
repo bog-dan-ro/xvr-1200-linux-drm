@@ -1558,7 +1558,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * stricter -- it ties a fog vertex mode to the fragment frame
 		 * that validated the fog registers.
 		 */
-		if ((vertex_mode & ~0x00478820u) != 0x20004300)
+		/* A20 section 2 experiment: __TC3ValidateFunctions sets bit
+		 * 0x100000 (with 0x4000) for separate specular under
+		 * texturing; the probe's rung C sends it. */
+		if ((vertex_mode & ~(0x00478820u |
+				     (param_sepspec_experiment ? 0x00100000u : 0u)))
+		    != 0x20004300)
 			return -EINVAL;
 		top = vertex_mode & 0x00070000;
 		if (top != 0 && top != 0x00060000 &&
@@ -1595,8 +1600,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			validation->polygon_front = tf;
 			validation->polygon_back = tb;
 		}
+		/* A20 section 2 experiment: the armed expectation never carries
+		 * the separate-specular bit, so compare without it. */
 		if (validation->expected_vertex_mode &&
-		    validation->expected_vertex_mode != vertex_mode)
+		    validation->expected_vertex_mode !=
+		    (vertex_mode & ~(param_sepspec_experiment ? 0x00100000u : 0u)))
 			return -EINVAL;
 		/*
 		 * ABI 1.31.  Fog in the vertex mode is legal ONLY as part of a
@@ -1608,7 +1616,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * wc_vertex_mode_stride must never see it unaccompanied.
 		 */
 		if ((vertex_mode & 0x00400000) &&
-		    validation->expected_vertex_mode != vertex_mode)
+		    validation->expected_vertex_mode !=
+		    (vertex_mode & ~(param_sepspec_experiment ? 0x00100000u : 0u)))
 			return -EINVAL;
 		validation->expected_vertex_mode = 0;
 		validation->vertex_mode = vertex_mode;
@@ -1985,7 +1994,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * the target anyway -- a scissor only ever restricts
 		 * rasterisation.
 		 */
-		if ((geometry_mode & ~0x0e900000u) !=
+		/* A20 section 2 experiment: __C3ValidateSystem sets geometry
+		 * mode bit 0x40000 for separate specular under texturing. */
+		if ((geometry_mode & ~(0x0e900000u |
+				       (param_sepspec_experiment ? 0x00040000u : 0u))) !=
 		    (texture ? 0x80221000 : 0x80201000))
 			return -EINVAL;
 		validation->texture_bound = texture;
@@ -2112,7 +2124,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x63, CG_ADTSTCTRL) ||
 		    (wc_cmd_word(cmd, off + 6) & ~0x80070000) ||
 		    wc_cmd_word(cmd, off + 7) != WC_CG_LOAD(0x61, CG_GCR) ||
-		    (wc_cmd_word(cmd, off + 8) & ~0x02000000u) !=
+		    (wc_cmd_word(cmd, off + 8) &
+		     ~(0x02000000u | (param_sepspec_experiment ? 0x00040000u : 0u))) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    wc_cmd_word(cmd, off + 9) != 0x00400002 ||
 		    wc_cmd_word(cmd, off + 10) != 0x5a000001 ||
@@ -2402,7 +2415,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * code (bClearRequestFlag4 has one writer, a store of 0), so the
 		 * bit is unproven and a client must not be able to set it.
 		 */
-		if ((geometry_mode & ~0x0f980000) !=
+		if ((geometry_mode & ~(0x0f980000u |
+				       (param_sepspec_experiment ? 0x00040000u : 0u))) !=
 		    (validation->texture_bound ? 0x80221000 : 0x80201000) ||
 		    (geometry_mode & 0x0c000000) !=
 		    (blend ? 0x0c000000 : 0) ||

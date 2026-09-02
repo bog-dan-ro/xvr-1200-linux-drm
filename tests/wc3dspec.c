@@ -393,6 +393,48 @@ static void put_vertex(float *v, unsigned i, float s, float t,
 	v[i * 11 + 10] = 0.0f;
 }
 
+/*
+ * Rung C (A20 section 2, second reading): __TC3ValidateFunctions@00139acc
+ * gives separate specular TWO geometry-side words beyond the Cougar stage
+ * word -- vertex mode bit 0x100000 (beside the 0x4000 a textured draw
+ * already carries) and clip-output table index |2, which for the lit
+ * textured smooth row is __TC3ClipOutputFunctionsTable[7] = 0x94 instead
+ * of [5] = 0x91.  Patch both into the built stream in place.
+ */
+/*
+ * Rung D: the COUGAR half.  __C3ValidateSystem@00102964 sets geometry-mode
+ * bit 0x40000 (the 0x61000001 record) together with the stage word's bit 31
+ * when lighting is on, separate specular is on and a texture is bound --
+ * and clears both otherwise.  Rung C measured 32/32/32 with only the
+ * Tomcat words: the specular left the primary colour and nobody added it
+ * back.  This bit is the raster side's consumer.
+ */
+static void patch_geometry_words(int cougar)
+{
+	unsigned i;
+
+	for (i = 0; i + 5 < stream.count; i++) {
+		/* Only the TEXTURED geometry modes (0x8022xxxx): the vendor sets
+		 * the bit under `ef & 0x300` only, and the live state block's
+		 * untextured 0x80201000 is template-checked by the kernel. */
+		if (cougar && command[i] == 0x61000001u &&
+		    (command[i + 1] & 0x00020000u)) {
+			command[i + 1] |= 0x00040000u;
+			i += 1;
+		} else if (command[i] == 0x1080b005u) {
+			unsigned k;
+
+			for (k = 1; k <= 5; k++)
+				command[i + k] |= 0x00100000u;
+			i += 5;
+		} else if (command[i] == 0x1c40f002u) {
+			command[i + 1] = 0x94u;
+			command[i + 2] = 0x94u;
+			i += 2;
+		}
+	}
+}
+
 static int build_draw(int separate_specular)
 {
 	struct wc3c_fragment_state frag;
@@ -422,18 +464,23 @@ static int build_draw(int separate_specular)
 	light.enabled = 1;
 	light.count = 1;
 	light.prev_enabled = 1;		/* register 27 is written either way */
-	light.model_ambient[0] = 0.1f;
-	light.model_ambient[1] = 0.1f;
-	light.model_ambient[2] = 0.1f;
+	/* No ambient and a HALF diffuse, so the primary colour does not
+	 * saturate: folded = sat(0.5 + 1) x 0.25 = 64, specular DROPPED =
+	 * 0.5 x 0.25 = 32, separate = 0.5 x 0.25 + 1 = 255.  Three readings
+	 * a TOL of 12 keeps apart; the first cut's saturating diffuse could
+	 * not tell folded (64) from dropped (70). */
+	light.model_ambient[0] = 0.0f;
+	light.model_ambient[1] = 0.0f;
+	light.model_ambient[2] = 0.0f;
 	light.color_material_mask = 0x0fu;	/* ambient+diffuse from the vertex */
 	light.separate_specular = separate_specular;
 	/* Directional light straight down +z; the half vector is +z too, so
 	 * N.H = 1 for a facing quad. */
 	light.lights[0].dir[2] = 1.0f;
 	light.lights[0].half[2] = 1.0f;
-	light.lights[0].diffuse[0] = 1.0f;
-	light.lights[0].diffuse[1] = 1.0f;
-	light.lights[0].diffuse[2] = 1.0f;
+	light.lights[0].diffuse[0] = 0.5f;
+	light.lights[0].diffuse[1] = 0.5f;
+	light.lights[0].diffuse[2] = 0.5f;
 	light.lights[0].specular[0] = 1.0f;
 	light.lights[0].specular[1] = 1.0f;
 	light.lights[0].specular[2] = 1.0f;
@@ -470,8 +517,11 @@ static int draw_it(int separate_specular)
 {
 	uint64_t sequence = 0;
 
-	if (clear_color() || build_draw(separate_specular) ||
-	    submit_draw(&sequence) || finish_draw(sequence))
+	if (clear_color() || build_draw(separate_specular != 0))
+		return -1;
+	if (separate_specular >= 2)
+		patch_geometry_words(separate_specular == 3);
+	if (submit_draw(&sequence) || finish_draw(sequence))
 		return -1;
 	return 0;
 }
@@ -484,9 +534,10 @@ int main(int argc, char **argv)
 	int ret = 0;
 
 	if (strcmp(mode, "folded") && strcmp(mode, "separate") &&
+	    strcmp(mode, "geometry") && strcmp(mode, "cougar") &&
 	    strcmp(mode, "all")) {
 		fprintf(stderr,
-			"usage: %s [/dev/dri/card0] [folded|separate|all]\n",
+			"usage: %s [/dev/dri/card0] [folded|separate|geometry|cougar|all]\n",
 			argv[0]);
 		return 1;
 	}
@@ -523,7 +574,7 @@ int main(int argc, char **argv)
 			ret = 2;
 		} else {
 			rect_all(W / 2, H / 2, 64, 64, 64,
-				 "folded specular: texel x saturated light = 64/64/64");
+				 "folded specular: texel x sat(0.5 + 1) = 64/64/64");
 		}
 	}
 	if (!ret && (!strcmp(mode, "separate") || !strcmp(mode, "all")) &&
@@ -548,6 +599,34 @@ int main(int argc, char **argv)
 			 */
 			rect_all(W / 2, H / 2, 64, 64, 64,
 				 "separate-specular stage word changes NOTHING: still folded 64/64/64");
+		}
+	}
+	if (!ret && (!strcmp(mode, "geometry") || !strcmp(mode, "all")) &&
+	    !require_parameter("sepspec_experiment", "1")) {
+		printf("\n-- rung C SKIPPED: needs sepspec_experiment=1 --\n");
+	} else if (!ret && (!strcmp(mode, "geometry") || !strcmp(mode, "all"))) {
+		printf("\n-- rung C: D0 = 0x80000600 + vertex mode 0x100000 + clip output 0x94 --\n");
+		if (draw_it(2)) {
+			fprintf(stderr, "engine op failed (%s): sync and REBOOT\n",
+				strerror(errno));
+			ret = 2;
+		} else {
+			rect_all(W / 2, H / 2, 255, 255, 255,
+				 "separate specular with the vendor's geometry words: highlight on top (32 = dropped, 64 = folded)");
+		}
+	}
+	if (!ret && (!strcmp(mode, "cougar") || !strcmp(mode, "all")) &&
+	    !require_parameter("sepspec_experiment", "1")) {
+		printf("\n-- rung D SKIPPED: needs sepspec_experiment=1 --\n");
+	} else if (!ret && (!strcmp(mode, "cougar") || !strcmp(mode, "all"))) {
+		printf("\n-- rung D: rung C + Cougar geometry mode bit 0x40000 --\n");
+		if (draw_it(3)) {
+			fprintf(stderr, "engine op failed (%s): sync and REBOOT\n",
+				strerror(errno));
+			ret = 2;
+		} else {
+			rect_all(W / 2, H / 2, 255, 255, 255,
+				 "separate specular, both halves: highlight on top (32 = emitted not added, 64 = folded)");
 		}
 	}
 	texture_destroy();
