@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	52	/* ABI 1.52: GL_SEPARATE_SPECULAR_COLOR --
+#define DRM_WILDCAT_ABI_MINOR	53	/* ABI 1.53: fog with TWO texture units
+					 * (DRM_WILDCAT_FEATURE_TWO_UNIT_FOG). */
+					/* ABI 1.52: GL_SEPARATE_SPECULAR_COLOR --
 					 * the four vendor words, admitted only
 					 * together (DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR). */
 					/* ABI 1.51: native quads, quad strips
@@ -515,6 +517,20 @@
  * enumerated in A21 section 2.)
  */
 #define DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR	(1ULL << 38)
+/*
+ * ABI 1.53: fog with TWO texture units.
+ *
+ * A7 section 2 kept this closed because the vendor rewrites the vertex-mode
+ * target field to 0x70000 for exactly this driver's two-unit state, and that
+ * stream was unmeasured.  Measured 2026-09-02 (tests/wc3dfog twounit): the
+ * rewrite changes NOTHING -- target 0x60000|0x20 and 0x70000|0x20 draw
+ * identically with the proven 2+2 layout -- and the one thing a fogged
+ * two-unit draw needs is register 50 = 0x88, the complex routines' fog
+ * function (without it the draw fogs at a constant: the texel untouched).
+ * So the stream keeps its known target and stride, and the kernel requires
+ * the light function to have been sent and to be 0x88 at the primitive.
+ */
+#define DRM_WILDCAT_FEATURE_TWO_UNIT_FOG		(1ULL << 39)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

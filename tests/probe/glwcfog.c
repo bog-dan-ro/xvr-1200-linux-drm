@@ -57,6 +57,7 @@
  *   cd /root/mesa && meson devenv -C b-wildcat \
  *      env WILDCAT_NATIVE=1 DISPLAY=:1 WILDCAT_FOG=1 /root/wildcat/probe/glwcfog
  */
+#define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <X11/Xlib.h>
@@ -134,10 +135,10 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer;
-	GLuint texture;
+	GLuint texture, texture1;
 	const char *arm;
 	GLuint texture3d, texturecube;
-	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 5;
+	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 6;
 	int native, nofog;
 	void (*tex_image_3d)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei,
 			     GLint, GLenum, GLenum, const void *);
@@ -155,12 +156,15 @@ int main(void)
 		} else if (!strcmp(arm, "tex3d")) {
 			arm_first = 3;
 			arm_end = 4;
-		} else if (!strcmp(arm, "texcube"))
+		} else if (!strcmp(arm, "texcube")) {
 			arm_first = 4;
+			arm_end = 5;
+		} else if (!strcmp(arm, "twounit"))
+			arm_first = 5;
 		else {
 			fprintf(stderr,
 				"GLWCFOG_ARM must be untextured, textured, "
-				"textured-varying, tex3d or texcube\n");
+				"textured-varying, tex3d, texcube or twounit\n");
 			return 2;
 		}
 	}
@@ -281,12 +285,40 @@ int main(void)
 			     0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
 	glBindTexture(GL_TEXTURE_2D, texture);
 	check(glGetError() == GL_NO_ERROR, "3D and cube textures created");
+	/*
+	 * ABI 1.53: unit 1's texture for the two-unit arm -- solid WHITE, so
+	 * MODULATE x MODULATE reduces to the one-unit arithmetic and the
+	 * expected pixel stays the textured arm's fogged 224/128/64.  What the
+	 * arm tests is that a two-unit fogged draw runs NATIVELY (the gate
+	 * forbids the fog divert counters) and fogs.
+	 */
+	{
+		static const GLubyte white_texels[2 * 2 * 4] = {
+			255, 255, 255, 255, 255, 255, 255, 255,
+			255, 255, 255, 255, 255, 255, 255, 255,
+		};
+
+		glActiveTexture(GL_TEXTURE1);
+		glGenTextures(1, &texture1);
+		glBindTexture(GL_TEXTURE_2D, texture1);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 2, 2, 0, GL_RGBA,
+			     GL_UNSIGNED_BYTE, white_texels);
+		glDisable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE0);
+		check(glGetError() == GL_NO_ERROR, "unit 1 texture created");
+	}
 
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
 		const int textured = arm_index != 0;
 		const int varying_color = arm_index == 2;
 		const int tex3d = arm_index == 3;
 		const int texcube = arm_index == 4;
+		const int twounit = arm_index == 5;
 		const unsigned base[3] = {
 			textured ? 224u : 255u,
 			textured ? 128u : 255u,
@@ -294,6 +326,8 @@ int main(void)
 		};
 
 		printf("\n-- %s fog arm --\n",
+		       twounit ?
+			"TWO 2D units (MODULATE x MODULATE), vertex colour (ABI 1.53)" :
 		       texcube ?
 			"single CUBE textured, constant colour (expect output 0xbf)" :
 		       tex3d ?
@@ -309,6 +343,12 @@ int main(void)
 			glEnable(GL_TEXTURE_2D);
 		else
 			glDisable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE1);
+		if (twounit)
+			glEnable(GL_TEXTURE_2D);
+		else
+			glDisable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE0);
 		if (tex3d)
 			glEnable(GL_TEXTURE_3D);
 		else
@@ -346,28 +386,36 @@ int main(void)
 				glTexCoord3f(0.0f, 0.0f, 1.0f);
 			else
 				glTexCoord3f(0.0f, 0.0f, 0.5f);
-			if (varying_color)
+			if (twounit)
+				glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 0.0f);
+			if (varying_color || twounit)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f(-e, -e, 0.0f);
 			if (texcube)
 				glTexCoord3f(0.0f, 0.0f, 1.0f);
 			else
 				glTexCoord3f(1.0f, 0.0f, 0.5f);
-			if (varying_color)
+			if (twounit)
+				glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 0.0f);
+			if (varying_color || twounit)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f( e, -e, 0.0f);
 			if (texcube)
 				glTexCoord3f(0.0f, 0.0f, 1.0f);
 			else
 				glTexCoord3f(1.0f, 1.0f, 0.5f);
-			if (varying_color)
+			if (twounit)
+				glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 1.0f);
+			if (varying_color || twounit)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f( e,  e, 0.0f);
 			if (texcube)
 				glTexCoord3f(0.0f, 0.0f, 1.0f);
 			else
 				glTexCoord3f(0.0f, 1.0f, 0.5f);
-			if (varying_color)
+			if (twounit)
+				glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 1.0f);
+			if (varying_color || twounit)
 				glColor3f(1.0f, 1.0f, 1.0f);
 			glVertex3f(-e,  e, 0.0f);
 			glEnd();
@@ -398,6 +446,7 @@ int main(void)
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
 			: "== PASS: %d failure(s) ==\n", failures);
 	glDeleteTextures(1, &texture);
+	glDeleteTextures(1, &texture1);
 	glDeleteTextures(1, &texture3d);
 	glDeleteTextures(1, &texturecube);
 	glXMakeCurrent(dpy, None, NULL);

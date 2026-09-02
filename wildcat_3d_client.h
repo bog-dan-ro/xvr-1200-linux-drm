@@ -2631,14 +2631,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	     * Fog with ONE texture of any target (2D since Pass R1; 3D and cube
 	     * since ABI 1.41 -- __TC3ValidateFunctions@00139acc's fog arms do
 	     * not read the target, and the Solaris device libraries encode the
-	     * same 0xbc + 2*textured + (lit||fog) rule).  Two units stay
-	     * fail-closed: the vendor rewrites a depth-tested two-unit fogged
-	     * draw's vertex-mode target to 0x70000 when unit 0 is single-level
-	     * with equal min/mag filters, and that stream is unmeasured.
+	     * same 0xbc + 2*textured + (lit||fog) rule).  ABI 1.53: two units
+	     * too, once register 50 goes out -- the complex routine they run
+	     * fogs at a constant without its 0x88 (measured: the texel
+	     * untouched), so a two-unit fogged frame without the light
+	     * function is refused here as it is by the kernel.
 	     */
 	    (state->fog &&
 	     (!wc3c_fog_ramp(state->fog_mode) ||
-	      (state->texture && state->texture_units > 1u))) ||
+	      (state->texture && state->texture_units > 1u &&
+	       !state->light_function_emit))) ||
 	    (state->fog_ramp_reload && !state->fog) ||
 	    /* Two units are 2D-only: the vertex mode's target term is idempotent
 	     * only for equal targets, and wc_vertex_mode_stride returns 0 -- an
@@ -2940,8 +2942,12 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
 	wc3c_put(s, 0x1c01d001);
+	/* A22: two units set vertex-state mask bit 0x80 exactly as a 3D/cube
+	 * target does (__TC3ValidateFunctions: `(ef & 0x300) && (ef &
+	 * 0x80600)`), so their row is 0x21 too. */
 	wc3c_put(s, (state->texture == 0x00070000u ||
-		     state->texture == 0x00030000u) ? 0x00000021u : 0x0000001bu);
+		     state->texture == 0x00030000u ||
+		     state->texture_units == 2u) ? 0x00000021u : 0x0000001bu);
 	wc3c_end(s);
 
 	wc3c_emit_light_function(s, state, 0x88u);

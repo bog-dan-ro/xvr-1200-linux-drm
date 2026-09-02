@@ -296,17 +296,6 @@ MODULE_PARM_DESC(fastclear, "1=hardware tag fast clear (default), 0=ordinary ful
  * private pbuffer is therefore correct and unusable, and 0 is kept only for
  * the readback/present probes that explicitly want an offscreen target.
  */
-/*
- * A22 experiment (two-unit fog, A7 section 2): admit the vendor's rewritten
- * vertex-mode target 0x70000 beside unit bit 0x20 with the proven 2+2 layout,
- * and fog with two units.  Off by default: the stream is unmeasured, and
- * tests/wc3dfog `twounit` is the measurement.
- */
-int param_twounit_fog_experiment;
-module_param_named(twounit_fog_experiment, param_twounit_fog_experiment, int, 0644);
-MODULE_PARM_DESC(twounit_fog_experiment,
-		 "admit two-unit fog streams for the wc3dfog twounit rungs (experiment)");
-
 int param_display_target = 1;
 module_param_named(display_target, param_display_target, int, 0444);
 MODULE_PARM_DESC(display_target, "0=private tiled pbuffer target, 1=render straight into the live display buffer (default)");
@@ -607,6 +596,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXGEN |
 				  DRM_WILDCAT_FEATURE_NGON |
 				  DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR |
+				  DRM_WILDCAT_FEATURE_TWO_UNIT_FOG |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
@@ -971,11 +961,6 @@ static u32 wc_vertex_mode_stride(u32 vertex_mode)
 	case 0x00060000:
 		return stride + ((vertex_mode & 0x20) ? 4 : 2);
 	case 0x00070000:
-		/* A22 experiment: the vendor's fogged two-unit rewrite keeps
-		 * the 2+2 layout (hypothesis under test). */
-		if ((vertex_mode & 0x20) && param_twounit_fog_experiment)
-			return stride + 4;
-		fallthrough;
 	case 0x00030000:
 		/* Two units are 2D-only: the target term is only idempotent for
 		 * equal targets and the layout assumes 2+2 coordinates. */
@@ -1586,11 +1571,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (top != 0 && top != 0x00060000 &&
 		    top != 0x00070000 && top != 0x00030000)
 			return -EINVAL;
-		if ((top != validation->texture_vertex_mode &&
-		     /* A22 experiment: the fogged two-unit rewrite. */
-		     !(param_twounit_fog_experiment && top == 0x00070000 &&
-		       validation->texture_units == 2 &&
-		       validation->texture_vertex_mode == 0x00060000)) ||
+		if (top != validation->texture_vertex_mode ||
 		    (!!top != validation->texture_bound))
 			return -EINVAL;
 		/* ABI 1.24: bit 0x20 is set exactly when unit 1 is bound. */
@@ -1627,6 +1608,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    validation->expected_vertex_mode !=
 		    (vertex_mode & ~0x00100000u))
 			return -EINVAL;
+		if ((vertex_mode & 0x00400000) &&
+		    validation->expected_vertex_mode !=
+		    (vertex_mode & ~0x00100000u))
+			return -EINVAL;
 		/*
 		 * ABI 1.31.  Fog in the vertex mode is legal ONLY as part of a
 		 * mode a STATE_FRAGMENT frame armed, which is what proves the
@@ -1636,10 +1621,6 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * proved that the bit leaves the vertex stride alone, so
 		 * wc_vertex_mode_stride must never see it unaccompanied.
 		 */
-		if ((vertex_mode & 0x00400000) &&
-		    validation->expected_vertex_mode !=
-		    (vertex_mode & ~0x00100000u))
-			return -EINVAL;
 		validation->expected_vertex_mode = 0;
 		validation->vertex_mode = vertex_mode;
 		validation->vertex_stride = wc_vertex_mode_stride(vertex_mode);
@@ -2469,14 +2450,15 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     * vertex-mode field (0x60000/0x70000/0x30000) exactly as it
 		     * does unfogged, the exec ids and packed selector already carry
 		     * the "texture or fog" bit, and the output function is 0xbf
-		     * (pinned below).  Two units stay fail-closed: with fog, depth
-		     * test and a single-level equal-filter unit-0 texture the
-		     * vendor rewrites the target field to 0x70000, and that stream
-		     * has not been measured on hardware.
+		     * (pinned below).  ABI 1.53 opens TWO units: the vendor's
+		     * target rewrite to 0x70000 was measured to change nothing
+		     * (tests/wc3dfog twounit -- 0x60000|0x20 and 0x70000|0x20
+		     * draw identically), and what a fogged two-unit draw needs
+		     * is register 50 = 0x88, required at the primitive.
 		     */
 		    (fog && validation->texture_bound &&
 		     ((validation->texture_units != 1u &&
-		       !param_twounit_fog_experiment) ||
+		       validation->texture_units != 2u) ||
 		      (validation->texture_vertex_mode != 0x00060000u &&
 		       validation->texture_vertex_mode != 0x00070000u &&
 		       validation->texture_vertex_mode != 0x00030000u))))
@@ -2827,6 +2809,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		      (validation->light_function == 0x81u ||
 		       validation->light_function == 0x83u ||
 		       validation->light_function == 0x85u);
+		/*
+		 * ABI 1.53: fog with two units runs the complex routine, which
+		 * fogs at a constant unless register 50 carries its fog
+		 * function -- so the light function must have been SENT (the
+		 * one-unit leniency for pre-1.41 clients does not extend here)
+		 * and the pin below then holds it to 0x88.
+		 */
+		if (validation->fog && validation->texture_units == 2 &&
+		    (!validation->light_function_seen || lit))
+			return -EINVAL;
 		/*
 		 * ABI 1.52: GL_SEPARATE_SPECULAR_COLOR is four words or none.
 		 * The stage word alone changes nothing, the Tomcat pair alone
@@ -3341,9 +3333,13 @@ ngon_count:
 		    !validation->texture_bound ||
 		    !validation->texcoord_seen ||
 		    validation->vertex_selector != 0x21 ||
-		    validation->vertex_output != 0xbe ||
-		    (validation->light_function_seen &&
-		     validation->light_function != 0) ||
+		    /* ABI 1.53: fog moves the vertex output to 0xbf and needs
+		     * register 50 = 0x88, the complex routine's fog function
+		     * (unfogged, the register must read 0 if sent). */
+		    validation->vertex_output != (validation->fog ? 0xbfu : 0xbeu) ||
+		    (validation->light_function_seen ?
+		     validation->light_function != (validation->fog ? 0x88u : 0u) :
+		     validation->fog) ||
 		    validation->vertex_stride != vstride - 4)
 			return -EINVAL;
 		/*
@@ -6254,9 +6250,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * geometry stage — hw-observed), so ucode loads in between. */
 	if (wc->dma_ok && param_dmatest >= 1)
 		wc_dma_fence_test(wc);
+	/* No DRM vblank while the geometry bring-up runs (see the field): the
+	 * fbcon damage worker is already live after the fbdev setup above. */
+	WRITE_ONCE(wc->bringup_vblank_off, true);
 	wc_ucode_load(wc);
 	if (wc->dma_ok && !wc->raw_dma_blocked)
 		wc_dma_warmup(wc);	/* absorb the first-image-write drop */
+	WRITE_ONCE(wc->bringup_vblank_off, false);
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest == 2)
 		wc_dma_fifo_test(wc);
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest >= 3)
