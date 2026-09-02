@@ -520,9 +520,7 @@ int wc_enable_vblank(struct drm_simple_display_pipe *pipe)
 	unsigned long flags;
 	u32 csr;
 
-	if (!READ_ONCE(wc->irq_requested) || READ_ONCE(wc->dma_stopping) ||
-	    /* the probe-time bring-up owns the interrupt path; see the field */
-	    READ_ONCE(wc->bringup_vblank_off))
+	if (!READ_ONCE(wc->irq_requested) || READ_ONCE(wc->dma_stopping))
 		return -EINVAL;
 
 	spin_lock_irqsave(&wc->irq_lock, flags);

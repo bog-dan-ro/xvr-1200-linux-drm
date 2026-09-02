@@ -6250,13 +6250,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * geometry stage — hw-observed), so ucode loads in between. */
 	if (wc->dma_ok && param_dmatest >= 1)
 		wc_dma_fence_test(wc);
-	/* No DRM vblank while the geometry bring-up runs (see the field): the
-	 * fbcon damage worker is already live after the fbdev setup above. */
-	WRITE_ONCE(wc->bringup_vblank_off, true);
 	wc_ucode_load(wc);
 	if (wc->dma_ok && !wc->raw_dma_blocked)
 		wc_dma_warmup(wc);	/* absorb the first-image-write drop */
-	WRITE_ONCE(wc->bringup_vblank_off, false);
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest == 2)
 		wc_dma_fifo_test(wc);
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest >= 3)
