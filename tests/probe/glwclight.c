@@ -130,7 +130,7 @@ int main(void)
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
 		"culled", "spot", "localviewer", "twosided", "normalize",
-		"aniso", "flatlit", "eyespace", "sepspec"
+		"aniso", "flatlit", "anisopos", "eyespace", "sepspec"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -145,17 +145,17 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 18; /* eyespace is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 19; /* eyespace is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 20; k++)
+		for (k = 0; k < 21; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 20) {
+		if (k == 21) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
@@ -592,7 +592,7 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 19: {	/* sepspec: OPT-IN experiment (A20 section 2).
+		case 20: {	/* sepspec: OPT-IN experiment (A20 section 2).
 				 * GL_SEPARATE_SPECULAR_COLOR with a texture.
 				 * GL adds the specular AFTER the texture, so a
 				 * white highlight on a dark texel stays bright;
@@ -639,7 +639,55 @@ int main(void)
 			glDeleteTextures(1, &tex);
 			break;
 		}
-		case 18: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
+		case 18: {	/* anisopos (A21): a POSITIONAL, ATTENUATED light
+				 * under the anisotropic modelview of `aniso`.
+				 * The packer hands the engine the EYE-space
+				 * vertex and the engine's transform becomes the
+				 * projection, so light position, attenuation
+				 * distance and normal share one frame -- no
+				 * engine matrix register involved.
+				 *
+				 * Light at eye (0,0,98,1), set under identity so
+				 * GL stores it in eye space; the quad is at
+				 * object z = -1, scaled to eye z = -2, so the
+				 * light vector at the centre is (0,0,100)/100 =
+				 * (0,0,1) -- `aniso`'s direction -- and the
+				 * distance is 100.  Linear attenuation 0.01 makes
+				 * the factor 1/(1 + 1) = 0.5 on the light's
+				 * terms only (the 0.1 global ambient is not
+				 * attenuated).  So 0.1 + 0.5 x N.L on c:
+				 *   raw          N.L 0.4    -> 0.3   -> 38/19/77
+				 *   NORMALIZE    N.L 0.5547 -> 0.377 -> 48/24/96
+				 *   RESCALE      N.L 0.8    -> 0.5   -> 64/32/128
+				 * (the corners' light vectors tilt by 1/100,
+				 * symmetric about the centre pixel, well inside
+				 * TOL). */
+			static const GLfloat far_pos[4] = { 0.0f, 0.0f, 98.0f, 1.0f };
+
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity();
+			glLightfv(GL_LIGHT0, GL_POSITION, far_pos);
+			glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.01f);
+			glScalef(1.0f, 1.0f, 2.0f);
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(38, 19, 77,
+				   "positional + attenuated light, anisotropic modelview");
+			glEnable(GL_NORMALIZE);
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(48, 24, 96,
+				   "positional + attenuated, anisotropic + GL_NORMALIZE");
+			glDisable(GL_NORMALIZE);
+			glEnable(GL_RESCALE_NORMAL);
+			draw_quad(0.6f, 0.0f, 0.8f, 0.5f, 0.25f, 1.0f);
+			expect_rgb(64, 32, 128,
+				   "positional + attenuated, anisotropic + GL_RESCALE_NORMAL");
+			glDisable(GL_RESCALE_NORMAL);
+			glLoadIdentity();
+			glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.0f);
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			break;
+		}
+		case 19: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
 				 * routine 0x14 / function 0x82 with the REAL
 				 * modelview and normal matrix.  MV =
 				 * T(0,-0.5,0) R(30,x): the object normal
