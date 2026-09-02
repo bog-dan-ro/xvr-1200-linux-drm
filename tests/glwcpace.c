@@ -9,6 +9,9 @@
  *   -t TRIS     triangles per frame (small, unlit, flat -- the simplest native
  *               shape; pack cost + engine cost scale with it)
  *   -b BATCHES  draw calls the triangles are split into (ring-depth probe)
+ *   -f QUADS    full-screen quads per frame (FILL probe: the frame time is
+ *               then pixels; -x adds a 256x256 texture, -z depth test+write,
+ *               -B additive blending).  Prints Mpixel/s from the min frame.
  *   -T SECONDS  run length (default 10), -q quiet (no per-second lines)
  *
  * and it reports the distribution of its frame PERIODS in units of the vblank
@@ -70,6 +73,8 @@ int main(int argc, char **argv)
                              GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None };
     double cpu_us = 0.0, seconds = 10.0;
     int tris = 1000, batches = 1, quiet = 0, a;
+    int fill_quads = 0, fill_tex = 0, fill_depth = 0, fill_blend = 0;
+    GLuint fill_texture = 0;
     Display *dpy;
     XVisualInfo *vi;
     GLXContext ctx;
@@ -89,8 +94,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[a], "-b") && a + 1 < argc) batches = atoi(argv[++a]);
         else if (!strcmp(argv[a], "-T") && a + 1 < argc) seconds = atof(argv[++a]);
         else if (!strcmp(argv[a], "-q")) quiet = 1;
+        else if (!strcmp(argv[a], "-f") && a + 1 < argc) fill_quads = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "-x")) fill_tex = 1;
+        else if (!strcmp(argv[a], "-z")) fill_depth = 1;
+        else if (!strcmp(argv[a], "-B")) fill_blend = 1;
         else {
-            fprintf(stderr, "usage: %s [-c cpu_us] [-t tris] [-b batches] [-T seconds] [-q]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-c cpu_us] [-t tris] [-b batches] [-T seconds] [-q] [-f quads [-x] [-z] [-B]]\n", argv[0]);
             return 2;
         }
     }
@@ -127,8 +136,31 @@ int main(int argc, char **argv)
 
     printf("GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
     printf("Resolution : %ux%u, vblank period %.2f ms\n", W, H, vblank_ms);
-    printf("Dials      : cpu %.0f us/frame, %d tris/frame in %d batch(es), %.0f s\n",
+    printf("Dials      : cpu %.0f us/frame, %d tris/frame in %d batch(es), %.0f s",
            cpu_us, tris, batches, seconds);
+    if (fill_quads)
+        printf(", fill %d full-screen quad(s)%s%s%s", fill_quads,
+               fill_tex ? " textured" : "", fill_depth ? " depth" : "",
+               fill_blend ? " blended" : "");
+    printf("\n");
+    if (fill_quads && fill_tex) {
+        /* A 256x256 RGBA checker, mipmapped, trilinear: the common game shape. */
+        static unsigned char tex[256 * 256 * 4];
+        int x, y;
+        for (y = 0; y < 256; y++)
+            for (x = 0; x < 256; x++) {
+                unsigned char *p = tex + (y * 256 + x) * 4;
+                int c = ((x >> 4) ^ (y >> 4)) & 1;
+                p[0] = c ? 200 : 60; p[1] = (unsigned char)x; p[2] = (unsigned char)y; p[3] = 255;
+            }
+        glGenTextures(1, &fill_texture);
+        glBindTexture(GL_TEXTURE_2D, fill_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    }
 
     /* A field of small triangles across the screen, one static vertex array. */
     verts = malloc((size_t)tris * 3 * 2 * sizeof(float));
@@ -177,6 +209,31 @@ int main(int argc, char **argv)
             int first = (int)((long)tris * b / batches), last = (int)((long)tris * (b + 1) / batches);
             glDrawArrays(GL_TRIANGLES, first * 3, (last - first) * 3);
         }
+        if (fill_quads) {
+            int q;
+            glDisableClientState(GL_VERTEX_ARRAY);
+            if (fill_tex) { glEnable(GL_TEXTURE_2D); glEnableClientState(GL_TEXTURE_COORD_ARRAY); }
+            if (fill_depth) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE); }
+            if (fill_blend) { glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE); }
+            for (q = 0; q < fill_quads; q++) {
+                /* Each quad a little nearer than the last, so a depth test passes. */
+                float z = 0.5f - 0.001f * (float)q;
+                static float qv[4][3], qt[4][2] = { {0, 0}, {4, 0}, {4, 4}, {0, 4} };
+                qv[0][0] = -1; qv[0][1] = -1; qv[0][2] = z;
+                qv[1][0] =  1; qv[1][1] = -1; qv[1][2] = z;
+                qv[2][0] =  1; qv[2][1] =  1; qv[2][2] = z;
+                qv[3][0] = -1; qv[3][1] =  1; qv[3][2] = z;
+                glColor3f(0.9f, 0.8f, 0.7f);
+                glEnableClientState(GL_VERTEX_ARRAY);
+                glVertexPointer(3, GL_FLOAT, 0, qv);
+                if (fill_tex) glTexCoordPointer(2, GL_FLOAT, 0, qt);
+                glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            }
+            if (fill_blend) glDisable(GL_BLEND);
+            if (fill_depth) glDisable(GL_DEPTH_TEST);
+            if (fill_tex) { glDisable(GL_TEXTURE_2D); glDisableClientState(GL_TEXTURE_COORD_ARRAY); }
+            glVertexPointer(2, GL_FLOAT, 0, verts);
+        }
         spin_us(cpu_us);
         glXSwapBuffers(dpy, win);
         t = now_s();
@@ -213,6 +270,11 @@ int main(int argc, char **argv)
                (double)frames / total, sum / (double)frames,
                sorted[frames / 2], sorted[frames * 9 / 10], sorted[frames * 99 / 100],
                sorted[0], sorted[frames - 1]);
+        if (fill_quads)
+            printf("Fill        : %d x %ux%u = %.1f Mpixel/frame; %.0f Mpixel/s at the min frame, %.0f at the median\n",
+                   fill_quads, W, H, (double)fill_quads * W * H / 1e6,
+                   (double)fill_quads * W * H / 1e6 / (sorted[0] / 1000.0),
+                   (double)fill_quads * W * H / 1e6 / (sorted[frames / 2] / 1000.0));
         if (vblank_ms > 0.0) {
             int bin;
             printf("Frame period in vblank periods (%.2f ms each):\n", vblank_ms);
