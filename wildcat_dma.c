@@ -5144,6 +5144,85 @@ out:
 	return ret;
 }
 
+/* ABI 1.55 hidden-draw table (dma_mutex held by the caller). */
+bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
+			   const struct drm_file *file)
+{
+	unsigned int i;
+
+	for (i = 0; i < WC3D_HIDDEN_DRAW_FILES; i++)
+		if (wc->context3d.hidden_draw_files[i] == file)
+			return true;
+	return false;
+}
+
+int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file)
+{
+	unsigned int i;
+
+	if (wc_3d_hidden_draw_has(wc, file))
+		return 0;
+	for (i = 0; i < WC3D_HIDDEN_DRAW_FILES; i++) {
+		if (!wc->context3d.hidden_draw_files[i]) {
+			wc->context3d.hidden_draw_files[i] = file;
+			wc->context3d.hidden_draw_count++;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
+			      const struct drm_file *file)
+{
+	unsigned int i;
+
+	for (i = 0; i < WC3D_HIDDEN_DRAW_FILES; i++) {
+		if (wc->context3d.hidden_draw_files[i] == file) {
+			wc->context3d.hidden_draw_files[i] = NULL;
+			wc->context3d.hidden_draw_count--;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Bring the buffering mode in line with who holds what (ABI 1.55).  Called
+ * WITHOUT dma_mutex, after the owner/hidden bookkeeping changed:
+ *
+ *  - an owner keeps the device double-buffered and free to alternate images;
+ *  - with no owner but hidden files, the device is double-buffered AND IMAGE0
+ *    must be the displayed image -- X paints IMAGE0 and the hidden band lives
+ *    in IMAGE1.  If a departing owner left IMAGE1 on the glass, the disable
+ *    path's IMAGE0 select runs first, then buffering is re-enabled;
+ *  - with neither, the module-parameter default returns.
+ */
+int wc_3d_settle_buffering(struct wildcat_device *wc)
+{
+	bool owner, hidden, want;
+	u8 display_image;
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	owner = wc->context3d.double_buffer_owner != NULL;
+	hidden = wc->context3d.hidden_draw_count != 0;
+	display_image = wc->context3d.display_image;
+	mutex_unlock(&wc->dma_mutex);
+
+	want = owner || hidden ||
+	       (READ_ONCE(param_double_buffer) &&
+		READ_ONCE(param_display_target));
+	if (!want)
+		return wc_3d_set_double_buffer(wc, false);
+	if (!owner && hidden && display_image != 0) {
+		ret = wc_3d_set_double_buffer(wc, false);
+		if (ret)
+			return ret;
+	}
+	return wc_3d_set_double_buffer(wc, true);
+}
+
 /*
  * ABI 1.36 target selection.  The client chooses dimensions, never an address:
  * every explicit target is a layout-compatible view rebased onto the one

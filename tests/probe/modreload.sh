@@ -3,13 +3,14 @@
 # X down (waiting for the process, not an interval), sync, rmmod, insmod with the
 # production parameters, sync, perf symbols, X up (the gate's exact XCMD and
 # library paths), screen pinned.  Refuses while any client or bench lock holder
-# is alive.  Bogdan's rule: sync before anything that can wedge the box.
+# is alive.  The DDX is the INSTALLED xorg-video-wildcat in /usr/lib64/xorg/modules,
+# the same file a config-less Xorg loads; the config only pins the mode/options.  Bogdan's rule: sync before anything that can wedge the box.
 #
 #   usage: modreload.sh [insmod params...]     default: indirect_exec=1
 set -e
 KO=/root/wildcat/wildcat_kms.ko
 PARAMS=${*:-indirect_exec=1}
-XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /root/wildcat/ddx-dri3open-stage/lib64/xorg/modules,/usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
+XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 XGBM_BACKENDS_PATH=/root/mesa/b-wildcat/src/gbm/backends/dri
 XLD_LIBRARY_PATH=/root/mesa/b-wildcat/src/gbm:/root/mesa/b-wildcat/src/gallium/targets/dri:/root/mesa/b-wildcat/src/glx:/root/mesa/b-wildcat/src/egl
 XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril

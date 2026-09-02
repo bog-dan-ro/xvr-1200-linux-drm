@@ -304,6 +304,17 @@ struct wc_3d_context {
 	 * DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER; NULL means the module-parameter
 	 * default is in force.  Reverted in wildcat_postclose(). */
 	struct drm_file *double_buffer_owner;
+	/*
+	 * ABI 1.55 hidden-draw files: windowed clients that asked to draw into
+	 * the hidden image without ever presenting.  They hold no ownership and
+	 * may coexist with each other and with a fullscreen owner; the device
+	 * stays double-buffered while any remain.  A fixed table because the
+	 * driver keeps no per-file private data; a ninth windowed GL client is
+	 * refused (-ENOSPC) and renders single-buffered as before.
+	 */
+#define WC3D_HIDDEN_DRAW_FILES	8
+	struct drm_file *hidden_draw_files[WC3D_HIDDEN_DRAW_FILES];
+	unsigned int hidden_draw_count;
 	/* ABI 1.39 native-window multisample store/resolver ownership. */
 	struct drm_file *msaa_owner;
 	/*
@@ -857,6 +868,12 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		   u32 samples);
 int wc_3d_force_msaa_off(struct wildcat_device *wc);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
+bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
+			   const struct drm_file *file);
+int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file);
+bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
+			      const struct drm_file *file);
+int wc_3d_settle_buffering(struct wildcat_device *wc);
 int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		     bool offscreen, u32 width, u32 height);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,

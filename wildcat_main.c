@@ -575,6 +575,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE |
 				  DRM_WILDCAT_FEATURE_POLYGON_OFFSET |
 				  DRM_WILDCAT_FEATURE_SCISSOR |
+				  DRM_WILDCAT_FEATURE_HIDDEN_DRAW |
 				  DRM_WILDCAT_FEATURE_HW_TNL |
 				  DRM_WILDCAT_FEATURE_FB_TRANSFER |
 				  DRM_WILDCAT_FEATURE_POINTS_LINES |
@@ -3734,6 +3735,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	 * whether the gap is inside the handler at all. */
 	ktime_t entry = ktime_get();
 	u64 seq = 0;
+	bool hidden_file;
 	int ret;
 
 	if (a->size != sizeof(*a))
@@ -3766,28 +3768,75 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		break;
 	case DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER: {
 		bool enable = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_ENABLE;
+		bool hidden = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN;
 		bool claimed = false;
+		bool was_hidden;
 
-		if (a->flags & ~DRM_WILDCAT_DOUBLE_BUFFER_ENABLE)
+		if (a->flags & ~(DRM_WILDCAT_DOUBLE_BUFFER_ENABLE |
+				 DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN))
+			return -EINVAL;
+		if (hidden && !enable)
 			return -EINVAL;
 		if (a->commands || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
+		mutex_lock(&wc->dma_mutex);
+		if ((wc->context3d.msaa_active &&
+		     wc->context3d.msaa_owner != file) ||
+		    (wc->context3d.accum_owner &&
+		     wc->context3d.accum_owner != file)) {
+			mutex_unlock(&wc->dma_mutex);
+			return -EBUSY;
+		}
+		was_hidden = wc_3d_hidden_draw_has(wc, file);
+		/*
+		 * ABI 1.55 hidden draw: no ownership, any number of holders.
+		 * The request only records the file; the hardware change is
+		 * whatever wc_3d_settle_buffering() finds necessary.
+		 */
+		if (hidden) {
+			if (was_hidden) {
+				mutex_unlock(&wc->dma_mutex);
+				return 0;
+			}
+			ret = wc_3d_hidden_draw_add(wc, file);
+			if (!ret && wc->context3d.double_buffer_owner == file)
+				wc->context3d.double_buffer_owner = NULL;
+			mutex_unlock(&wc->dma_mutex);
+			if (ret)
+				return ret;
+			ret = wc_3d_settle_buffering(wc);
+			if (ret) {
+				mutex_lock(&wc->dma_mutex);
+				wc_3d_hidden_draw_remove(wc, file);
+				mutex_unlock(&wc->dma_mutex);
+			}
+			break;
+		}
+		if (!enable && was_hidden) {
+			/* A hidden file releasing: never touches an owner. */
+			wc_3d_hidden_draw_remove(wc, file);
+			if (wc->context3d.accum_owner == file) {
+				wc->context3d.accum_owner = NULL;
+				wc->context3d.accum_cookie = 0;
+			}
+			mutex_unlock(&wc->dma_mutex);
+			ret = wc_3d_settle_buffering(wc);
+			break;
+		}
 		/*
 		 * One owner at a time, exactly like the texture slot: two
 		 * clients disagreeing about buffering would each see the
 		 * other's frames.
 		 */
-		mutex_lock(&wc->dma_mutex);
-		if ((wc->context3d.msaa_active &&
-		     wc->context3d.msaa_owner != file) ||
-		    (wc->context3d.accum_owner &&
-		     wc->context3d.accum_owner != file) ||
-		    (wc->context3d.double_buffer_owner &&
-		     wc->context3d.double_buffer_owner != file)) {
+		if (wc->context3d.double_buffer_owner &&
+		    wc->context3d.double_buffer_owner != file) {
 			mutex_unlock(&wc->dma_mutex);
 			return -EBUSY;
 		}
+		/* A hidden file becoming the owner (window grown to the screen). */
+		if (enable && was_hidden)
+			wc_3d_hidden_draw_remove(wc, file);
 		/* Claim before dropping the mutex for the ordered hardware change.
 		 * Claiming afterwards let two files both observe NULL and race an
 		 * idempotent enable, with the last one silently stealing ownership. */
@@ -3796,7 +3845,17 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			claimed = true;
 		}
 		mutex_unlock(&wc->dma_mutex);
-		ret = wc_3d_set_double_buffer(wc, enable);
+		/* An owner's disable must not strand hidden files single-
+		 * buffered: settle against what remains rather than force it. */
+		if (enable)
+			ret = wc_3d_set_double_buffer(wc, true);
+		else {
+			mutex_lock(&wc->dma_mutex);
+			if (wc->context3d.double_buffer_owner == file)
+				wc->context3d.double_buffer_owner = NULL;
+			mutex_unlock(&wc->dma_mutex);
+			ret = wc_3d_settle_buffering(wc);
+		}
 		mutex_lock(&wc->dma_mutex);
 		if (!ret) {
 			wc->context3d.double_buffer_owner = enable ? file : NULL;
@@ -3818,7 +3877,15 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (a->commands || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
-		if (READ_ONCE(wc->context3d.double_buffered)) {
+		/*
+		 * ABI 1.55: a hidden-draw file never presents.  Its SWAP is the
+		 * render-finished boundary only; selecting IMAGE1 for display
+		 * would put its band on the glass and hide X's IMAGE0.
+		 */
+		mutex_lock(&wc->dma_mutex);
+		hidden_file = wc_3d_hidden_draw_has(wc, file);
+		mutex_unlock(&wc->dma_mutex);
+		if (READ_ONCE(wc->context3d.double_buffered) && !hidden_file) {
 			ret = wc_3d_swap(wc, file, &seq);
 			break;
 		}
@@ -5082,10 +5149,12 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 
 	struct wildcat_device *wc = to_wildcat(dev);
 	bool release_double_buffer, release_target, release_msaa;
+	bool release_hidden;
 
 	mutex_lock(&wc->dma_mutex);
 	wc_tex_release_file(wc, file);
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
+	release_hidden = wc_3d_hidden_draw_remove(wc, file);
 	release_target = wc->context3d.target_owner == file;
 	release_msaa = wc->context3d.msaa_owner == file;
 	if (wc->context3d.accum_owner == file)
@@ -5128,13 +5197,16 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	 * refuses double buffering.  Once DISPLAY is live, restore the configured
 	 * buffering default for a file that owned both policies. */
 	if (release_double_buffer) {
-		wc_3d_set_double_buffer(wc, READ_ONCE(param_double_buffer) &&
-					    READ_ONCE(param_display_target));
 		mutex_lock(&wc->dma_mutex);
 		if (wc->context3d.double_buffer_owner == file)
 			wc->context3d.double_buffer_owner = NULL;
 		mutex_unlock(&wc->dma_mutex);
 	}
+	/* Settle against what remains: hidden files keep the device double-
+	 * buffered (with IMAGE0 displayed); nothing left means the module
+	 * default. */
+	if (release_double_buffer || release_hidden)
+		wc_3d_settle_buffering(wc);
 }
 
 static const struct drm_driver wildcat_drm_driver = {
@@ -5192,6 +5264,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
 	seq_printf(m, "double_buf_owner  %s\n",
 		   wc->context3d.double_buffer_owner ? "held" : "none");
+	seq_printf(m, "hidden_draw_files %u\n",
+		   wc->context3d.hidden_draw_count);
 	seq_printf(m, "msaa_active       %u\n", wc->context3d.msaa_active);
 	seq_printf(m, "msaa_owner        %s\n",
 		   wc->context3d.msaa_owner ? "held" : "none");

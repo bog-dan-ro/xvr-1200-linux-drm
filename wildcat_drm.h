@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	54	/* ABI 1.54: TEXTURE ALLOC takes the mip
+#define DRM_WILDCAT_ABI_MINOR	55	/* ABI 1.55: DOUBLE_BUFFER HIDDEN -- a
+					 * windowed client draws into the hidden
+					 * IMAGE and never swaps; X keeps IMAGE0
+					 * (DRM_WILDCAT_FEATURE_HIDDEN_DRAW).
+					 * ABI 1.54: TEXTURE ALLOC takes the mip
 					 * level and places consecutive levels in
 					 * alternate texture banks
 					 * (DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK).
@@ -547,6 +551,13 @@
  */
 #define DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK		(1ULL << 40)
 /*
+ * ABI 1.55: DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN is accepted (see the SUBMIT
+ * DOUBLE_BUFFER notes).  Measured before it existed, 2026-09-02: a windowed
+ * glxgears painted its gears twice on the glass, once in its window and once
+ * as a ghost at (0,0), on every frame.
+ */
+#define DRM_WILDCAT_FEATURE_HIDDEN_DRAW		(1ULL << 41)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -802,6 +813,29 @@ struct drm_wildcat_2d_upload {
  */
 #define DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER 5
 #define DRM_WILDCAT_DOUBLE_BUFFER_ENABLE (1u << 0)
+/*
+ * ABI 1.55: ENABLE | HIDDEN -- draw into the hidden image, never present.
+ *
+ * A WINDOWED GL client has no image of its own: the kernel binds the live
+ * scanout as the one render target, so its draws land on a band at the top
+ * left of whatever image is being drawn into, and the window itself is
+ * painted by X from the client's buffer (freshened from that band by the
+ * driver's readback).  Single-buffered, the band is on the DISPLAYED image:
+ * every windowed GL app shows a ghost copy of its frame in the corner of the
+ * desktop.  HIDDEN puts the band on the other image instead: the device goes
+ * double-buffered with IMAGE0 displayed and IMAGE1 drawn, the readback follows
+ * the draw image as it already does, and X's 2D writes keep going to IMAGE0.
+ *
+ * Unlike the fullscreen request it takes no ownership of the display: any
+ * number of files may hold it (up to a small fixed table), it never suppresses
+ * the 2D scanout path, and a SWAP from such a file is only the render-finished
+ * boundary -- the display image is never changed by it.  A file may move
+ * between the two forms (a window resized to the screen and back); the kernel
+ * selects IMAGE0 for display before any hidden drawing starts.  Released by a
+ * plain disable (flags 0) or on close; the device reverts to single buffering
+ * when neither an owner nor a hidden file remains.
+ */
+#define DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN (1u << 1)
 
 /* Typed command-entry classes: the validation descriptor for each contiguous
  * word range of a DRAW command stream. The kernel checks the range's leading

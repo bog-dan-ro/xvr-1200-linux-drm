@@ -65,7 +65,7 @@ if [ -w /sys/module/printk/parameters/ignore_loglevel ] &&
 	echo "### ignore_loglevel was ON -- turned OFF (still on the boot cmdline)"
 fi
 
-XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /root/wildcat/ddx-dri3open-stage/lib64/xorg/modules,/usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
+XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 XGBM_BACKENDS_PATH=/root/mesa/b-wildcat/src/gbm/backends/dri
 XLD_LIBRARY_PATH=/root/mesa/b-wildcat/src/gbm:/root/mesa/b-wildcat/src/gallium/targets/dri:/root/mesa/b-wildcat/src/glx:/root/mesa/b-wildcat/src/egl
 XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril
