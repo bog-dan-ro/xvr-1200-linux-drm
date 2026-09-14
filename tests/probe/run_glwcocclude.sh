@@ -1,0 +1,105 @@
+#!/bin/sh
+# C2 baseline witness. Run on an otherwise empty 1024x768 X :1 desktop.
+set -eu
+
+tag=${1:?usage: run_glwcocclude.sh <tag> [double|single]}
+mode=${2:-double}
+case "$mode" in
+	double) probe_arg= ;;
+	single) probe_arg=--single ;;
+	*) echo "invalid mode: $mode" >&2; exit 2 ;;
+esac
+out=/root/wildcat/occlude-$tag
+state=/sys/kernel/debug/dri/0/wildcat_state
+mkdir -p "$out"
+
+display_image()
+{
+	awk '$1 == "display_image" { print $2; exit }' "$state"
+}
+
+wait_for()
+{
+	file=$1
+	pattern=$2
+	i=0
+	while ! grep -q "$pattern" "$file" 2>/dev/null; do
+		i=$((i + 1))
+		if [ "$i" -ge 100 ]; then
+			echo "timeout waiting for $pattern in $file" >&2
+			cat "$file" >&2 || true
+			return 1
+		fi
+		sleep 0.1
+	done
+}
+
+cleanup()
+{
+	[ -n "${probe_pid:-}" ] && kill "$probe_pid" 2>/dev/null || true
+	[ -n "${probe_pid:-}" ] && wait "$probe_pid" 2>/dev/null || true
+	exec 3>&-
+	rm -f "$out/control.fifo"
+}
+trap cleanup EXIT HUP INT TERM
+
+[ "$(DISPLAY=:1 xdpyinfo | awk '/dimensions:/ { print $2 }')" = 1024x768 ] ||
+	{ echo "requires 1024x768 X :1" >&2; exit 2; }
+[ "$(awk '$1 == "hidden_draw_files" { print $2 }' "$state")" = 0 ] ||
+	{ echo "hidden owner present" >&2; exit 2; }
+sync
+DISPLAY=:1 /root/xroot_clear
+mkfifo "$out/control.fifo"
+exec 3<>"$out/control.fifo"
+(cd /root/mesa && meson devenv -C b-wildcat \
+	env WILDCAT_NATIVE=1 DISPLAY=:1 \
+	/root/wildcat/probe/glwcocclude $probe_arg) \
+	<"$out/control.fifo" >"$out/probe.log" 2>&1 &
+probe_pid=$!
+wait_for "$out/probe.log" 'READY overlay mapped'
+sleep 0.3
+cat "$state" >"$out/state-before.txt"
+before_image=$(display_image)
+DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
+	"$out/before.ppm" 1024x768 "$before_image"
+
+printf x >&3
+wait_for "$out/probe.log" 'READY GL frames complete'
+sleep 0.3
+cat "$state" >"$out/state-after.txt"
+after_image=$(display_image)
+DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
+	"$out/after.ppm" 1024x768 "$after_image"
+printf x >&3
+wait "$probe_pid"
+probe_pid=
+grep -q '^== PASS: 0 failure(s) ==$' "$out/probe.log"
+grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/probe.log"
+
+python3 - "$out/before.ppm" "$out/after.ppm" <<'PY'
+from pathlib import Path
+import sys
+
+header = b'P6\n1024 768\n255\n'
+def pixel(path, x, y):
+    data = Path(path).read_bytes()
+    if not data.startswith(header) or len(data) != len(header) + 1024 * 768 * 3:
+        raise SystemExit(f'invalid PPM: {path}')
+    start = len(header) + (y * 1024 + x) * 3
+    return tuple(data[start:start + 3])
+
+before = pixel(sys.argv[1], 350, 350)
+after = pixel(sys.argv[2], 350, 350)
+gl_after = pixel(sys.argv[2], 50, 50)
+print(f'overlay on displayed image: before={before} after={after}')
+print(f'GL quad on displayed image: {gl_after}')
+def near(a, b):
+    return all(abs(x-y) <= 8 for x, y in zip(a, b))
+if not near(before, (220, 40, 40)):
+    raise SystemExit('baseline overlay never reached displayed image')
+if not near(gl_after, (30, 70, 230)):
+    raise SystemExit('native GL quad did not reach displayed image')
+if not near(after, before):
+    raise SystemExit('C2 VIOLATION: GL covered an X window above it')
+print('PASS: occluded X window retained on displayed image')
+PY
