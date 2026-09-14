@@ -238,7 +238,7 @@ test: test-host test-deploy
 #
 #   make probe-deploy                    just the default list
 #   make probe-deploy PROBES="wcclear"    one probe
-PROBES ?= wc3dmultitex wc3dtexdraw
+PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold
 # Probes that are real GL clients, so they link EGL/GL and cannot share the
 # plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
 # two-unit path through the state tracker, its compiled fragment program and the
@@ -273,9 +273,11 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # glwcwindow is the C4 windowed-read gate: a single-visual window at (0,0)
 # (piglit's position, on the render band) and at (200,300), per-phase unique
 # colours -- reads must be this frame's, not one window-system copy behind.
+# glwchidden is the C1 delivery/ownership probe.  run_glwchidden.sh pairs it
+# with raw holders and compares IMAGE0 outside its window.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
-	      glwccopy glwcla glwccube glwcwindow
+	      glwccopy glwcla glwccube glwcwindow glwchidden
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

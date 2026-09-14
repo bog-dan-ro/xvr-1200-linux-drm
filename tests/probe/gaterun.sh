@@ -359,6 +359,23 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	fi
 done
 
+# C1: the normal window probes above must stay native.  Under table
+# exhaustion and a separate accumulation owner, this client must instead
+# deliver its pixels through softpipe without touching IMAGE0 outside its
+# window.  The fixture also checks release, retry and two-context teardown.
+for mode in table accum; do
+	echo
+	echo "### glwchidden $mode (X up, resource failure and lifecycle)"
+	log=/tmp/gate_glwchidden_${mode}_$TAG.log
+	if ! /root/wildcat/probe/run_glwchidden.sh "$TAG-$mode" "$mode" \
+	     >"$log" 2>&1; then
+		echo "### GATE FAILED: glwchidden $mode -- see $log"
+		tail -25 "$log"
+		exit 1
+	fi
+	tail -4 "$log"
+done
+
 if [ "${SCENE:-1}" = "1" ]; then
 	echo
 	echo "### glwcscene (X up, through GL)"
