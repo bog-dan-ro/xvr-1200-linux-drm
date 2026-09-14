@@ -165,6 +165,27 @@ int main(int argc, char **argv)
 	fflush(stdout);
 	if (getchar() == EOF)
 		return 2;
+	if (single) {
+		unsigned char gl_pixel[4] = {0};
+		XImage *x_image;
+		unsigned x_red = 0, x_green = 0, x_blue = 0;
+
+		glReadPixels(50, SCREEN_H - 50, 1, 1, GL_RGBA,
+			     GL_UNSIGNED_BYTE, gl_pixel);
+		x_image = XGetImage(dpy, glwin, 50, 50, 1, 1,
+				    AllPlanes, ZPixmap);
+		if (x_image) {
+			unsigned long pixel = XGetPixel(x_image, 0, 0);
+
+			x_red = channel(pixel, vi->red_mask);
+			x_green = channel(pixel, vi->green_mask);
+			x_blue = channel(pixel, vi->blue_mask);
+			XDestroyImage(x_image);
+		}
+		printf("single quad: GL read=%u/%u/%u, X window=%u/%u/%u\n",
+		       gl_pixel[0], gl_pixel[1], gl_pixel[2],
+		       x_red, x_green, x_blue);
+	}
 
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);
