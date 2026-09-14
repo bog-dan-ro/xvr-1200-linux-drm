@@ -7,6 +7,8 @@ mode=${2:-double}
 case "$mode" in
 	double) probe_arg= ;;
 	single) probe_arg=--single ;;
+	windowed) probe_arg=--windowed ;;
+	late) probe_arg=--late-overlay ;;
 	*) echo "invalid mode: $mode" >&2; exit 2 ;;
 esac
 out=/root/wildcat/occlude-$tag
@@ -56,7 +58,11 @@ exec 3<>"$out/control.fifo"
 	/root/wildcat/probe/glwcocclude $probe_arg) \
 	<"$out/control.fifo" >"$out/probe.log" 2>&1 &
 probe_pid=$!
-wait_for "$out/probe.log" 'READY overlay mapped'
+if [ "$mode" = late ]; then
+	wait_for "$out/probe.log" 'READY initial GL window mapped'
+else
+	wait_for "$out/probe.log" 'READY overlay mapped'
+fi
 sleep 0.3
 cat "$state" >"$out/state-before.txt"
 before_image=$(display_image)
@@ -64,6 +70,15 @@ DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
 	"$out/before.ppm" 1024x768 "$before_image"
 
 printf x >&3
+if [ "$mode" = late ]; then
+	wait_for "$out/probe.log" 'READY overlay mapped after first swap'
+	sleep 0.3
+	cat "$state" >"$out/state-middle.txt"
+	middle_image=$(display_image)
+	DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
+		"$out/middle.ppm" 1024x768 "$middle_image"
+	printf x >&3
+fi
 wait_for "$out/probe.log" 'READY GL frames complete'
 sleep 0.3
 cat "$state" >"$out/state-after.txt"
@@ -76,7 +91,7 @@ probe_pid=
 grep -q '^== PASS: 0 failure(s) ==$' "$out/probe.log"
 grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/probe.log"
 
-python3 - "$out/before.ppm" "$out/after.ppm" <<'PY'
+python3 - "$out/before.ppm" "$out/after.ppm" "$mode" "$out/middle.ppm" <<'PY'
 from pathlib import Path
 import sys
 
@@ -95,7 +110,14 @@ print(f'overlay on displayed image: before={before} after={after}')
 print(f'GL quad on displayed image: {gl_after}')
 def near(a, b):
     return all(abs(x-y) <= 8 for x, y in zip(a, b))
-if not near(before, (220, 40, 40)):
+if sys.argv[3] == 'late':
+    middle = pixel(sys.argv[4], 350, 350)
+    print(f'overlay after mapping during GL ownership: {middle}')
+    if near(before, (220, 40, 40)):
+        raise SystemExit('late overlay was unexpectedly visible before mapping')
+    if not near(middle, (220, 40, 40)):
+        raise SystemExit('C2 VIOLATION: newly mapped X overlay did not reach the displayed image')
+elif not near(before, (220, 40, 40)):
     raise SystemExit('baseline overlay never reached displayed image')
 if not near(gl_after, (30, 70, 230)):
     raise SystemExit('native GL quad did not reach displayed image')
