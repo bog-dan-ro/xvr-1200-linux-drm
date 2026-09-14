@@ -3880,8 +3880,11 @@ int wc_3d_accum(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EACCES;
 		goto failed;
 	}
+	/* Hidden-window files draw IMAGE1 without owning presentation. The
+	 * persistent accumulation owner/cookie checks above still apply. */
 	if (wc->context3d.double_buffered &&
-	    wc->context3d.double_buffer_owner != file) {
+	    wc->context3d.double_buffer_owner != file &&
+	    !wc_3d_hidden_draw_has(wc, file)) {
 		ret = -EBUSY;
 		goto failed;
 	}
@@ -5449,6 +5452,9 @@ static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 				close_words * sizeof(__le32), WC_TBUS_FIFO,
 				WC_CB_INT_EN, 0);
 
+		/* Readback changes GCR and the colour mode just like a draw.
+		 * Invalidate the cached 2D state before the setup can execute. */
+		wc->context3d.machine_3d = true;
 		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
 						 "depth/stencil readback timeout");
 		if (ret)
@@ -5607,6 +5613,10 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 				close_words * sizeof(__le32), WC_TBUS_FIFO,
 				WC_CB_INT_EN, 0);
 
+		/* In particular, hidden-window readback selects IMAGE1. Without
+		 * this, text DMA after a read-only GL operation inherits that
+		 * selection and skips wc_restore_2d_machine_locked(). */
+		wc->context3d.machine_3d = true;
 		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
 						"colour readback timeout");
 		if (ret)
@@ -5655,6 +5665,8 @@ int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
 				      width, height, zoom_x, zoom_y, &words);
 	if (ret)
 		return ret;
+	/* The copy preamble also replaces shared window/fragment state. */
+	wc->context3d.machine_3d = true;
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
 				  WC_TBUS_FIFO, 0);
 	if (ret)
@@ -5798,6 +5810,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 			close_words * sizeof(__le32), WC_TBUS_FIFO,
 			WC_CB_INT_EN, 0);
 
+	wc->context3d.machine_3d = true;
 	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
 					 "RGBA rectangle readback timeout");
 	if (ret) {

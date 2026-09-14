@@ -398,6 +398,31 @@ event:
 	}
 }
 
+static int wildcat_begin_fb_access(struct drm_simple_display_pipe *pipe,
+				   struct drm_plane_state *state)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	const void *source;
+	int ret;
+
+	ret = drm_gem_simple_kms_begin_shadow_fb_access(pipe, state);
+	if (ret || !state->fb)
+		return ret;
+	source = wc_gem_scanout_read_map(state->fb->obj[0]);
+	if (IS_ERR(source)) {
+		drm_gem_simple_kms_end_shadow_fb_access(pipe, state);
+		return PTR_ERR(source);
+	}
+	if (source) {
+		/* All supported primary formats have one XRGB8888 source plane.
+		 * Keep map[] intact for the ordinary shmem cleanup; data[] is the
+		 * read-only source shared by CPU, DMA and RGB332 conversion. */
+		iosys_map_set_vaddr(&shadow->data[0],
+				   (void *)source + state->fb->offsets[0]);
+	}
+	return 0;
+}
+
 const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
 	.mode_valid = wildcat_pipe_mode_valid,
 	.enable  = wildcat_pipe_enable,
@@ -405,7 +430,11 @@ const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
 	.update  = wildcat_pipe_update,
 	.enable_vblank = wc_enable_vblank,
 	.disable_vblank = wc_disable_vblank,
-	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
+	.begin_fb_access = wildcat_begin_fb_access,
+	.end_fb_access = drm_gem_simple_kms_end_shadow_fb_access,
+	.reset_plane = drm_gem_simple_kms_reset_shadow_plane,
+	.duplicate_plane_state = drm_gem_simple_kms_duplicate_shadow_plane_state,
+	.destroy_plane_state = drm_gem_simple_kms_destroy_shadow_plane_state,
 };
 
 /* ---- connector: DMT modes up to 1280x1024 (no EDID support yet) ---------- */

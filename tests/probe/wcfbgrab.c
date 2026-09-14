@@ -25,6 +25,7 @@
  * straight out, which is exactly PPM's R,G,B.
  */
 #define _GNU_SOURCE
+#include <endian.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -94,13 +95,21 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	for (y = 0; y < h; y++) {
-		const uint8_t *src = px + base + (size_t)y * stride_px * 4;
+		const volatile uint32_t *src = (const volatile uint32_t *)
+			(px + base + (size_t)y * stride_px * 4);
+		uint32_t pixel;
 
-		/* Bytes ascending are already R,G,B (then the unused X). */
+		/* The aperture can return an old prefetched row after engine
+		 * writes. Match the promoted BAR0 oracles: prime at x=0 and
+		 * discard the first access before taking each pixel's word. */
+		(void)src[0];
+
 		for (x = 0; x < w; x++) {
-			row[x * 3 + 0] = src[x * 4 + 0];
-			row[x * 3 + 1] = src[x * 4 + 1];
-			row[x * 3 + 2] = src[x * 4 + 2];
+			(void)src[x];
+			pixel = le32toh(src[x]);
+			row[x * 3 + 0] = pixel;
+			row[x * 3 + 1] = pixel >> 8;
+			row[x * 3 + 2] = pixel >> 16;
 		}
 		fwrite(row, 1, (size_t)w * 3, f);
 	}

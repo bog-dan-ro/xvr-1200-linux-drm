@@ -73,6 +73,9 @@
 #include "wildcat_3d_bootstrap.h"
 #include "wildcat_scanout.h"
 
+struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size);
+const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
+
 /* M11 scanout ring geometry. WC_RING_SLOTS must be a power of two (masked
  * indexing) and WC_RING_SLOTS * WC_CB_BYTES must fit one page (the CBs share a
  * single coherent page). WC_RING_SLOT_BYTES caps one image-write command's

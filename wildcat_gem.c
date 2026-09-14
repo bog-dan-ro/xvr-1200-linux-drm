@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "wildcat_kms.h"
+#include <linux/dma-resv.h>
+
+#ifdef CONFIG_SPARC64
+#include <asm/spitfire.h>
+#endif
+
+struct wc_gem_object {
+	struct drm_gem_shmem_object shmem;
+	/* Read-only to the display code; owns one shmem page pin. */
+	void *scanout_read_map;
+};
+
+static struct wc_gem_object *to_wc_gem(struct drm_gem_object *obj)
+{
+	return container_of(to_drm_gem_shmem_obj(obj), struct wc_gem_object, shmem);
+}
+
+static void wc_gem_free(struct drm_gem_object *obj)
+{
+	struct wc_gem_object *gem = to_wc_gem(obj);
+
+	if (gem->scanout_read_map) {
+		vunmap(gem->scanout_read_map);
+		drm_gem_shmem_unpin(&gem->shmem);
+	}
+	drm_gem_shmem_free(&gem->shmem);
+}
+
+static const struct drm_gem_object_funcs wc_gem_funcs = {
+	.free = wc_gem_free,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = drm_gem_shmem_object_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = drm_gem_shmem_object_get_sg_table,
+	.vmap = drm_gem_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = drm_gem_shmem_object_mmap,
+	.vm_ops = &drm_gem_shmem_vm_ops,
+};
+
+struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size)
+{
+	struct wc_gem_object *gem;
+
+	/* The shmem helper initializes the GEM object and its mmap offset. */
+	gem = kzalloc(sizeof(*gem), GFP_KERNEL);
+	if (!gem)
+		return ERR_PTR(-ENOMEM);
+	gem->shmem.base.funcs = &wc_gem_funcs;
+	return &gem->shmem.base;
+}
+
+/*
+ * sun4u's virtually indexed D-cache does not keep different-colour aliases
+ * coherent. X writes a cached userspace mapping; drm_gem_shmem_vmap() can
+ * choose the opposite colour, so small scanout uploads read old cursor/glyph
+ * pixels. Both CPU and DMA upload faithfully reproduce those stale reads.
+ *
+ * Give scanout readers a separate mapping with CV clear, keeping CP set:
+ * reads use the coherent physical cache instead of stale virtual aliases.
+ * Userspace rendering and ordinary kernel GEM mappings stay cached. This
+ * mapping is never used for writes, and is reused for the object's lifetime
+ * rather than allocating a vmap for every damage update. Its own page pin
+ * keeps the backing stable after an atomic state's ordinary vmap is released.
+ *
+ * NULL means use the standard mapping (other architectures, or an imported
+ * dma-buf whose mapping/cache policy belongs to its exporter).
+ */
+const void *wc_gem_scanout_read_map(struct drm_gem_object *obj)
+{
+#ifdef CONFIG_SPARC64
+	struct wc_gem_object *gem = to_wc_gem(obj);
+	struct drm_gem_shmem_object *shmem = &gem->shmem;
+	pgprot_t prot;
+	void *map;
+	int ret;
+
+	if (tlb_type == hypervisor || obj->import_attach)
+		return NULL;
+	ret = dma_resv_lock(obj->resv, NULL);
+	if (ret)
+		return ERR_PTR(ret);
+	map = gem->scanout_read_map;
+	if (map)
+		goto out;
+	ret = drm_gem_shmem_pin_locked(shmem);
+	if (ret) {
+		map = ERR_PTR(ret);
+		goto out;
+	}
+	prot = __pgprot(pgprot_val(PAGE_KERNEL) & ~_PAGE_CV_4U);
+	map = vmap(shmem->pages, obj->size >> PAGE_SHIFT, VM_MAP, prot);
+	if (!map) {
+		drm_gem_shmem_unpin_locked(shmem);
+		map = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+	gem->scanout_read_map = map;
+out:
+	dma_resv_unlock(obj->resv);
+	return map;
+#else
+	return NULL;
+#endif
+}

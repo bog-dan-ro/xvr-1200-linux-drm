@@ -5232,6 +5232,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	.fops			= &wildcat_fops,
 	.ioctls			= wildcat_ioctls,
 	.num_ioctls		= ARRAY_SIZE(wildcat_ioctls),
+	.gem_create_object	= wc_gem_create_object,
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
 
