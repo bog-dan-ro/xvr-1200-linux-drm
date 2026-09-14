@@ -700,6 +700,19 @@ def compare(label: str, actual: list[int], expected: list[int]) -> None:
         )
 
 
+def oracle_ledger(drm_root: Path, name: str, research_name: str) -> Path:
+    """Locate an oracle ledger.
+
+    The ledgers live beside the tests so this checker runs against a clone of
+    the driver alone.  The reverse-engineering tree is still consulted as a
+    fallback, so a working copy that has it keeps using the original file.
+    """
+    local = drm_root / "tests" / "data" / name
+    if local.exists():
+        return local
+    return drm_root.parent / "findings" / "phase7_dri" / research_name
+
+
 def main() -> int:
     drm_root = Path(__file__).resolve().parents[1]
     project_root = drm_root.parent
@@ -709,17 +722,13 @@ def main() -> int:
         else drm_root / "tests" / "wc3d_bootstrap_dump"
     )
     system, vertex = parse_sparse_ledger(
-        project_root
-        / "findings"
-        / "phase7_dri"
-        / "kernel_3d_bootstrap_sparse_state.tsv"
+        oracle_ledger(drm_root, "kernel_3d_bootstrap_sparse_state.tsv",
+                      "kernel_3d_bootstrap_sparse_state.tsv")
     )
     bdu = parse_bdu_oracle(drm_root / "tests" / "wc3dtest.c")
     ifb_init = parse_ifb_init_ledger(
-        project_root
-        / "findings"
-        / "phase7_dri"
-        / "kernel_3d_ifb_init_orphan_words_2026-07-26.tsv"
+        oracle_ledger(drm_root, "kernel_3d_ifb_init_orphan_words.tsv",
+                      "kernel_3d_ifb_init_orphan_words_2026-07-26.tsv")
     )
     validate_ifb_init_frames(ifb_init)
     target = canonical_target()

@@ -1,0 +1,128 @@
+block	source_index	stream_word	normal_value	class	producer	notes
+SYSTEM	FRAME	0	0x004002c2	fixed	ogl_ifb_init_default_state	707-word block header
+SYSTEM	MARKER_OPEN_0	1	0x5b000002	fixed	ogl_ifb_init_default_state	
+SYSTEM	MARKER_OPEN_1	2	0x5a000000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x000	index+3	0x617fffff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x001	index+3	0x80201000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x005	index+3	0x00000f00	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x006	index+3	0xffffffff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x008	index+3	0x050ffc00	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x00b	index+3	0x00080000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x00c	index+3	0x00080000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x00d	index+3	0x7fffffff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x013	index+3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+SYSTEM	0x014	index+3	0xffffffff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x015	index+3	0xff000000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x018	index+3	0x6400f3ff	fixed	ogl_ifb_init_default_state	bank-0x64 header
+SYSTEM	0x019	index+3	0x00000000	drawable_dynamic	ogl_ifb_update_drawable	first builder value is zero; later update packs window extent
+SYSTEM	0x01a	index+3	0x00000001	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x01c	index+3	0x04000400	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x01e	index+3	0x04000400	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x020	index+3	0x04000400	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x021	index+3	0x00030000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x022	index+3	0x02000004	device_dynamic	ogl_ifb_init_default_state	non-interlaced; interlaced is 0x12000004
+SYSTEM	0x023	index+3	0x00000000	drawable_dynamic	ogl_ifb_init_default_state	dwDrawableModeFlags; zero for normal non-MS milestone
+SYSTEM	0x024	index+3	0x00000000	drawable_dynamic	ogl_ifb_init_default_state	dwDrawableModeFlags; zero for normal non-MS milestone
+SYSTEM	0x025	index+3	0x80000000	fixed_first_use	ogl_ifb_init_default_state	zero-backed context takes initialization arm
+SYSTEM	0x026	index+3	0xffffffff	fixed_first_use	ogl_ifb_init_default_state	paired with index 0x025
+SYSTEM	0x027	index+3	0x6301fffc	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x02a	index+3	0x10001000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x02c	index+3	0x07000000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x02d	index+3	0x00010700	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x02e	index+3	0x0e00ff00	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x02f	index+3	0x0000ff00	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x030	index+3	0x00000011	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x033	index+3	0xffffffff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x034	index+3	0x00330000	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x035	index+3	0xffffffff	format_dynamic	ogl_ifb_init_default_state	32-bit color; non-32-bit is 0x000000ff
+SYSTEM	0x036	index+3	0x00000000	drawable_dynamic	ogl_ifb_init_default_state	normal non-MS; sampled mode is 0x1cb or 0x3101
+SYSTEM	0x037	index+3	0x67000000	fixed	ogl_ifb_init_default_state	bank header
+SYSTEM	0x038..0x057	index+3	0xffffffff	fixed_range	ogl_ifb_init_default_state	32 consecutive words
+SYSTEM	0x058	index+3	0x68000000	fixed	ogl_ifb_init_default_state	bank header
+SYSTEM	0x079	index+3	0x66000000	fixed	ogl_ifb_init_default_state	bank header
+SYSTEM	0x07a	index+3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+SYSTEM	0x07f	index+3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+SYSTEM	0x084	index+3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+SYSTEM	0x089	index+3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+SYSTEM	0x08e	index+3	0x65020000	fixed	ogl_ifb_init_default_state	texture-unit header
+SYSTEM	0x18f	index+3	0x65010000	fixed	ogl_ifb_init_default_state	texture-unit header; decompiler decimal index 399
+SYSTEM	0x290	index+3	0x6d00000f	fixed	ogl_ifb_init_default_state	texture-state header 0
+SYSTEM	0x291	index+3	0x00021021	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x292	index+3	0x00000021	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x293	index+3	0x00000021	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x295	index+3	0x6d01000f	fixed	ogl_ifb_init_default_state	texture-state header 1
+SYSTEM	0x296	index+3	0x00021021	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x297	index+3	0x00000021	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x298	index+3	0x00000021	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x29a	index+3	0x6d02000f	fixed	ogl_ifb_init_default_state	texture-state header 2; operands 0x29b..0x29e are finally zero
+SYSTEM	0x29f	index+3	0x54c00303	route_dynamic	ogl_ifb_device_init -> ogl_ifb_init_mpg_info -> ogl_ifb_init_default_state	main minor route mask 3; formula 0x54c00000|(mask<<8)|mask
+SYSTEM	0x2a0	index+3	0x5c0000ff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x2a1	index+3	0x64080c00	fixed	ogl_ifb_init_default_state	bank-0x64 target/accum header
+SYSTEM	0x2a2	index+3	0x00000000	drawable_dynamic	ogl_ifb_create_drawable -> ogl_ifb_init_default_state	pbuffer private is memset-zeroed and does not call window-only ogl_ifb_init_mpg_info; fallback is 0x00140500 for invalid/interlaced/sampled
+SYSTEM	0x2a5	index+3	0x64080c00	fixed	ogl_ifb_init_default_state	second Cougar header
+SYSTEM	0x2a6	index+3	0x00000000	drawable_dynamic	ogl_ifb_create_drawable -> ogl_ifb_init_default_state	same proved zero/fallback rule as 0x2a2
+SYSTEM	0x2a9	index+3	0x6227ffff	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x2aa	index+3	0x20001600	fixed	ogl_ifb_init_default_state	
+SYSTEM	0x2ac	index+3	0x7e000000	fixed	ogl_ifb_init_default_state	
+SYSTEM	UNLISTED_0x000..0x2bd	index+3	0x00000000	zero_backing	ogl_ifb_init_context -> ogl_ifb_init_default_state	all unlisted payload words are zero after final overwrite for the normal milestone
+SYSTEM	MARKER_CLOSE_0	705	0x5a000001	fixed	ogl_ifb_init_default_state	
+SYSTEM	MARKER_CLOSE_1	706	0x5b000001	fixed	ogl_ifb_init_default_state	
+BDU	FRAME	0	0x48000000	fixed	ogl_ifb_init_default_state	204-word block header
+BDU	0x000..0x0ca	index+1	see bdu_state[203]	fixed_image	ogl_ifb_init_default_state; RHEL3 __TCDefaultBDUState	existing wc3dtest array is the byte-exact regression oracle
+VERTEX	FRAME	0	0x10800382	fixed	ogl_ifb_init_default_state	899-word block header
+VERTEX	0x2d4	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x2d9	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x2de	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x2e3	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x2f0	index-0x2d3	0x000000b4	mode_dynamic	ogl_ifb_init_default_state	normal non-MS; sampled mode is 0xb7
+VERTEX	0x2f1	index-0x2d3	0x000000b4	mode_dynamic	ogl_ifb_init_default_state	normal non-MS; sampled mode is 0xb7
+VERTEX	0x2f2	index-0x2d3	0x0000008e	mode_dynamic	ogl_ifb_init_default_state	normal non-MS; sampled mode is 0x9e
+VERTEX	0x2f3	index-0x2d3	0x0000008e	mode_dynamic	ogl_ifb_init_default_state	normal non-MS; sampled mode is 0x9e
+VERTEX	0x2f4	index-0x2d3	0x000000da	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2f6	index-0x2d3	0x000000d0	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2f7	index-0x2d3	0x000000d1	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2f8	index-0x2d3	0x000000d1	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2fa	index-0x2d3	0x000000c4	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2fb	index-0x2d3	0x000000c4	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2fc	index-0x2d3	0x000036d8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2fd	index-0x2d3	0x10410410	fixed	ogl_ifb_init_default_state	
+VERTEX	0x2fe	index-0x2d3	0x3e4ccccd	fixed	ogl_ifb_init_default_state	float 0.2
+VERTEX	0x2ff	index-0x2d3	0x3e4ccccd	fixed	ogl_ifb_init_default_state	float 0.2
+VERTEX	0x300	index-0x2d3	0x3e4ccccd	fixed	ogl_ifb_init_default_state	float 0.2
+VERTEX	0x301	index-0x2d3	0x000000bc	fixed	ogl_ifb_init_default_state	
+VERTEX	0x308	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x30c	index-0x2d3	0x00088000	fixed	ogl_ifb_init_default_state	
+VERTEX	0x30d	index-0x2d3	0x00088000	fixed	ogl_ifb_init_default_state	
+VERTEX	0x30e	index-0x2d3	0x0000001a	fixed	ogl_ifb_init_default_state	
+VERTEX	0x313	index-0x2d3	0x3f000000	fixed	ogl_ifb_init_default_state	float 0.5
+VERTEX	0x314	index-0x2d3	0xffffffff	fixed	ogl_ifb_init_default_state	
+VERTEX	0x315	index-0x2d3	0x00000001	fixed	ogl_ifb_init_default_state	
+VERTEX	0x316	index-0x2d3	0x3f000000	fixed	ogl_ifb_init_default_state	float 0.5
+VERTEX	0x317	index-0x2d3	0x0000000c	fixed	ogl_ifb_init_default_state	
+VERTEX	0x318	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x31d	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x322	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x327	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x328	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x32c	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x330	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x332	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x337	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x33c	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x341	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x342	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x343	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x344	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x345	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x356	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x35b	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x360	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x365	index-0x2d3	0x3f800000	fixed	ogl_ifb_init_default_state	float 1.0
+VERTEX	0x366	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x367	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x368	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x369	index-0x2d3	0x000000a8	fixed	ogl_ifb_init_default_state	
+VERTEX	0x37b	index-0x2d3	0x00000008	fixed	ogl_ifb_init_default_state	
+VERTEX	0x394	index-0x2d3	0x108602c0	fixed	ogl_ifb_init_default_state	
+VERTEX	0x655	index-0x2d3	0x6e00007f	fixed	ogl_ifb_init_default_state	last payload word
+VERTEX	UNLISTED_0x2d4..0x655	index-0x2d3	0x00000000	zero_backing	ogl_ifb_init_context -> ogl_ifb_init_default_state	all unlisted payload words are zero after final overwrite for the normal milestone
