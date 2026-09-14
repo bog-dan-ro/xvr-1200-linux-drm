@@ -12,7 +12,7 @@
 # run, and it failed roughly 10% of the time while the bug was live.  One run
 # proves nothing; the point of this script is the RATE over many runs.
 #
-# Measured rates, for comparison (2026-08-19):
+# Measured rates, for comparison:
 #   flush_dcache_page + read the kernel alias   4 / 40   (the shipped bug)
 #   flush_dcache_page + read the linear alias  39 / 40   (proves it was a no-op)
 #   __flush_dcache_range + read either          0 / 40   (correct, far too slow)

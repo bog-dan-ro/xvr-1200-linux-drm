@@ -6,7 +6,7 @@
  * Gallium driver exists. WAIT proves only that the source slot is reusable;
  * the opt-in kernel readback_probe provides separate pbuffer-pixel evidence.
  * It builds the Tomcat command stream by hand from
- * findings/phase7_dri/gl_post_2d_packet_vectors.tsv.
+ * docs/08-command-stream.md section 8.13
  *
  * Requires the geometry firmware resident: load the module with ucode=2.
  * Build on the target:

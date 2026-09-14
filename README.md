@@ -5,7 +5,7 @@ PCI `3d3d:07a2`) on sparc64. Builds the single module `wildcat_kms.ko`.
 
 Truecolor XRGB8888 KMS scanout, full hardware mode-set, DMA-ring scanout, a
 hardware cursor, LM75 thermal + DDC/EDID, and Tomcat microcode upload. Reverse-
-engineered from the Solaris/RHEL3 vendor drivers — see `../findings/` for the
+engineered from the Solaris/RHEL3 vendor drivers — see `../docs/` for the
 RE trail.
 
 ## Source layout
@@ -97,7 +97,7 @@ patched `6.12.98-blade` kernel, including the default fbdev/fbcon console. The
 reload crash was a sparc64 module-memory bug, not a wildcat fbdev teardown bug;
 the permanent kernel fix completed 107 clean validation cycles, including 17
 with this driver and default fbdev. See
-`../findings/phase6_kernel/phase6_reload_race_kernel_fix_2026-07-26.md`.
+`../docs/13-linux-reference-drivers.md` section 13.2.
 
 Older unpatched 6.12 kernels can still corrupt module memory during repeated
 load/unload cycles and retain the historical one-load-per-boot restriction.

@@ -7,7 +7,7 @@
  * DRM_WILDCAT_CMD_STATE_FRAGMENT's ABI 1.12 scissor triple.  The vendor
  * producer is __CGValidateFragmentRegisters@00100fb3; the full call chain and
  * the coordinate-space argument are in
- * findings/phase7_dri/scissor_call_chain_2026-08-07.md.
+ * docs/10-fragment-pipeline.md section 10.11
  *
  * What actually needs proving is the geometry, because the rectangle takes the
  * same framebuffer -> target journey the vertices take and there are two ways

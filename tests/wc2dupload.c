@@ -334,7 +334,7 @@ int main(int argc, char **argv)
 	 * ABI 1.46: THE UPLOAD MUST LEAVE THE ALPHA PLANE ALONE.  The glass
 	 * alpha is GL-readable state on this depth-24 server, and a full-word
 	 * 2D write destroying it was the last red test of the GL 1.3 profile
-	 * (gl-1.0-polygon-line-aa; GL13_C4_window_fix_2026-08-31.md).  The
+	 * (gl-1.0-polygon-line-aa; docs/12-buffers-and-presentation.md section 12.5).  The
 	 * contract is checked directly: snapshot the rect's fourth bytes,
 	 * upload twice with two different VARYING source alphas (so a
 	 * full-word write cannot match the snapshot by luck), and require the

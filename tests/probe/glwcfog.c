@@ -35,12 +35,12 @@
  * textured-varying, tex3d or texcube selects one diagnostic arm; the gate
  * leaves it unset and always covers all five.
  *
- * The tex3d and texcube arms are the 2026-08-30 widening of A7: fog with one
+ * The tex3d and texcube arms are the widening of A7: fog with one
  * 3D or one cube-map texture.  __TC3ValidateFunctions@00139acc selects vertex
  * output 0xbf for every textured fogged pre-lit state -- the target only
  * changes the vertex-mode target field (0x70000 / 0x30000), exactly as it does
  * unfogged -- and the Solaris device libraries agree
- * (findings/phase8_go_wild/A5_A7_vertex_output_selector_proved_2026-08-30.md).
+ * (docs/09-geometry-engine.md section 9.10).
  * Both arms use a solid single-level texture so the expected pixel is the same
  * fogged colour as the 2D arm; what they test is that the draw runs NATIVELY
  * with fog (the gate forbids the fog divert counters) and lands the right
@@ -48,7 +48,7 @@
  * It refuses to report anything unless
  * GL_RENDERER says the native path is installed, because a probe that silently
  * measured softpipe is exactly how this project has fooled itself before -- and
- * on 2026-08-22 a MISSING statistics line (wildcat_report_drops used to bail out
+ * a MISSING statistics line (wildcat_report_drops used to bail out
  * when nothing had been submitted natively) was itself misread as proof that
  * piglit never reached the hardware.
  *

@@ -6,7 +6,7 @@
  * carry a per-face term (FILL 0x2, LINE 0x800001, POINT 0x800000), differing
  * faces select the culling routine class, and the generated edges / vertices
  * rasterize with the ordinary Cougar line / point registers
- * (findings/phase8_go_wild/A13_polygon_mode_re_2026-08-30.md).  Mesa used to
+ * (the documentation set in docs/).  Mesa used to
  * divert every such draw to the CPU draw module.  This probe draws ONE
  * triangle whose vertices sit on pixel centres under an orthographic
  * projection, so every edge midpoint and vertex is a known pixel:

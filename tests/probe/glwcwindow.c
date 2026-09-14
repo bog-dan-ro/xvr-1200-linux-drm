@@ -3,7 +3,7 @@
  * glwcwindow -- windowed single-visual GL: do draws, reads and the
  * window-system copy agree, at the one position that ever broke?
  *
- * The C4 defect class (findings/phase8_go_wild/GL13_C4_window_fix_2026-08-31.md):
+ * The C4 defect class (docs/12-buffers-and-presentation.md section 12.5):
  * a single-buffered client's front flush makes the DRI loader copy the
  * client's OWN buffer into the window, X paints it at the WINDOW'S POSITION
  * on the glass this driver renders to, and that buffer was only ever as

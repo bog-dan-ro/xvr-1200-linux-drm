@@ -9,7 +9,7 @@
  * had written (54/127 -> 108, 104, 0x4321 -> 67 ...).  The Mesa trace showed
  * the shape: glClear(COLOR) arms a tag, then glClear(DEPTH) or glClear(STENCIL)
  * runs as an ORDINARY fill (v1 cannot tag depth or stencil alone), then the
- * readback materializes.  Measured 2026-08-30 on both images:
+ * readback materializes.  Measured on both images:
  *
  *   - an ordinary depth-only fill under an armed colour tag leaves the tag's
  *     later expansion restoring RGB but NOT the alpha plane (E, G);

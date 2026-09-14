@@ -1,7 +1,7 @@
 #!/bin/sh
 # ablib.sh -- interleaved same-boot A/B of TWO libgallium builds.
 #
-# The blade's fps drifts across a boot (findings/profile, "blade benchmark
+# The blade's fps drifts across a boot (docs/16-testing-and-instruments.md section 16.11, "blade benchmark
 # drift"), so two builds are only comparable when their runs are interleaved.
 # This runs every fps arm of gaterun.sh for build A and build B in the order
 # A B B A A B ... (ROUNDS pairs), swapping the file the Mesa devenv loads,
@@ -32,7 +32,7 @@ ORIG=$OUT/.ablib-orig-$TAG.so
 cp -p "$TARGET" "$ORIG"
 restore() { mv -f "$ORIG" "$TARGET" 2>/dev/null; }
 # A signal must END the run: a trap handler that merely restores would let the
-# script continue into its next swap (observed 2026-09-02).
+# script continue into its next swap (observed ).
 trap restore EXIT
 trap 'restore; trap - EXIT; exit 130' INT TERM
 

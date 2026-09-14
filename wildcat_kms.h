@@ -11,7 +11,7 @@
  *                      mode-set (ported from the Solaris 9 jfb driver).
  *   wildcat_display.c  primary-plane scanout (XRGB8888 / RGB332), the simple
  *                      display pipe, connector and framebuffer/mode_config.
- *   wildcat_dma.c      DMA engine + IRQ, the M11 scanout ring, the image-write
+ *   wildcat_dma.c      DMA engine + IRQ, the scanout ring, the image-write
  *                      primitive, probe self-tests and DMA setup/teardown.
  *   wildcat_ucode.c    Tomcat microcode upload (pass-through + full geometry).
  *   wildcat_cursor.c   the 32x32 hardware cursor sprite plane.
@@ -76,18 +76,18 @@
 struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size);
 const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
 
-/* M11 scanout ring geometry. WC_RING_SLOTS must be a power of two (masked
+/* Scanout ring geometry. WC_RING_SLOTS must be a power of two (masked
  * indexing) and WC_RING_SLOTS * WC_CB_BYTES must fit one page (the CBs share a
  * single coherent page). WC_RING_SLOT_BYTES caps one image-write command's
  * payload; kept comfortably under the vendor's dwCmdBufferThreshold (~384 KB)
  * so a slot is never split. 16 * 256 KB = 4 MB of coherent DMA memory.
  * (These, and the ucode counts below, are needed by struct wildcat_device.) */
 /*
- * 64 (was 16, 2026-09-02).  Ring depth is the client's run-ahead: every slot
+ * 64 (was 16).  Ring depth is the client's run-ahead: every slot
  * queued behind a held swap is a frame's worth of CPU work that can overlap
  * the vblank wait.  With 16, matrix filled the ring ~0.4 times per frame and
  * slept 2.7 ms/frame in the hold wait once its CLEAR stopped waiting (see
- * findings/profile/perf_campaign_2026-09-02.md).  Cost: 64 x 256 KiB of
+ * docs/06-dma-and-memory.md section 6.7).  Cost: 64 x 256 KiB of
  * coherent bounce; the CB page holds 256 blocks.
  */
 #define WC_RING_SLOTS		64
@@ -217,7 +217,7 @@ struct wc_job {
  * seeds each Cougar's free list with one block {address 0, size >> 11} and
  * never adds a VRAM or aperture offset anywhere in the path
  * (findings p3_texture_word_level_spec section 4, re-verified in
- * texture_residency_call_chain_2026-08-07 section 1).  So a bad address here
+ * docs/11-textures.md section 11.3).  So a bad address here
  * cannot reach the framebuffer.
  *
  * One allocator block is 2048 bytes and the `address` field counts 4-byte
@@ -330,9 +330,10 @@ struct wc_3d_context {
 	 * device.  Its binding is therefore exclusive and restored on close. */
 	struct drm_file *target_owner;
 	/*
-	 * A8 hardware fast clear.  An armed tag means the colour (and optionally
+	 * Hardware fast clear (docs/10-fragment-pipeline.md section 10.17).  An
+	 * armed tag means the colour (and optionally
 	 * depth) of the whole target exists ONLY as control-plane tags -- nothing
-	 * wrote the colour planes.  Measured 2026-08-29: engine readback and
+	 * wrote the colour planes.  Measured: engine readback and
 	 * SCANOUT both resolve a tag, so neither needs materializing; the CPU
 	 * BAR0 aperture does NOT, so every CPU-visible consumer must retire the
 	 * tag first.  `owner` exists so a file that dies mid-tag cannot leave one
@@ -376,7 +377,7 @@ struct wildcat_device {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
-	struct drm_plane cursor;	/* M12: hardware cursor sprite (32x32 4bpp) */
+	struct drm_plane cursor;	/* hardware cursor sprite (32x32 4bpp) */
 	u32 cursor_shape[WC_CURSOR_SHAPE_DWORDS];	/* ARGB->nibble build buffer */
 
 	void __iomem *regs;		/* BAR1 register block */
@@ -444,7 +445,7 @@ struct wildcat_device {
 	 * installed.  WC_INTR_SUBSYS is masked for the duration: the top-level
 	 * source is LEVEL-driven by the OR of the cougar leaves, but a leaf ACK
 	 * only reaches the cougars the routing write-enables, so an armed but
-	 * unreachable leaf is an unbounded livelock -- measured 2026-08-29 at
+	 * unreachable leaf is an unbounded livelock -- measured at
 	 * roughly 1.5 M interrupts/s.  Depth, not bool, so parks nest.
 	 * Written under irq_lock. */
 	u32 gsr_park_depth;
@@ -476,9 +477,9 @@ struct wildcat_device {
 	bool raw_dma_blocked;
 	bool indirect_exec_enabled;
 
-	/* M10: DMA engine + IRQ. wc->cb/dmabuf back the single-CB SYNCHRONOUS
+	/* DMA engine + IRQ. wc->cb/dmabuf back the single-CB SYNCHRONOUS
 	 * path (wc_dma_submit_sync): probe self-tests, ucode upload and wait-all.
-	 * The M11 ring below backs asynchronous scanout and geometry jobs. */
+	 * The ring below backs asynchronous scanout and geometry jobs. */
 	bool dma_ok;
 	bool dma_stopping;		/* detach: reject new submissions */
 	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
@@ -489,7 +490,7 @@ struct wildcat_device {
 	 * times in a row with nothing pending in the leaf we can reach -- the
 	 * signature of a leaf armed on a cougar the current routing does not
 	 * write-enable.  The source is a level, so acking without masking is an
-	 * unbounded livelock (measured 2026-08-29: 11 280 843 interrupts in 5 s,
+	 * unbounded livelock (measured: 11 280 843 interrupts in 5 s,
 	 * 2.26 M/s, from a routing parked at 0x010f0101).  Cleared by any
 	 * deliberate re-arm, so recovery needs no new path. */
 	bool subsys_stormed;
@@ -548,7 +549,7 @@ struct wildcat_device {
 	u32 subsys_noleaf_run;		/* consecutive such passes */
 	atomic_t engine_wedged;		/* terminal runtime fault; reject new work */
 
-	/* M11/Phase-2: chained DMA ring for scanout and geometry jobs. The
+	/* Chained DMA ring for scanout and geometry jobs. The
 	 * process-context producer appends CBs to a hardware chain the engine
 	 * walks continuously; the ISR (and process-context polling fallback)
 	 * reaps completed slots. Port of WCQueueDmaDescriptor @0x3bafd /
@@ -738,7 +739,7 @@ extern int param_lifecycle;
  * and never EXPORT_SYMBOL'd, so no module can arm it.  There is also no
  * pci_error_handlers path in the sparc64 arch code.  Therefore the FIRST
  * readl() on a wedge-poisoned aperture panics the machine and nothing in this
- * driver can make it not.  Measured twice on 2026-08-29.
+ * driver can make it not.  Measured twice.
  *
  * PCI CONFIG space is a different mechanism and stays safe: sun4u_read_pci_cfg()
  * pre-sets the caller's variable and pci_config_read32() only writes it back

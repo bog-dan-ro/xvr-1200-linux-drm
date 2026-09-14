@@ -95,7 +95,7 @@
  *
  * Whether the hardware then feeds packed coordinate floats [0..1] to unit 0 and
  * [2..3] to unit 1 is EXACTLY what the four-component layout is here to test:
- * see findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 9.
+ * see docs/11-textures.md section 11.11.
  */
 #define DRM_WILDCAT_FEATURE_MULTITEXTURE	(1ULL << 16)
 /*
@@ -119,7 +119,7 @@
  *
  * A ramp entry is `level | (level_n - level_{n+1}) << 16` with a 10-bit level
  * (0x3ff = fog factor 1.0), proven three ways in
- * findings/phase7_dri/fog_call_chain_2026-08-21.md section 3.
+ * See docs/09-geometry-engine.md section 9.15.
  *
  * FEATURE_FOG by itself retains ABI 1.31's untextured contract.  Pass R1 later
  * closed the exact pre-lit state this driver produces: no texture uses 0xbd,
@@ -151,7 +151,7 @@
  * whole 32-bit word on the way out (ogl_ifb_reverse_bits@0016e868, table at
  * 002b46dc).  Both land on x = bit index.
  *
- * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
+ * See docs/10-fragment-pipeline.md section 10.12.
  */
 #define DRM_WILDCAT_FEATURE_POLY_STIPPLE	(1ULL << 19)
 /*
@@ -182,7 +182,7 @@
  * would set bit 28 is dead code and the bit is unproven.  On an RGBA8 target not
  * dithering is conformant GL anyway.
  *
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 1 and 2.
+ * See docs/10-fragment-pipeline.md section 10.10.
  */
 #define DRM_WILDCAT_FEATURE_LOGICOP	(1ULL << 20)
 /*
@@ -217,7 +217,7 @@
  * one op triple.  The hardware has one control register and the vendor has one
  * state tuple, so two-sided stencil is not expressible and must not be faked.
  *
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 3, 4, 6 and 7.
+ * See docs/10-fragment-pipeline.md section 10.7.
  */
 #define DRM_WILDCAT_FEATURE_STENCIL	(1ULL << 21)
 /*
@@ -273,7 +273,7 @@
  * answer it gives the GL_MODULATE arm of the same base format (0 on unit 0,
  * 0x40000 on unit 1), so no other register changes.
  *
- * findings/phase8_go_wild/A4_texenv_color_done_2026-08-23.md.
+ * See docs/11-textures.md section 11.10.
  */
 #define DRM_WILDCAT_FEATURE_TEXENV_COLOR	(1ULL << 22)
 /* Runtime bind of the kernel-owned explicit-base offscreen reservation. */
@@ -318,8 +318,8 @@
  * (cube).  The vertex output stays 0xbf -- RHEL3 __TC3ValidateFunctions@00139acc
  * selects 0xbf for every textured, fogged, pre-lit state regardless of target,
  * and the two Solaris device libraries encode the same rule
- * (0xbc + 2*textured + (lit||fog); findings/phase8_go_wild/
- * A5_A7_vertex_output_selector_proved_2026-08-30.md).  Two units stay refused
+ * (0xbc + 2*textured + (lit||fog); docs/09-geometry-engine.md section 9.10).
+ * Two units stay refused
  * with fog: the vendor forces the vertex-mode target to 0x70000 for a
  * depth-tested two-unit fogged draw whose unit-0 texture is single-level with
  * equal min/mag filters (the common case here), and what the firmware makes of
@@ -335,7 +335,7 @@
  * emit for dwClipPlaneEnableMask != 0.  Triangles only, no multisampling, no
  * point/line smoothing in the displaced ids.  Routine 0x24 dots the planes
  * with the RAW VERTEX and ignores the modelview register (measured with
- * glwcclip on 2026-08-30: identity modelview + object-space planes cut at the
+ * glwcclip: identity modelview + object-space planes cut at the
  * exact eye-space column; the real modelview + eye-space planes cut where those
  * numbers read as an object plane), so a client sends object-space planes,
  * MVP^T * clip_plane, whatever else the frame carries.
@@ -355,14 +355,14 @@
  * Triangle lists only (quads and polygons keep the draw module; the vendor's
  * GL_POLYGON routine 0x25 and native quad begin words are not in this ABI),
  * not beside two units, a 3D/cube target, multisampling or user clipping.
- * findings/phase8_go_wild/A13_polygon_mode_re_2026-08-30.md.
+ * See docs/09-geometry-engine.md section 9.8.
  */
 #define DRM_WILDCAT_FEATURE_POLYGON_MODE	(1ULL << 30)
 /*
  * ABI 1.44.  Fixed-function lighting on the geometry engine, the vendor's
  * object-space form: directional lights only, no GL_NORMALIZE, no local
  * viewer, no two-sided lighting, no separate specular, no spot or
- * attenuation (findings/phase8_go_wild/A15_lighting_re_2026-08-30.md).
+ * attenuation (docs/09-geometry-engine.md section 9.11).
  * The stream carries the normal in the packed vertex (IVA bit 0x800, three
  * floats between the colour and the position), the light parameters as a
  * CMD_STATE_LIGHTS load of state-frame registers 192.. (22 words a light:
@@ -389,7 +389,7 @@
  * CG_PIXELBUFWRTBASE 0x20d3, render 0x33f01300 with kernel-chosen
  * overlap-safe direction bits, the 2048-anchored float destination and the
  * fixed-point raster position (destination - 0.5) * 4096.
- * findings/phase7_dri/copypixels_frame_re_2026-08-21.md.
+ * See docs/12-buffers-and-presentation.md section 12.8.
  */
 #define DRM_WILDCAT_FEATURE_COPYPIXELS		(1ULL << 32)
 /*
@@ -412,7 +412,7 @@
  *
  *  - packed layout 0x7001bc00 (RGB) / 0x7001cc00 (RGBA): STR3 + colour + N3
  *    + XYZ3.  The three texcoord words are what the routine class requires
- *    in the vertex (A15 section 9.3): all dummies untextured, real (s,t)
+ *    in the vertex (docs/09-geometry-engine.md section 9.4): all dummies untextured, real (s,t)
  *    plus a dummy r for the one permitted 2D unit.
  *  - routine 0x20 in the vertex headers AND as the execute-table image;
  *    0x22, its culled twin, under face culling -- like the two-unit 0x22
@@ -429,7 +429,7 @@
  *    mis-lighting.
  *  - GL attenuates by the EYE distance: under an isotropic modelview the
  *    client transforms lights into object space and rescales the linear /
- *    quadratic words by s / s^2 (A15 section 9.4); anisotropic modelviews
+ *    quadratic words by s / s^2 (docs/09-geometry-engine.md section 9.12); anisotropic modelviews
  *    stay on the CPU.
  */
 #define DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX	(1ULL << 34)
@@ -447,10 +447,10 @@
 /*
  * ABI 1.50: sphere / normal / reflection texture-coordinate generation on the
  * geometry engine (glTexGen's non-linear modes; the linear modes were already
- * an affine map the HWTL reader keeps native, A14 section 3).
+ * an affine map the HWTL reader keeps native, docs/09-geometry-engine.md section 9.16).
  *
  * The vendor's transports, all from __TC3ValidateTexturing@00138dc4 and
- * __TC3ValidateGeometry@001375b6 (A14 section 1):
+ * __TC3ValidateGeometry@001375b6 (docs/09-geometry-engine.md section 9.16):
  *
  *  - CMD_STATE_TEXCOORD gains a 22-word ONE-UNIT form: {0x1d02f010, identity
  *    16} (unit 0 texture matrix, registers 94..109) then {0x10837004, s t r q}
@@ -464,8 +464,9 @@
  *    fast path), 0xa5 otherwise (the general form that consults 110..113).
  *  - the REAL modelview {0x1d022010} (the engine's per-vertex eye position
  *    feeds u = normalize(eye)) and the REAL normal matrix {0x1082a009} in the
- *    vendor word order [IT00 IT01 IT02 IT12 IT10 IT11 IT20 IT21 IT22] (A15
- *    section 6.2, two vendors) are required before a texgen primitive.
+ *    vendor word order [IT00 IT01 IT02 IT12 IT10 IT11 IT20 IT21 IT22]
+ *    (docs/09-geometry-engine.md section 9.16, two vendors) are required
+ *    before a texgen primitive.
  *  - the vertex carries the NORMAL: the ABI 1.48 STR3+colour+N3+XYZ layout,
  *    now accepted UNLIT (generated coordinate words are dummies, pass-through
  *    coordinates are real); vertex-state mask bit 0x80 selects routine 0x20
@@ -508,7 +509,7 @@
  * ABI 1.52: GL_SEPARATE_SPECULAR_COLOR on the engine.
  *
  * The vendor drives it with FOUR words, and the hardware needs all four
- * (tests/wc3dspec, A21 section 3): on the Tomcat side VERTEX MODE bit
+ * (tests/wc3dspec; docs/09-geometry-engine.md section 9.14): on the Tomcat side VERTEX MODE bit
  * 0x100000 and CLIP OUTPUT row 0x94 (__TC3ClipOutputFunctionsTable[7], the
  * lit textured smooth row with the specular term), on the Cougar side
  * GEOMETRY MODE bit 0x40000 and the lighting stage's D0 = 0x80000600.  The
@@ -520,17 +521,17 @@
  * no fog, multisampling, user clip or two-sided lighting.
  *
  * (Lighting beside TEXGEN is still a measured NEGATIVE -- the engine draws
- * black with a stream verified register by register, A19 section 4 -- and
+ * black with a stream verified register by register -- and
  * the light-function selector has no unexplored rows: its three writers are
- * enumerated in A21 section 2.)
+ * enumerated in docs/09-geometry-engine.md section 9.13.)
  */
 #define DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR	(1ULL << 38)
 /*
  * ABI 1.53: fog with TWO texture units.
  *
- * A7 section 2 kept this closed because the vendor rewrites the vertex-mode
+ * This was kept closed because the vendor rewrites the vertex-mode
  * target field to 0x70000 for exactly this driver's two-unit state, and that
- * stream was unmeasured.  Measured 2026-09-02 (tests/wc3dfog twounit): the
+ * stream was unmeasured.  Measured (tests/wc3dfog twounit): the
  * rewrite changes NOTHING -- target 0x60000|0x20 and 0x70000|0x20 draw
  * identically with the proven 2+2 layout -- and the one thing a fogged
  * two-unit draw needs is register 50 = 0x88, the complex routines' fog
@@ -546,13 +547,13 @@
  * (C3TexAllocateBlock@00027094 hands the previous level's address to its
  * free-list search, which PREFERS a block whose masked address differs), and
  * it is what a trilinear fetch needs: the two levels it samples come from two
- * banks.  Measured 2026-09-02 with every level in one bank: trilinear
+ * banks.  Measured with every level in one bank: trilinear
  * minification filled at 67 Mpixel/s against 236+ for bilinear.
  */
 #define DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK		(1ULL << 40)
 /*
  * ABI 1.55: DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN is accepted (see the SUBMIT
- * DOUBLE_BUFFER notes).  Measured before it existed, 2026-09-02: a windowed
+ * DOUBLE_BUFFER notes).  Measured before it existed: a windowed
  * glxgears painted its gears twice on the glass, once in its window and once
  * as a ghost at (0,0), on every frame.
  */
@@ -870,9 +871,9 @@ struct drm_wildcat_2d_upload {
  *   {0x1d041010, 16 floats}  registers 130..145  unit 1 texture matrix
  *   {0x10849004, 0xa8 x 4}   registers 146..149  unit 1, no texgen
  *
- * 44 words, one entry.  A single-unit stream still omits them: the 2026-08-01
- * hardware bisect proved they are not required under dwTexCoordFunction 0xa0
- * (p3_texcoord_routing_registers_94_113_2026-08-01.md section 11.4).  0xa6 is a
+ * 44 words, one entry.  A single-unit stream still omits them: a hardware
+ * bisect proved they are not required under dwTexCoordFunction 0xa0
+ * (docs/11-textures.md section 11.13).  0xa6 is a
  * different microcode selector and no bisect covers it, so the two-unit stream
  * follows the vendor rather than the bisect.
  *
@@ -894,7 +895,7 @@ struct drm_wildcat_2d_upload {
  * four-component code is one PROJECTIVE (s,t,r,q): hardware-measured, one
  * half-texture transition across a quad at q=1 and three at q=0.5, with unit 1
  * receiving no per-vertex coordinate at all
- * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).  The
+ * (docs/11-textures.md section 11.11).  The
  * vendor's own two-unit producer __TCDrawArraysGeneric@0016e992 therefore emits
  * one command per attribute per vertex, and this class transcribes it:
  *
@@ -930,7 +931,7 @@ struct drm_wildcat_2d_upload {
  * So the geometry engine derives the fog coordinate in EYE space and needs the
  * modelview separately to get there.  A stream that carries fog without this
  * matrix gets a fog coordinate computed from a transformed z: it fogs, and it
- * fogs wrong (findings/phase7_dri/handoff_fog_2026-08-22.md).
+ * fogs wrong (docs/09-geometry-engine.md section 9.13).
  *
  * The requirement is enforced at PRIMITIVE time rather than here, because the
  * matrix comes FIRST in the vendor's frame order and STATE_FRAGMENT -- the entry
@@ -1412,7 +1413,7 @@ struct drm_wildcat_fb_transfer {
  * 0x43001002 for GL_DEPTH_COMPONENT and 0x44001002 for GL_STENCIL_INDEX --
  * identical but for that nibble.  Since the depth command is already proven on
  * silicon here (ABI 1.22), the stencil one is a transcription rather than a
- * guess.  findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 7.
+ * guess.  See docs/10-fragment-pipeline.md section 10.7.
  *
  * This is what makes hardware stencil correct rather than half-correct: without
  * it, a software draw consuming stencil after native stencil writes would read a

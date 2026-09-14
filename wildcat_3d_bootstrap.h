@@ -438,7 +438,7 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 
 /*
  * A GLX server builds its immutable FBConfig list before Xorg replaces the
- * firmware console mode.  Report the A11 feature from the exact bounded mode
+ * firmware console mode.  Report the multisample feature from the exact bounded mode
  * whose complete store was proved, rather than from that transient console
  * layout.  Enabling the lifetime still replans against the live mode and its
  * real reservations in wc_msaa_plan_locked().
@@ -987,7 +987,7 @@ wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
 	return 0;
 }
 
-/* ---- A8: hardware fast clear (tag-plane clear) --------------------------
+/* ---- hardware fast clear (tag-plane clear) ------------------------------
  *
  * Three frames, all kernel-built.  The ARM frame is the ordinary clear above
  * with three insertions: the 0x6407c000 fast-clear register group, the
@@ -1050,7 +1050,7 @@ struct wc3d_fastclear_tag {
 	/*
 	 * What CG_FASTCLREN is left holding after the untag.  RHEL3 writes a
 	 * literal 0 at all five of its cleanup sites, but this board RESTS at
-	 * 0x80000000 (measured 2026-08-29: BAR1 0x8358 reads 0x80000000 twice
+	 * 0x80000000 (measured: BAR1 0x8358 reads 0x80000000 twice
 	 * running on an idle board, with 0x835c = 0xffffffff and 0x8360 =
 	 * 0xffffffdf).  Nothing in our driver ever writes 0x20d6, so a literal 0
 	 * would PERSISTENTLY change a register we did not set -- exactly the
@@ -1149,7 +1149,7 @@ wc3d_fastclear_tag_init(struct wc3d_fastclear_tag *tag,
 /*
  * A CLEAR that arrives while a tag is armed.
  *
- * Measured 2026-08-30 (tests/probe/glwcfcalpha, both images, fastclear=1
+ * Measured (tests/probe/glwcfcalpha, both images, fastclear=1
  * against fastclear=0 on the same build):
  *
  *   - an ORDINARY fill run under an armed colour tag -- a depth-only or
@@ -1551,7 +1551,7 @@ wc3d_build_accum(struct wc3d_writer *writer,
 	 * `height - y - height` equals `y`, and mirrors everything else: with
 	 * the flip in place a 400x200 window's RETURN wrote rows 0..199 while
 	 * the window's pixels live at rows 568..767, so `clear-accum` and
-	 * `accumwin 400 200` left the destination untouched (2026-08-28).
+	 * `accumwin 400 200` left the destination untouched.
 	 */
 	gcr_scissor = WC3D_ACCUM_GCR_NORMAL | WC3D_ACCUM_GCR_SCISSOR;
 	xy = (y << 16) | x;
@@ -1564,7 +1564,7 @@ wc3d_build_accum(struct wc3d_writer *writer,
 		 * Rectangle2D fill writes them into the accumulation surface.  This
 		 * stays the RHEL3 form because the Sun form clears through the
 		 * float bias path, and on hardware that path returned the ABSOLUTE
-		 * value of a negative component (glwcaccum section A, 2026-08-28);
+		 * value of a negative component (glwcaccum section A);
 		 * the raw fill kept the sign.  It uses the same bottom-origin
 		 * rectangle as the copies above, so both forms agree on where an
 		 * accumulation row lives.
@@ -1730,7 +1730,7 @@ wc3d_build_accum(struct wc3d_writer *writer,
 	 * already in the engine's space and is used verbatim.
 	 *
 	 * The explicit-rectangle RHEL3 form (`0x33f01000` with dst == src ==
-	 * the rectangle) was measured as an alternative on 2026-08-28: it
+	 * the rectangle) was measured as an alternative: it
 	 * placed correctly but changed the arithmetic of the accumulate ops --
 	 * `glwcaccum`'s five-operation chain came out 70,60,79 where GL wants
 	 * 64,45,83 -- so the vendor's own copy shape is what this emits.
@@ -2078,7 +2078,7 @@ wc3d_build_swap(struct wc3d_writer *writer, wc3d_u32 buffer,
  * stencil command a transcription rather than a guess.  (The vendor also has
  * 1- and 2-byte stencil forms, 0x4400a002 and 0x44007002; we do not use them,
  * and its own row stride is wrong for both -- see
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 7.)
+ * docs/10-fragment-pipeline.md section 10.7.)
  */
 #define WC3D_READBACK_RENDER_COLOR	0x41f08002u
 #define WC3D_READBACK_RENDER_DEPTH	0x43001002u
@@ -2217,11 +2217,11 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 
 /*
  * ABI 1.45: the vendor's native in-framebuffer rectangle copy -- glCopyPixels'
- * fast arm.  RE: findings/phase7_dri/copypixels_frame_re_2026-08-21.md (the
+ * fast arm.  RE: docs/12-buffers-and-presentation.md section 12.8 (the
  * 12-word ICDCopyPixels@0001deca frame and the direction bits), the B3 closure
- * (passR1_R2_R3_B3_..._2026-08-23.md: `dwTcGeometryMode & 2` proven set for
+ * (`dwTcGeometryMode & 2` proven set for
  * every real viewport, so the 4096 fixed-point scale and the 2048 anchor are
- * the only live pair) and GL13_C1_copypixels_triage_2026-08-30.md.
+ * the only live pair).
  *
  * The stream is the vendor's two halves, concatenated, since this kernel owns
  * both: __TCCopyPixelsColor@001505ea's client block for the default pixel
@@ -2348,7 +2348,7 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 	    wc3d_put(writer, 0x61000006) ||
 	    /*
 	     * CG_VPXOFF/CG_VPYOFF -- the destination as the viewport origin,
-	     * (dest - 0.5) at the 2048 scale.  MEASURED 2026-08-31: GCR bit 1
+	     * (dest - 0.5) at the 2048 scale.  MEASURED: GCR bit 1
 	     * selects the scale the raster engine divides these by.  This
 	     * driver's whole 3D stack runs bit-1 CLEAR -- the Solaris-derived
 	     * viewport companion writes VPXOFF = 0xfffffc00 = -0.5 * 2048 under
@@ -2426,7 +2426,7 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
  * case with the same producer's dimension-3 setup/configuration and W/H/D
  * transfer geometry; format, level, border and allocation mode stay bounded.
  * Word-by-word evidence and the envelope arithmetic that pins every packet
- * length are in findings/phase7_dri/p3_texture_command_oracle_2026-07-31.md
+ * length are in docs/11-textures.md section 11.5
  * section 5 (and the companion p3_texture_word_level_spec, sections 5b/6/7).
  *
  * Nothing here depends on the Solaris side.  The two packet lengths that are

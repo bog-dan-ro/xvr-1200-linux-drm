@@ -4,7 +4,7 @@
  *
  * The menu widgets draw correctly and the background does not, and the drop
  * counters proved it is neither refused nor a texture that failed to upload
- * (findings/phase7_dri/ioquake3_first_frame_2026-08-07.md section 4c).  So the
+ * (docs/12-buffers-and-presentation.md section 12.5 section 4c).  So the
  * draw reaches the hardware and renders invisibly, and the question is which
  * property of that particular draw does it.
  *

@@ -3,7 +3,7 @@
  * glwccube -- cube maps: do all six faces land on map bases, and does a
  * mipmapped cube refuse the hardware path?
  *
- * C3 of the GL 1.3 closure (GL13_C3_cubemap_2026-08-31.md).  Two facts drive
+ * C3 of the GL 1.3 closure (docs/11-textures.md section 11.7).  Two facts drive
  * the two arms:
  *
  *  - D2: the six-face address header used to be 0x62888888, whose bits 19/23

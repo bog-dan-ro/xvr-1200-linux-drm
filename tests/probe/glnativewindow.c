@@ -10,7 +10,7 @@
  *
  * That path is what wildcat_vbuf_map places 1:1 in a sub-rectangle of the render
  * target (struct wildcat_vbuf_map), and what wildcat_readback_plan()/
- * wildcat_readback_fill() read back.  Before 2026-08-10 it could not work at
+ * wildcat_readback_fill read back.  Before  it could not work at
  * all: the draw was refused for not being scanout-sized, and the readback was
  * refused for the host-order ARGB format a window actually gets on SPARC64.
  *

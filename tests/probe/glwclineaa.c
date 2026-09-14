@@ -16,7 +16,7 @@
  *
  * gl-1.0-polygon-line-aa fails with exactly this signature, so it is probably
  * one cause and two symptoms.  See
- * findings/profile/line_aa_quality_2026-08-21.md section 6.
+ * docs/10-fragment-pipeline.md section 10.14 section 6.
  *
  * The AA-line measurement it was written for lives in
  * tests/piglit/wc-line-smooth-profile.c instead, hosted inside piglit because

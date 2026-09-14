@@ -12,7 +12,7 @@
  * caller performs the single little-endian store when filling the command BO.
  *
  * Every value here is the hardware-proved stream from
- * findings/phase7_dri/kernel_3d_completion_semantics_2026-07-26.md sections
+ * docs/08-command-stream.md section 8.15 covers
  * 18-24: the RHEL3 producer ordering of __TC3ValidateSystem@0x001370a8, the
  * fresh-context raster defaults of __TC3ValidateRasterization@0x00138a5a, the
  * packed-vertex selector from __TC3FillVertexExecAddressTable@0x001399ba, and
@@ -145,7 +145,7 @@
  *
  * The vendor never packs two coordinate sets: its interleaved vertex carries
  * exactly one, proven exhaustively in
- * findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 0 fact 2 --
+ * docs/11-textures.md section 11.11 --
  * two IVA header producers program-wide, no writer of WCGLContext+0x44 anywhere,
  * and __TCMultiTexCoord2f's unit-1 packed guard testing bits 32..35 of a 32-bit
  * word.  Its two-unit producer __TCDrawArraysGeneric@0016e992 emits one command
@@ -526,7 +526,7 @@ struct wc3c_fragment_state {
 	 * routine (exec 0x10) computes fog without it, which is why ABI 1.31/1.37
 	 * never needed it; the complex routines a 3D or cube target selects
 	 * (exec 0x20/0x22) take their fog coordinate through this function and
-	 * fog at a constant without it (measured 2026-08-30: every distance
+	 * fog at a constant without it (measured: every distance
 	 * read 0.76 x base).  Mesa sets this on every frame; the self-test's
 	 * hardware-proved streams leave it clear so their word counts hold.
 	 */
@@ -617,7 +617,7 @@ struct wc3c_fragment_state {
 	 * only it knows the client's y orientation.  Producer for the encoding
 	 * and for geometry-mode bit 0x00100000 is the vendor's
 	 * __CGValidateFragmentRegisters@00100fb3; see
-	 * findings/phase7_dri/scissor_call_chain_2026-08-07.md.
+	 * See docs/10-fragment-pipeline.md section 10.11.
 	 */
 	int scissor;
 	uint32_t scissor_min;
@@ -749,7 +749,7 @@ static inline uint32_t wc3c_cull_packed_functions(const uint32_t fn[3])
  *
  * 0xc6 is DISCARD THIS FACE, measured: with 0xc6 in both slots a two-unit draw
  * paints nothing at all, and with it in one slot exactly that winding vanishes
- * (wc3dmultitex `cull`, 2026-08-18).
+ * (wc3dmultitex `cull`).
  *
  * WHY THIS EXISTS AS A SEPARATE HELPER, and why the single-unit stream does not
  * use it.  Measured on hardware, same geometry and same state block:
@@ -905,8 +905,7 @@ static inline uint32_t wc3c_point_exec_function(
 
 /*
  * Polygon offset (GL_POLYGON_OFFSET_FILL + glPolygonOffset), the AVP decal
- * bracket.  Semantics from findings/phase7_dri/p4_polygon_offset_semantics_
- * 2026-08-01.md:
+ * bracket.  Semantics from docs/10-fragment-pipeline.md section 10.13:
  *  - the state is ARMED only when fill-offset is enabled AND the parameters
  *    are not both zero (__C3ValidateRasterizationRegisters@001032c4..e5);
  *  - the 0xb9/0x9b output routines are selected by armed AND factor != 1.0
@@ -1088,7 +1087,7 @@ struct wc3c_texture_state {
 	 * draw is simply not a texgen draw).  `prev_texgen_codes` is what the
 	 * previous state carried, so the off-transition can restore the
 	 * no-texgen selectors once (the code registers themselves are inert
-	 * under dwTexCoordFunction 0xa0, the 2026-08-01 bisect, but a stale
+	 * under dwTexCoordFunction 0xa0, per the hardware bisect, but a stale
 	 * register with no enable bit is exactly the class the logic-op leak
 	 * came from, so they are restored anyway).
 	 */
@@ -1097,7 +1096,7 @@ struct wc3c_texture_state {
 };
 
 /* ABI 1.50 texgen function codes, __TC3ValidateTexturing@00138dc4's own values
- * for registers 110..113 (A14 section 1).  The linear modes 0xa9/0xaa stay
+ * for registers 110..113 (docs/09-geometry-engine.md section 9.16).  The linear modes 0xa9/0xaa stay
  * client-side (they are an affine map the HWTL reader keeps native). */
 #define WC3C_TEXGEN_OFF		0xa8u
 #define WC3C_TEXGEN_SPHERE	0xabu
@@ -1738,8 +1737,8 @@ static inline void wc3c_emit_multisample_control(struct wc3c_stream *s,
  *
  * GL semantics live in the CALLER: `planes` are the planes Tomcat dots the RAW
  * VERTEX with -- object space, MVP^T * clip_plane -- because routine 0x24
- * ignores the modelview register (measured, glwcclip 2026-08-30; see
- * findings/phase8_go_wild/A12_user_clip_planes_re_2026-08-30.md section 2).
+ * ignores the modelview register (measured with glwcclip; see
+ * docs/09-geometry-engine.md section 9.7).
  * The words are the vendor's: __TC3ValidateGeometry@001375b6 loads state-frame
  * registers 168..191 (`aEyeClipPlanes[6]`, 0x10854000 | 4n) and sets register 32,
  * dwClipModeFunction, to 0xe4 (0xda when the enable mask is zero) with register
@@ -1888,7 +1887,7 @@ static inline void wc3c_emit_transform(struct wc3c_stream *s, const float *m)
  * The engine derives the fog coordinate in EYE space, i.e. from
  * `|row 2 of this matrix . vertex|`, so this is not redundant with the MVP: the
  * product cannot be taken apart, and a fogged stream without this matrix fogs
- * against a transformed z.  See findings/phase7_dri/handoff_fog_2026-08-22.md.
+ * against a transformed z.  See docs/09-geometry-engine.md section 9.13.
  */
 static inline void wc3c_emit_modelview(struct wc3c_stream *s, const float *m)
 {
@@ -1913,7 +1912,7 @@ static inline void wc3c_emit_modelview(struct wc3c_stream *s, const float *m)
  *
  * proved twice (RHEL3 __TC3ValidateGeometry's aAfInverseTranspose3 copy, and
  * Solaris 10 ogl_ifb_eval_modelview_inv_transpose's [N0 N4 N8 N9 N1 N5 N2 N6
- * N10] over a column-major N) -- A15 section 6.2.  The lit paths send the
+ * N10] over a column-major N) -- docs/09-geometry-engine.md section 9.16.  The lit paths send the
  * IDENTITY through CMD_STATE_NORMALMATRIX in plain row-major order, which the
  * object-space routines demonstrably never read; texgen is the first consumer
  * with a live matrix, so the order matters here and a rotation shows it (the
@@ -2019,8 +2018,8 @@ static inline void wc3c_emit_primitive_raster_state_cull(
 	 * 0x8991 only when an xorg.conf AALineQuality option asked for it, so
 	 * zero is what an unconfigured RHEL3 machine ran.
 	 *
-	 * This driver sent 0x8991 for every smooth line between 2026-08-10 and
-	 * 2026-08-21, adopted because it made line-aa-width pass.  Measured
+	 * This driver once sent 0x8991 for every smooth line, adopted because
+	 * it made line-aa-width pass.  Measured
 	 * side by side with wc-line-smooth-profile, the two modes distribute an
 	 * antialiased line's coverage differently and neither takes a width:
 	 *
@@ -2436,7 +2435,7 @@ wc3c_fragment_needs_depth(const struct wc3c_fragment_state *state)
 
 /*
  * ABI 1.31 fog.  Everything here is the vendor's, from
- * findings/phase7_dri/fog_call_chain_2026-08-21.md.
+ * See docs/09-geometry-engine.md section 9.15.
  *
  * A ramp entry is `level | (level_n - level_{n+1}) << 16`: a 10-bit fog factor
  * (0x3ff = 1.0) with the delta to the next entry in the high half, so the
@@ -2944,7 +2943,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
 	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
-	/* A22: two units set vertex-state mask bit 0x80 exactly as a 3D/cube
+	/* Two units set vertex-state mask bit 0x80 exactly as a 3D/cube
 	 * target does (__TC3ValidateFunctions: `(ef & 0x300) && (ef &
 	 * 0x80600)`), so their row is 0x21 too. */
 	wc3c_put(s, (state->texture == WC_TC_VERTEX_MODE_TARGET_3D ||
@@ -2976,7 +2975,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * THREE OF THE PACKETS ARE TRANSITION-GATED.  `tex->prev_enabled` and
  * `tex->prev_wrap` say what the previous state was, and the gates below
  * reproduce the vendor's exactly
- * (findings/phase7_dri/avp_texture_re_audit_2026-08-01.md, the "exact live
+ * (docs/11-textures.md section 11.6, the "exact live
  * gate" table and the transition ledger):
  *
  *   B  0x1c453002 wrap control  only while a unit is effectively enabled
@@ -2986,7 +2985,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * These reproduce the vendor and are correct, but note that the reason
  * originally recorded here -- that emitting them unconditionally broke an
  * otherwise-proven untextured triangle -- was RETRACTED by
- * p3_texture_sampling_hardware_2026-08-01.md section 1: that symptom was a
+ * docs/11-textures.md section 11.6: that symptom was a
  * probe waiting on the DRAW's source-consumed fence instead of pairing
  * SUBMIT_FINISH with WAIT_RENDER, so it was reading BAR0 mid-render.  The
  * gating stands on the RHEL3 producer evidence alone.
@@ -2995,7 +2994,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
  * already emits every draw, so they stay unconditional.
  *
  * Word-level evidence for every value:
- * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md sections
+ * docs/11-textures.md section 11.6 covers
  * 5a-5i and 8, and the load/use frame of p3_texture_word_level_spec section 7.
  */
 static inline void
@@ -3066,7 +3065,7 @@ wc3c_emit_texture_state_units(
 	    /*
 	     * A mip chain is only meaningful on a target whose slots are levels.
 	     * Cube maps spend their slots on the six faces (see the [face][level]
-	     * note in findings/profile/mipmap_lod_re_2026-08-19.md), so refuse the
+	     * note in docs/11-textures.md section 11.8), so refuse the
 	     * combination outright rather than emit a header whose bits mean two
 	     * different things at once.
 	     */
@@ -3309,11 +3308,11 @@ wc3c_emit_texture_state_units(
 		 *
 		 * The cube header is the vendors' consecutive layout (RHEL3
 		 * frame mask 0x3f -> 0x620001f8; Solaris 0x622001ff), faces in
-		 * +X,-X,+Y,-Y,+Z,-Z order, one per slot.  Until 2026-08-31 it
+		 * +X,-X,+Y,-Y,+Z,-Z order, one per slot.  An earlier version
 		 * was 0x62888888 -- our own dump misread as a Solaris capture --
 		 * whose bits 19/23 sent faces 4 and 5 to the colour key and
-		 * CG_TXTSETUPCTRL (D2); hardware-gated fix in C3
-		 * (GL13_C3_cubemap_2026-08-31.md).  Cubes are single-level on
+		 * CG_TXTSETUPCTRL; the fix was hardware-gated
+		 * (docs/11-textures.md section 11.7).  Cubes are single-level on
 		 * this silicon -- Solaris forces the cube's max-level field to 0
 		 * and allocates texel*W*H*6 -- so the slots carry faces, never a
 		 * chain, and Mesa diverts mipmapped-cube draws.
@@ -3420,7 +3419,7 @@ wc3c_emit_texture_state_units(
 	 * 00139325 is the arm a plain textured draw takes, so they are genuinely
 	 * on the vendor's path and this driver has never written those registers.
 	 *
-	 * They were implemented and then removed: a hardware bisect on 2026-08-01
+	 * They were implemented and then removed: a hardware bisect
 	 * showed the textured quad samples every texel correctly WITHOUT them once
 	 * the sampler's `configuration` word carries the real extents, so they are
 	 * not required for the bounded 2D/RGBA8/no-texgen/identity-matrix case.
@@ -3472,7 +3471,7 @@ wc3c_emit_texture_state_units(
 		/*
 		 * The off-transition, texture still on: restore the no-texgen
 		 * codes once.  Register 51 below already returns to 0xa0, under
-		 * which the hardware consults neither block (the 2026-08-01
+		 * which the hardware consults neither block (the
 		 * bisect), but a stale register with no enable bit is the
 		 * logic-op leak's class, so the codes are put back explicitly.
 		 */
@@ -3519,7 +3518,7 @@ wc3c_emit_texture_state_units(
 		 * 0xa4 for exactly "S and T generated, same mode, identity
 		 * matrix" -- for the modes this ABI takes, the sphere pair --
 		 * and 0xa5, the general form that consults registers 110..113,
-		 * for every other combination (A14 section 1).
+		 * for every other combination (docs/09-geometry-engine.md section 9.16).
 		 */
 		wc3c_put(s, tex1 ? 0x000000a6u :
 			 !enabled ? 0x00000000u :
@@ -3552,7 +3551,8 @@ wc3c_emit_texture_state_units(
 	 * __TC3VertexFunctionTable[mask | 0x40] = 0x21 either way.
 	 *
 	 * ABI 1.50: one unit with any texgen sets the same bit
-	 * (`(ef & 0x300) == 0x100 && (ef & 0x1f000)`, A14 section 1), so a
+	 * (`(ef & 0x300) == 0x100 && (ef & 0x1f000)`, docs/09-geometry-engine.md
+	 * section 9.16), so a
 	 * texgen draw takes 0x21 whatever the target.
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
@@ -3639,7 +3639,7 @@ wc3c_emit_texture_state(struct wc3c_stream *s,
 /*
  * Polygon offset, the exact __C3ValidateRasterizationRegisters /
  * __TC3ValidateRasterization / __TC3ValidateFunctions production
- * (findings/phase7_dri/p4_polygon_offset_semantics_2026-08-01.md):
+ * (docs/10-fragment-pipeline.md section 10.13):
  *
  *   {0x61000080, mode}          Cougar register 7, polygon raster mode; bit
  *                               0x800000 = offset armed (smooth/stipple off,
@@ -3752,7 +3752,7 @@ static inline void wc3c_emit_polygon_offset_state(
 /*
  * ABI 1.33: the polygon stipple, the exact
  * __C3ValidateRasterizationRegisters@001032c4 / __TC3ValidateRasterization@00138ccf
- * production (findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md):
+ * production (docs/10-fragment-pipeline.md section 10.12):
  *
  *   {0x61000080, mode}            Cougar register 7; the stipple field is
  *                                 0x400ffc00 -- bit 30 enable, bits [14:10] and
@@ -4113,7 +4113,7 @@ static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,
  * stride are the vendor's layout calculators' (texcoord at 0, colour at +8,
  * position last).  Execution selector and packed-vertex selector are
  * unchanged from the ST case: alpha enters neither the vertex-state mask nor
- * any function selector (findings st_rgba_vertex_layout_2026-08-01.md).
+ * any function selector (docs/08-command-stream.md section 8.10).
  */
 static inline void wc3c_emit_triangles_st_rgba(struct wc3c_stream *s,
 					       const float *vertices,
@@ -4164,7 +4164,7 @@ static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
  * The packed vertex cannot: its four-component texcoord code is one PROJECTIVE
  * (s,t,r,q), measured on hardware as one half-texture transition across a quad
  * at q=1 and three at q=0.5, with unit 1 getting no per-vertex coordinate at all
- * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).  So
+ * (docs/11-textures.md section 11.11).  So
  * this transcribes what the vendor's own two-unit producer
  * __TCDrawArraysGeneric@0016e992 emits, in its order: unit 0's coordinate, unit
  * 1's coordinate, colour, position -- one command each, every vertex.
@@ -4349,7 +4349,7 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
  */
 /*
  * ABI 1.44: fixed-function lighting, the vendor's object-space directional
- * form (findings/phase8_go_wild/A15_lighting_re_2026-08-30.md).
+ * form (docs/09-geometry-engine.md section 9.11).
  *
  * `dir` is the unit vector TOWARDS the light and `half` the unit half vector
  * normalize(dir + (0,0,1)), both in OBJECT space -- what __CGValidateLighting
@@ -4424,7 +4424,7 @@ struct wc3c_lighting_state {
 	 */
 	int two_sided;
 	/*
-	 * EXPERIMENT (A20 section 2): GL_SEPARATE_SPECULAR_COLOR.  The Cougar
+	 * GL_SEPARATE_SPECULAR_COLOR (docs/09-geometry-engine.md section 9.14).  The Cougar
 	 * lighting stage's D0 word is 0x600 normally and 0x80000600 when the
 	 * specular is kept separate under texturing -- RE'd long ago, never
 	 * sent.  Setting it asks the engine to add its own specular AFTER the
@@ -4444,7 +4444,8 @@ struct wc3c_lighting_state {
 	float shininess;
 };
 
-/* Routine ids of the lit rows of __TC3VertexFunctionTable (A15 section 3). */
+/* Routine ids of the lit rows of __TC3VertexFunctionTable
+ * (docs/09-geometry-engine.md section 9.3). */
 #define WC3C_EXEC_FUNCTION_LIT		0x12u
 #define WC3C_EXEC_FUNCTION_LIT_TEX	0x13u
 #define WC3C_EXEC_FUNCTION_LIT_CULL	0x18u
@@ -4488,7 +4489,8 @@ static inline int wc3c_color_material_mask_valid(uint32_t mask)
  * column 2 -- ambient (id 5, rgb), diffuse (6, rgba), specular (7, rgb),
  * emission (8, rgb), shininess (9) -- the ids GL_SPECULAR (0x1202) and
  * GL_EMISSION (0x1600) select in __glMaterialfv_Current@000830ef and Solaris'
- * ogl_ifb_eval_materialfv.  Measured on hardware (A15 section 7.2): the
+ * ogl_ifb_eval_materialfv.  Measured on hardware
+ * (docs/09-geometry-engine.md section 9.12): the
  * ambient register multiplies the scene ambient, the diffuse the N.L term,
  * the specular the light's specular words scaled by (N.H)^shininess and
  * gated on N.L, and the emission is added as it is.
@@ -4691,7 +4693,8 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 		    (i & 1u) ? 0x00000083u : 0x00000081u);
 	wc3c_end(s);
 
-	/* Register 45: lit is 0xbd, textured lit 0xbf (A5/A7 rule, lit term). */
+	/* Register 45: lit is 0xbd, textured lit 0xbf (the vertex-output rule,
+	 * docs/09-geometry-engine.md section 9.10, lit term). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
 	wc3c_put(s, textured ? 0x000000bfu : 0x000000bdu);

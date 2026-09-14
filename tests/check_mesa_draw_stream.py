@@ -17,7 +17,7 @@ transform, baseline state and trailer are the literal hardware-proved words.
 Everything whose shape depends on driver state is COMPOSED here from the rules
 the vendor's validators were traced to -- the fragment frame, its dependent
 vertex modes, the primitive's begin word and the vertex stride.  Those four were
-frozen word lists until 2026-08-18, and they went stale: ABI 1.20's
+frozen word lists, and they went stale: ABI 1.20's
 destination-alpha pair, the multitexture routing word and the split of the
 vertex modes into their own typed entry each added a word the lists did not
 have, and the gate reported 14 failures against a driver that was correct.  A

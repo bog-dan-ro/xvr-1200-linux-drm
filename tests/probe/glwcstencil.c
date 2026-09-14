@@ -48,7 +48,7 @@
  *      env WILDCAT_NATIVE=1 DISPLAY=:1 WILDCAT_STENCIL=1 \
  *      /root/wildcat/probe/glwcstencil
  *
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 3, 4, 6 and 7.
+ * docs/10-fragment-pipeline.md section 10.7 sections 3, 4, 6 and 7.
  */
 #include <GL/gl.h>
 #include <GL/glx.h>

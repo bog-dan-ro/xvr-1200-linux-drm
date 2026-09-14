@@ -5,7 +5,7 @@
  *
  * The vendor selects a dedicated Tomcat routine (0x24) whenever a user clip
  * plane is enabled and hands the planes over in EYE space
- * (findings/phase8_go_wild/A12_user_clip_planes_re_2026-08-30.md).  What that
+ * (docs/09-geometry-engine.md section 9.7).  What that
  * routine dots the planes with is the open question the probe exists for: it
  * draws one full-screen quad at a known eye distance with ONE plane enabled and
  * reads pixels on both sides of the plane.  A plane is chosen so that the three

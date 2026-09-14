@@ -190,9 +190,10 @@ const struct hwmon_chip_info wc_hwmon_chip = {
  *
  * POLLED (thermal_irq=0, the reference arm): read the LM75 once a second and
  * apply the 70/65 C trip in software, leaving the sensor's firmware-programmed
- * T_os and T_hyst untouched.  This is what the driver did before 2026-08-29.
+ * T_os and T_hyst untouched.  This is what the driver did before the
+ * interrupt-driven guard below.
  *
- * INTERRUPT-DRIVEN (thermal_irq=1, the default since 2026-08-29): reproduce the
+ * INTERRUPT-DRIVEN (thermal_irq=1, the default): reproduce the
  * vendor mechanism.
  * jfb_thermal_arm@001266b0 writes T_hyst = 0x4100 (65.0 C), T_os = 0x4600
  * (70.0 C) and config = 0x02, then sets WC_I2C_SENSOR_INT_EN; the LM75's OS pin

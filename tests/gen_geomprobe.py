@@ -5,7 +5,7 @@ tests/x11scancheck for validating scanout integrity WITHOUT X.
 geomprobe.py (run on the blade) writes a deterministic full 1920x1080 frame
 plus 300 glyph-sized rects through /dev/fb0 (the driver's deferred-io ->
 DMA-ring scanout path), reads IMAGE0 back over BAR0 resource0, and byte-
-compares. Used 2026-07-19 to prove raw 2D image-write DMA lands byte-exact
+compares. Used to prove raw 2D image-write DMA lands byte-exact
 under the resident full geometry ucode (ucode=2): 0/1260 samples bad.
 
 Usage:

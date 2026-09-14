@@ -34,7 +34,8 @@ static void wc_convert_rect(struct wildcat_device *wc, const void *src,
 /* Truecolor: copy the damaged clip of the XRGB8888 source into IMAGE0 —
  * SINGLE buffer (post-fast-clear IMAGE1 is not scanned, hw-proven), linear,
  * stride_px * 4 bytes/line. Each source word is read CPU-NATIVE (fbcon fills
- * its palette host-native — the proven M6 endian model, see wc_convert_rect).
+ * its palette host-native — the proven endian model
+ * (docs/04-display-and-modeset.md section 4.4), see wc_convert_rect).
  *
  * Channel order: the scanout pixel is RED-LOW — memory bytes [R,G,B,X].
  * Ground truth: Solaris X TrueColor masks R=0x0000ff G=0x00ff00 B=0xff0000
@@ -94,7 +95,7 @@ static void wc_flush_rect32(struct wildcat_device *wc,
  * FAILED — see findings). Two ways to satisfy that:
  *  - heal=1: write the rows to buffer 0 (one PIO pass), then broadcast into
  *    buffer 1 with a single JFB engine screen->screen copy of the same rows.
- *    The engine writes BOTH WID buffers from one source read (hw-proven M6).
+ *    The engine writes BOTH WID buffers from one source read (hardware-proven).
  *  - heal=0: the proven CPU mirror — memcpy_toio the rows to both buffers.
  */
 static void wildcat_flush_rect(struct wildcat_device *wc,
@@ -293,7 +294,8 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 		wc_write_gsr(wc, wc->gsr_main);
 
 		/*
-		 * A8: retire any outstanding GL fast-clear TAG before this
+		 * Retire any outstanding GL fast-clear TAG (the hardware fast
+		 * clear, docs/10-fragment-pipeline.md section 10.17) before this
 		 * modeset.  The modeset fast-clear below reinitialises the very
 		 * control planes a tag lives in, so a tag left armed across it
 		 * describes planes that no longer mean what it assumed.  This is
@@ -462,7 +464,7 @@ static int wildcat_conn_get_modes(struct drm_connector *connector)
 
 	/* No EDID (bus dead / ancient monitor): the pre-EDID behaviour.
 	 * 1920x1080@60 (148.5MHz, exact PLL hit M44/N4/P1*P2=5) is the
-	 * vendor default on this monitor (Solaris 10 prconf, sol10.txt)
+	 * vendor default on this monitor (Solaris 10 prconf output)
 	 * and fits the CPU window with room to spare (10B/px = 22.1MB). */
 	count = drm_add_modes_noedid(connector, 1920, 1200);
 	drm_set_preferred_mode(connector, 1920, 1080);

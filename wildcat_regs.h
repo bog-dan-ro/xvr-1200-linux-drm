@@ -12,9 +12,9 @@
  * source of truth for the register map and the proven command-stream framing.
  *
  * Every value here is backed by hardware evidence — see
- *   findings/phase2_jfb_register_map.md          (register offsets)
- *   findings/phase3_command_stream/              (JFB 2D packet framing/opcodes)
- *   findings/phase5_display/                     (CLUT / DPMS / scanout layout)
+ *   docs/02-register-map.md                      (register offsets)
+ *   docs/05-2d-engine.md                         (2D packet framing/opcodes)
+ *   docs/04-display-and-modeset.md               (CLUT / DPMS / scanout layout)
  * Do NOT add a register or opcode here without a citable source.
  */
 #ifndef _WILDCAT_REGS_H_
@@ -45,7 +45,7 @@
 #define WC_DPMS_STATE	0x80e4	/* 0=off 1=suspend 2=standby 3=on */
 #define WC_DPMS_ON	3
 
-/* CSR (WC_STATUS) vblank handshake bits (M5 CMC write window) */
+/* CSR (WC_STATUS) vblank handshake bits (the CMC write window) */
 #define WC_STATUS_VRT_EN	0x00010000	/* enable vblank flag */
 #define WC_STATUS_VRT_PEND	0x01000000	/* vblank pending (w1c) */
 #define WC_STATUS_PAUSE_PEND	0x10000000	/* paused-DMA pending (w1c) */
@@ -59,8 +59,7 @@
  * which it then peeks out of word 0x2013, up to ten words, re-reading CG_CSR
  * between each. Word 0x2012 is printed as "Cougar:%ld Last Valid Header".
  * All three from WCReadProcStatus@0x27362 in the RHEL3 wildcat_driver.o
- * (findings/registers.md "Status/diagnostic registers & bit decodes";
- * findings/phase2_register_map_from_wcdumpregs.md names 0x2012
+ * (docs/02-register-map.md, the status and diagnostic registers; it names 0x2012
  * __CG_REG_LAST_VALID_REQUEST_HEADER).  BAR1 byte offset == word index * 4.
  *
  * NOTE the vendor re-routes the GSR to ONE cougar (0x101 << i | 0x10f0000)
@@ -74,14 +73,14 @@
 /* Scanout-position readbacks.  Both are named in the vendor's own register dump
  * (WCDumpRegs / WCReadProcCougarReg -- __CG_REG_FRAME_LINE and
  * __CG_REG_MULTIVIEW_DRAW_STATISTICS), which is what makes them safe to read;
- * see findings/phase2_register_map_from_wcdumpregs.md.
+ * see docs/02-register-map.md.
  *
  * 0x2059 is READ-ONLY: nothing in nine vendor binaries writes it.  Its layout is
  * decoded from the kernel's CGFrameTracking@0x3bcda arithmetic, calibrated by
  * CGBeginFrameTracking@0x22196 which fills nFrameLC from dwCachedVBlankEndP5
  * (total lines per frame) and nVerticalBlankLC from dwCachedVBlankWidthP5 --
- * so the units are SCANLINES.  findings/phase8_go_wild/R1_name_only_registers_2026-08-22.md
- * section 3.  Bits [31:21] are unproven.
+ * so the units are SCANLINES (docs/02-register-map.md section 2.15).
+ * Bits [31:21] are unproven.
  *
  * WARNING: do NOT copy CGFrameTracking's routing.  It reads 0x2059 under GSR
  * 0x010f01ff, which is FATAL on the XVR-1200 -- that routing makes the 0x6000
@@ -105,9 +104,9 @@
  * Sources: /solaris9/jfb jfb_load_sync_regs@0x120d04, jfb_video_layout,
  * jfb_multiview_init, DetermineConfiguration3 (all decompiled + the computed
  * values verified byte-exact against the live OBP-programmed XVR-1200 —
- * findings/phase5_display/phase5_modeset_impl_spec.md).  BAR1 byte offset ==
+ * docs/04-display-and-modeset.md section 4.9).  BAR1 byte offset ==
  * CG word index * 4 throughout (display window regs carry the CG_* names of
- * findings/registers.md; a few are unnamed in every binary and stay numeric).
+ * docs/02-register-map.md; a few are unnamed in every binary and stay numeric).
  */
 #define WC_CG_GSR		0x8040	/* 0x2010 subsystem routing */
 #define WC_CG_RESOLVER		0x805c	/* 0x2017 CG_RESOLVER_CONTROL */
@@ -185,8 +184,7 @@
  * write would OR hardware status back into a load-enable mask, which is
  * strictly worse than the faithful replay.  What 0x01010005 MEANS is still
  * open; strap echo, write echo, data echo and any in-binary constant are all
- * refuted.  See findings/phase8_go_wild/V1b_item13_item1_pll_strobe_and_
- * inforec_view_2026-08-29.md and V1b_hardware_reads_2026-08-29.md.
+ * refuted.  See docs/02-register-map.md section 2.16.
  *
  * Index trap: DDX pRegisters[0x1030] is 0x40c0, but jfb pCougarRegs[0x1030] is
  * 0x60c0 -- different bases, same index.
@@ -206,7 +204,7 @@
  * land on their known addresses).  The same four bytes also compose
  * dwTextureMemoryControl = reg[0x2026] = CG_TEXTURE_MEMORY_CONTROL, whose bits
  * [31:28] are this very nibble.
- * findings/phase7_dri/texture_residency_call_chain_2026-08-07.md section 5.
+ * docs/11-textures.md section 11.3.
  */
 #define WC_STRAP_TEXMEM		0x32e0	/* (v >> 2) & 0xf -> texture memory size */
 
@@ -253,7 +251,7 @@
  * or bit 5 is read-only and the arm/disarm pair is inert.  A read/write/
  * read-back on the live board decides it; the sticky mechanism in
  * struct wc_i2c_bus makes us correct either way.
- * findings/phase6_kms/thermal_interrupt_re_2026-08-28.md */
+ * docs/03-probe-init-and-safety.md section 3.10 */
 #define WC_I2C_SENSOR_OS	0x00000010	/* LM75 OS pin level (read) */
 #define WC_I2C_SENSOR_INT_EN	0x00000020	/* jfb_thermal_arm sets, disarm clears */
 
@@ -278,7 +276,7 @@
 #define WC_LM75_CONF_ARM	WC_LM75_CONF_INTR_MODE
 
 /* Colour-mode (CMC) descriptors for CG_COLOR_MODE_CTRL0..3 (0x809c/a0/a4/a8).
- * HW-PROVEN 2026-07-10 (findings/phase5_display/phase5_truecolor_impl_spec.md):
+ * HW-PROVEN (docs/04-display-and-modeset.md section 4.4):
  * after the engine fast-clear (wc_fast_clear below) both IMAGE descriptors give
  * identical clean single-sample 32bpp scanout from IMAGE0. Write ALL FOUR slots
  * so the per-pixel WID tag is irrelevant. */
@@ -290,10 +288,10 @@
 #define WC_CMC_CONSOLE2		0x00160792	/* LUT-routed 24-bit image */
 #define WC_CMC_CONSOLE3		0x00160550	/* 8bpp gray overlay */
 
-/* GSR (0x8040) safety.  Fresh-boot XVR-1200 value is 0x010f0103 (measured again
- * 2026-08-29: 0x8040 reads 0x010f0103) and it is what scanout rests under.
+/* GSR (0x8040) safety.  Fresh-boot XVR-1200 value is 0x010f0103 (measured:
+ * 0x8040 reads 0x010f0103) and it is what scanout rests under.
  *
- * ⚠ CORRECTED 2026-08-29.  This comment used to read "NEVER write 0x010f01ff …
+ * ⚠ CORRECTED.  This comment used to read "NEVER write 0x010f01ff …
  * it makes the 0x6000 FIFO bounce host writes".  The prohibition was too broad
  * and was contradicted by this very driver: wc_modeset() writes 0x010f01ff and
  * then writes WC_PY_INTERLACE under it (wildcat_modeset.c), and again writes it
@@ -308,7 +306,7 @@
  *     Do not CPU-store to the FIFO command port at BAR1 0x6000 + 0
  *     (WC_JFB_ENGINE) while 0x010f01ff is installed.  Restore gsr_main first.
  *
- * The 2026-07-10 panic was a fast-clear packet pushed word-by-word into
+ * The panic that proved this was a fast-clear packet pushed word-by-word into
  * BAR1+0x6000 offset 0 (afar 0x7f700106000, "Bus error response from system
  * bus").  The vendor never does that: in /solaris9/jfb every Init3 store into
  * this window is DISPLACED (`stw g4,[o3+0x40]`, `stw i1,[o3+0x10]`) and there
@@ -317,8 +315,8 @@
  *
  * Consequence worth knowing: Init3's 0x6000-window writes are all of the
  * displaced kind, so the vendor machine-start sequence is NOT excluded by this
- * rule.  findings/phase5_display/phase5_truecolor_re.md §PANIC and the
- * 2026-08-29 GSR resolution. */
+ * rule.  See docs/01-hardware-overview.md section 1.10 and
+ * docs/04-display-and-modeset.md section 4.2. */
 /* The routing word's fixed upper part and its per-Cougar write-enable bits:
  * every routing this tree installs is WC_GSR_ROUTE_BASE | <select>, where the
  * debugfs instrument (wildcat_main.c) selects ONE Cougar with 0x101 << i and
@@ -330,10 +328,10 @@
 #define WC_GSR_BOOT		0x010f0103
 
 /* ---- DMA engine + interrupts ---------------------------------------------
- * RE: findings/phase6_kernel/phase6_dma_ring_irq_spec.md (Linux RHEL3
+ * RE: docs/06-dma-and-memory.md sections 6.2 and 6.5 (Linux RHEL3
  * WCInterruptRoutine/WCQueueDmaDescriptor + Solaris jfb ifb_dma_* cross-check).
  *
- * VENDOR NAMES, added 2026-08-28.  CLAUDE.md says register names come from the
+ * VENDOR NAMES.  Register names come from the
  * binary, and these do: the RHEL3 kernel driver's own /proc dump
  * WCReadProcRegisters@0002862b (/clean/rhel3_wildcat_kernel_driver) reads word
  * 0xc00 (= byte 0x3000) and prints it as "PY_CSR:", then names every bit; it
@@ -353,7 +351,7 @@
  * byte); bit 7 = "interrupt asserted" summary (vendor INT_ACTIVE) - the
  * shared-IRQ "is it ours" gate.
  *
- * W1C, precisely (corrected 2026-08-28; this comment used to say a flat
+ * W1C, precisely (corrected; this comment used to say a flat
  * "bits 16..23 are W1C" and that is more than the binaries show):
  *   bits 16..18 and 20..22  - EVIDENCED W1C. ifb_dma_intr@001156f8 acknowledges
  *     them by writing them back as 1: the mask 0x770000 is built at 00115704
@@ -393,7 +391,7 @@
  * (LM75 OS pin, WC_I2C_SENSOR bit 4) and jfb_monitor_intr (flat-panel connect,
  * 0x31c0 bit 1).  Both readings are citable and we do NOT invent a resolution:
  * the vendor NAME is INT_TOMCAT, the vendor USE on this board includes thermal.
- * findings/phase6_kms/thermal_interrupt_re_2026-08-28.md. */
+ * docs/03-probe-init-and-safety.md section 3.10. */
 #define WC_INTR_TOMCAT		0x00800000	/* INT_TOMCAT; jfb's thermal/monitor group */
 #define WC_INTR_THERMAL		WC_INTR_TOMCAT	/* historical alias, same bit */
 #define WC_INTR_EN(status)	((u32)(status) << 8)
@@ -404,13 +402,13 @@
 /*
  * PY_GRFSTAT (register index 0xc05): low 10 bits = the graphics input-FIFO
  * word count, where 0x100 is the EMPTY baseline -- the vendor's ubiquitous
- * `(v & 0x3ff) != 0x100` idle spin (findings/registers.md), and one rung of
+ * `(v & 0x3ff) != 0x100` idle spin (docs/02-register-map.md), and one rung of
  * the drain ladder TCProcessRequestBuffer runs before touching engine state
  * (all-DMAs-complete -> FIFO empty -> status 0x8000 -> reg[0x1004]&4).  The
  * queued swap's release check needs it: a reaped ring only says the DMA
  * engine consumed the source; command words can still sit in this FIFO, and
  * a display-select FILL entering behind them clobbers the in-flight raster
- * state (eglgbmswap frame 2 lost its top rows, 2026-08-31).
+ * state (eglgbmswap frame 2 lost its top rows).
  */
 #define WC_PY_GRFSTAT		0x3014
 #define WC_GRFSTAT_IN_MASK	0x3ffu
@@ -418,7 +416,7 @@
 /*
  * The vendor drain ladder's LAST rung, reg[0x1004] in the RHEL3 kernel's
  * index space = BAR offset 0x4010: bit 2 set = idle.  Probe-read twice on
- * this board 2026-09-01 (0x00000c05 both times).  The other three rungs
+ * this board (0x00000c05 both times).  The other three rungs
  * (DMA parked, GRFSTAT input FIFO empty, WC_STATUS_DONE) can ALL read idle
  * while a rasterizer sweep is still in flight -- a bottom-up clear released
  * against was cut mid-sweep (eglgbmswap frame 2) -- so a hold release
@@ -457,7 +455,7 @@
 #define WC_BLT_BACKWARDS_Y	(0x08 | 0x02)
 #define WC_BLT_BACKWARDS_X	(0x04 | 0x01)
 /* The screen-to-screen copy packet's two fixed words, from the DDX's
- * WCSubsequentScreenToScreenCopy (findings/phase3_command_stream/
+ * WCSubsequentScreenToScreenCopy (docs/05-2d-engine.md section 5.9;
  * phase3_ddx_2d_commands.md): the ImageFromTexture-class blit-mode prefix and
  * the RasterizePoint-class dispatcher that takes the WC_BLT_* direction. */
 #define WC_JFB_BLIT_MODE	0x2200010d
@@ -474,7 +472,7 @@
 /* ---- JFB 2D command engine (PIO) ----------------------------------------- */
 
 /* Poll WC_STATUS.DONE. Returns the remaining loop count (nonzero) on success,
- * 0 on timeout. Proven M3 path (findings/phase3_command_stream). */
+ * 0 on timeout. Proven path (docs/05-2d-engine.md). */
 static inline int wc_rop_wait(void __iomem *regs)
 {
 	int i;
@@ -527,7 +525,7 @@ static inline void wc_2d_machine_state_jfb(void __iomem *regs)
  * primitive descriptor + coords + end framing. The engine operates on the
  * logical framebuffer, so a single op updates BOTH WID scanout buffers (no
  * checkerboard, no 2x mirror needed). Opcodes/framing constants are proven on
- * silicon (findings/phase3_command_stream/phase3_opcode_table.md; independently
+ * silicon (docs/08-command-stream.md section 8.4; independently
  * confirmed by NetBSD wcfb_rop_jfb / OpenBSD ifb).
  *
  * (sx,sy)->(dx,dy) copy a w*h rectangle in *screen coordinates*; for a fill,
@@ -636,25 +634,25 @@ static inline void wc_copy_jfb(void __iomem *regs, int sx, int sy,
 /* Engine FAST-CLEAR — (re)initialises the hidden per-pixel sample/WID/buffer
  * tag planes that the CPU cannot address. REQUIRED once after every modeset
  * before 32bpp IMAGE-plane scanout: without it the tags still describe OBP's
- * console layout and the image scans out as tile-alternating garbage (the M5
+ * console layout and the image scans out as tile-alternating garbage (the
  * "checkerboard"). After it, scanout reads IMAGE0 ONLY, single-sample,
- * CPU-linear — no dual-buffer mirroring at 32bpp. HW-PROVEN 2026-07-10.
+ * CPU-linear — no dual-buffer mirroring at 32bpp. HW-PROVEN.
  *
  * Packet = RHEL3 DDX WCClearFrameBuffer payload (CG_PLSCTRL := 0x98 fast-clear
  * mode, full-screen Rectangle2D, CG_PLSCTRL := 0x02000104 normal-mode restore)
- * wrapped in the proven M3/Solaris SPR/SPLR routing framing.
+ * wrapped in the proven Solaris SPR/SPLR routing framing.
  * Caller must wc_rop_wait() before and after, like wc_rop_jfb().
  * ⚠ Only send with GSR at a known-good routing (boot value WC_GSR_BOOT);
  * a mis-routed FIFO write is a fatal machine check, not an error return.
  *
  * `w << 16` is a TILE PITCH, not a "clear width" (the description this driver
- * and findings/registers.md both used to carry).  The bank-0x64 pair loads
+ * and docs/02-register-map.md both used to carry).  The bank-0x64 pair loads
  * CG_PLSCTRL then CG_ACCUMBUFBASE, and the second operand is the Solaris base
  * encoding pixelPB = (pitchTiles32 << 16) | (offPc >> 14) with a zero offset
  * (solaris9_3d_clean_re_packet_trace.tsv:30) — `w` is 0x20 for 1280x1024 on two
  * Cougars, i.e. 32 tiles of 32 pixels.  So this is a pixel-buffer base+pitch,
  * exactly what the register map says CG_ACCUMBUFBASE takes, and the bit-10
- * "anomaly" of unused_cougar_registers_2026-08-21.md was our own mislabel:
+ * "anomaly" in the never-driven register audit was a mislabel:
  * the map stands (00_COMMON.md section 3.3). */
 static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
 				 int ncougars)
@@ -688,7 +686,7 @@ static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
 /* ---- CLUT ---------------------------------------------------------------- */
 
 /* Pack a CLUT entry from 10-bit channels: (B<<20)|(G<<10)|R. Matches the
- * e3d/fbdev encoding (findings/phase5_display). */
+ * e3d/fbdev encoding (docs/04-display-and-modeset.md). */
 static inline u32 wc_clut_pack(u32 r10, u32 g10, u32 b10)
 {
 	return ((b10 & 0x3ff) << 20) | ((g10 & 0x3ff) << 10) | (r10 & 0x3ff);

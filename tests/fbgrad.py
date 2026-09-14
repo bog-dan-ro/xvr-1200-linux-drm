@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # fbgrad.py — draw a full-screen XRGB8888 gradient via /dev/fb0 (the DRM fbdev
 # emulation), exercising the wildcat_kms truecolor flush path end-to-end
-# (fb write -> shadow -> damage flush -> IMAGE0). First run 2026-07-10:
+# (fb write -> shadow -> damage flush -> IMAGE0). First run :
 # user-confirmed crystal-clear gradient through the DRIVER path (v0.3).
 #
 # Pixels are written CPU-NATIVE (big-endian '>I' on sparc64): the driver reads

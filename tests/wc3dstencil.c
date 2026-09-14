@@ -30,7 +30,7 @@
  * Run only with:
  *   display_target=1 double_buffer=0 pbuffer_clear=0
  *
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md sections 3, 4, 6 and 7.
+ * docs/10-fragment-pipeline.md section 10.7 sections 3, 4, 6 and 7.
  */
 #define _GNU_SOURCE
 #include <endian.h>

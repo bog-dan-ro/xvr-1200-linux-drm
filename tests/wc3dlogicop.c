@@ -29,7 +29,7 @@
  * Run only with:
  *   display_target=1 double_buffer=0 pbuffer_clear=0
  *
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 1.
+ * docs/10-fragment-pipeline.md section 10.7 section 1.
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -262,7 +262,7 @@ static int finish_draw(uint64_t draw_sequence)
  * The ordered engine read, not a BAR0 load: a drained ring means the command
  * was consumed, not that the rasterizer's writes are visible to a PCI read.
  * (See DRM_WILDCAT_FEATURE_READBACK's comment and
- * findings/.../colour-readback-is-an-engine-op.)
+ * the documentation set in docs/)
  */
 static int read_probe(uint32_t *out)
 {

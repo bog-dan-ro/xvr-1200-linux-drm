@@ -436,7 +436,7 @@ static int build_draw(int textured)
 
 /*
  * ABI 1.53: the two-unit fogged stream, measured against the one-unit fogged
- * reference.  MEASURED 2026-09-02 under an experiment param: the vendor's
+ * reference.  MEASURED  under an experiment param: the vendor's
  * target rewrite to 0x70000 (__TC3ValidateFunctions, for two units + fog +
  * depth test + a single-level equal-filter texture -- exactly this state)
  * drew IDENTICALLY to the unrewritten 0x60000|0x20 with the proven 2+2 layout,

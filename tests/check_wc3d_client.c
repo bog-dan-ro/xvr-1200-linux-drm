@@ -660,7 +660,7 @@ int main(void)
 
 	/*
 	 * P3 texture sampling.  Every constant below is cited word-by-word in
-	 * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md
+	 * docs/11-textures.md section 11.6
 	 * sections 5a-5i, 8 and 9.
 	 */
 	{
@@ -759,7 +759,7 @@ int main(void)
 
 	/*
 	 * ABI 1.24 -- both units in one pass.  Every constant is cited in
-	 * findings/phase7_dri/multitexture_call_chain_2026-08-17.md; the vertex
+	 * docs/11-textures.md section 11.11; the vertex
 	 * LAYOUT is the one hypothesis under test there (section 9).
 	 */
 	{
@@ -1131,9 +1131,9 @@ int main(void)
 	{
 		/*
 		 * The three transition-gated packets.  The vendor's own gates are
-		 * in avp_texture_re_audit_2026-08-01.  (The claim that emitting
+		 * in avp_texture_re_audit_.  (The claim that emitting
 		 * them unconditionally broke a proven untextured triangle was
-		 * retracted by p3_texture_sampling_hardware_2026-08-01 section 1 --
+		 * retracted by p3_texture_sampling_hardware_ section 1 --
 		 * that was a probe fence bug.  The gates stand on the RHEL3
 		 * producer evidence.)
 		 */
@@ -1254,7 +1254,7 @@ int main(void)
 		{
 			/* Textured + vertex alpha: 9-float ST_RGBA vertices.
 			 * IVA 0x70014400 is the vendor's own V3fC4fT2f literal
-			 * (findings st_rgba_vertex_layout_2026-08-01.md). */
+			 * (findings docs/08-command-stream.md section 8.10). */
 			static const float st_rgba_vertices[27];
 			uint32_t tri_start = stream.count;
 
@@ -1364,7 +1364,7 @@ int main(void)
 	 * Polygon stipple, ABI 1.33.  Word-exact against the
 	 * __C3ValidateRasterizationRegisters@001032c4 /
 	 * __TC3ValidateRasterization@00138ccf production; see
-	 * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
+	 * docs/10-fragment-pipeline.md section 10.12
 	 */
 	{
 		struct wc3c_polygon_stipple_state stip;

@@ -33,7 +33,7 @@ void wc_3d_context_init(struct wildcat_device *wc)
 }
 
 /*
- * Re-plan the sole milestone pbuffer after each modeset.  The display driver
+ * Re-plan the sole pbuffer after each modeset.  The display driver
  * owns the whole device and there is no client-visible VRAM allocator, so this
  * one range is a real kernel reservation: it starts after every programmed
  * display/depth/stencil/invalid span and is bounded by BAR0.
@@ -292,7 +292,8 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 }
 
 /*
- * A8 ladder steps 3-5.  Builds ONE self-retiring submission on the live display
+ * Fast-clear ladder steps 3-5 (docs/10-fragment-pipeline.md section 10.17).
+ * Builds ONE self-retiring submission on the live display
  * target: preamble, then the selected fast-clear frames, then the preamble
  * again to restore the dynamic state the frames changed (exactly as the
  * ordinary clear does).  Every mode ends with the QUIESCE frame, so the tag is
@@ -469,8 +470,8 @@ int wc_3d_build_fastclear_probe_locked(struct wildcat_device *wc, __le32 *dst,
 		 * survives this ioctl so the next readback can observe whether
 		 * the hardware resolves it.  If the plane then reads as the
 		 * clear colour without any fill having run, the tag mechanism
-		 * is real on this silicon and A8 is worth building; if it reads
-		 * as the previous contents, the tag is inert and A8 costs an
+		 * is real on this silicon and the fast clear is worth building; if it reads
+		 * as the previous contents, the tag is inert and the fast clear costs an
 		 * extra frame for nothing.
 		 *
 		 * This is the ONLY mode that leaves state behind, so it must be

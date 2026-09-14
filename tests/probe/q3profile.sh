@@ -1,7 +1,7 @@
 #!/bin/sh
 # q3profile.sh -- profile ONLY a steady-state 3D interval of a running client.
 #
-# The performance handoff is explicit: do not launch a game under perf, that
+# The rule is explicit: do not launch a game under perf, that
 # records loading, initialisation and map setup.  So this starts the client
 # normally, waits until it is actually rendering the demo, lets it warm, and
 # only then attaches perf to the already-running PID for a precisely delimited

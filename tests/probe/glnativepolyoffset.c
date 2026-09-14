@@ -7,7 +7,7 @@
  * state end to end: st -> pipe_rasterizer_state -> wildcat_cs ->
  * DRM_WILDCAT_CMD_STATE_POLYOFFSET (ABI 1.10) -> Cougar registers 7/13/14
  * plus the 0xb9/0x9b output routines (findings
- * p4_polygon_offset_semantics_2026-08-01.md).
+ * docs/10-fragment-pipeline.md section 10.13).
  *
  * The verdict needs depth: two coplanar quads at the same z fight, and the
  * offset decides the winner.

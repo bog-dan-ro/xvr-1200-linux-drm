@@ -195,7 +195,7 @@ group_drm() {
 	# quads, each a different colour: afterwards every sampled pixel -- and
 	# all four exact corners -- must be the last quad's colour, checked
 	# straight out of the BAR0 aperture.  This is the correctness half of the
-	# fill-rate measurement (findings/profile/hw_ceiling_2026-08-10.md); a
+	# fill-rate measurement (docs/16-testing-and-instruments.md section 16.11); a
 	# MPixel/s figure means nothing if the pixels were never written, and a
 	# viewport or scissor one pixel short shows up at the corners.
 	reg wc3dscene_fill 60 ./wc3dscene -F 3 -C
@@ -214,7 +214,7 @@ group_drm() {
 # P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the
 # DRAW completes, but no correct textured pixel has been produced yet, and the
 # disable path breaks an otherwise-proven untextured triangle.  See
-# findings/phase7_dri/p3_texture_sampling_first_hardware_2026-07-31.md.
+# docs/11-textures.md section 11.6
 # Both sub-gates can be run alone ("sample" / "restore") to keep the two
 # independent.
 group_texdraw() {
@@ -224,7 +224,7 @@ group_texdraw() {
 }
 
 # Multitexture.  A probe, not a gate: everything but the vertex stream is proven
-# RE (findings/phase7_dri/multitexture_call_chain_2026-08-17.md), and the streams
+# RE (docs/11-textures.md section 11.11), and the streams
 # are what these settle.  q1 and split are the ABI 1.24 packed vertex and assert
 # what it really does -- ONE projective (s,t,r,q), unit 1 getting no per-vertex
 # coordinate.  swap is the control that proves each unit samples its own texture
@@ -321,7 +321,7 @@ group_mesa() {
 	# GL_MODULATE arms -- none of which any direct-DRM probe can reach,
 	# because the environment only exists as compiled fragment-program tokens.
 	mesa_run reg glnativemultitex 180 2 ./probe/glnativemultitex
-	# TEXTURE COORDINATE BOUNDARIES, gated from the day it passed (2026-08-19).
+	# TEXTURE COORDINATE BOUNDARIES, gated from the day it passed.
 	# It measures where the sampler stops returning texels and starts
 	# returning the border colour, in texel units, on both axes -- and it
 	# derives the pixel->coordinate map from the hardware's own CLAMP_TO_EDGE
@@ -331,7 +331,7 @@ group_mesa() {
 	# border-colour boundary correct when texwrap said otherwise.
 	mesa_run reg glnativetexborder 120 2 ./probe/glnativetexborder
 	mesa_probe eglgbmtriangle     120 1 ./probe/eglgbmtriangle
-	# Promoted from probe to gate 2026-08-08: passes on hardware once run on
+	# Promoted from probe to gate: passes on hardware once run on
 	# the native path.  It is the only test of a real EGL window surface's
 	# double buffering -- exactly one plane per frame, and alternating.
 	mesa_run reg eglgbmswap       120 1 ./eglgbmswap
@@ -339,7 +339,7 @@ group_mesa() {
 	# work proved only the TEXTURED path.  Both colour sources have to work --
 	# a colour array, and glColor4f with no array, which Mesa folds into a
 	# fragment constant.  The second rendered opaque white (Quake II's damage
-	# flash) until 2026-08-08.
+	# flash) until.
 	mesa_run reg glnativeblend        120 2 ./glnativeblend
 	mesa_run reg glnativeblend_current 120 2 ./glnativeblend \
 		GLNATIVE_BLEND_CURRENT=1

@@ -2,7 +2,7 @@
 # q3baseline.sh -- one ioquake3 timedemo with counters bracketed to the run.
 #
 # Run under benchlock.sh, which holds the exclusive lock and records the
-# environment.  This script adds what the performance handoff requires on top:
+# environment.  This script adds what a quotable measurement requires on top:
 # a verified client count before and after, a warm page cache, and driver and
 # kernel counter deltas taken at the SAME boundaries as the timing, so the
 # cumulative process-lifetime numbers can be attributed.
@@ -35,7 +35,7 @@ W=${Q3W:-1280}
 H=${Q3H:-720}
 # Q3DEMO/Q3CVARS exist so a run can match an EXTERNAL benchmark's published
 # conditions without editing this script.  The defaults reproduce every earlier
-# result in findings/profile/ unchanged (`demo four`, no extra cvars); the
+# result in docs/16-testing-and-instruments.md section 16.11 unchanged (`demo four`, no extra cvars); the
 # vogons.org Quake III comparison chart needs
 #   Q3DEMO=demo001 Q3W=1024 Q3H=768 Q3CVARS="$Q3CVARS_HQ"
 # and the X screen must be the same size or double buffering is silently
@@ -53,7 +53,7 @@ CVARS=${Q3CVARS:-}
 #
 # `nextdemo` is the hook: CL_DemoCompleted() calls CL_NextDemo(), which issues
 # the cvar's contents as a command (cl_main.c:927, :1181).  Default stays off so
-# every earlier result in findings/profile/ remains reproducible unchanged.
+# every earlier result in docs/16-testing-and-instruments.md section 16.11 remains reproducible unchanged.
 QUIT=${Q3QUIT:-0}
 [ "$QUIT" = "1" ] && CVARS="$CVARS +set nextdemo quit"
 STATE=/sys/kernel/debug/dri/0/wildcat_state
@@ -155,7 +155,7 @@ grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|b
 # NOT `$(grep -c ... || echo 0)`: on no match `grep -c` PRINTS "0" and THEN
 # exits 1, so the `|| echo 0` appends a second zero and rejects becomes "0\n0",
 # which is != "0" and fires the banner below on every clean run.  A gate that
-# cries wolf every time is worse than no gate; this one did until 2026-08-19.
+# cries wolf every time is worse than no gate; this one did until.
 rejects=$(grep -ac "SUBMIT/DRAW failed" "$LOG" 2>/dev/null) || rejects=0
 case "$rejects" in '' | *[!0-9]*) rejects=0 ;; esac
 if [ "$rejects" != "0" ]; then

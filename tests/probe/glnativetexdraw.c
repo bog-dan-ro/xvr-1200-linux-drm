@@ -14,7 +14,7 @@
  * hardware sessions apply to every verdict here:
  *   - the first BAR0 access after a draw can return a stale cache line, so
  *     every sample is read twice and the second read is trusted
- *     (findings p3_sampler_state_and_mesa_2026-08-01.md section 4b.1);
+ *     (findings docs/11-textures.md section 11.6 section 4b.1);
  *   - BAR0 is never touched between a frame's glClear and its final glFinish
  *     (section 4a: a mid-frame read can make the following draw not land).
  *
@@ -729,7 +729,7 @@ int main(int argc, char **argv)
 
 	/* == frame 6: textured + BLEND (the ST_RGBA vertex layout) ==
 	 * First hardware run of the 9-float [s,t,r,g,b,a,x,y,z] vertex under
-	 * IVA 0x70014400 (findings st_rgba_vertex_layout_2026-08-01.md -- the
+	 * IVA 0x70014400 (findings docs/08-command-stream.md section 8.10 -- the
 	 * words are proven vendor code evaluations, but never observed on
 	 * hardware before this gate).  White vertices with alpha 0x80 under
 	 * GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA: every quarter must be

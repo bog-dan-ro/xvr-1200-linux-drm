@@ -4,7 +4,7 @@
 #
 #   usage: q3vogons.sh <tag> [WCENV assignments...]
 #
-# It fixes the conditions findings/profile/q3_profile_2026-08-17.md established
+# It fixes the conditions docs/16-testing-and-instruments.md section 16.11 established
 # and that must not drift between runs:
 #
 #   * `demo four` (demo001 is protocol 43 and ioquake3 accepts only {67,66})
@@ -26,7 +26,7 @@ shift 2>/dev/null || true
 BENCH=${BENCH:-/root/wildcat/bench}
 LOG=/tmp/q3v_$TAG.log
 
-# r_textureMode is PINNED here (2026-09-02): ioquake3 archives it, so a hand
+# r_textureMode is PINNED here: ioquake3 archives it, so a hand
 # A/B that set GL_LINEAR_MIPMAP_NEAREST once left every later run bilinear --
 # a silent +15% (the fill is texel-fetch bound).  Trilinear is the chart's
 # default; a bilinear arm must say so on its command line.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # gl13chain.sh -- one category exit, end to end, for the GL 1.3 Piglit closure
-# brief (findings/phase8_go_wild/GL13_piglit_closure_handoff_2026-08-30.md,
+# brief (docs/16-testing-and-instruments.md section 16.9,
 # section 3 step 6): gaterun.sh <tag>, then ONE full wildcat_gl13.py profile
 # as <tag>, with a "=== DONE rc=N" sentinel at the end of its log.
 #

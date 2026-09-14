@@ -12,7 +12,7 @@
  * So this bisects the remaining GL state instead of guessing.  Each arm draws
  * the same full-viewport quad and reports the centre pixel; the arms differ in
  * exactly one piece of state, and the FIRST arm is a control that CANNOT
- * legitimately read zero (see findings/probe-boundary-measurement rules: an
+ * legitimately read zero (see the documentation set in docs/ rules: an
  * instrument with no impossible-to-fake control measures nothing).
  *
  * Run:

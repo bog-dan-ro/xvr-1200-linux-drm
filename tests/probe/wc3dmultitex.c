@@ -4,7 +4,7 @@
  * coordinate sets?
  *
  * Everything but the vertex stream is proven RE, enumerated word by word in
- * findings/phase7_dri/multitexture_call_chain_2026-08-17.md: the two 0x6d
+ * docs/11-textures.md section 11.11: the two 0x6d
  * environment records with unit 1's own combine equation, the 0x54ff00ff ->
  * 0x540800ff route/mode word, one 0x62380007 sampler group per unit routed with
  * 0x5c000001 / 0x5c000002 because the unit index IS the Cougar index, both
@@ -1344,7 +1344,7 @@ static int run_gate(const char *title)
 	}
 
 	/*
-	 * WHAT THE HARDWARE ACTUALLY DOES, settled 2026-08-17 and asserted here
+	 * WHAT THE HARDWARE ACTUALLY DOES, settled  and asserted here
 	 * so it stays settled.  The four packed floats are ONE PROJECTIVE
 	 * (s,t,r,q) coordinate -- which is exactly what the header's
 	 * four-component code says -- and both units sample from it:

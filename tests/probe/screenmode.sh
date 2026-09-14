@@ -3,7 +3,7 @@
 #
 #   usage: screenmode.sh [WxH] [RATE]      default 1024x768 75.03
 #
-# Why this exists (2026-09-02): the frame clock is quantized to vblank edges,
+# Why this exists: the frame clock is quantized to vblank edges,
 # so the REFRESH RATE is part of every benchmark number -- and SDL chooses a
 # fullscreen mode's refresh from the CURRENT desktop refresh when the game asks
 # for "0".  Quake II's 1280x720 exists only at 60 Hz on this monitor, and a

@@ -34,7 +34,7 @@ GLSL" and lets the caller's version check skip the test.
 
 **`tests/gbm/gbm-multi-plane.c`** -- one-line build fix.
 
-**`tests/general/depth-clear-with-copy.c` -- two GL-3-era assumptions (2026-08-30,
+**`tests/general/depth-clear-with-copy.c` -- two GL-3-era assumptions (,
 verified: PASS natively with and without `-fbo`, and on the softpipe control arm).**
 The profile's one `crash` was this test aborting on its own
 `assert(glCheckFramebufferStatus == GL_FRAMEBUFFER_COMPLETE)`, for two reasons
@@ -57,7 +57,7 @@ or ES2 compatibility, so both are missing requirements in the test.  The
 depth-only FBO, `glCopyImageSubData` and the depth readback all run through
 softpipe here.
 
-**`tests/spec/gl-1.1/xor-copypixels.c` -- a probe point on the Gouraud diagonal (2026-08-31).**
+**`tests/spec/gl-1.1/xor-copypixels.c` -- a probe point on the Gouraud diagonal.**
 Its "did the copy do something" check reads (3W/4, H/2), whose source pixel sits exactly on the
 test pattern fan's shared diagonal, where GREEN interpolates to 0.0 -- the point is (bl+tr)/2 of
 a red/green/blue/yellow fan -- and the check calls any zero channel a failure.  A rasterizer that
@@ -67,7 +67,7 @@ probes at H/4 instead, where the interpolated colour is (0.5, 0.25, 0.25) on any
 rasterizer.  Verified PASS on both arms, both forms.  Found the day ABI 1.45's native copy made
 the first (GL_COPY) copy read the real rendering rather than a CPU shadow.
 
-**`tests/general/push-pop-color-material.c` -- big-endian (2026-08-31).**  The
+**`tests/general/push-pop-color-material.c` -- big-endian.**  The
 colours are `GLuint` word constants (`green = 0xff00ff00`) passed to
 `glColor4ubv` through `(GLubyte *)&`, which is byte-order dependent: on sparc64
 green reads as R=ff,G=00,B=ff,A=00 -- magenta with alpha 0 -- and blue as
@@ -79,8 +79,8 @@ fix for the issue the test was written for (mesa #7122, glPopAttrib vs
 GL_COLOR_MATERIAL) is present and working; there was no driver or Mesa bug
 here at all.
 
-**`tests/texturing/cubemap-mismatch.c` -- NPOT without requiring NPOT
-(2026-08-31).**  The mismatched face sizes include `64/3 = 21`; without
+**`tests/texturing/cubemap-mismatch.c` -- NPOT without requiring NPOT.**
+The mismatched face sizes include `64/3 = 21`; without
 `GL_ARB_texture_non_power_of_two` the GL *requires* `GL_INVALID_VALUE` for
 that (GL 1.x sizes are `2^n + 2*border`), so Mesa's refusal is correct and the
 test failed its own no-error check.  The subject of the test is the per-face
@@ -89,8 +89,8 @@ size MISMATCH, which a power-of-two third size preserves, so the patch uses
 arms.  Piglit's own `cubemap npot` test does the extension check and duly
 skips here; this one forgot.
 
-**`tests/texturing/texsubimage-depth-formats.c` -- same NPOT assumption
-(2026-08-31).**  Four of its five sizes (6x12, 8x14, 12x22, 130x64) are NPOT
+**`tests/texturing/texsubimage-depth-formats.c` -- same NPOT assumption.**
+Four of its five sizes (6x12, 8x14, 12x22, 130x64) are NPOT
 and die on the same correct `GL_INVALID_VALUE`, cascading into
 `glTexSubImage2D` errors against the stale 16x32 texture.  The patch skips
 NPOT sizes when the extension is absent, printing a per-size `skip` line; the
@@ -118,7 +118,7 @@ Not a conformance test, and deliberately not in `wildcat_gl13.py`.  It prints th
 per-row coverage of one `GL_LINE_SMOOTH` line at several widths, then the same
 geometry split into segments, then an aliased control — which is what separated
 `line-smooth-coverage`'s failure into "our filter" versus "splitting loses
-coverage" (findings/profile/line_aa_quality_2026-08-21.md).
+coverage" (docs/10-fragment-pipeline.md section 10.14).
 
 It lives inside piglit because piglit already owns the FBO, the ortho projection
 and the visual the failing tests use.  An ad-hoc GLX probe drawing into a
@@ -160,7 +160,7 @@ measures the scanout, the scanout is 1024x768, and **768 is a multiple of 32**,
 which hides the difference between the real rule and two wrong ones. This test's
 default drawable is **80x80** — not a multiple of 32, and under `-fbo` also
 un-flipped — and it came back `GL row r lights row (r+16)`, where 16 is
-`(768-80) mod 32`. See `findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md`
+`(768-80) mod 32`. See docs/10-fragment-pipeline.md section 10.12
 section 4.
 
 Build it on the blade the same way as the two below:
@@ -185,7 +185,7 @@ state per arm, and reports the centre pixel.  Two arms are controls: a clear-onl
 arm (a white clear MUST read white) and a plainest-possible per-vertex-coloured
 quad.  The clear-only control is what collapsed a long chain of colour-path
 hypotheses into one fact -- see
-`findings/profile/single_buffered_readback_2026-08-21.md`.
+docs/12-buffers-and-presentation.md section 12.9.
 
     WC_DB=0|1   single- or double-buffered visual  (this is the axis that matters)
     WC_W/WC_H   framebuffer size, default piglit's 160x160

@@ -39,7 +39,7 @@
  *      env WILDCAT_NATIVE=1 DISPLAY=:1 WILDCAT_LOGICOP=1 \
  *      /root/wildcat/probe/glwclogicop
  *
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 1.
+ * docs/10-fragment-pipeline.md section 10.7 section 1.
  */
 #include <GL/gl.h>
 #include <GL/glx.h>

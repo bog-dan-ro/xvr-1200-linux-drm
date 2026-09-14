@@ -59,14 +59,14 @@ struct Pillar {
 } pillars[NUM_PILLARS];
 
 /*
- * The per-glyph flicker sine, table-driven.  perf (2026-08-31) put 15.3% of
+ * The per-glyph flicker sine, table-driven.  perf put 15.3% of
  * this benchmark's cycles in glibc sinf32 and another 10.8% in the kernel's
  * FPU-emulation trap path under it -- 26% of a benchmark that exists to
  * measure the DRIVER's textured-quad throughput, spent on a cosmetic
  * brightness wobble.  A 256-entry table with linear interpolation keeps the
  * look and is deterministic across runs.  The camera's three sinf calls per
  * frame stay libm.  NOTE: this changes the flicker's exact values, so fps
- * history from before 2026-08-31 is not frame-comparable.
+ * history from before  is not frame-comparable.
  */
 #ifndef M_PI			/* -std=c99 hides it */
 #define M_PI 3.14159265358979323846

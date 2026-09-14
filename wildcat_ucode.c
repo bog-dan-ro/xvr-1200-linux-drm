@@ -11,7 +11,7 @@
  * the Tomcat's hardware bootstrap path and works without any ucode present.
  *
  * Container + loader RE (findings phase6_m9 addendum + jfbdaemon
- * tomcat_load_ucode @0x12620, full decompile 2026-07-11/13):
+ * tomcat_load_ucode @0x12620, full decompile):
  *   "TCAT" | n_init(<=0x400) | n_init init-command words |
  *   "TCAT" | format_version | software_version | packed type/segment counts |
  *   segments: { id, class, load_addr, size_in_32B_units(<=0xfff) } + code
@@ -297,7 +297,7 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	/* Block raw 2D DMA across the upload (and permanently if it fails); a
 	 * successful load re-enables it below — resident segment 0 forwards our
 	 * PassThrough-framed 2D image-writes (hw-validated byte-exact scanout
-	 * under resident geometry, 2026-07-19). */
+	 * under resident geometry). */
 	wc->raw_dma_blocked = true;
 
 	/* Both vendor cold-load paths start with the resident segment-0 dispatcher.

@@ -15,10 +15,10 @@ Run them by hand on the blade:
 
 | Probe | Needs | What it is for |
 |---|---|---|
-| `wcclear.c` | module loaded | reproducer for the open "any 3D op kills 2D" bug — see `findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md`. Issues one `WILDCAT_CLEAR` and nothing else; run `wc2dtest` before and after |
+| `wcclear.c` | module loaded | reproducer for the open "any 3D op kills 2D" bug — see docs/05-2d-engine.md section 5.14. Issues one `WILDCAT_CLEAR` and nothing else; run `wc2dtest` before and after |
 | `wchiddenhold.c`, `glwchidden.c`, `run_glwchidden.sh` | dedicated 1024×768 X desktop, Mesa devenv | C1 hidden-image resource failure gate. Eight independent DRM files exhaust the table, or one file holds accumulation ownership; a windowed GL client must still deliver clear and quad pixels while a BAR0 IMAGE0 comparison requires zero changes outside its window. The holder-release repaint and two-context checks cover lease lifetime. `gaterun.sh` runs both modes. |
-| `wc3dtexdraw.c` | module loaded, `display_target=1 double_buffer=0 pbuffer_clear=0` | P3 texture SAMPLING bring-up: binds an uploaded texture to unit 0 and draws a textured quad. The DRAW completes but no correct textured pixel has appeared yet, and the disable path breaks a proven untextured triangle — see `findings/phase7_dri/p3_texture_sampling_first_hardware_2026-07-31.md`. Run one sub-gate at a time: `wc3dtexdraw /dev/dri/card0 sample` / `restore` |
-| `wc3dmultitex.c` | module loaded, `display_target=1 double_buffer=0 pbuffer_clear=0` | ABI 1.24 multitexture. Everything it sends but the vertex LAYOUT is proven RE (`findings/phase7_dri/multitexture_call_chain_2026-08-17.md`); the layout is a hypothesis — that a packed vertex declaring four coordinate floats feeds `[0..1]` to unit 0 and `[2..3]` to unit 1. Two textures varying along different screen axes make every failure mode a different picture. Run `wc3dmultitex /dev/dri/card0 same` (the one-coordinate control) before `split` |
+| `wc3dtexdraw.c` | module loaded, `display_target=1 double_buffer=0 pbuffer_clear=0` | texture SAMPLING bring-up: binds an uploaded texture to unit 0 and draws a textured quad. The DRAW completes but no correct textured pixel has appeared yet, and the disable path breaks a proven untextured triangle — see docs/11-textures.md section 11.6. Run one sub-gate at a time: `wc3dtexdraw /dev/dri/card0 sample` / `restore` |
+| `wc3dmultitex.c` | module loaded, `display_target=1 double_buffer=0 pbuffer_clear=0` | ABI 1.24 multitexture. Everything it sends but the vertex LAYOUT is proven RE (docs/11-textures.md section 11.11); the layout is a hypothesis — that a packed vertex declaring four coordinate floats feeds `[0..1]` to unit 0 and `[2..3]` to unit 1. Two textures varying along different screen axes make every failure mode a different picture. Run `wc3dmultitex /dev/dri/card0 same` (the one-coordinate control) before `split` |
 | `x11scancheck.c` | a live X server | X11 scanout integrity vs the IMAGE0 aperture |
 | `x11windowcheck.c` | a live X server + xterm | compare a window's server-side pixels with IMAGE0 |
 | `x11typestress.c` | a live X server + xterm | XTEST type/backspace storm; catches stale glyphs |
@@ -26,12 +26,12 @@ Run them by hand on the blade:
 | `eglgbmtriangle.c` | Mesa + EGL/GBM | EGL window surface (blocked: GBM is broken big-endian) |
 | `glxtriangle.c` | Xorg + GLX | GLX path (no GLX under Xorg yet — submission is master-only) |
 | `wcvisprobe.c` | nothing (pure CPU) | establishes on hardware what the byte-permutation primitives do: BMASK/BSHUFFLE's byte numbering, ALIGNADDR/FALIGNDATA, and ASI_PRIMARY_LITTLE loads/stores. The evidence every VIS mask constant rests on. `gcc -O2 -mcpu=ultrasparc3 -mvis2` |
-| `wcasibench.c` | module loaded (for the command-BO and aperture domains) | the ASI/VIS correctness-and-performance matrix for the word-stream transforms this stack actually performs — command swap, scanout rotate, readback conversion, texture swizzle, stream copy. Validates every variant bit-exact before timing anything. See `findings/profile/asi_vis_matrix_2026-08-09.md` |
+| `wcasibench.c` | module loaded (for the command-BO and aperture domains) | the ASI/VIS correctness-and-performance matrix for the word-stream transforms this stack actually performs — command swap, scanout rotate, readback conversion, texture swizzle, stream copy. Validates every variant bit-exact before timing anything. See docs/16-testing-and-instruments.md section 16.11 |
 | `wcapread.c` | module loaded | read-only aperture diagnostic: varies mapping protection, memcpy chunk size and BAR0 offset one at a time. Found that BAR0 read bandwidth depends on the *offset* (three quantised rates) while writes do not. `wcapread [reps [sec]]` or `wcapread sweep` |
-| `glwcfcalpha.c` | Xorg + GLX, alpha visual | A8 clear-under-tag gate (2026-08-30): a colour tag followed by an ordinary depth-only clear, and a colour+depth tag superseded by a colour-only one, must still materialize the whole deferred clear. Found the Piglit `draw-pixels` alpha defect; run it at `fastclear=1` and `fastclear=0` on the same build. A `gaterun.sh` arm |
+| `glwcfcalpha.c` | Xorg + GLX, alpha visual | the clear-under-tag gate: a colour tag followed by an ordinary depth-only clear, and a colour+depth tag superseded by a colour-only one, must still materialize the whole deferred clear. Found the Piglit `draw-pixels` alpha defect; run it at `fastclear=1` and `fastclear=0` on the same build. A `gaterun.sh` arm |
 | `benchlock.sh` | — | not a probe: the mandatory wrapper for any timed run. Exclusive host-wide `flock`, refuses to start if a game/perf/test client is live, records the environment, and brackets the run with kernel-log snapshots |
 
-**Gated from here, in place:** `glnativetexborder.c` (2026-08-19), the same
+**Gated from here, in place:** `glnativetexborder.c`, the same
 treatment `glnativemultitex.c` gets -- it stays in this directory but
 `run-suite.sh` runs it as a `reg` gate, because it passed on hardware the day it
 was written.  It measures where the sampler stops returning texels and starts
@@ -46,7 +46,7 @@ measured a boundary that lay outside the framebuffer -- which reads exactly like
 the hardware bug it was hunting.  It also disproved one: `texwrap 1d bordercolor`
 was a 1D `wrap_t` bug in the driver, not a misplaced border region.
 
-**Promoted out of here:** `wc3dscene.c` -> `tests/wc3dscene.c` (2026-08-10). It
+**Promoted out of here:** `wc3dscene.c` -> `tests/wc3dscene.c`. It
 is still primarily a benchmark -- it is what measured the fill rate (417.4
 MPixel/s, 104% of spec) and the triangle-rate ceiling -- but `-F N -C` is a real
 pass/fail gate: draw N viewport-filling quads of distinct colours and verify
@@ -56,12 +56,12 @@ straight out of BAR0.  Moving it to `tests/` also fixes a trap: from
 header**, and every probe there dies at `GET_INFO` with a bare "Invalid
 argument" until that copy is refreshed.
 
-**Promoted out of here:** `eglgbmswap.c` -> `tests/eglgbmswap.c` (2026-08-08). It
+**Promoted out of here:** `eglgbmswap.c` -> `tests/eglgbmswap.c`. It
 had looked like a 6-failure driver bug; it was being run without
 `WILDCAT_NATIVE`, so it never left the softpipe bootstrap, and it also asserted
 a fixed IMAGE phase rather than the invariant.
 
-`wcvblank.c` -> `tests/wcvblank.c` (2026-08-08) after 120 consecutive 60 Hz VRT
+`wcvblank.c` -> `tests/wcvblank.c` after 120 consecutive 60 Hz VRT
 waits and repeated event-driven page flips passed on the XVR-1200, including
 restoration of the original framebuffer and a clean kernel log.
 

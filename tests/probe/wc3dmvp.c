@@ -5,7 +5,7 @@
  * Our driver emits the combined-transform packet (0x1d000010 + 16 floats) on
  * every frame and always fills it with identity, because the client hands the
  * hardware pre-transformed NDC positions.  The RHEL3 decompilation
- * (findings/phase7_dri/hw_transform_chain_2026-08-09.md) shows the vendor
+ * (docs/09-geometry-engine.md section 9.5) shows the vendor
  * computes MV*P on the CPU once per matrix change and ships it through this
  * exact packet, and that its vertex-function table maps the plainest vertex
  * state to the same execution function 0x10 we hardcode.  That makes it very

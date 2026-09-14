@@ -7,7 +7,7 @@
  * (per-coordinate function codes 0xa9 OBJECT_LINEAR, 0xaa EYE_LINEAR, 0xab
  * SPHERE_MAP, 0xac NORMAL_MAP, 0xad REFLECTION_MAP in registers 110..113, the
  * planes in 114..129, the texture matrix in 94..109 and texcoord function 51 --
- * findings/phase8_go_wild/A14_texgen_re_2026-08-30.md).  Mesa compiles all of
+ * the documentation set in docs/).  Mesa compiles all of
  * it into the vertex program instead, and this driver's hardware-T&L reader
  * keeps a draw on the engine only when every output is an affine map of ONE
  * vertex input.  Object- and eye-linear generation and a texture matrix are
@@ -45,7 +45,7 @@
  * the normal-matrix word-order witness), cubereflect (planet --cube-reflect's
  * state), sphererot (the eye distance moved into the modelview) and rescale
  * (GL_RESCALE_NORMAL folded into the engine's normal matrix) and nonunit
- * (|n| = 3 with no GL_NORMALIZE -- measured 2026-09-01: the engine does NOT
+ * (|n| = 3 with no GL_NORMALIZE -- measured: the engine does NOT
  * normalize internally, it implements GL's raw non-unit arithmetic exactly,
  * so the arm pins that semantic).  One arm stays OPT-IN: normalize
  * (GL_NORMALIZE stays on the exact CPU path; the gate asserts the fallback).
@@ -670,7 +670,7 @@ int main(void)
 			 * scales the reflection by |n|^2: n = 3*(0.2, 0, 0.98)
 			 * gives rx = 3.5, column 1 (green); an engine that
 			 * normalized n internally would compute rx = 0.39,
-			 * column 0 (red).  Measured 2026-09-01: GREEN, native
+			 * column 0 (red).  Measured: GREEN, native
 			 * -- the engine implements GL's raw semantics, so this
 			 * arm pins it in the default run. */
 			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);

@@ -8,7 +8,7 @@
  * register group, the 0x36/0x42 packets and the verbatim R,G,B,A byte order.
  * It never bound a texture to a draw.  This gate adds exactly the state a
  * textured draw needs, all of it enumerated word-by-word in
- * findings/phase7_dri/p3_texture_state_frame_registers_2026-07-31.md:
+ * docs/11-textures.md section 11.6:
  *
  *   - the sampler/target bind block (0x62380007 + 0x62000008 + address),
  *   - the eight geometry-side registers a textured draw changes (wrap control,
@@ -572,7 +572,7 @@ static int run_sampling_gate(int constant_st, float cs, float ct)
  * saturated quadrant texel and LINEAR returns the blend of all four.
  *
  * Word-level evidence for each selector is in
- * findings/phase7_dri/p3_texcoord_routing_registers_94_113_2026-08-01.md and
+ * the documentation set in docs/ and
  * the sampler-state section of the same directory's texture spec.
  */
 static int run_sampler_gate(const char *title,
@@ -796,7 +796,7 @@ static int run_restore_gate(void)
 	/*
 	 * DRM_WILDCAT_CLEAR on a single-buffer display target is the whitelisted
 	 * 2D solid fill, and the 2D engine is known to stop responding after
-	 * enough 3D work (findings/phase7_dri/2d_dies_after_3d_op_2026-07-31.md,
+	 * enough 3D work (docs/05-2d-engine.md section 5.14,
 	 * same root cause as the wc2dtest failures).  When that happens this gate
 	 * would read the PREVIOUS frame and blame the texture-disable path for it,
 	 * which is exactly the mistake that cost a day earlier.  So verify the

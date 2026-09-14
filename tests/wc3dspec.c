@@ -580,7 +580,7 @@ int main(int argc, char **argv)
 	}
 	if (!ret && (!strcmp(mode, "separate") || !strcmp(mode, "all"))) {
 		/*
-		 * MEASURED 2026-09-01 under the old experiment param: the
+		 * MEASURED  under the old experiment param: the
 		 * stage word alone drew 64/64/64, the folded picture.  ABI
 		 * 1.52 therefore REFUSES the half-state: this rung now asserts
 		 * -EINVAL from the kernel, which is what keeps a client from
@@ -599,7 +599,7 @@ int main(int argc, char **argv)
 		}
 	}
 	if (!ret && (!strcmp(mode, "geometry") || !strcmp(mode, "all"))) {
-		/* MEASURED 2026-09-02 under the experiment param: the Tomcat
+		/* MEASURED  under the experiment param: the Tomcat
 		 * pair without the Cougar bit drew 32/32/32 -- the specular
 		 * emitted separately and never added.  Refused since 1.52. */
 		printf("\n-- rung C: the Tomcat pair without the Cougar bit -- the kernel must refuse --\n");

@@ -249,7 +249,7 @@ static void gsr_write(uint32_t val)
 }
 
 /* Guarded JFB command-FIFO submit (engine @0x6000, all words to the same port).
- * SAFETY (learned the hard way — Cheetah deferred bus-error panic 2026-07-10):
+ * SAFETY (learned the hard way — Cheetah deferred bus-error panic ):
  *   - refuse to run unless GSR == the fresh-boot OBP value 0x010f0103
  *     (a wrong routing value made the 0x6000 port bounce host writes ⇒ fatal);
  *     override with fifo! only after thinking twice;

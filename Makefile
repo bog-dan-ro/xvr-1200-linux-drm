@@ -307,7 +307,7 @@ probe-deploy:
 #
 # This target exists because nothing shipped them.  probe-deploy copies the *.c
 # probes and run-suite.sh; the .sh harness -- gaterun.sh and everything it calls
-# -- was hand-copied, so the blade's copy silently rotted.  On 2026-08-22 the
+# -- was hand-copied, so the blade's copy silently rotted.  Once, the
 # blade was running a gaterun.sh with SEVEN arms while the repo's had NINE: the
 # matrix_square_rotating (fog instrument) and planet_asteroid_belt_bench (lit /
 # display-list) arms that 00_COMMON.md section 5 makes mandatory had been

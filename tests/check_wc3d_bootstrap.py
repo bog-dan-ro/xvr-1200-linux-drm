@@ -535,8 +535,7 @@ def copy_words(
     display: bool = False,
 ) -> list[int]:
     """The ABI 1.45 native copy stream, derived INDEPENDENTLY of the C
-    builder from the RE record (copypixels_frame_re_2026-08-21.md and the B3
-    closure): the vendor's default pixel pipeline block, the raster position
+    builder from the RE record (docs/12-buffers-and-presentation.md section 12.8): the vendor's default pixel pipeline block, the raster position
     (dest - 0.5) * 4096, the geometry control the READ frame proves, then the
     12-word ICDCopyPixels frame with the 2048-anchored float destination and
     the unit-zoom direction selector of ICDCopyPixels@0001e043..e329.
@@ -578,7 +577,7 @@ def copy_words(
         0x00400003,
         0x61000006,
         # CG_VPXOFF/VPYOFF: (dest - 0.5) at the 2048 scale -- this stack's
-        # GCR-bit-1-CLEAR convention, measured pixel-exact 2026-08-31 (the
+        # GCR-bit-1-CLEAR convention, measured pixel-exact  (the
         # 4096 form of the RHEL3 transcription landed at 2*dest-1).
         (dst_x * 2048 - 1024) & 0xFFFFFFFF,
         (dst_gl_y * 2048 - 1024) & 0xFFFFFFFF,

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
 
-/* ======================= M12: hardware cursor plane ========================
+/* ========================= hardware cursor plane ==========================
  *
- * A 32x32 4bpp RAMDAC sprite (per findings/phase6_kms/phase6_hw_cursor.md,
+ * A 32x32 4bpp RAMDAC sprite (per docs/04-display-and-modeset.md section 4.14,
  * RE'd from kernel WCDrmCursor@0x22c0a + DDX wccursor.c). Cursor motion writes
  * only CURSOR_POSITION — it touches ZERO framebuffer pixels, so it cannot leave
  * traces the way a software cursor composited into the scanned-out buffer does.

@@ -4,7 +4,7 @@
  *
  * Goes straight to the DRM ABI: no Mesa, no X, no game.  So this measures the
  * HARDWARE, not our CPU path -- which matters, because the profile
- * (findings/profile/profile_2026-08-09.md) showed 79.9% of an ioquake3 frame is
+ * (docs/16-testing-and-instruments.md section 16.11) showed 79.9% of an ioquake3 frame is
  * CPU work and told us almost nothing about what the GPU can do.
  *
  * The headline comparison, now that wc3dmvp proved execution function 0x10
@@ -17,7 +17,7 @@
  * first -- so both rasterise identical pixels.  The difference is what moving
  * transform onto the geometry engine actually costs or saves.
  *
- * Also yields the two numbers the performance handoff records as never
+ * Also yields the two numbers the performance record lists as never
  * measured: fill rate (few large triangles) and triangle rate (many small
  * ones), against the Wildcat 4 spec of 400 MPixel/s and 35.1 Mtri/s.
  *
@@ -125,7 +125,7 @@ static int check_only;
  *
  * Without this the probe draws and drains but never presents, so it never
  * executes the kernel's swap path at all.  That path is where the vertical
- * blanking wait lives, and the 2026-08-17 Quake III profile put
+ * blanking wait lives, and the Quake III profile put
  * wc_vblank_window_open() plus the udelay() it calls at 13.6% of a frame --
  * invisible here, because a non-presenting probe cannot reach it.
  *
@@ -177,7 +177,7 @@ static int px_is(const uint8_t got[3], const uint8_t want[3])
  * Three different faults look identical from a single read and have opposite
  * fixes, so the diagnosis has to be captured when it fires -- this failure has
  * historically been 2 runs in 12 and would not reproduce for a whole session
- * afterwards (findings/profile/handoff_multitexture_mesa_2026-08-18.md step 1).
+ * afterwards (docs/11-textures.md section 11.11 step 1).
  *
  *   RE-READ DIFFERS       the first read raced the write.  This host has shown
  *                         BAR0 read-coherency problems before; wc3dtexdraw
@@ -376,7 +376,7 @@ static void build_scene(unsigned n, float size)
  * The random scene above cannot measure fill rate honestly: its triangles run
  * off the edges, so the summed screen-space area over-counts the pixels the
  * rasteriser actually writes, and the 341.6 MPixel/s of
- * findings/profile/gpu_rates_2026-08-09.md is explicitly only an upper bound.
+ * docs/16-testing-and-instruments.md section 16.11 is explicitly only an upper bound.
  * Here every pixel of every triangle is on-screen, so the covered area is
  * exactly N * W * H with nothing to estimate -- the two triangles tile the
  * viewport across the shared diagonal, and a fill rule can disagree only along

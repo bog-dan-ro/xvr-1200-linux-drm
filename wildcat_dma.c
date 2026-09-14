@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
 
-/* ========================= M10: DMA engine + IRQ ===========================
+/* =========================== DMA engine + IRQ =============================
  *
- * RE source: findings/phase6_kernel/phase6_dma_ring_irq_spec.md (RHEL3
+ * RE source: docs/06-dma-and-memory.md sections 6.2-6.5 (RHEL3
  * WCInterruptRoutine/WCQueueDmaDescriptor/WCRemoveCompletedDescriptors +
  * Solaris jfb ifb_dma_start/ifb_dma_intr/ifb_dma_link — the two OSes drive
  * the identical ring protocol).
@@ -11,7 +11,7 @@
  * Two submission protocols share the engine and are serialized by dma_mutex:
  *  - wc_dma_submit_sync: ONE control block, synchronous — probe self-tests,
  *    ucode upload, wait-all and the scanout A/B fallback.
- *  - the M11 chained ring (wc_ring_*): many CBs in flight, ISR-reaped — the
+ *  - the chained ring (wc_ring_*): many CBs in flight, ISR-reaped — the
  *    async scanout path plus Phase-2 kernel-owned geometry jobs.
  *
  * Interrupt policy: DMA completion (status 0x60000) stays armed while the IRQ
@@ -179,7 +179,7 @@ static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 	wake_up_all(&wc->submit_wq);
 }
 
-/* ---- DMA ring reaper (M11) ------------------------------------------------
+/* ---- DMA ring reaper ------------------------------------------------------
  *
  * Port of WCRemoveCompletedDescriptors @0x3b63e for single-CB descriptors.
  * Walks the in-flight slots oldest-first: a slot is still executing iff the
@@ -347,7 +347,7 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	/*
 	 * NEVER read a wedged engine's registers, even here.  A wedged
 	 * Wildcat can stop answering MMIO altogether, and this shared line
-	 * keeps firing for the OTHER device -- the 2026-09-01 panic trace is
+	 * keeps firing for the OTHER device -- the panic trace is
 	 * exactly this read (`wc_irq+0x9c`) taking the Cheetah deferred error
 	 * from the idle CPU.  This closes the post-detection window; the
 	 * detection-to-flag gap (a drain timeout is what usually detects the
@@ -466,7 +466,7 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		 * a leaf bit.  Measured cost of NOT bounding it: 11 280 843
 		 * interrupts in 5 s with the routing parked at 0x010f0101, and
 		 * PY_CSR reading 0x8e080080 -- INT_SUBSYS set, every error bit
-		 * clear.  findings/phase8_go_wild/V1b_interrupt_ack_routing_2026-08-29.md
+		 * clear.  See docs/04-display-and-modeset.md section 4.11.
 		 */
 		if (!(csr & (WC_STATUS_VRT_PEND | WC_STATUS_PAUSE_PEND))) {
 			wc->subsys_noleaf++;
@@ -565,13 +565,13 @@ void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
 }
 
 /* CB and payload words are LITTLE-ENDIAN in host memory — PROVEN on hardware
- * (findings/phase6_kms/phase6_m10_dma_ring.md): the fence CB word6 (0x40f0)
+ * (docs/06-dma-and-memory.md section 6.7): the fence CB word6 (0x40f0)
  * only completes when written LE, and an all-BE probe timed out. The vendor
  * SPARC driver reaches the same LE bytes via a BE->LE DMA mapping; we store LE
  * directly with cpu_to_le32 and use no-swap coherent DMA. The former runtime
  * wc_cb_be/wc_data_be selector bools were dead (never set true) and are gone;
  * every builder now uses cpu_to_le32 unconditionally. See the endian audit
- * (findings/phase6_kms/drm_wildcat_endian_audit.tsv). */
+ * (docs/06-dma-and-memory.md section 6.10). */
 
 
 static void wc_dma_build_cb(__le32 *cb, dma_addr_t bus, u32 len, u32 tbus,
@@ -716,7 +716,7 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 	return ret;
 }
 
-/* The proven M3/M8 JFB ROP fill packet (wc_rop_jfb with src==dst, dir=0),
+/* The proven JFB ROP fill packet (wc_rop_jfb with src==dst, dir=0),
  * rendered into a DMA buffer as LE words instead of PIO writel()s.
  * Returns the payload length in bytes. */
 static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
@@ -756,7 +756,7 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
  * RE: DDX WCFillImageWriteRects @0x169ac + wcSetROP @0x17de3 + wcSetPlanemask
  * @0x17e47. The vendor uploads host pixels into a framebuffer rectangle as a
  * 2D command with the pixels inlined AFTER the primitive word — so it rides
- * the exact FIFO command path proven in M10. Sequence:
+ * the exact FIFO command path proven for the engine. Sequence:
  *   ROP-load : 0x400006 5b000002 5a000000 0x63004000 (rop<<16) 5a000001 5b000001
  *   PM-load  : 0x400006 5b000002 5a000000 0x63008000 (planemask) 5a000001 5b000001
  *   image    : (0x400000|(w*h+7)) 5b000002 5a000000 0x31701080
@@ -790,8 +790,8 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
  * destroys GL state it has no claim to: gl-1.0-polygon-line-aa was the
  * last red test of the whole GL 1.3 profile because the loader's
  * window-system copy landed as a DirtyFB write that zeroed the glass
- * alpha under a client that had just drawn it (2026-08-31,
- * findings/phase8_go_wild/GL13_C4_window_fix_2026-08-31.md).
+ * alpha under a client that had just drawn it
+ * (docs/12-buffers-and-presentation.md section 12.5).
  *
  * So the X-facing writers -- the KMS damage flush, the EXA upload, the 2D
  * fill and copy ioctls -- carry WC_2D_PLANEMASK and leave bits 31:24
@@ -1184,7 +1184,7 @@ static void wc_swap_wait_release(struct wildcat_device *wc, unsigned int budget_
 	/*
 	 * Somebody is about to sleep until the blanking edge.  Count it: this
 	 * wait is invisible to a cycles profile (the task sleeps) and lands in
-	 * whatever bucket the CALLER was in -- measured 2026-08-31, a game's
+	 * whatever bucket the CALLER was in -- measured with a game's
 	 * first CLEAR of each frame sat here for most of the hold and the time
 	 * was booked as "app + state tracker".
 	 */
@@ -1354,7 +1354,7 @@ void wc_ring_drain(struct wildcat_device *wc)
 	 *   wc_ring_drain+0x120 <- wildcat_pipe_disable <- drm_simple_kms_crtc_disable
 	 *   <- drm_atomic_helper_shutdown <- wildcat_pci_shutdown
 	 *
-	 * Hardware-hit 2026-07-31 while bringing up P3 textures: a wedge turned
+	 * Hardware-hit while bringing up textures: a wedge turned
 	 * every subsequent `reboot` into a panic needing a manual power cycle.
 	 * This used to run anyway when dma_stopping was set, on the theory that
 	 * teardown must drain so no in-flight CB still reads coherent slot
@@ -1430,7 +1430,7 @@ void wc_ring_drain(struct wildcat_device *wc)
 /* SYNCHRONOUS DMA scanout (dma_ring=0): upload the damaged rect to IMAGE0 as
  * DMA'd image-write command(s), one strip at a time, waiting for each strip's
  * completion before starting the next. The engine is drained (wc_rop_wait)
- * before and between strips. This is the M11-v0.6 path — CLEAN for isolated
+ * before and between strips. This is the ring path — CLEAN for isolated
  * single-strip updates but it intermittently STALLS the engine on rapid
  * multi-strip flushes (that is what the ring below fixes). Kept for A/B. */
 static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
@@ -1553,7 +1553,7 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 
 	mutex_lock(&wc->dma_mutex);
 	/*
-	 * A8: this consumer can expose the colour planes to a reader that does
+	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
 	 * tag belongs to.  Materialize first.
 	 */
@@ -1610,14 +1610,14 @@ out:
 	return ret;
 }
 
-/* ---- A11 bounded four-sample silicon gate ------------------------------ */
+/* ---- bounded four-sample silicon gate ---------------------------------- */
 
 static int wc_3d_render_finish_locked(struct wildcat_device *wc);
 
 /*
  * This is deliberately a lab instrument, not production MSAA state.  The
  * complete RHEL3 producer/consumer chain is recorded in
- * findings/phase8_go_wild/passR1_R3_A11_msaa_closure_2026-08-23.md.  Its first
+ * docs/10-fragment-pipeline.md section 10.15.  Its first
  * hardware question is whether the fixed multisample store, four link banks
  * and scanout resolver work on this XVR-1200.  Keep the experiment behind
  * msaa_probe=1 and a named debugfs read until that question and cleanup are
@@ -1892,7 +1892,7 @@ static int wc_msaa_emit_le(void *opaque, wc3d_u32 word)
 static void wc_msaa_stage(struct wildcat_device *wc, int mode,
 			  const char *stage)
 {
-	drm_info(&wc->drm, "A11 MSAA probe mode %d stage %s\n", mode, stage);
+	drm_info(&wc->drm, "MSAA probe mode %d stage %s\n", mode, stage);
 }
 
 /*
@@ -2008,7 +2008,7 @@ static int wc_msaa_submit_exec_table_locked(struct wildcat_device *wc,
 }
 
 /*
- * Exact hardware-proved ordinary RGB client state, with only the three A11
+ * Exact hardware-proved ordinary RGB client state, with only the three multisample
  * selector changes closed by __TC3ValidateFunctions and the primitive-table
  * consumer: 0xb7 raster, 0x9e clip and execution function 0x1a.  Both panels
  * use the same subpixel triangle translated by exactly 512 pixels.
@@ -3028,7 +3028,7 @@ static int wc_msaa_plan_locked(struct wildcat_device *wc,
 	u64 reserved_end;
 
 	/* `target.alpha_buffer` is only the bootstrap default, not a separate
-	 * allocation.  The owning A11 visual is XRGB and its typed fragment frames
+	 * allocation.  The owning multisample visual is XRGB and its typed fragment frames
 	 * are independently pinned to no destination alpha, so the module-wide
 	 * ability to expose ordinary RGBA visuals must not disable this lifetime. */
 	if (!wc->truecolor || wc->num_cougars != 2 ||
@@ -3288,7 +3288,7 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 
 	mutex_lock(&wc->dma_mutex);
 	/*
-	 * A8: this consumer can expose the colour planes to a reader that does
+	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
 	 * tag belongs to.  Materialize first.
 	 */
@@ -3319,7 +3319,7 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc)
 
 	mutex_lock(&wc->dma_mutex);
 	/*
-	 * A8: this consumer can expose the colour planes to a reader that does
+	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
 	 * tag belongs to.  Materialize first.
 	 */
@@ -3374,7 +3374,7 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 
 	mutex_lock(&wc->dma_mutex);
 	/*
-	 * A8: this consumer can expose the colour planes to a reader that does
+	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
 	 * tag belongs to.  Materialize first.
 	 */
@@ -3448,7 +3448,7 @@ out:
  * device in the state it would have been in had the clear been an ordinary
  * fill.  Caller holds dma_mutex.
  *
- * WHO MUST CALL THIS, and who deliberately must NOT.  Measured 2026-08-29:
+ * WHO MUST CALL THIS, and who deliberately must NOT.  Measured:
  *
  *   engine readback  - NO.  Proven to resolve a tag (an arm-only clear with no
  *                      fill reads back as the clear colour, every pixel).
@@ -3456,7 +3456,7 @@ out:
  *                      existing only as a tag, the display produced MISR
  *                      signatures bit-identical to an ordinary fill's, against a
  *                      passing positive control.  Retiring here would cost
- *                      arm+fill on every frame and make A8 a net regression.
+ *                      arm+fill on every frame and make the fast clear a net regression.
  *   a later full-target clear - only when it cannot RE-ARM.  v1 arms the
  *                      whole target, so a clear that arms the union of the
  *                      buffers supersedes the old tag completely and skips the
@@ -3464,7 +3464,7 @@ out:
  *                      clear-every-frame workload.  A clear that cannot carry
  *                      the armed buffers (stencil, a masked colour, another
  *                      file, fastclear turned off) materializes FIRST --
- *                      measured 2026-08-30: an ordinary fill under an armed
+ *                      measured: an ordinary fill under an armed
  *                      tag leaves the expansion restoring RGB but not alpha,
  *                      and a narrower re-arm drops the deferred depth.
  *                      wc3d_fastclear_merge() is the rule; RHEL3
@@ -3598,7 +3598,7 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	}
 
 	/*
-	 * A8: a clear under an ARMED tag.  Either this clear re-arms with the
+	 * A clear under an ARMED tag.  Either this clear re-arms with the
 	 * union of the buffers (carrying the armed values for the ones it does
 	 * not clear itself -- byte-identical to the combined clear the hardware
 	 * has proved), or the tag is materialized FIRST, the way RHEL3
@@ -3606,7 +3606,7 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	 * clear CGLoadFastClearStructure refused.  An ordinary fill run under
 	 * an armed tag corrupts the alpha plane of the later expansion, and a
 	 * narrower re-arm drops the deferred buffers it no longer carries; both
-	 * measured 2026-08-30 (tests/probe/glwcfcalpha).  The rule itself lives
+	 * measured (tests/probe/glwcfcalpha).  The rule itself lives
 	 * in wc3d_fastclear_merge().
 	 */
 	if (wc->context3d.fastclear.armed) {
@@ -3629,7 +3629,7 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	 * then chains behind whatever the engine still owes -- including an
 	 * asynchronous swap's held display-select FILL -- instead of draining.
 	 *
-	 * That drain was measured (2026-08-31, hold_waiters): a double-buffered
+	 * That drain was measured (hold_waiters): a double-buffered
 	 * game's first CLEAR of each frame slept in wc_swap_wait_release until
 	 * the blanking edge -- 970 sleeps, 5.16 s, of one 44 s Quake III run,
 	 * ~12% of its wall time -- and the time was invisible to a cycles
@@ -3668,13 +3668,13 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		fc_target.clear_mode |= WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
 	}
 	/*
-	 * A8 ladder steps 3-5.  Default off.  Every probe mode is self-retiring
+	 * Fast-clear ladder steps 3-5.  Default off.  Every probe mode is self-retiring
 	 * (it always ends with the untag + CG_FASTCLREN disarm), so a tag can
 	 * never outlive this ioctl; a mode that cannot be built falls straight
 	 * back to the ordinary clear rather than emitting a partial frame.
 	 */
 	/*
-	 * A8 production path.  An eligible clear arms a tag instead of filling.
+	 * Fast-clear production path.  An eligible clear arms a tag instead of filling.
 	 * A previously armed tag is not retired when this clear re-arms: v1 arms
 	 * the whole target, and after the merge above the new tag carries every
 	 * buffer the old one did, so it supersedes it completely.  That is where
@@ -4364,7 +4364,7 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 /* Shared entry: serialize against every other engine producer, drain the
  * asynchronous ring, reassert the known-good route, then run one block. */
 /*
- * Texture upload as ORDERED RING JOBS (2026-09-02).  The synchronous form
+ * Texture upload as ORDERED RING JOBS.  The synchronous form
  * below drains the ring first -- which sleeps on the held swap -- and then
  * waits for its own DMA; Quake II's 1.7 dynamic-lightmap uploads per frame
  * cost it ~3 ms of every frame that way (benchprofile.sh, hold waiters).  On
@@ -4794,7 +4794,7 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		 * drains the ring and runs the dedicated render-finish here
 		 * first -- 3.2 ms of every Quake III frame spent waiting for
 		 * the engine to chew the frame's tail batches (swap_ns drain,
-		 * 2026-08-31).  Instead the fragment flush and its ordered
+		 * measured).  Instead the fragment flush and its ordered
 		 * drain-read become RING jobs ahead of the FILL: the read's CB
 		 * retiring IS the render-finished condition, checked by the
 		 * VRT interrupt before it starts the held FILL.
@@ -4825,7 +4825,7 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		 * caches to the framebuffer -- without it the frame's
 		 * last-written rows sit in cache and the display-select FILL
 		 * disturbs them (eglgbmswap frame 2 lost its top rows even
-		 * with the engine register-idle at release, 2026-08-31).  It
+		 * with the engine register-idle at release).  It
 		 * is plain FIFO words, chainable like any submission.  The DB
 		 * READ is what must never chain: it BLOCKS the DMA engine
 		 * until fragments drain (the =1 wedge), and its only purpose
@@ -5074,7 +5074,7 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 
 	mutex_lock(&wc->dma_mutex);
 	/*
-	 * A8: this consumer can expose the colour planes to a reader that does
+	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
 	 * tag belongs to.  Materialize first.
 	 */
@@ -5252,7 +5252,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 
 	mutex_lock(&wc->dma_mutex);
 	/*
-	 * A8: this consumer can expose the colour planes to a reader that does
+	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
 	 * tag belongs to.  Materialize first.
 	 */
@@ -6450,7 +6450,7 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 		return;
 	}
 
-	/* M11 scanout ring: WC_RING_SLOTS control blocks (one shared coherent
+	/* Scanout ring: WC_RING_SLOTS control blocks (one shared coherent
 	 * page) + WC_RING_SLOTS payload bounces. Soft-fails: if the coherent
 	 * allocations don't all succeed the ring stays off and DMA scanout
 	 * uses the single-CB synchronous path (dma_ring=0 behaviour). */

@@ -2,15 +2,15 @@
 /*
  * wildcat_kms — minimal DRM/KMS driver for 3DLabs Wildcat 4 / Sun XVR-1200.
  *
- * Milestone 8 (v0.3) — TRUECOLOR: real 32bpp XRGB8888 scanout from the
- * IMAGE plane, per findings/phase5_display/phase5_truecolor_impl_spec.md
- * (every step hardware-proven 2026-07-10, live wcreg session, screen15.jpg):
+ * TRUECOLOR: real 32bpp XRGB8888 scanout from the IMAGE plane, per
+ * docs/04-display-and-modeset.md sections 4.3 and 4.4 (every step
+ * hardware-proven):
  *
  *  - PCI probe (fn0 only); maps BAR1 (register block) and BAR0 (FB aperture).
- *  - Full hardware mode-set on every pipe enable (M7/v0.2), ported 1:1 from
+ *  - Full hardware mode-set on every pipe enable, ported 1:1 from
  *    the Solaris 9 XVR-1200 kernel driver (/solaris9/jfb: jfb_video_init ->
  *    jfb_load_sync_regs -> jfb_video_layout -> jfb_multiview_init), per
- *    findings/phase5_display/phase5_modeset_impl_spec.md §8. Video PLL,
+ *    docs/04-display-and-modeset.md section 4.9. Video PLL,
  *    VTG/sync/blank timing, pixel FIFO, RAMDAC routing and the scanout
  *    buffer layout are all computed from the requested drm_display_mode;
  *    board parameters (cougar count, clkgen frequency, VTG strap) are read
@@ -22,21 +22,21 @@
  *    the 2D-engine FAST-CLEAR (wc_fast_clear — the RHEL3 WCClearFrameBuffer
  *    packet), which (re)initialises the hidden per-pixel sample/WID/buffer
  *    tag planes the CPU cannot address; without it the IMAGE plane scans out
- *    as tile-alternating garbage (the M5 "checkerboard"). Then all four CMC
+ *    as tile-alternating garbage (the "checkerboard"). Then all four CMC
  *    descriptors are set to WC_CMC_IMAGE32 and both 8bpp overlay buffers are
  *    filled with the 0xFF transparency key so every pixel shows the IMAGE
  *    plane. Scanout is then a plain CPU copy of XRGB8888 into IMAGE0 ONLY
  *    (single buffer — post-clear IMAGE1 is not scanned, hw-proven), stored
  *    little-endian (the aperture is LE; source is read CPU-native, the
- *    proven M6 endian model).
- *  - FALLBACK (truecolor=0): the proven-clean M6 8bpp overlay path — each
+ *    proven endian model).
+ *  - FALLBACK (truecolor=0): the proven-clean 8bpp overlay path — each
  *    frame converted to RGB332 (host-endian, see wc_convert_rect) and put
  *    into BOTH physical overlay buffers (WC_FB8_ADDR0/1; the RAMDAC picks
  *    buffer 0 or 1 per tile), fixed 3-3-2 CLUT ramp. Coarse colour, kept as
  *    the known-good path and for console-restore experiments.
  *
  *  - dumb GEM = shmem (system RAM). Scanout is still a CPU copy, exactly like
- *    the fbdev deferred-io path. The M3 JFB 2D command engine (VRAM->VRAM,
+ *    the fbdev deferred-io path. The JFB 2D command engine (VRAM->VRAM,
  *    proven) may replace this CPU copy in a later increment (engine ops are
  *    tag-aware, and post-fast-clear the tags are sane).
  *
@@ -59,23 +59,23 @@
 /* heal=1 (default): after writing the converted rows to physical buffer 0,
  * broadcast them into buffer 1 with ONE JFB engine copy instead of a second
  * CPU memcpy_toio. This is EXPERIMENTAL — it tests the open hardware question
- * "does the 2D engine's screen->screen copy read from buffer 0?" (M3 never
+ * "does the 2D engine's screen->screen copy read from buffer 0?" (never
  * resolved this because both buffers were always identical). If it works it
  * halves the slow uncached PIO for every update (including full-screen scroll)
  * and stays correct for all clients. heal=0 = the proven CPU mirror to both
- * buffers (M2/M4). See findings/phase6_kms/phase6_m6_kms_bringup.md. */
+ * buffers. See docs/04-display-and-modeset.md section 4.3. */
 int param_heal = 1;
 module_param_named(heal, param_heal, int, 0444);
 MODULE_PARM_DESC(heal, "8bpp fallback only: 1=engine identity-copy heals buf1 from buf0 (halves PIO), 0=CPU mirror to both buffers");
 
 /* truecolor=1 (default): 32bpp XRGB8888 scanout from the IMAGE plane (engine
- * fast-clear + CMC 0x10000 + transparent overlay), hw-proven 2026-07-10.
- * truecolor=0: the M6 8bpp RGB332 overlay path (coarse colour, known-good). */
+ * fast-clear + CMC 0x10000 + transparent overlay), hardware-proven.
+ * truecolor=0: the 8bpp RGB332 overlay path (coarse colour, known-good). */
 int param_truecolor = 1;
 module_param_named(truecolor, param_truecolor, int, 0444);
 MODULE_PARM_DESC(truecolor, "1=32bpp IMAGE-plane scanout (default), 0=8bpp RGB332 overlay fallback");
 
-/* M10: DMA engine + interrupts (findings/phase6_kernel/phase6_dma_ring_irq_spec.md).
+/* DMA engine + interrupts (docs/06-dma-and-memory.md sections 6.2-6.5).
  * dma=1 requests the (shared) PCI IRQ, arms ONLY the DMA-completion interrupt
  * pair, and allocates the CB/bounce DMA memory. Everything soft-fails: any
  * setup error just leaves the driver in the proven PIO-only mode. */
@@ -129,7 +129,7 @@ MODULE_PARM_DESC(swap_async, "1=queue SWAP's display-select and let the VRT inte
  * its ordered drain-read become ring jobs and the ioctl returns without
  * draining; the VRT interrupt starts the FILL once everything before it has
  * retired.  OPT-IN while it is being hardware-proven: its first full gate run
- * starved the box (2026-08-31) and the root cause on silicon is not yet
+ * starved the box and the root cause on silicon is not yet
  * pinned, so the default is the proven drain-then-hold arm. */
 int param_swap_queue;
 module_param_named(swap_queue, param_swap_queue, int, 0644);
@@ -207,12 +207,13 @@ module_param_named(present_probe, param_present_probe, int, 0644);
 MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy full pbuffer to IMAGE0 (debug)");
 
 /*
- * A8 hardware fast clear, ladder steps 3-5.  DEFAULT OFF, and deliberately not
+ * Hardware fast clear, ladder steps 3-5.  DEFAULT OFF, and deliberately not
  * a production feature gate: every mode here is self-retiring, so no tag can
  * outlive the ioctl that armed it.  That property is what makes these steps
  * recoverable, because on this platform a wedged engine is a PHYSICAL POWER
  * CYCLE -- an MMIO bus error on sparc64/Cheetah+ is an unconditional panic and
- * there is no software recovery path (findings/PCI_recovery.md).
+ * there is no software recovery path (docs/03-probe-init-and-safety.md
+ * section 3.14).
  *
  *   1 = QUIESCE ONLY.  Emit the 12-word untag+disarm on a board where nothing
  *       has ever been armed, then the ordinary clear.  This is the cheapest
@@ -234,12 +235,12 @@ MODULE_PARM_DESC(present_probe, "1=copy square, 2=copy centered strip, 3=copy fu
  */
 int param_fastclear_probe;
 module_param_named(fastclear_probe, param_fastclear_probe, int, 0644);
-MODULE_PARM_DESC(fastclear_probe, "A8 ladder: 1=quiesce only, 2=arm+fill+quiesce, 3=arm+quiesce, 4=arm only/NOT retired (debug, default 0=off)");
+MODULE_PARM_DESC(fastclear_probe, "fast-clear ladder: 1=quiesce only, 2=arm+fill+quiesce, 3=arm+quiesce, 4=arm only/NOT retired (debug, default 0=off)");
 
 /*
- * A8 production hardware fast clear.  An eligible full-target colour clear is
+ * Production hardware fast clear.  An eligible full-target colour clear is
  * turned into a control-plane TAG instead of a full-surface fill: 0.233 ms
- * against 2.176 ms at 1920x1080, measured interleaved on 2026-08-29.
+ * against 2.176 ms at 1920x1080, measured interleaved.
  *
  * This is only safe because two things were measured, not assumed: an engine
  * readback resolves a tag, and so does SCANOUT (tests/wcfcscanout.c, against a
@@ -254,7 +255,7 @@ MODULE_PARM_DESC(fastclear_probe, "A8 ladder: 1=quiesce only, 2=arm+fill+quiesce
  *
  * WILDCAT_FASTCLEAR=0 (or fastclear=0) is the reference arm for an A/B.
  *
- * Default ON (2026-08-30, findings A8_fast_clear_re_closed_2026-08-30.md).  The
+ * Default ON (docs/10-fragment-pipeline.md section 10.17).  The
  * RE gate is closed and the correctness case is proven on hardware: with the
  * tag armed, any draw wipes the WHOLE tag plane on this silicon, so we
  * materialize before EVERY draw (see the DRAW dispatch).  Under that rule
@@ -267,14 +268,14 @@ MODULE_PARM_DESC(fastclear_probe, "A8 ladder: 1=quiesce only, 2=arm+fill+quiesce
  * 1.1/draw-pixels, was a CLEAR arriving while a tag was armed: an ordinary
  * depth- or stencil-only fill run under an armed colour tag left the later
  * expansion restoring RGB but not alpha, and a narrower re-arm dropped the
- * deferred depth (both measured 2026-08-30, tests/probe/glwcfcalpha).
+ * deferred depth (both measured with tests/probe/glwcfcalpha).
  * wc_3d_clear() now re-arms with the union of the buffers or materializes
  * first -- RHEL3 ICDClear's own order.  fastclear=0 stays the escape hatch and
  * the reference arm.
  */
 int param_fastclear = 2;
 module_param_named(fastclear, param_fastclear, int, 0644);
-MODULE_PARM_DESC(fastclear, "2=hardware tag fast clear only while it pays, i.e. until a DRAW has to materialize it (default, 2026-09-02); 1=always arm the tag (the glwcfcalpha arm under test); 0=ordinary full-surface fill");
+MODULE_PARM_DESC(fastclear, "2=hardware tag fast clear only while it pays, i.e. until a DRAW has to materialize it (default); 1=always arm the tag (the glwcfcalpha arm under test); 0=ordinary full-surface fill");
 
 /*
  * display_target=1 binds the 3D render target to the live display buffer
@@ -290,7 +291,7 @@ MODULE_PARM_DESC(fastclear, "2=hardware tag fast clear only while it pays, i.e. 
 /*
  * Defaults to rendering straight into the live display buffer.  That is the
  * render-target model this driver settled on ("option A", findings
- * phase7_dri/glx_render_target_ab_decision_2026-08-07.md): copying a finished
+ * docs/12-buffers-and-presentation.md section 12.2): copying a finished
  * frame out of a private pbuffer costs 3343 ms through the ioctl and 675 ms as
  * a raw userspace copy, because the uncached aperture gives 11.7 MB/s.  The
  * private pbuffer is therefore correct and unusable, and 0 is kept only for
@@ -311,7 +312,7 @@ module_param_named(pbuffer_bar0_probe, param_pbuffer_bar0_probe, int, 0444);
 MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visible IMAGE1 for the isolated Batch-F layout experiment");
 
 /*
- * A11's deliberately isolated silicon gate.  Merely selecting a stage changes
+ * The multisample path's deliberately isolated silicon gate.  Merely selecting a stage changes
  * no hardware: the exact bounded experiment runs only when its named debugfs
  * file is read, and restores the saved resolver/link state before the read
  * returns.  Keep this separate from the production ABI until the hardware
@@ -322,7 +323,7 @@ MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visibl
  *
  * Reading /sys/kernel/debug/dri/0/wildcat_recover with this set attempts, in
  * place, to bring a wedged engine back without a module reload.  It exists
- * because 2026-08-29 proved the two obvious answers are both wrong:
+ * because measurement proved the two obvious answers are both wrong:
  *
  *   - rmmod + insmod does NOT recover.  It PANICS.  engine_wedged is cleared in
  *     wc_dma_init(), so a fresh probe has no memory of the wedge and reaches
@@ -355,10 +356,10 @@ MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visibl
  * exactly the error that produced this warning.  Nothing on this path writes
  * WC_JFB_ENGINE.
  *
- * findings/phase8_go_wild/V1b_hardware_reads_2026-08-29.md section 13.
+ * docs/02-register-map.md section 2.16.
  */
 /*
- * lifecycle=1 : run the V1b Phase-A state capture on a read of
+ * lifecycle=1 : run the lifecycle state capture on a read of
  * wildcat_recover, tier 1 only (every offset has a prior successful read on
  * this board).  lifecycle=2 : additionally read tier 2 -- offsets the vendor's
  * save list cites but which this board has never been asked for.  Tier 2 is a
@@ -368,7 +369,7 @@ MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visibl
 int param_lifecycle;
 module_param_named(lifecycle, param_lifecycle, int, 0644);
 MODULE_PARM_DESC(lifecycle,
-	"lab only, default 0: 1=capture V1b Phase-A lifecycle state (proven-safe offsets), 2=also read the vendor-cited offsets never read on this board");
+	"lab only, default 0: 1=capture lifecycle state (proven-safe offsets), 2=also read the vendor-cited offsets never read on this board");
 
 int param_unwedge;
 module_param_named(unwedge, param_unwedge, int, 0644);
@@ -423,7 +424,7 @@ MODULE_PARM_DESC(dma_irq, "1=IRQ-signalled DMA completion + poll fallback (defau
  * is the reference arm.
  *
  * This shipped default-off until the one unproved hardware fact was settled on
- * silicon.  It was settled on 2026-08-29: WC_I2C_SENSOR bit 5 IS a writable
+ * silicon.  It is settled: WC_I2C_SENSOR bit 5 IS a writable
  * gate (read 0xcf, wrote 0xef, read back 0xef, restored 0xcf, module unloaded so
  * nothing could race the bus).  That makes the sticky mechanism in
  * struct wc_i2c_bus mandatory rather than merely harmless -- and it means the
@@ -435,7 +436,7 @@ MODULE_PARM_DESC(dma_irq, "1=IRQ-signalled DMA completion + poll fallback (defau
  * ambient the interrupt arrives in 100 ms, leaf discrimination is exact
  * (spurious 0), and the mask -> defer -> sleeping-I2C read -> re-arm cycle
  * completes repeatably with the storm latch untouched.  See
- * findings/phase6_kms/thermal_interrupt_re_2026-08-28.md, "HARDWARE RESULTS".
+ * docs/03-probe-init-and-safety.md section 3.10.
  *
  * Enabling it makes the LM75 T_os/T_hyst driver-owned (70/65 C, the jfb values);
  * the displaced values are restored on unload.  Telemetry drops from 1 Hz to
@@ -491,7 +492,7 @@ static bool wildcat_msaa_capable(struct wildcat_device *wc)
 	u64 display_end, private_end, reserved_end;
 
 	/* Destination-alpha support is a per-format feature and may remain enabled:
-	 * the A11 visual callback exposes XRGB only, and the validator independently
+	 * the multisample visual callback exposes XRGB only, and the validator independently
 	 * refuses a destination-alpha frame while the MSAA lifetime is active. */
 	if (!wc->truecolor || wc->num_cougars != 2 ||
 	    !wc->indirect_exec_enabled ||
@@ -881,7 +882,7 @@ struct wc_cmd_validation {
 	 */
 	bool texgen;
 	/*
-	 * A8: this submission carries a live polygon stipple.  A stippled draw
+	 * This submission carries a live polygon stipple.  A stippled draw
 	 * over an armed fast-clear tag reads back with every pixel lit --
 	 * measured, wc3dstipple 10/10 red -- because the draw untags pixels the
 	 * stipple then masks off, so they lose the clear colour instead of
@@ -947,7 +948,7 @@ struct wc_cmd_validation {
  * the mode's output bits select exactly which components the client must supply:
  * bit 0x8000 adds colour alpha.  The target field adds ST2 for 2D and STR3
  * for native 3D/cube (the closed chain is recorded in
- * texture_targets_formats_call_chain_2026-08-10.md).
+ * docs/11-textures.md section 11.4).
  *
  * ABI 1.24: bit 0x20 is "two units enabled" (__TC3ValidateFunctions ORs it as
  * `if (ef & 0x200) uVar6 |= 0x20` and nothing else changes for two 2D units), and
@@ -1180,7 +1181,7 @@ static bool wc_rgba_byte_mask_valid(u32 mask)
 
 /*
  * CG_STENCTRL, ABI 1.34.  The field map is
- * findings/phase8_go_wild/A2_A3_re_gate_2026-08-22.md section 3:
+ * docs/10-fragment-pipeline.md section 10.7:
  *
  *	 7:0	reference		15:8	value / compare mask
  *	18:16	fail			21:19	zfail			24:22	zpass
@@ -1285,7 +1286,7 @@ static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
  * Entries must tile the whole stream contiguously (cursor tracks coverage) so
  * no undescribed word can smuggle an opcode. Each range's leading word must
  * match its class; state packets carry their payload word count in bits[15:0]
- * (proven framing rule, findings/phase7_dri/gl_post_2d_packet_words_ghidra). */
+ * (proven framing rule, docs/08-command-stream.md section 8.5). */
 /*
  * Level `level`'s extent of a base extent: halve, never below one.  GL's rule,
  * and the one the mip-chain validation below holds each level's allocation to.
@@ -1635,7 +1636,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * C3FillTextureFrame@00026220 and __C3ValidateTexturing.  A 2D or
 		 * native-3D target carries one level-0 address (31 words); a cube
 		 * carries the vendors' consecutive-slot map record (0x620001f8,
-		 * faces at slots 0..5 since C3 fixed D2) and six ordinary 2D
+		 * faces at slots 0..5) and six ordinary 2D
 		 * addresses (36 words).  Every address must resolve to a live
 		 * allocation owned by this file with the exact declared shape.
 		 *
@@ -2023,7 +2024,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * ABI 1.24.  The four register blocks __TC3ValidateTexturing emits
 		 * unconditionally once unit 1 is enabled -- `local_30 = 0x80000000`
 		 * makes both units' matrix and texgen gates fall through.  A
-		 * single-unit stream does not send this: the 2026-08-01 bisect
+		 * single-unit stream does not send this: the hardware bisect
 		 * proved it is not required under dwTexCoordFunction 0xa0, and 0xa6
 		 * is a different selector no bisect covers.
 		 *
@@ -2161,7 +2162,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * bank-0x63 registers 3 and 4 -- in its historical ABI position,
 		 * after the blend pair and before the geometry mode
 		 * (__CGValidateFragmentRegisters@00100fb3; findings
-		 * phase7_dri/scissor_call_chain_2026-08-07.md).  The payload
+		 * docs/10-fragment-pipeline.md section 10.11).  The payload
 		 * count is 8 + 2*blend + 3*scissor, so the four legacy frame
 		 * sizes are distinguishable by n alone.
 		 *
@@ -2216,7 +2217,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * range-check in either.  The RAMP is checked against its proved
 		 * invariant instead of waved through: a 10-bit level and a high
 		 * half that is exactly the delta to the next entry
-		 * (fog_call_chain_2026-08-21.md section 3).  Garbage here would
+		 * (docs/09-geometry-engine.md section 9.15).  Garbage here would
 		 * be interpolated straight into every fragment.
 		 */
 		if (i + 2 <= n && wc_cmd_word(cmd, off + i) == WC_CG_LOAD(0x63, CG_FOGCTRL)) {
@@ -2506,7 +2507,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/*
 		 * ABI 1.10.  The Cougar polygon-offset registers from
 		 * __C3ValidateRasterizationRegisters (findings
-		 * p4_polygon_offset_semantics_2026-08-01.md), PassThrough-
+		 * docs/10-fragment-pipeline.md section 10.13), PassThrough-
 		 * bracketed with routing exactly like STATE_FRAGMENT --
 		 * a naked Cougar load under geometry microcode stalls the
 		 * FIFO.  Register 7's raster-mode word is restricted to the
@@ -2674,7 +2675,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * line_aa_quality=1 forces the xorg.conf high-quality
 			 * mode onto a smooth line whatever the client sent.  It
 			 * exists to reproduce the comparison in
-			 * findings/profile/line_aa_quality_2026-08-21.md: the two
+			 * docs/10-fragment-pipeline.md section 10.14: the two
 			 * modes distribute one line's worth of coverage
 			 * differently -- 0.19/0.62/0.19 against 1.00 on the
 			 * centre row -- and neither takes a width.  A knob, not
@@ -2752,7 +2753,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * floats for two units.  The code 0x20000 is a proven, decoded part
 		 * of the header format, but that the hardware then splits it 2+2
 		 * across the units is under test -- see
-		 * findings/phase7_dri/multitexture_call_chain_2026-08-17.md
+		 * docs/11-textures.md section 11.11
 		 * section 9.  Accepted only with both units bound.
 		 */
 		case WC_TC_IVA_ST2_XYZ:
@@ -2863,7 +2864,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * pairing extends to unlit texgen draws.
 		 */
 		/* Lighting stays out: the combination draws black on this
-		 * firmware, measured four ways (A19 section 4). */
+		 * firmware, measured four ways. */
 		if (validation->texgen &&
 		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 		     lit || validation->fog ||
@@ -2924,7 +2925,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * mask 0x84 or 0x22 for mask 0x8c.  The associated packed-vertex
 		 * selector is table[mask | 0x40] = 0x21.
 		 *
-		 * Enforcing the pairing keeps the accepted set exactly the set the
+		 * Enforcing the pairing keeps the conformance results exactly what the
 		 * vendor can produce.  Culling itself is configured by the ordinary
 		 * 0x1c012801 / 0x1c811003 / 0x1c014001 packets, which the CLIPCULL
 		 * and RASTER classes above already carry.
@@ -3021,9 +3022,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				if (complex_form ?
 				    /* 0x22 is the culled twin: it culls via
 				     * register 122's discard codes, which the
-				     * client emits beside it (A15 s9.6); a
+				     * client emits beside it
+				     * (docs/09-geometry-engine.md section 9.11); a
 				     * two-sided draw needs the facing test the
-				     * cull-class routines carry (A15 s9.9). */
+				     * cull-class routines carry. */
 				    (((validation->lights_two_sided ?
 				       tri_fn != WC_TC_EXEC_STR_CULL :
 				       tri_fn != WC_TC_EXEC_STR && tri_fn != WC_TC_EXEC_STR_CULL)) ||
@@ -3235,7 +3237,7 @@ ngon_count:
 		     (texcoords || validation->fog) ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL))
 			return -EINVAL;
 		/*
-		 * Register 45 is the selector A7 closed.  Every state block starts
+		 * Register 45 is the vertex-output selector.  Every state block starts
 		 * at 0xbc; the texture producer changes it to 0xbe, and the fog
 		 * producer that follows changes it to 0xbd/0xbf.  Pinning the last
 		 * value here prevents an arbitrary CLIPCULL payload from reaching
@@ -3279,7 +3281,7 @@ ngon_count:
 		 * the only stream that carries two texture coordinate sets --
 		 * the packed vertex's four-component code is one projective
 		 * (s,t,r,q) and unit 1 gets nothing from it
-		 * (multitexture_call_chain_2026-08-17.md section 10).
+		 * (docs/11-textures.md section 11.11).
 		 *
 		 * Transcribed from __TCDrawArraysGeneric@0016e992, in its order:
 		 *
@@ -3503,7 +3505,7 @@ ngon_count:
 		 * (9, 1).  The ids are the ones GL_SPECULAR (0x1202) and
 		 * GL_EMISSION (0x1600) select in __glMaterialfv_Current@000830ef
 		 * and in Solaris' ogl_ifb_eval_materialfv, and the hardware
-		 * confirmed them (A15 section 7.2: id 7 is scaled by the light's
+		 * confirmed them (docs/09-geometry-engine.md section 9.12: id 7 is scaled by the light's
 		 * specular and (N.H)^shininess, id 8 is added as it is).
 		 */
 		u32 mask, m;
@@ -3685,11 +3687,11 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	}
 
 	/*
-	 * A8: materialize an armed fast-clear tag before ANY draw.
+	 * Materialize an armed fast-clear tag before ANY draw.
 	 *
 	 * On this silicon a single primitive submitted while CG_FASTCLREN is armed
 	 * destroys the WHOLE tag plane, not just the pixels it covers -- measured
-	 * 2026-08-30: with fastclear=1 every offscreen probe that leaves an undrawn
+	 * Measured: with fastclear=1 every offscreen probe that leaves an undrawn
 	 * background (glnativetriangle, glnativescissor, glnativepolyoffset) reads
 	 * that background back BLACK, because the draw wiped the tag and the deferred
 	 * fill then finds nothing left to expand.  (The textured probes passed only
@@ -4101,7 +4103,7 @@ static int wildcat_accum_ioctl(struct drm_device *dev, void *data,
 /* ---- texture memory: the block allocator (ABI 1.15) ---------------------- */
 /*
  * The vendor allocator's degenerate, level-0-only case.  Every rule here has a
- * citation in findings/phase7_dri/texture_residency_call_chain_2026-08-07.md:
+ * citation in docs/11-textures.md section 11.3:
  *
  *  - one block is 2048 bytes and `address` counts 4-byte units, so a block is
  *    WC_TEX_BLOCK_ADDRS address units (section 1);
@@ -4142,14 +4144,14 @@ static bool wc_tex_pool_ready(const struct wildcat_device *wc)
  * (allocMask 1 / loadMask 3, findings p3_texture_word_level_spec section 3), and
  * both Cougars rasterise. Using the two halves as one 256 MB space is the
  * vendor's local/split mode, which C3SwitchTextureAllocMode@00026424 reaches and
- * this driver deliberately does not (section 6 of the gate document).
+ * this driver deliberately does not (docs/11-textures.md section 11.3).
  *
  * Transcribed from WCDetermineWildcat4Configuration@00010d59, which reads the
  * config header at BAR1+0x32a0 and switches on `(byte[0x40] >> 2) & 0xf`.  The
  * gaps and the two-codes-one-size pairs are the vendor's, verbatim; an
  * unrecognised nibble makes the DDX fail its probe outright, and we treat it as
  * "no pool" for the same reason -- guessing here would hand out addresses past
- * the end of real memory.  See texture_residency_call_chain_2026-08-07 §5.
+ * the end of real memory.  See docs/11-textures.md section 11.3.
  */
 static u32 wc_texmem_from_strap(u8 strap)
 {
@@ -4177,7 +4179,7 @@ static u32 wc_texmem_from_strap(u8 strap)
  * off, and returns that local offset to the selected map.  The old experimental
  * path retained the linear half-span bit in the low 31 bits; that malformed
  * bank-1 address explains why high-address upload/readback worked while sampling
- * failed.  See gpu_memory_capacity_and_banking_2026-08-09.md.
+ * failed.  See docs/06-dma-and-memory.md section 6.11.
  */
 int param_tex_upper_half = 1;
 module_param_named(tex_upper_half, param_tex_upper_half, int, 0444);
@@ -4849,7 +4851,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
 	/*
-	 * A8.  An engine readback resolves a tag by itself, so this is not for
+	 * An engine readback resolves a tag by itself, so this is not for
 	 * the readback's own correctness -- it is for the CPU.  A client that
 	 * reads back is about to look at this surface, and a raw BAR0 aperture
 	 * read does NOT resolve a tag (measured: 2048/2048 pixels differ).
@@ -5030,7 +5032,7 @@ out:
 /*
  * ABI 1.45: the native in-framebuffer copy (glCopyPixels' fast arm).  The
  * shape mirrors the readback ioctl: same target checks, same ring drain and
- * the A8 rule first -- the copy both READS the colour planes (an engine read
+ * the fast-clear rule first -- the copy both READS the colour planes (an engine read
  * resolves a tag by itself, but only for the pixels it reads) and WRITES
  * them (a write under an armed tag destroys the whole tag plane on this
  * silicon), so the tag is materialized before either happens.
@@ -5137,7 +5139,7 @@ DEFINE_DRM_GEM_FOPS(wildcat_fops);
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	/*
-	 * A8: a tag must never outlive the file that armed it.  Retire
+	 * A tag must never outlive the file that armed it.  Retire
 	 * UNCONDITIONALLY -- do not gate on task identity.  Gating is exactly how
 	 * the Solaris kernel leaks its own fast-clear ownership
 	 * (ifb_cleanup_minordev@0010cea0 releases only when the CLOSING thread's
@@ -5392,7 +5394,7 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
  *   0012350c: call  ddi_copyout          ; ...and THAT is what userland sees
  *
  * Bit 30 is discarded without comment and its meaning is unknown -- see
- * findings/phase5_display/sol9_v1b_lifecycle_and_state_2026-08-28.md OG-9.  We
+ * docs/03-probe-init-and-safety.md section 3.12.  We
  * print the raw word as well, because throwing away the only bit that could
  * explain a mismatch would be the wrong trade for an instrument.
  */
@@ -5446,7 +5448,7 @@ static void wc_misr_access(struct wildcat_device *wc, bool arm, u32 *out)
  *    0x001234ec  copy out v & 0x3fffffff
  *
  * Three of those were candidates for us.  Exactly ONE survived measurement on
- * this board (2026-08-29, console quieted -- ignore_loglevel=N -- because a
+ * this board (console quieted -- ignore_loglevel=N -- because a
  * 9600-baud serial console writes every printk with IRQs off and wrecks any
  * timing A/B):
  *
@@ -5481,7 +5483,7 @@ static void wc_misr_access(struct wildcat_device *wc, bool arm, u32 *out)
  *    (it changed when the fbcon cursor was disabled).
  *
  * So this function keeps the vendor's mask and its flush read, and otherwise
- * arms and polls exactly as it did before 2026-08-29.  Anyone re-adding the
+ * arms and polls exactly as it did before.  Anyone re-adding the
  * routing or the bracket must first settle why the routed read does not go
  * VALID and how to exclude the VRT ISR -- and must re-run a COLD wcswapmisr,
  * which is the only check that caught either problem.
@@ -5513,15 +5515,15 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 }
 
 /*
- * V1b Phase A -- the lifecycle state capture.
+ * The lifecycle state capture.
  *
- * "Quiesce and save every state the vendor lifecycle saves" is V1b item 2, and
+ * "Quiesce and save every state the vendor lifecycle saves" is the goal, and
  * unlike the re-init leg it is fully derived: every offset below comes from the
  * vendor's own save/restore code, enumerated in
- * findings/phase8_go_wild/V1b_item3_5_8_restore_fbsize_ddr_2026-08-29.md
+ * docs/03-probe-init-and-safety.md sections 3.5 and 3.12
  * "THE SAVE/RESTORE REGISTER LIST".
  *
- * ⚠ TIERED BY EVIDENCE, ON PURPOSE.  On 2026-08-29 two kernel panics came from
+ * ⚠ TIERED BY EVIDENCE, ON PURPOSE.  Two kernel panics came from
  * reading BAR1 offsets that had never been read on this board -- once from a
  * blind sweep, once from an offset justified "by symmetry".  A bus error here
  * is a panic, not an error return, so "the vendor reads it" is NOT sufficient
@@ -5532,7 +5534,7 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
  * Nothing here writes anything.  Nothing here touches WC_JFB_ENGINE (0x6000).
  */
 struct wc_lifecycle_state {
-	/* tier 1 -- all read successfully on this board, 2026-08-29 */
+	/* tier 1 -- all read successfully on this board */
 	u32 py_csr, py_sdramcsr, py_dmacsr, py_clksrc;
 	u32 r31d8, r31dc, r31e0, r31e4;
 	u32 pll_40a0, pll_40b0, pll_40c0, pll_44a0, pll_44b0;
@@ -5583,7 +5585,7 @@ static void wc_lifecycle_save_tier1(struct wildcat_device *wc,
 /*
  * Tier 2.  Each offset is announced with drm_info() BEFORE it is read, so that
  * if one of them bus-errors the last line on the console names it -- the exact
- * discipline whose absence made the 2026-08-29 panics unattributable.
+ * discipline whose absence made those panics unattributable.
  */
 static void wc_lifecycle_save_tier2(struct wildcat_device *wc,
 				    struct wc_lifecycle_state *st)
@@ -5690,7 +5692,7 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 		if (param_lifecycle >= 2)
 			wc_lifecycle_save_tier2(wc, &b);
 
-		seq_puts(m, "\n-- V1b Phase A: lifecycle state capture --\n");
+		seq_puts(m, "\n-- lifecycle state capture --\n");
 #define WC_LC(f, nm) do {						\
 		seq_printf(m, "  %-20s 0x%08x%s\n", nm, a.f,		\
 			   a.f != b.f ? "   <-- NOT STABLE" : "");	\
@@ -5804,7 +5806,7 @@ static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
  *   cougar_probe  -- the per-Cougar walk WRITES CG_GSR.  GSR selects the
  *                    scanout composition (two distinct stable MISR classes were
  *                    measured for 0x010f0103 vs 0x010f0202,
- *                    findings/phase5_display/phase5_truecolor_re.md), so the
+ *                    docs/04-display-and-modeset.md section 4.2), so the
  *                    walk is visible on screen for its duration.  Use it when
  *                    the engine is already wedged and a power cycle is coming.
  *
@@ -5824,7 +5826,7 @@ MODULE_PARM_DESC(cougar_probe,
 /*
  * Cougar command-opcode names, for decoding LAST_VALID_HEADER.  Straight out of
  * the Solaris jfbdaemon validator process_cougar@0x16ed8, transcribed in
- * findings/phase3_command_stream/phase3_opcode_table.tsv.  An opcode not listed
+ * docs/08-command-stream.md section 8.4.  An opcode not listed
  * there has no name in any binary we have read, and stays numeric.
  */
 static const char *wc_cougar_opcode_name(u8 op)
@@ -6344,7 +6346,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 		}
 	}
 
-	/* M10: IRQ + DMA engine (soft-fails into PIO-only mode) */
+	/* IRQ + DMA engine (soft-fails into PIO-only mode) */
 	wc_dma_init(wc, pdev);
 	wc_3d_context_init(wc);
 	wc_tex_pool_init(wc, wc_texmem_usable(wc));
@@ -6402,7 +6404,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * (else every update reports full-frame and we repaint the whole screen) */
 	drm_plane_enable_fb_damage_clips(&wc->pipe.plane);
 
-	/* M12: hardware cursor plane — stops modesetting from compositing a SW
+	/* Hardware cursor plane — stops modesetting from compositing a SW
 	 * cursor into the scanout buffer (the cursor-trace source). */
 	wildcat_cursor_init(wc);
 

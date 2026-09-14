@@ -5,7 +5,7 @@
  *
  * Ported 1:1 from the Solaris 9 XVR-1200 kernel driver (/solaris9/jfb):
  * jfb_video_init -> jfb_load_sync_regs -> jfb_video_layout ->
- * jfb_multiview_init, per findings/phase5_display/phase5_modeset_impl_spec.md.
+ * jfb_multiview_init, per docs/04-display-and-modeset.md section 4.9.
  * Every formula was decompile-extracted and verified byte-exact against the
  * live OBP-programmed registers of this board (VESA 1280x1024@60: PLL word
  * 0xa9373fbc, RESOLVER 0x83ff1400, HSYNC 0x02d00298, HBLANK 0x034c0280,
@@ -150,7 +150,7 @@ void wc_write_gsr(struct wildcat_device *wc, u32 val)
 	 * arm site (wc_enable_vblank, wc_vrt_arm, wc_vblank_window_open) writes
 	 * 0x8044 under the resting gsr_main.  Installing a smaller set with the
 	 * source armed leaves a leaf unreachable and the line re-fires forever:
-	 * measured 2026-08-29, 523 026 -> 30 214 725 interrupts in ~3 minutes,
+	 * measured: 523 026 -> 30 214 725 interrupts in ~3 minutes,
 	 * cured only by restoring 0x010f0103.
 	 *
 	 * The vendor obeys the same invariant from the other side, which is why
@@ -159,7 +159,7 @@ void wc_write_gsr(struct wildcat_device *wc, u32 val)
 	 * runs ONCE and installs dwSubsysRoutingLoad = 0x010f0101 -- cougar 0
 	 * only.  It is safe because jfb_arm_vrt arms under that same word.  The
 	 * rule is symmetry, not iteration.  Park through wc_gsr_park() instead.
-	 * findings/phase8_go_wild/V1b_interrupt_ack_routing_2026-08-29.md
+	 * See docs/04-display-and-modeset.md section 4.11.
 	 */
 	if (!wc->gsr_park_depth &&
 	    (wc_intr_enable_mask(wc) & WC_INTR_EN(WC_INTR_SUBSYS)) &&
@@ -348,7 +348,7 @@ const u32 wc_cmc_console[4] = {
 };
 
 /* CPU access to BAR0 decodes ONLY where a buffer descriptor covers the
- * address (hw-probed 2026-07-10: moving the STENCIL descriptor away made its
+ * address (hardware-probed: moving the STENCIL descriptor away made its
  * old range read 0xffffffff and did NOT open its new range at +40MB; the
  * INVALID region never decodes CPU access at all). The proven CPU-decodable
  * span on this board is ~30MB; DDR beyond that is engine-only territory (the
@@ -429,14 +429,14 @@ int wc_modeset(struct wildcat_device *wc,
 	/* CG_RAMDAC_CONTROL base.
 	 *
 	 * PY_CLKSRC bit 3 is head-0 DISPLAY PRESENT and bit 5 is head-1, proved
-	 * 2026-08-29 from WCdoDDC@000189b2 in the RHEL3 DDX: it selects mask 8
+	 * from WCdoDDC@000189b2 in the RHEL3 DDX: it selects mask 8
 	 * for monitorIndex 0 and 0x20 for 1, and returns without even attempting
 	 * EDID when the bit is clear.  wcSetModeForScreen reads the same two bits
 	 * and folds them into what it writes back (bit 3 -> value 5 not 4, bit 5
 	 * -> |0x10), which is the read-modify-write replayed below.  The comment
 	 * here used to call bit 3 "pipe-0 flavour", which was an honest guess;
 	 * this is the citation.  Behaviour is unchanged -- we already matched the
-	 * vendor.  findings/phase8_go_wild/V1b_0x31xx_header_echo_2026-08-29.md
+	 * vendor.  See docs/04-display-and-modeset.md section 4.15.
 	 */
 	clksrc = readl(regs + WC_PY_CLKSRC);
 	ramdac = (clksrc & WC_PY_CLKSRC_DISP0) ? 0x300000 : 0;	/* head-0 display present */

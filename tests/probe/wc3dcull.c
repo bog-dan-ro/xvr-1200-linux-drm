@@ -3,7 +3,7 @@
  * wc3dcull -- does the geometry engine cull, and does it clip the near plane?
  *
  * Both questions are the remaining gate items for hardware T&L
- * (findings/phase7_dri/hw_transform_chain_2026-08-09.md "What is still open").
+ * (docs/09-geometry-engine.md section 9.5 "What is still open").
  * wc3dmvp already proved that execution function 0x10 applies the 0x1d000010
  * matrix and that the hardware performs the perspective divide.  What it did
  * not settle is:

@@ -465,7 +465,7 @@ int main(void)
 	 * the rectangle onto itself.  BOTH halves of the coordinate mapping
 	 * are therefore invisible above, and a driver that got either wrong
 	 * still passed every check.  `spec/!opengl 1.1/clear-accum` caught it
-	 * in a 400x200 window on 2026-08-28; this section is that witness,
+	 * in a 400x200 window on ; this section is that witness,
 	 * kept where the gate can see it.
 	 */
 	printf("\n-- G. a sub-window: placement and mirror --\n");

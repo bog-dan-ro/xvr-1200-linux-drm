@@ -7,8 +7,8 @@
  * blit_copy_pixels arm) with the vendor's 12-word ICDCopyPixels frame through
  * DRM_IOCTL_WILDCAT_COPY -- source and destination the same drawable, walk
  * direction chosen by the kernel so an overlapping copy never reads a pixel
- * it has already written (findings/phase7_dri/copypixels_frame_re_2026-08-21.md,
- * GL13_C1_copypixels_triage_2026-08-30.md).  Before it, wildcat_blit's
+ * it has already written (docs/12-buffers-and-presentation.md section 12.8,
+ * docs/12-buffers-and-presentation.md section 12.8).  Before it, wildcat_blit's
  * dst_bound arm CPU-copied a software shadow the hardware never wrote, which
  * is exactly piglit's gl-1.0-scissor-copypixels failure.
  *

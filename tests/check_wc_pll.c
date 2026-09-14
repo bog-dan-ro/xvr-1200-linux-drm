@@ -2,16 +2,16 @@
 /*
  * check_wc_pll -- host oracle for the XVR-1200 video PLL.
  *
- * This is the V1b Stage-0 calculator, made executable.  It checks three things:
+ * This is the host-only PLL calculator, made executable.  It checks three things:
  *
- *   1. the encoder against words READ OFF LIVE SILICON on 2026-08-29;
+ *   1. the encoder against words READ OFF LIVE SILICON;
  *   2. the driver's shipping solver (wildcat_modeset.c) against a
  *      branch-faithful transcription of the vendor's jfb_calc_video_pll, over
  *      the entire request range -- the driver deliberately simplifies, and this
  *      is what proves the simplification is sound;
  *   3. the documented bounds and failure windows.
  *
- * RE: findings/phase5_display/sol9_v1b_pll_and_clocks_2026-08-28.md
+ * RE: docs/04-display-and-modeset.md section 4.6
  */
 #include <stdio.h>
 #include "../wildcat_pll.h"
@@ -108,7 +108,7 @@ done:
  * the stream only for m <= 168.  The VIDEO solver never exceeds m = 72.  The
  * AUXILIARY board solver WCGetFSCPLLValue@0x00116998 starts at m = 200
  * (`mov 0xc8,o2` @0x001169cc) and counts down `while (2 < m)`, so it DOES run
- * off the end -- which is what handoff item 9 asks about.
+ * off the end -- which is the open question about the bound.
  *
  * The vendor neither rejects nor clamps: it reads the byte that follows the
  * table.  read_memory(0x001283ec, 64) gives the .data layout verbatim --
@@ -173,7 +173,7 @@ int main(void)
 			fails++;
 	ck(1, "Pval[P] == 8 - P for P in 1..8");
 
-	/* ---- 2. GOLDEN VECTORS: words read off the live board 2026-08-29 ----
+	/* ---- 2. GOLDEN VECTORS: words read off the live board ----
 	 *
 	 * These three are the load-bearing ones.  They are AUXILIARY PLL banks
 	 * that this driver never writes -- wc_pll_load() touches WC_PLL_DATA
@@ -233,17 +233,17 @@ int main(void)
 	   wc_pll_solve(281250, 1, &khz, &w) == 0 && khz == 281250,
 	   "270000 and 281250 kHz are both exactly reachable (the gap's ends)");
 
-	/* ---- 4b. THE AUX-FSC `m <= 168` BOUND (handoff item 9) --------------
+	/* ---- 4b. THE AUX-FSC `m <= 168` BOUND ------------------------------
 	 *
 	 * See the plate on vendor_mstream[] above for the disassembly and the
 	 * table bytes.  These assertions state the VENDOR's behaviour, and then
 	 * say exactly where ours agrees with it and where it does not.
 	 *
-	 * NOTE, because the handoff says otherwise: wc_pll_m_code()'s guard is
+	 * NOTE, because an earlier note said otherwise: wc_pll_m_code()'s guard is
 	 * `q + 1 >= 22`, i.e. `m >> 3 >= 21`, i.e. it fires at **m >= 168**, not
 	 * at m >= 176.  The 168 is the RIGHT number -- it is precisely the last
 	 * m whose 8-bit window (bits m..m+7) still ends inside bit 175 -- but
-	 * the header's comment named 176, and that comment was what the handoff
+	 * the header's comment named 176, and that comment was what the earlier note
 	 * repeated.  The comment is corrected in wildcat_pll.h; the code is not,
 	 * because the code was already right.
 	 */

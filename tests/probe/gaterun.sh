@@ -44,7 +44,7 @@ SCENE_ARGS="-t 4000 -s 0.05 -r 3 -T 10"
 # gates for a pure A/B sweep of one unchanged build -- use it only when the
 # build has already been gated in this session.
 #
-# WHY TWO GAMES.  They are not redundant: on 2026-08-18 yquake2 refused a DRAW
+# WHY TWO GAMES.  They are not redundant: yquake2 refused a DRAW
 # on 2 runs out of 2 where Quake III refused one on 3 out of 12, and it was the
 # yquake2 run that made the failure impossible to dismiss as noise.  The two also
 # stress different state -- Quake II drives depth, alpha and texturing together
@@ -76,7 +76,7 @@ XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril
 # tier fails exactly the subtests that need master -- 21 of wc2dtest's 33,
 # 21 of wc2d_after_3d's, 2 of wc3dtest's -- and reads as a rendering regression
 # in whatever change is being gated.  Cost one gate cycle and a
-# misattribution on 2026-08-21; a fresh rmmod/insmod with X down gave 21/21.
+# misattribution; a fresh rmmod/insmod with X down gave 21/21.
 x_down() {
 	pkill -x Xorg 2>/dev/null || true
 	n=0
@@ -96,7 +96,7 @@ x_down() {
 # inside a benchlock run keeps that lock alive for as long as X lives -- and
 # every later benchmark is then refused, silently, with the lock held by a
 # process that has nothing to do with benchmarking.  Cost one debugging round
-# trip on 2026-08-19; `fuser -v /run/lock/wildcat-bench.lock` names the culprit.
+# trip; `fuser -v /run/lock/wildcat-bench.lock` names the culprit.
 x_up() {
 	pgrep -x Xorg >/dev/null && return 0
 	# The A11 DRI2 AIGLX provider is the config-only dril target backed by this
@@ -118,7 +118,7 @@ x_up() {
 	# and a blanked CRTC does not fail loudly: the driver prints `scanout 0x0`
 	# and `no CRTC is scanning out` while GL_RENDERER keeps saying "native draw
 	# submission", so a pixel gate can report PASS while measuring softpipe.
-	# That happened on 2026-08-22.  Turn it off every time X comes up.
+	# That happened.  Turn it off every time X comes up.
 	DISPLAY=:1 xset s off s noblank >/dev/null 2>&1 || true
 }
 
@@ -398,7 +398,7 @@ fi
 #   - vblank_mode=0, because the DDX invents a 60 Hz MSC and caps any client that
 #     does not turn it off itself; the benchmark asks for GLX_EXT_swap_control but
 #     must not be trusted to have got it
-#     (findings/profile/swap_throttles_2026-08-21.md).
+#     (docs/12-buffers-and-presentation.md section 12.4).
 if [ "${MATRIX:-1}" = "1" ]; then
 	echo
 	echo "### matrix_square_rotating (X up, full-screen GLX, double-buffered)"

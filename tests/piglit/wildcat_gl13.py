@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Wildcat legacy-core profile: OpenGL 1.0 through 1.3.
 
-findings/profile/handoff_performance_2026-08-08.md, workstream E:
+docs/16-testing-and-instruments.md section 16.11, workstream E:
 
     "Create a curated Wildcat legacy-core profile from the OpenGL
      specification, including the ARB/EXT groups promoted into each core
@@ -22,7 +22,7 @@ Core groups, all four of them::
     spec@!opengl 1.0    spec@!opengl 1.2
     spec@!opengl 1.1    spec@!opengl 1.3
 
-The `!opengl 1.3` group is only four tests, which is exactly the handoff's
+The `!opengl 1.3` group is only four tests, which is exactly the profile's
 point: piglit files most GL 1.3 coverage under the *extension* that was
 promoted into 1.3, not under the core version.  Those groups are therefore
 part of core coverage here:
@@ -74,7 +74,7 @@ ARB_occlusion_query, SGIS_generate_mipmap, EXT_fog_coord,
 EXT_secondary_color, EXT_blend_func_separate, EXT_texture_lod_bias,
 ARB_point_parameters, ARB_vertex_buffer_object, and the whole
 framebuffer-object / shader / transform-feedback surface that softpipe
-bootstraps.  The handoff caps the target at 1.3 and raises it only after every
+bootstraps.  The profile caps the target at 1.3 and raises it only after every
 required core feature of the next version has a correct, tested route.
 
 The ARB_imaging subset is optional in GL 1.2, this driver does not advertise
@@ -115,7 +115,7 @@ for _name in list(profile.test_list):
 # ext_texture_env_combine-combine's exhaustive matrix has NEVER completed on
 # this host: for the whole campaign it aborted at its first failing probe
 # (the silent COMBINE-as-MODULATE rendering), and once the driver diverts the
-# unread environments (C5, 2026-08-31) the full matrix needs more than the
+# unread environments (C5) the full matrix needs more than the
 # 900 s timeout on this CPU -- pure softpipe times out too, so the timeout is
 # the test's size, not the driver.  The test's own --quick samples every 67th
 # combination (a prime stride, so every structural family is hit) and passes

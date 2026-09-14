@@ -7,7 +7,7 @@
  * registers 192.., scene/model ambient in 42..48, the light function code in
  * 50, the normal as a 0x30001003 vertex attribute, the material as
  * 0x3000{5,6,7,8,9}x0n current-attribute commands --
- * findings/phase8_go_wild/A15_lighting_re_2026-08-30.md).  Mesa compiles
+ * docs/09-geometry-engine.md section 9.11).  Mesa compiles
  * lighting into the vertex program, which is not an affine map, so this driver
  * interprets those draws on the CPU today.  Each arm draws one quad under
  * glOrtho with a known normal and light, and reads its centre; the expectation

@@ -254,7 +254,7 @@ static int check_refusals(const struct wc3d_target *display,
  * A clear arriving while a tag is armed (wc3d_fastclear_merge).  The merged
  * request must be exactly the combined clear: the same tag_init result and
  * the same ARM words as one clear that named every buffer -- that identity is
- * what lets the kernel re-arm instead of materializing.  Measured 2026-08-30
+ * what lets the kernel re-arm instead of materializing.  Measured
  * (tests/probe/glwcfcalpha): a depth-only fill under an armed colour tag
  * corrupts the later expansion's alpha, and a narrower re-arm drops the
  * deferred depth.

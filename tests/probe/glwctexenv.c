@@ -37,7 +37,7 @@
  * anything; combine it with WILDCAT_DUMP_FS=1 to read the fragment program the
  * state tracker compiled for each combination.
  *
- * findings/phase8_go_wild/enablement/A4_texenv_color.md
+ * the documentation set in docs/
  */
 #include <GL/gl.h>
 #include <GL/glx.h>
@@ -115,7 +115,7 @@ static const struct mode modes[] = {
 	/* The three UNREAD environments (C5).  Their programs are not among
 	 * the recognized shapes, so the driver must DIVERT them -- correct
 	 * and slow -- rather than render them as GL_MODULATE, which is
-	 * exactly what it silently did until 2026-08-31 (gl-1.3-texture-env's
+	 * exactly what it silently did until (gl-1.3-texture-env's
 	 * ADD/DECAL rows, all of texture-env-combine).  gaterun.sh requires
 	 * this probe's run to show `texture-program=` diverts, so a future
 	 * native GL_ADD/GL_DECAL must come with its shapes read and this
@@ -194,7 +194,7 @@ static void expected(GLenum mode, const char *fmt, float rgb[3], float *a)
 		 * all-constant combine compiles to an UNTEXTURED program and
 		 * exposes a different, pre-existing hole -- the flat-colour
 		 * lone-vec4 rule picking among multiple constants -- recorded
-		 * open in GL13_C5_texenv_divert_2026-08-31.md, not probed
+		 * open in the documentation set in docs/, not probed
 		 * here.)  RGB/RGBA only. */
 		for (i = 0; i < 3; i++)
 			rgb[i] = src[i] * Cc[i];

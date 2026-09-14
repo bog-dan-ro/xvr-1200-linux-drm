@@ -2,11 +2,11 @@
 # q2baseline.sh -- one yquake2 timedemo with counters bracketed to the run.
 #
 # The Quake II counterpart of q3baseline.sh.  yquake2 was brought up on
-# 2026-08-08 but deliberately never timed (a compiler was running on the blade),
+#  but deliberately never timed (a compiler was running on the blade),
 # so this establishes the protocol as well as the number.
 #
 # Run under benchlock.sh, which holds the exclusive lock and records the
-# environment.  This script adds what the performance handoff requires on top:
+# environment.  This script adds what a quotable measurement requires on top:
 # a verified client count before and after, a warm page cache, and driver and
 # kernel counter deltas taken at the SAME boundaries as the timing.
 #
@@ -75,7 +75,7 @@ rm -f "$LOG"
 # hand run would silently change what the gate measures):
 #   gl1_multitexture 1  -- single-pass world on two native units.  The old
 #       forced 0 predates two-unit support; with the REPLACE-form recognizer
-#       (2026-09-01) the whole world runs native single-pass: 25.5 -> 32.3
+#       the whole world runs native single-pass: 25.5 -> 32.3
 #       fps, culling on, demo completing.
 #   gl1_overbrightbits 0 -- its GL_COMBINE env has no native shape and
 #       diverts; 0 is also yquake2's default.
@@ -183,7 +183,7 @@ grep -a "wildcat_drops\|drops=\|draws=" "$LOG" | tail -20 || true
 # NOT `$(grep -c ... || echo 0)`: on no match `grep -c` PRINTS "0" and THEN
 # exits 1, so the `|| echo 0` appends a second zero and rejects becomes "0\n0",
 # which is != "0" and fires the banner below on every clean run.  A gate that
-# cries wolf every time is worse than no gate; this one did until 2026-08-19.
+# cries wolf every time is worse than no gate; this one did until .
 rejects=$(grep -ac "SUBMIT/DRAW failed" "$LOG" 2>/dev/null) || rejects=0
 case "$rejects" in '' | *[!0-9]*) rejects=0 ;; esac
 if [ "$rejects" != "0" ]; then

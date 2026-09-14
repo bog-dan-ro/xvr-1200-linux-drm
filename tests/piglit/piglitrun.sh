@@ -1,7 +1,7 @@
 #!/bin/sh
 # piglitrun.sh -- run a piglit profile against the Wildcat native GL path.
 #
-# findings/profile/handoff_performance_2026-08-08.md workstream E: piglit is
+# docs/16-testing-and-instruments.md section 16.11 workstream E: piglit is
 # this project's OpenGL conformance criterion.  Two of its hygiene rules apply
 # directly here:
 #
@@ -66,7 +66,7 @@ for p in ioquake3 yquake2 quake2 glxgears; do
 	fi
 done
 
-# The scanout gate.  Proved on 2026-08-09: X's screen blanking disables the
+# The scanout gate.  Proved: X's screen blanking disables the
 # KMS CRTC ("xset s activate" -> mode_valid=0, "xset s reset" -> mode_valid=1).
 # With no valid mode, wildcat_cs_query_scanout() finds nothing,
 # wildcat_vbuf_target() drops every batch with "no CRTC is scanning out", and
@@ -162,7 +162,7 @@ meson devenv -C "$BUILD" $ENVPREFIX sh -c '
 	echo
 	echo "=== summary"
 	./piglit summary console "$OUT/results" | tee "$OUT/summary.txt" | tail -20
-	# The RUN'\''s failure must be this script'\''s failure: on 2026-08-31 a
+	# The RUN'\''s failure must be this script'\''s failure: a
 	# profile that crashed at load produced no results, the summary then
 	# died on the empty directory, and the pipeline'\''s masked exit let the
 	# chain print DONE rc=0 over a run that never happened -- the

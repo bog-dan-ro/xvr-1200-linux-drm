@@ -18,7 +18,7 @@
  * the vendor's own /proc register dump: each line reads one register and prints
  * a short name for it.  Those printf format strings are the strongest naming
  * evidence in the project, so they win over the earlier DDX-side long names
- * (kept in findings/registers.md for readability).
+ * (docs/02-register-map.md is the readable form).
  *
  * The dump is NOT a superset of the register file: CG_PALETTE_INDEX/DATA
  * (0x202f/0x2030), CG_DOG_TRACK_TIMING (0x2033) and the two multisample link
@@ -45,7 +45,7 @@
  *      correctly (wc_fill_jfb, wildcat_regs.h), which is also what the DDX
  *      long-name table calls it (CG_PCI_FG_COLOR).  The verbatim name is kept;
  *      CG_PCI_FG_COLOR is defined as its alias for code that means foreground.
- *      findings/phase8_go_wild/enablement/00_COMMON.md section 3.2.
+ *      docs/08-command-stream.md section 8.5.
  *
  * A fourth, purely cosmetic vendor typo: the CG_TXTMAP1BASEADD line's format
  * string is missing its colon ("CG_TXTMAP1BASEADD          0x%08x").
@@ -74,7 +74,7 @@
  * carries a tracer string table at 0x69f08-0x6a014 (LoadRasterizationRegisters,
  * LoadFragmentSystemRegisters(0x%X), LoadPolygonStipple, LoadFogTable,
  * LoadJitterOffsetTable, LoadFastClearGradiengRegs — vendor typo included).
- * (Re-verified 2026-08-22 at file offsets 0x4ecb8-0x4ed90 of `solaris/
+ * (Re-verified at file offsets 0x4ecb8-0x4ed90 of `solaris/
  * ddxSUNWjfb.so.1`; the table is contiguous and its order does NOT encode the
  * opcode numbers, which come from process_cougar's validator table instead.)
  *
@@ -148,7 +148,7 @@ enum wc_cougar_reg {
 	CG_CURSORCTRL		= 0x202b,
 	CG_CURSORPOS		= 0x202c,
 	/* 0x202d-0x2030, 0x2033 = cursor shape/palette, CLUT, dog-track: used,
-	 * never dumped (see findings/registers.md) */
+	 * never dumped (see docs/02-register-map.md) */
 	CG_RAMDACCTRL		= 0x2031,
 	CG_MISRSTAT		= 0x2032,
 	CG_PIXELFIFODACTRL	= 0x2034,
@@ -319,7 +319,7 @@ enum wc_cougar_reg {
 
 /*
  * Correction 3's honest name for 0x2093: the DDX long-name table's
- * CG_PCI_FG_COLOR (findings/registers.md).  Same register as CG_FOGCLR, which
+ * CG_PCI_FG_COLOR (docs/02-register-map.md).  Same register as CG_FOGCLR, which
  * is kept only because it is what the kernel dump prints.  2D code that loads a
  * foreground colour should say so.
  */
@@ -380,7 +380,8 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
  * ---------------------------------------------------------------------------
  * Every opcode jfbdaemon::process_cougar@0x16ed8 (the Solaris debug build's
  * command-stream validator) accepts, with the vendor's own name for it --
- * findings/phase3_command_stream/phase3_opcode_table.tsv, transcribed verbatim.
+ * the vendor opcode table, transcribed verbatim (docs/08-command-stream.md
+ * section 8.4).
  * An opcode is the top byte of its word (WC_CG_OPCODE); the low bits are
  * per-opcode operands.  Only the operand forms this tree actually emits get a
  * word macro below, each with the evidence for its operand.
@@ -451,9 +452,9 @@ static_assert(CG_PIPECLRTBLINDX >= WC_CG_BANK_0x64_BASE + WC_CG_BANK_WIDTH,
  * The PassThrough/routing envelope.  __C3ValidateSystem@00102964 (RHEL3) opens
  * every Cougar register frame with PassToken 2 then PassThrough 0, and closes it
  * with PassThrough 1 then PassToken 1 -- the annotated capture in
- * findings/phase3_command_stream/phase3_command_buffer.md (rows 0x5B000002,
+ * docs/08-command-stream.md section 8.3 (rows 0x5B000002,
  * 0x5A000000 ... 0x5A000001, 0x5B000001).  Cougar register loads outside the
- * envelope wedge the engine (findings/phase8_go_wild/enablement/00_COMMON.md).
+ * envelope wedge the engine (docs/08-command-stream.md section 8.5).
  */
 #define WC_CG_ENVELOPE_OPEN_TOKEN	WC_CG_PASS_TOKEN(2)	/* 0x5b000002 */
 #define WC_CG_ENVELOPE_OPEN		WC_CG_PASS_THROUGH(0)	/* 0x5a000000 */
@@ -512,7 +513,7 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 /*
  * The blend-equation words of the blend control register, one per
  * GL_FUNC_* equation (wildcat_3d_client.h wc3c_emit_fragment_state;
- * findings/phase8_go_wild/passI_rank6_A6_blend_equation_negative_2026-08-24.md).
+ * docs/10-fragment-pipeline.md section 10.8).
  * GL_FUNC_ADD is the register's zero.
  */
 #define WC_CG_BLEND_EQUATION_ADD		0x00000000u
@@ -558,9 +559,9 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
  * The Control_LoadRegisters words this tree emits.  Each loads a run of Tomcat
  * geometry registers; the run length is the word's low byte and the name is
  * the vendor variable the RHEL3/Solaris validators write into that payload --
- * findings/phase7_dri/gl_begin_state_reconstruction_2026-07-24.md (the
- * annotated __TC3Validate* transaction), the A5/A7, A13, A14, A15 briefs in
- * findings/phase8_go_wild/, and the emitter comments beside each use.  The
+ * docs/08-command-stream.md section 8.12 (the annotated __TC3Validate*
+ * transaction), docs/09-geometry-engine.md, and the emitter comments beside
+ * each use.  The
  * encoding of the register INDEX inside the word is not derived anywhere in
  * this project: these are proved words, not a formula, so they stay literal.
  */
@@ -636,7 +637,7 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
  * by the Cougar bank decoder, although their top bytes look like bank
  * opcodes (tests/regaudit.py NOT_A_BANK_LOAD).  Proved per class on hardware:
  * triangles/points/lines by the 2026-07 bring-up, quads/quad strips/polygons
- * by findings/phase8_go_wild/A18_ngon_quads_polygon_2026-09-01.md (ABI 1.51).
+ * by docs/09-geometry-engine.md section 9.9 (ABI 1.51).
  */
 #define WC_TC_BEGIN_TRIANGLES			0x6201433au
 #define WC_TC_BEGIN_POINTS			0x62810300u
@@ -648,7 +649,7 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 
 /*
  * Execution function ids, __TC3VertexFunctionTable as proved in
- * findings/phase8_go_wild/A15_lighting_re_2026-08-30.md (rows 0x00 / 0x08 =
+ * docs/09-geometry-engine.md section 9.11 (rows 0x00 / 0x08 =
  * no cull / cull) and the client emitter's table excerpt: table[0] = table[4] =
  * 0x10 either vertex layout, table[8] = 0x1a, table[0xc] = 0x1b, table[0x84] =
  * 0x20, table[0x8c] = 0x22; the packed-vertex selector is table[mask | 0x40].
@@ -673,12 +674,13 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 
 /*
  * Register payload codes.  Vertex output (register 45): `0xbc + 2*textured +
- * (lit || fog)`, A5/A7 (findings/phase8_go_wild/A5_A7_vertex_output_selector_
- * proved_2026-08-30.md).  Per-face cull functions (registers 122/123): the
+ * (lit || fog)` (docs/09-geometry-engine.md section 9.10).  Per-face cull
+ * functions (registers 122/123): the
  * base follows the vertex output function, 0xc6 discards the face
- * (findings/profile/multitex_cull_2026-08-18.md).  Raster and clip output
+ * (docs/09-geometry-engine.md section 9.6).  Raster and clip output
  * functions: __TC3ValidateRasterization's table as the emitter selects them.
- * Texgen codes per coordinate: A14/A17.  Light function (register 50): A15.
+ * Texgen codes per coordinate: docs/09-geometry-engine.md section 9.16.
+ * Light function (register 50): section 9.13.
  * Clip mode: gl_begin_state_reconstruction line "clip-mode DISABLED ... 0xe4
  * if planes on".  Packed triangle functions: `(v0&3) | (v2&3)*8 | (v1&3)<<6`
  * over the vendor's 0xd0/0xd1/0xd1 = 0x48 (same document).
@@ -750,7 +752,7 @@ static_assert(WC_TC_LOAD_LIGHTS(4) == 0x10860004u, "four light words");
  * ---------------------------------------------------------------------------
  * Each is `opcode << 24` with a zero mask and exactly WC_CG_LEN_* payload
  * words; there is no per-register bit.  Lengths are process_cougar's validator
- * table (findings/phase8_go_wild/unused_cougar_registers_2026-08-21.md 1(c)).
+ * table (docs/10-fragment-pipeline.md section 10.20).
  */
 #define WC_CG_OP_LOAD_PIPELINE_COLOR_TABLE	0x65	/* CG_PIPECLRTBLINDX/DATA */
 #define WC_CG_OP_LOAD_COLOR_MATRIX		0x66	/* CG_CLRMTRXINDX/DATA */
@@ -771,7 +773,7 @@ static_assert(WC_TC_LOAD_LIGHTS(4) == 0x10860004u, "four light words");
  * `size - 1`.  Bits [4:0] / [9:5] are the X / Y pattern phase
  * (WCSubsequentMono8x8PatternFillRect@0001612a ORs `paty << 5 | patx`, both
  * taken from XAA's negated pattern origin); GL leaves them zero.
- * findings/phase8_go_wild/A1_polygon_stipple_done_2026-08-22.md.
+ * See docs/10-fragment-pipeline.md section 10.12.
  */
 #define WC_CG_PLYGNCTRL_STIPPLE_ENABLE		0x40000000u
 #define WC_CG_PLYGNCTRL_STIPPLE_XMASK(n)	(((n) - 1u) << 10)
@@ -817,7 +819,7 @@ static_assert(WC_CG_PLYGNCTRL_STIPPLE == 0x400ffc00u, "the full 32x32 stipple fi
  *   0x20ac <- misc control (the SGIS texture colour mask)
  *   0x20ad <- the GL border colour, packed RGBA8
  *
- * RESOLVED 2026-08-22, and the answer is that the name table is wrong at 0x2099
+ * RESOLVED: the answer is that the name table is wrong at 0x2099
  * -- see the CG_TXTBDRCLR entry in the enum above.  Three producers, from two
  * independent vendor code bases, all agree:
  *
@@ -846,7 +848,7 @@ static_assert(WC_CG_PLYGNCTRL_STIPPLE == 0x400ffc00u, "the full 32x32 stipple fi
 
 /*
  * The six-face cube address header: consecutive map slots 0..5, one face per
- * slot, the layout BOTH vendors produce (D2, fixed 2026-08-31 in C3):
+ * slot, the layout BOTH vendors produce:
  *   RHEL3   __CGValidateTexture cube arm -> frame mask 0x3f, and
  *           C3FillTextureFrame turns it into 0x62000000 | (8 << slot) per
  *           face -> 0x620001f8;
@@ -857,8 +859,7 @@ static_assert(WC_CG_PLYGNCTRL_STIPPLE == 0x400ffc00u, "the full 32x32 stipple fi
  * capture -- it came from our own WILDCAT_DUMP_STREAM output, no vendor binary
  * builds it, and its bits 19/23 sent faces 4 and 5 to the texture COLOUR KEY
  * (0x20ab) and CG_TXTSETUPCTRL instead of map bases.
- * findings/phase8_go_wild/enablement/D2_cubemap_face_slots.md and
- * GL13_C3_cubemap_2026-08-31.md.
+ * See docs/11-textures.md section 11.7.
  */
 #define WC_CG_TEX_CUBE_ADDR_HEADER \
 	(WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD) | \
@@ -1032,7 +1033,8 @@ static_assert((WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_MSBUFWRTBASE) |
 	       WC_CG_LOAD(0x64, CG_PIXELBUFRDBASE)) == 0x64083fffu,
 	      "0x64083fff = the bootstrap's whole fragment-system load");
 
-/* A8 hardware fast clear.  The five dedicated registers are a contiguous run
+/* The hardware fast clear (docs/10-fragment-pipeline.md section 10.17).
+ * The five dedicated registers are a contiguous run
  * 0x20d6..0x20da = bank-0x64 bits 14..18, so the group word is 0x6407c000 --
  * byte-identical to what RHEL3 ICDClear@00010dd4 emits.  Solaris
  * ogl_ifb_fast_clear@0011c684 and the jfb PM replay ifb_restore_fastclear@0011b3e4

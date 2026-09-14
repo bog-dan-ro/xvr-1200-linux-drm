@@ -1,7 +1,7 @@
 #!/bin/sh
 # benchlock.sh -- run exactly one timed workload on an otherwise idle blade.
 #
-# findings/profile/handoff_performance_2026-08-08.md makes this mandatory:
+# docs/16-testing-and-instruments.md section 16.11 makes this mandatory:
 # parallel benchmarks do not shorten the experiment, they invalidate it.  This
 # wrapper takes an exclusive host-wide lock, refuses to start if any other
 # benchmark, game, perf session or test client is present, records the
@@ -43,7 +43,7 @@ fi
 # This is NOT cosmetic.  fbcon redraws the blinking cursor about twice a second;
 # each redraw is console damage, which goes through drm_fb_helper_damage_work ->
 # wildcat_fb_dirty and competes with 3D submission for the same engine and
-# dma_mutex.  Measured on 2026-08-10 with a 32-deep fullscreen-quad fill
+# dma_mutex.  Measured with a 32-deep fullscreen-quad fill
 # (wc3dscene -F 32), cursor visible vs hidden vs visible again:
 #
 #   396.1 -> 417.2 -> 397.0 MPixel/s     i.e. the cursor costs 5.1%

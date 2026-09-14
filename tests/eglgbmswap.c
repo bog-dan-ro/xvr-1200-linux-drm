@@ -538,7 +538,7 @@ int main(int argc, char **argv)
 		 * happened to block until the flip landed, which was this
 		 * test's accidental fence; the ABI 1.47 queued swap returns
 		 * immediately and exposed the omission (frame 2 sampled
-		 * mid-render, 2026-08-31).  glFinish reaches the kernel's
+		 * mid-render).  glFinish reaches the kernel's
 		 * render-finished boundary, which waits any queued flip out
 		 * first, so the snapshots below see the presented frame under
 		 * either swap arm.

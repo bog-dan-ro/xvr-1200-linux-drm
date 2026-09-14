@@ -36,7 +36,7 @@ if [ -z "$BENCHPROF_LOCKED" ]; then
 	BENCHPROF_LOCKED=1 flock -n "$LOCK" "$0" "$@"
 	rc=$?
 	# flock -n says nothing when it loses; a silent refusal cost an A/B on
-	# 2026-09-02 (a stopped chain was still holding the lock).
+	#  (a stopped chain was still holding the lock).
 	[ "$rc" = 1 ] && echo "### REFUSED: the bench lock $LOCK is held (another gate or profile is running)"
 	exit $rc
 fi

@@ -3,20 +3,20 @@
  * wildcat_pll.h -- the XVR-1200 on-chip FSC video PLL, as a host-checkable
  * calculator.
  *
- * This is the V1b Stage-0 "host-only calculator": the encoding and the vendor's
+ * This is the host-only calculator: the encoding and the vendor's
  * solver, written once, exercised by tests/check_wc_pll.c on the build host, and
  * usable unchanged by the kernel if a mode program is ever implemented.  Integer
  * only, no libc, no float -- the vendor's arithmetic is integer throughout and
  * reproducing it bit-exactly matters more than being tidy.
  *
- * RE: findings/phase5_display/sol9_v1b_pll_and_clocks_2026-08-28.md
+ * RE: docs/04-display-and-modeset.md section 4.6 (the video PLL).
  *     GetPllVideoRegisterValue@0x00115f54 and jfb_calc_video_pll@0x001160dc
  *     in /solaris9/jfb.
  *
- * HARDWARE-VALIDATED 2026-08-29.  Three auxiliary PLL words read off the live
+ * HARDWARE-VALIDATED.  Three auxiliary PLL words read off the live
  * board match this encoder bit-for-bit, and the video PLL word decodes to a dot
  * clock that agrees with the measured scanout period to 0.0000%.  See the
- * "HARDWARE VALIDATION" section of the findings file, and the golden vectors in
+ * validation summary in docs/04-display-and-modeset.md section 4.6, and the golden vectors in
  * tests/check_wc_pll.c.
  */
 #ifndef WILDCAT_PLL_H
@@ -32,7 +32,7 @@ typedef uint8_t u8;
 
 /* The vendor's .data tables, verbatim.  Symbol names and sizes are from the
  * module's own ELF symbol table; the bytes were read with read_memory and
- * re-checked byte-for-byte on 2026-08-28.  All live in section .data. */
+ * re-checked byte-for-byte.  All live in section .data. */
 
 /* PLL6s2Mval[22] @ 0x001283ec (== WC3PLL7sGMval @ 0x0012868c, byte-identical) */
 static const u8 wc_pll_mval[22] = {
@@ -75,7 +75,7 @@ static const u8 wc_pll_p1p2[30] = {
  * The guard below fires at **m >= 168**, not at m >= 176: `q + 1 >= 22` means
  * `m >> 3 >= 21`.  168 is the correct bound -- 22 bytes is 176 bits, so bits
  * m..m+7 still end inside bit 175 exactly when m <= 168.  (An earlier comment
- * here said "m >= 176"; that was wrong, and the V1b handoff repeated it.  The
+ * here said "m >= 176"; that was wrong.  The
  * arithmetic was always right, only the comment was not.)
  *
  * What the guard returns is also the vendor's own answer, not a substitution.
@@ -242,7 +242,7 @@ static inline int wc_pll_solve(u32 target_khz, int closest,
 /*
  * Recover (m, n, p1, p2) from a word read off the hardware.  There is no vendor
  * decoder -- this exists so a live register can be checked against the model,
- * which is how the encoding was validated on 2026-08-29.  Exhaustive search over
+ * which is how the encoding was validated on hardware.  Exhaustive search over
  * the reachable domain; returns 1 and fills the outputs on a unique hit.
  */
 static inline int wc_pll_decode(u32 word, u32 *m_out, u32 *n_out,

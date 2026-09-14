@@ -4,7 +4,7 @@
 # production parameters, sync, perf symbols, X up (the gate's exact XCMD and
 # library paths), screen pinned.  Refuses while any client or bench lock holder
 # is alive.  The DDX is the INSTALLED xorg-video-wildcat in /usr/lib64/xorg/modules,
-# the same file a config-less Xorg loads; the config only pins the mode/options.  Bogdan's rule: sync before anything that can wedge the box.
+# the same file a config-less Xorg loads; the config only pins the mode/options.  Rule: sync before anything that can wedge the box.
 #
 #   usage: modreload.sh [insmod params...]     default: indirect_exec=1
 set -e
