@@ -1,6 +1,6 @@
 #!/bin/sh
 # dmesgnoise.sh -- count a dmesg pattern over N module reloads, with a chosen
-# source of console traffic.  Written for D1 (`vblank wait timed out`), kept
+# source of console traffic.  Written for the `vblank wait timed out` warning, kept
 # because "is this splat mine or the environment's" is a recurring question and
 # a single clean load is never the answer.
 #
@@ -15,7 +15,7 @@
 #                    reproducer.  40 lines is ~3.7 s of wire time at 9600 baud,
 #                    matched to the 4 s observation window and recoverable.
 #
-# WHY THE MODES.  D1 proved (the documentation set in docs/
+# WHY THE MODES.  That investigation proved (the documentation set in docs/
 # docs/16-testing-and-instruments.md section 16.12) that this blade's 9600-baud
 # serial console transmits with LOCAL INTERRUPTS DISABLED -- sunsu_console_write
 # holds the port lock irqsave and wait_for_xmitr busy-waits ~1.04 ms per

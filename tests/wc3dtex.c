@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * P3 texture gate 1: allocate a texture level, upload texels into the card's
+ * Texture gate 1: allocate a texture level, upload texels into the card's
  * separate texture address space, read them straight back and compare.
  *
  * No sampling, no binding to a draw, no vertex-format change.  This isolates

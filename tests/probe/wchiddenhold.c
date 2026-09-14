@@ -11,7 +11,7 @@
  * Run with a dedicated X desktop: wchiddenhold 8 < control.fifo
  * The --accum arm holds a different DRM file's accumulation ownership so
  * a windowed client's hidden acquisition deterministically gets EBUSY.
- * The --exclusive arm holds presentation from another DRM file for the C2
+ * The --exclusive arm holds presentation from another DRM file for the occlusion
  * competing-client witness (docs/12-buffers-and-presentation.md section 12.10.5).
  * The --target arm checks that a second file cannot clear the first file's
  * private pbuffer reservation or issue the legacy display clear while that

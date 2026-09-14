@@ -130,7 +130,7 @@ group_drm() {
 	# than the vendor command threshold, padded pitch and fail-closed inputs.
 	reg wc2dupload   120 ./wc2dupload
 	reg wc3dtest     120 ./wc3dtest
-	# A7: the exact pre-lit fog selector pair.  The positive arms distinguish
+	# The exact pre-lit fog selector pair.  The positive arms distinguish
 	# untextured output 0xbd from one-2D-texture output 0xbf by pixel colour;
 	# the negative arm mutates 0xbf back to 0xbd and requires -EINVAL.
 	reg wc3dfog      120 ./wc3dfog "$NODE" all
@@ -142,7 +142,7 @@ group_drm() {
 	# BAR0 directly, and it is the only cover for the kernel's
 	# CMD_STATE_POLYSTIPPLE validator arm.
 	reg wc3dstipple  120 ./wc3dstipple
-	# ABI 1.34: the two halves of the fragment frame A2/A3 added, each at
+	# ABI 1.34: the two halves of the fragment frame, each at
 	# the layer no GL test can isolate.  gl-1.0-logicop checks GL's rule,
 	# which is the hardware ROP composed with Gallium's pipe_logicop
 	# ordering (NOT the X11 GX order) and st/mesa's colour handling; the
@@ -211,7 +211,7 @@ group_drm() {
 	reg wc3dbatch    90 ./wc3dbatch
 }
 
-# P3 texture SAMPLING -- a probe, not a gate: the bind state is emitted and the
+# Texture SAMPLING -- a probe, not a gate: the bind state is emitted and the
 # DRAW completes, but no correct textured pixel has been produced yet, and the
 # disable path breaks an otherwise-proven untextured triangle.  See
 # docs/11-textures.md section 11.6

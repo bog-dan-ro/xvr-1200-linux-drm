@@ -659,7 +659,7 @@ int main(void)
 	}
 
 	/*
-	 * P3 texture sampling.  Every constant below is cited word-by-word in
+	 * Texture sampling.  Every constant below is cited word-by-word in
 	 * docs/11-textures.md section 11.6
 	 * sections 5a-5i, 8 and 9.
 	 */
@@ -1119,7 +1119,7 @@ int main(void)
 		      words[start + 28] == 0x500 && words[start + 29] == 0x600,
 		      "cube bind carries the vendors' consecutive face slots "
 		      "0..5 (0x620001f8; the old 0x62888888 sent faces 4 and 5 "
-		      "to the colour key and setup control -- D2, fixed in C3)");
+		      "to the colour key and setup control, since fixed)");
 		check(words[vmode] == 0x1080b005 &&
 		      words[vmode + 5] == 0x20034300,
 		      "cube vertex modes carry the 0x30000 target field");
@@ -2162,7 +2162,7 @@ int main(void)
 	}
 
 	/*
-	 * A11 native 4x MSAA.  The control frame is the exact primary RHEL3
+	 * Native 4x MSAA.  The control frame is the exact primary RHEL3
 	 * __C3ValidateRasterizationRegisters image; the three function entries are
 	 * the final __TC3ValidateFunctions overrides which must follow ordinary
 	 * texture/fragment/offset state.
@@ -2273,7 +2273,7 @@ int main(void)
 	}
 
 	/*
-	 * A7 textured fog.  Pass R1 closes the pre-lit, one-unit 2D selector:
+	 * Textured fog.  The first pass closes the pre-lit, one-unit 2D selector:
 	 * fragment output 0xbf and packed-vertex selector 0x1b.  The same producer
 	 * remains 0xbd without texture, while multitexture and 3D/cube targets are
 	 * deliberately outside the closure.
@@ -2796,7 +2796,7 @@ int main(void)
 		      "the texgen off-transition restores 0xa8 codes and 0xa0");
 
 		/* The normal matrix's vendor word order: row 0, row 1 rotated
-		 * (z, x, y), row 2 -- A15 section 6.2, two vendors. */
+		 * (z, x, y), row 2 -- two vendors. */
 		start = stream.count;
 		wc3c_emit_normal_matrix(&stream, it);
 		check(!stream.failed &&

@@ -33,7 +33,7 @@
 #include "../../wildcat_drm.h"
 
 _Static_assert(sizeof(struct drm_wildcat_accum) == 64,
-	       "A10 ioctl ABI size changed");
+	       "accumulation ioctl ABI size changed");
 
 #ifndef GLX_SAMPLE_BUFFERS
 #define GLX_SAMPLE_BUFFERS              100000

@@ -115,7 +115,7 @@ for _name in list(profile.test_list):
 # ext_texture_env_combine-combine's exhaustive matrix has NEVER completed on
 # this host: for the whole campaign it aborted at its first failing probe
 # (the silent COMBINE-as-MODULATE rendering), and once the driver diverts the
-# unread environments (C5) the full matrix needs more than the
+# unread environments the full matrix needs more than the
 # 900 s timeout on this CPU -- pure softpipe times out too, so the timeout is
 # the test's size, not the driver.  The test's own --quick samples every 67th
 # combination (a prime stride, so every structural family is hit) and passes

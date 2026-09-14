@@ -3,7 +3,7 @@
  * glwccube -- cube maps: do all six faces land on map bases, and does a
  * mipmapped cube refuse the hardware path?
  *
- * C3 of the GL 1.3 closure (docs/11-textures.md section 11.7).  Two facts drive
+ * Cube maps (docs/11-textures.md section 11.7).  Two facts drive
  * the two arms:
  *
  *  - D2: the six-face address header used to be 0x62888888, whose bits 19/23
@@ -197,7 +197,7 @@ int main(void)
 		upload_face(face, 0, 4);
 	glEnable(GL_TEXTURE_CUBE_MAP);
 
-	printf("\n-- faces arm (level 0, native; the D2 header witness) --\n");
+	printf("\n-- faces arm (level 0, native; the header witness) --\n");
 	draw_face_quads();
 	check_face_quads("level-0");
 

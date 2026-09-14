@@ -1,5 +1,5 @@
 #!/bin/sh
-# C2 baseline witness. Run on an otherwise empty 1024x768 X :1 desktop.
+# Occlusion baseline witness. Run on an otherwise empty 1024x768 X :1 desktop.
 set -eu
 
 tag=${1:?usage: run_glwcocclude.sh <tag> [double|single|windowed|late|competitor]}
@@ -130,7 +130,7 @@ if sys.argv[3] == 'late':
     if near(before, (220, 40, 40)):
         raise SystemExit('late overlay was unexpectedly visible before mapping')
     if not near(middle, (220, 40, 40)):
-        raise SystemExit('C2 VIOLATION: newly mapped X overlay did not reach the displayed image')
+        raise SystemExit('OCCLUSION VIOLATION: newly mapped X overlay did not reach the displayed image')
 elif not near(before, (220, 40, 40)):
     raise SystemExit('baseline overlay never reached displayed image')
 if sys.argv[3] == 'competitor':
@@ -143,7 +143,7 @@ if sys.argv[3] == 'competitor':
 if not near(gl_after, (30, 70, 230)):
     raise SystemExit('native GL quad did not reach displayed image')
 if not near(after, before):
-    raise SystemExit('C2 VIOLATION: GL covered an X window above it')
+    raise SystemExit('OCCLUSION VIOLATION: GL covered an X window above it')
 print('PASS: occluded X window retained on displayed image')
 PY
 if [ "$mode" = competitor ]; then

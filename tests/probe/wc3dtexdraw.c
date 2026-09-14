@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * P3 texture gate 2: SAMPLING.  Bind an uploaded texture to unit 0 and draw a
+ * Texture gate 2: SAMPLING.  Bind an uploaded texture to unit 0 and draw a
  * textured quad, then read the rendered pixels back out of the scanned-out
  * image and check that each screen quadrant carries the texel it should.
  *

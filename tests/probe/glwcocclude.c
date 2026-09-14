@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* C2 witness: a screen-sized GLX window is still an X window and may be
+/* Occlusion witness: a screen-sized GLX window is still an X window and may be
  * partly obscured.  The runner compares the displayed VRAM image with an X
  * window painted over it before and after two GL swaps.
  *

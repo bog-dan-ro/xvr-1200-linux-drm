@@ -1,5 +1,5 @@
 #!/bin/sh
-# ABI 1.55 C1: a ninth windowed client must survive exhaustion and release.
+# ABI 1.55: a ninth windowed client must survive exhaustion and release.
 # Use only on a dedicated 1024x768 X :1 desktop with no other GL clients.
 set -eu
 

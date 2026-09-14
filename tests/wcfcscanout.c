@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 /*
- * A8 scanout witness: does the display resolve a fast-clear TAG?
+ * Fast-clear scanout witness: does the display resolve a fast-clear TAG?
  *
- * This is the one measurement that decides whether A8 can ever ship enabled.
+ * This is the one measurement that decides whether the fast clear can ever
+ * ship enabled.
  * The engine readback is already known to resolve a tag and the CPU BAR0
  * aperture is already known NOT to; scanout is the case that decides whether a
- * normal clear/draw/swap frame has to materialize (which would make A8 a net
+ * normal clear/draw/swap frame has to materialize (which would make it a net
  * regression) or not.
  *
  * Method, and why it is not circular:

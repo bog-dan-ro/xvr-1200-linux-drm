@@ -3,7 +3,7 @@
  * glwcla -- LUMINANCE_ALPHA uploads: does the alpha plane survive, for both
  * the plain and the LATC-compressed storage?
  *
- * C2 of the GL 1.3 closure (docs/11-textures.md section 11.4):
+ * Luminance-alpha (docs/11-textures.md section 11.4):
  * GL_COMPRESSED_LUMINANCE_ALPHA is stored as LATC2, and Mesa's LATC
  * unpack_rgba_8unorm is the raw RGTC delegation -- (L, A, 0, 255) -- while
  * its float unpack (what softpipe samples) expands to the described

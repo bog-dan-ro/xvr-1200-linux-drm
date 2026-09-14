@@ -112,7 +112,7 @@ static const struct mode modes[] = {
 	{ GL_MODULATE,	"GL_MODULATE",	1 },
 	{ GL_REPLACE,	"GL_REPLACE",	1 },
 	{ GL_BLEND,	"GL_BLEND",	0 },
-	/* The three UNREAD environments (C5).  Their programs are not among
+	/* The three UNREAD environments.  Their programs are not among
 	 * the recognized shapes, so the driver must DIVERT them -- correct
 	 * and slow -- rather than render them as GL_MODULATE, which is
 	 * exactly what it silently did until (gl-1.3-texture-env's
@@ -190,7 +190,7 @@ static void expected(GLenum mode, const char *fmt, float rgb[3], float *a)
 		/* The probe's combine: RGB MODULATE(TEXTURE, CONSTANT), alpha
 		 * REPLACE from GL_PRIMARY_COLOR -- an answer no plain mode
 		 * produces, and the program KEEPS its sampler, which is what
-		 * routes it through the C5 texture-program divert.  (An
+		 * routes it through the texture-program divert.  (An
 		 * all-constant combine compiles to an UNTEXTURED program and
 		 * exposes a different, pre-existing hole -- the flat-colour
 		 * lone-vec4 rule picking among multiple constants -- recorded

@@ -26,7 +26,7 @@
  * Method: one full-screen quad per frame at a known eye distance, first white
  * and then modulated by a solid non-grey 2D texture, on a black fog colour.
  * GL_LINEAR fog makes every read-back channel equal to base_channel *
- * f = (end - d)/(end - start), clamped to [0,1].  The textured arm is the A7
+ * f = (end - d)/(end - start), clamped to [0,1].  The textured arm is the
  * selector gate: it must run natively with vertex output 0xbf, not merely
  * reproduce the old untextured 0xbd pixels.
  *
@@ -35,7 +35,7 @@
  * textured-varying, tex3d or texcube selects one diagnostic arm; the gate
  * leaves it unset and always covers all five.
  *
- * The tex3d and texcube arms are the widening of A7: fog with one
+ * The tex3d and texcube arms widen that: fog with one
  * 3D or one cube-map texture.  __TC3ValidateFunctions@00139acc selects vertex
  * output 0xbf for every textured fogged pre-lit state -- the target only
  * changes the vertex-mode target field (0x70000 / 0x30000), exactly as it does

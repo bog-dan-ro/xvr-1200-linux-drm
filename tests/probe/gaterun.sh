@@ -99,7 +99,7 @@ x_down() {
 # trip; `fuser -v /run/lock/wildcat-bench.lock` names the culprit.
 x_up() {
 	pgrep -x Xorg >/dev/null && return 0
-	# The A11 DRI2 AIGLX provider is the config-only dril target backed by this
+	# The DRI2 AIGLX provider is the config-only dril target backed by this
 	# build's EGL/GBM stack.  Starting X against the system libraries silently
 	# drops the native four-sample GLX configs before the pixel-gate half.
 	# shellcheck disable=SC2086
@@ -159,7 +159,7 @@ x_up
 
 # ---------------------------------------------------------------------------
 # PIXEL GATES, X up.  These are pass/fail, not measurements, and they belong
-# here rather than in a "run these by hand" list.  A9 lets a narrow colour-only
+# here rather than in a "run these by hand" list.  A narrow colour-only
 # FBO shape use the native path, but Piglit is not a stable hardware witness:
 # many tests use unsupported ZS/multiple-attachment shapes, and a pixel pass
 # alone does not distinguish native execution from softpipe.  These probes use
@@ -196,7 +196,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		>"$log" 2>&1 || true
 	[ -n "$fcsaved" ] && echo "$fcsaved" > "$fcparam"
 	if grep -aq "^== PASS" "$log"; then
-		# A7 extends glwcfog with a single-2D-texture arm.  Correct pixels
+		# This extends glwcfog with a single-2D-texture arm.  Correct pixels
 		# alone could still be softpipe; require submitted geometry draws and
 		# forbid both fog diversion counters.
 		if [ "$probe" = glwcfog ]; then
@@ -209,7 +209,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# C5: the three UNREAD texture environments (GL_ADD, GL_DECAL,
+		# The three UNREAD texture environments (GL_ADD, GL_DECAL,
 		# GL_COMBINE) must DIVERT -- the silent modulate fall-through is
 		# how they rendered wrong with zero counters -- while the
 		# recognized modes stay native in the same run.
@@ -221,7 +221,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# The C4 windowed-read gate: reads of a window at (0,0) -- where
+		# The windowed-read gate: reads of a window at (0,0) -- where
 		# piglit puts every window, on the render band -- must be THIS
 		# frame's, not one behind (the window-system copy used to paint
 		# the stale client buffer over the band).  The quads must be
@@ -253,7 +253,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# ABI 1.48 flipped the twolights assertion, and A19 flipped
+		# ABI 1.48 flipped the twolights assertion, and the lighting work flipped
 		# glwclight's `normalize` one the same way: GL_NORMALIZE is
 		# native AND exact now (the PACKER computes the unit normal;
 		# the engine's coarse rsqrt is never used), so the arm is in
@@ -273,7 +273,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# C2: LUMINANCE_ALPHA alpha planes, plain and LATC-compressed.
+		# LUMINANCE_ALPHA alpha planes, plain and LATC-compressed.
 		# The probe itself asserts the storage really is compressed;
 		# correct pixels alone could still be softpipe, so require the
 		# native statistics.
@@ -285,7 +285,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# C3: cube maps.  The faces arm must run natively (the D2
+		# Cube maps.  The faces arm must run natively (the face-slot
 		# face-slot header on silicon) and the mipmap arm must DIVERT
 		# -- cubes are single-level on this hardware, so correct
 		# mipmapped pixels can only come from softpipe, and a driver
@@ -321,7 +321,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# A11 is useful only if every pixel arm stayed native and the
+		# Multisampling is useful only if every pixel arm stayed native and the
 		# device-global resolver/store ownership was released by context
 		# teardown.  The probe asserts the latter; process-exit counters prove
 		# that no correct-looking pixels came from the draw module or softpipe.
@@ -334,7 +334,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# A10's software shadow is deliberately authoritative, so correct
+		# The accumulation software shadow is deliberately authoritative, so correct
 		# pixels alone do not prove hardware execution.  The focused probe
 		# brackets the kernel's typed-operation counters and requires context
 		# teardown to release the persistent accumulation owner.
@@ -359,7 +359,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	fi
 done
 
-# C1: the normal window probes above must stay native.  Under table
+# The normal window probes above must stay native.  Under table
 # exhaustion and a separate accumulation owner, this client must instead
 # deliver its pixels through softpipe without touching IMAGE0 outside its
 # window.  The fixture also checks release, retry and two-context teardown.

@@ -355,7 +355,7 @@ static int build_draw(int line, unsigned prim, uint32_t exec,
 		frag.polygon_front = WC3C_POLYGON_POINT;
 		frag.polygon_back = WC3C_POLYGON_POINT;
 	} else if (line == 3) {
-		/* Two-sided: front LINE, back FILL.  A13 section 1.2: differing
+		/* Two-sided: front LINE, back FILL.  Differing
 		 * faces select the CULL-class routine, which is what computes
 		 * the facing; the n-gon classes take it the same way.
 		 *
@@ -495,7 +495,7 @@ static int run_safe(void)
 	/* 5b: a TWO-SIDED quad -- front LINE, back FILL.  The vendor's
 	 * cull-class routine computes the facing for every n-gon class, so
 	 * this asks whether the per-face modes apply to a native quad the way
-	 * A13 measured them for triangles.  The quad is wound CCW, so the
+	 * Polygon mode was measured for triangles.  The quad is wound CCW, so the
 	 * FRONT (LINE) mode applies: edges only, interior clear. */
 	printf("\n-- quads under LINE/FILL (two-sided) --\n");
 	/* Differing faces select the CULL-class routine even with culling off

@@ -31,7 +31,7 @@
  * so it is not a hypothetical.
  *
  * Scaffolding (modeset, surfaceless EGL, 1024x1024 FBO, double-read BAR0
- * verdict) is glnativetexdraw's; see the notes there, including the two P3 rules
+ * verdict) is glnativetexdraw's; see the notes there, including the two texture rules
  * that apply to every verdict: read every sample twice, and never touch BAR0
  * between a frame's glClear and its glFinish.
  *

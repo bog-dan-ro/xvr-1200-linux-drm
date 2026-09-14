@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * Independent literal oracle for the A8 hardware fast clear.
+ * Independent literal oracle for the hardware fast clear.
  *
  * The three frames are transcribed here by hand from the vendor evidence, not
  * copied from wildcat_3d_bootstrap.h, so a change to the builder that alters a
@@ -594,6 +594,6 @@ int main(void)
 			failures);
 		return 1;
 	}
-	printf("PASS: A8 fast-clear oracle\n");
+	printf("PASS: fast-clear oracle\n");
 	return 0;
 }

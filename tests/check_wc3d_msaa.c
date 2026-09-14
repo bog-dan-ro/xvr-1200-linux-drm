@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-/* Independent literal oracle for the RHEL3 A11 MS clear/state/cleanup builders. */
+/* Independent literal oracle for the RHEL3 multisample clear/state/cleanup
+ * builders. */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

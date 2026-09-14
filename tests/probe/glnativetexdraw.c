@@ -10,7 +10,7 @@
  *
  * Scaffolding (modeset, surfaceless EGL context, 1024x1024 FBO, BAR0
  * verdict) is glnativetriangle's; see the notes there for why GBM window
- * surfaces and glReadPixels are both unusable.  Two rules from the P3
+ * surfaces and glReadPixels are both unusable.  Two rules from the texture
  * hardware sessions apply to every verdict here:
  *   - the first BAR0 access after a draw can return a stale cache line, so
  *     every sample is read twice and the second read is trusted

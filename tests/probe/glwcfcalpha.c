@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * glwcfcalpha -- a CLEAR that arrives while a hardware fast-clear tag (A8) is
+ * glwcfcalpha -- a CLEAR that arrives while a hardware fast-clear tag is
  * armed: does the deferred clear still come out whole?
  *
  * WHY.  Piglit `spec/!opengl 1.1/draw-pixels` failed only at fastclear=1, only

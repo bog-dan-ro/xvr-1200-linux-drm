@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 /*
- * Direct A7 hardware gate for fog with one ordinary 2D texture.
+ * Direct hardware gate for fog with one ordinary 2D texture.
  *
- * Pass R1 closes the vendor selector for exactly the pre-lit state this driver
+ * The first pass closes the vendor selector for exactly the pre-lit state this driver
  * produces: untextured fog uses vertex output 0xbd, while one 2D texture uses
  * 0xbf.  This test bypasses Mesa and GL, uploads one solid RGBA8 texture, draws
  * a full-screen quad at eye distance 30 through a 10..50 linear fog range, and
@@ -46,7 +46,7 @@ static uint32_t fb_id;
 static uint32_t fb_handle;
 static uint32_t tex_address;
 static uint32_t tex_blocks;
-/* A22 two-unit rungs: unit 1's texture, solid white or solid 50% grey. */
+/* Two-unit rungs: unit 1's texture, solid white or solid 50% grey. */
 static uint32_t tex1_address;
 static uint32_t tex1_blocks;
 static int failures;
@@ -209,7 +209,7 @@ static int texture_create(void)
 }
 
 /*
- * A22 (A7 section 2's experiment): unit 1's texture -- solid, so the two-unit
+ * The two-unit experiment: unit 1's texture -- solid, so the two-unit
  * MODULATE x MODULATE reduces to the one-unit arithmetic: white leaves the
  * fogged one-unit reference 112/64/32 untouched, 50% grey halves it to
  * 56/32/16, which is what proves unit 1 sampled at all.

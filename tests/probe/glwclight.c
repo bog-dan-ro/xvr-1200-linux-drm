@@ -351,12 +351,12 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
 			break;
 		}
-		case 15: /* normalize: NATIVE since A19.  The engine's own
+		case 15: /* normalize: NATIVE.  The engine's own
 			 * normalize is a table rsqrt (~14% off a non-unit
-			 * normal, A15 section 9.4) and stays OFF; the PACKER
+			 * normal) and stays OFF; the PACKER
 			 * computes the unit normal in float instead, so the
 			 * draw is both native and exact.  In the default run
-			 * since A19, under the gate's clean-statistics rule. */
+			 * under the clean-statistics rule. */
 			glEnable(GL_NORMALIZE);
 			/* (3,0,4) -> (0.6,0,0.8): N.L = 0.8, 0.9c -> 115/57/230; the raw
 			 * normal gives N.L = 4, 4.1c, saturated white 255/255/255. */
@@ -368,7 +368,7 @@ int main(void)
 			expect_rgb(140, 70, 255, "GL_NORMALIZE, short normal (0,0,0.5)");
 			glDisable(GL_NORMALIZE);
 			break;
-		case 16: /* aniso: an ANISOTROPIC modelview (A19).  scale
+		case 16: /* aniso: an ANISOTROPIC modelview.  scale
 			  * (1,1,2) is not length-preserving, so GL switches to
 			  * eye-space lighting and the normal goes through the
 			  * inverse-transpose diag(1,1,0.5) -- which no rotation
@@ -401,7 +401,7 @@ int main(void)
 			glDisable(GL_RESCALE_NORMAL);
 			glLoadIdentity();
 			break;
-		case 17: /* flatlit: GL_FLAT with lighting (A19).  The engine
+		case 17: /* flatlit: GL_FLAT with lighting.  The engine
 			  * lights per vertex and interpolates; GL takes the
 			  * provoking vertex's colour for the whole primitive.
 			  * They agree exactly when the primitive's normal (and
@@ -418,7 +418,7 @@ int main(void)
 			break;
 		case 11: {	/* culled: the culled lit routines -- simple 0x18,
 				 * and complex 0x22 with register 122's per-face
-				 * discard codes (ABI 1.48, A15 s9.6). */
+				 * discard codes (ABI 1.48). */
 			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
 			int cg = getenv("GLWCLIGHT_GREY") ? 64 : 0;
 
@@ -640,7 +640,7 @@ int main(void)
 			glDeleteTextures(1, &tex);
 			break;
 		}
-		case 18: {	/* anisopos (A21): a POSITIONAL, ATTENUATED light
+		case 18: {	/* anisopos: a POSITIONAL, ATTENUATED light
 				 * under the anisotropic modelview of `aniso`.
 				 * The packer hands the engine the EYE-space
 				 * vertex and the engine's transform becomes the
@@ -688,7 +688,7 @@ int main(void)
 			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
 			break;
 		}
-		case 20: {	/* anisolv (A22): GL_LIGHT_MODEL_LOCAL_VIEWER under
+		case 20: {	/* anisolv: GL_LIGHT_MODEL_LOCAL_VIEWER under
 				 * the anisotropic modelview.  The engine puts the
 				 * viewer at the origin of the space it is handed;
 				 * the driver hands it EYE-space positions here, so
@@ -704,7 +704,7 @@ int main(void)
 				 * c = (0.5,0.25,1): 0.1c + c + 0.214 ->
 				 * 195/125/255.  An infinite viewer would read
 				 * 255/255/255 (N.H = 1); the object-space viewer
-				 * A19 refused would read 146/76/255 (N.H = 0.888,
+				 * the refused form would read 146/76/255 (N.H = 0.888,
 				 * ^32 = 0.022). */
 			glMatrixMode(GL_MODELVIEW);
 			glLoadIdentity();
@@ -723,7 +723,7 @@ int main(void)
 			glLoadIdentity();
 			break;
 		}
-		case 21: {	/* eyespace: opt-in (A15 s9.10, WILDCAT_X_EYE) --
+		case 21: {	/* eyespace: opt-in (WILDCAT_X_EYE) --
 				 * routine 0x14 / function 0x82 with the REAL
 				 * modelview and normal matrix.  MV =
 				 * T(0,-0.5,0) R(30,x): the object normal

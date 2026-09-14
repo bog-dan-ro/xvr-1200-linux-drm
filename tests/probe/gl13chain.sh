@@ -23,7 +23,7 @@ echo "=== gl13chain $TAG start $(date -u +%FT%TZ)"
 # One chain at a time.  A lock, not pgrep: a `$(pgrep -x gl13chain.sh)` sees
 # its own command-substitution subshell, which inherits this script's comm,
 # and refused the very first run that way.  Fd 9 is CLOSED for every child
-# below -- the first c2 start was refused by the C1 gate's still-running
+# below -- the first c2 start was refused by the previous gate's still-running
 # Xorg, which had inherited this very descriptor through gaterun's setsid
 # (the same disease gaterun.sh documents for benchlock's lock fd).
 exec 9>/var/lock/wildcat-gl13chain.lock

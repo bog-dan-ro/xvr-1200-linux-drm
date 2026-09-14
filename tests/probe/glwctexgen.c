@@ -529,7 +529,7 @@ int main(void)
 			expect_texel(0.0f, 0.0f, tx, 1, "centre (CPU-normalized)");
 			break;
 		case 11: /* litcube (OPT-IN): LIGHTING and TEXGEN in the same
-			  * draw -- a measured hardware NEGATIVE (A19 section 4).
+			  * draw -- a measured hardware NEGATIVE.
 			  * Fed to the engine on routine 0x20 or 0x22, with a
 			  * 2D sphere map or a cube reflection, and even with
 			  * ambient-only light so the normal cannot be blamed,
@@ -597,7 +597,7 @@ int main(void)
 
 				/* Rung 0b: the same, on the CULLED complex
 				 * twin 0x22 (the quad is front-facing, so
-				 * nothing is culled).  A15 section 9.6 found
+				 * nothing is culled).  The lighting work found
 				 * 0x22 as tame as 0x20 for lighting; this asks
 				 * whether the lit+texgen combination fares
 				 * differently there. */

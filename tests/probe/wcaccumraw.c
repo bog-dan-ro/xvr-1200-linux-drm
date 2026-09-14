@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* Small, X-independent hardware staging probe for the typed A10 ABI. */
+/* Small, X-independent hardware staging probe for the typed accumulation ABI. */
 #define _DEFAULT_SOURCE
 
 #include <errno.h>
@@ -18,7 +18,7 @@
 #define ACCUM_COOKIE 0x0a10c1eau
 
 _Static_assert(sizeof(struct drm_wildcat_accum) == 64,
-	       "A10 ioctl ABI size changed");
+	       "accumulation ioctl ABI size changed");
 
 struct accum_counts {
 	unsigned clear;
@@ -192,7 +192,7 @@ out:
 	if (read_counts(&after, state, sizeof(state)) ||
 	    !strstr(state, "accum_owner       none\n"))
 		ret = 1;
-	printf("== %s: raw A10 %s stage ==\n", ret ? "FAIL" : "PASS",
+	printf("== %s: raw accumulation %s stage ==\n", ret ? "FAIL" : "PASS",
 	       argv[1]);
 	return ret;
 }

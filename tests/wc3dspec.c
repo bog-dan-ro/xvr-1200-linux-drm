@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * A20 section 2: does the engine keep the SPECULAR separate?
+ * Does the engine keep the SPECULAR separate?
  *
  * GL_SEPARATE_SPECULAR_COLOR wants the specular added AFTER the texture, so a
  * white highlight on a dark texel stays bright.  The Cougar lighting stage's
@@ -395,7 +395,7 @@ static void put_vertex(float *v, unsigned i, float s, float t,
 }
 
 /*
- * Rung C (A20 section 2, second reading): __TC3ValidateFunctions@00139acc
+ * Rung C (second reading): __TC3ValidateFunctions@00139acc
  * gives separate specular TWO geometry-side words beyond the Cougar stage
  * word -- vertex mode bit 0x100000 (beside the 0x4000 a textured draw
  * already carries) and clip-output table index |2, which for the lit

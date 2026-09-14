@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * Independent literal oracle for the A10 accumulation producer: the exact
+ * Independent literal oracle for the accumulation producer: the exact
  * Solaris ogl_ifb_*_accum simple-screen stream (oglSUNWjfb.so.7) for all six
  * operations, bracketed as ogl_ifb_accum brackets it, with the kernel's
  * base/write-mask bind and ogl_ifb_eval_scissor frame.  The images were
@@ -542,6 +542,6 @@ int main(void)
 		printf("PASS: LOAD with clear values rejected\n");
 	}
 
-	printf("== A10 accumulation producer: %d failure(s) ==\n", failures);
+	printf("== accumulation producer: %d failure(s) ==\n", failures);
 	return failures ? 1 : 0;
 }

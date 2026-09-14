@@ -3,7 +3,7 @@
  * glwcmsaa -- native-window 4x MSAA pixel, state and lifetime gate.
  *
  * This is intentionally a GLX FBConfig client rather than a legacy-visual
- * probe.  A11 exposes exactly one new kind of drawable: a 1024x768,
+ * probe.  Multisampling exposes exactly one new kind of drawable: a 1024x768,
  * double-buffered, XRGB window with four samples and no stencil.  The backing
  * store and resolver are device-global kernel state, so correct antialiased
  * pixels alone are insufficient evidence.  This gate also checks the exact

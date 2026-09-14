@@ -3,7 +3,7 @@
  * glwcwindow -- windowed single-visual GL: do draws, reads and the
  * window-system copy agree, at the one position that ever broke?
  *
- * The C4 defect class (docs/12-buffers-and-presentation.md section 12.5):
+ * The windowed-read defect class (docs/12-buffers-and-presentation.md section 12.5):
  * a single-buffered client's front flush makes the DRI loader copy the
  * client's OWN buffer into the window, X paints it at the WINDOW'S POSITION
  * on the glass this driver renders to, and that buffer was only ever as
@@ -21,7 +21,7 @@
  *
  * This probe replays the failure shape at BOTH positions with per-phase
  * UNIQUE colours (derived from the pid), so a stale or one-behind read can
- * never false-pass against an earlier run -- the C4 triage's own
+ * never false-pass against an earlier run -- the triage's own
  * instrument lesson.  Phase A is clear-only (no draw may intervene: this is
  * the arm that read X's stale bytes); phase B adds an engine quad.
  *
