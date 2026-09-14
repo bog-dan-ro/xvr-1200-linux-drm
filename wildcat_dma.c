@@ -1539,7 +1539,8 @@ void wc_flush_rect32_dma(struct wildcat_device *wc,
  * These are small fixed command packets (no inline pixels, no host DMA), so PIO
  * is used directly — the same path wc_fast_clear / the 8bpp heal-copy already
  * drive. `rlow_color` is the hardware red-low pixel value (FILL only). */
-int wc_2d_op(struct wildcat_device *wc, bool is_copy,
+int wc_2d_op(struct wildcat_device *wc, struct drm_file *submit_file,
+	     bool is_copy,
 	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color,
 	     u64 *out_seq)
 {
@@ -1552,6 +1553,18 @@ int wc_2d_op(struct wildcat_device *wc, bool is_copy,
 		return -EIO;
 
 	mutex_lock(&wc->dma_mutex);
+	/* Legacy SUBMIT_CLEAR always writes IMAGE0.  A private pbuffer has no
+	 * legacy clear arm, and a hidden lease owns IMAGE1.  Check before
+	 * touching an owner's fast-clear tag; see
+	 * docs/12-buffers-and-presentation.md section 12.10.5. */
+	if (submit_file &&
+	    (wc->context3d.target.explicit_base ||
+	     wc->context3d.hidden_draw_count ||
+	     (wc->context3d.double_buffer_owner &&
+	      wc->context3d.double_buffer_owner != submit_file))) {
+		ret = -EBUSY;
+		goto out;
+	}
 	/*
 	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
@@ -3547,6 +3560,21 @@ int wc_3d_fastclear_retire(struct wildcat_device *wc)
 	return ret;
 }
 
+/* The display IMAGE selector and private target are device-global.  See
+ * docs/12-buffers-and-presentation.md sections 12.2 and 12.10.5: a second
+ * file can otherwise write another client's target or present its frame. */
+bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
+					struct drm_file *file)
+{
+	if (wc->context3d.target.explicit_base)
+		return wc->context3d.target_owner == file;
+	if (wc->context3d.double_buffer_owner)
+		return wc->context3d.double_buffer_owner == file;
+	if (wc->context3d.hidden_draw_count)
+		return wc_3d_hidden_draw_has(wc, file);
+	return true;
+}
+
 int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		u32 buffers, u32 clear_color, u32 clear_depth,
 		u32 color_write_mask, bool alpha_buffer, u32 stencil_word,
@@ -3589,6 +3617,10 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 	}
 	if (wc->context3d.msaa_active &&
 	    wc->context3d.msaa_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!wc_3d_display_write_allowed_locked(wc, file)) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -4704,6 +4736,10 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	if (wc->context3d.double_buffer_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (!wc->context3d.double_buffered ||
 	    wc->context3d.target.explicit_base ||
 	    !wc->context3d.target.valid ||
@@ -5251,6 +5287,25 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&wc->dma_mutex);
+	/* Target and IMAGE selection are device-global.  A competing file must
+	 * not reset an owner's target during the claim-to-enable interval, and
+	 * no file may reset a hidden lease's IMAGE1 routing.  Check before
+	 * retiring its tag;
+	 * see docs/12-buffers-and-presentation.md section 12.10.5. */
+	if ((wc->context3d.double_buffer_owner &&
+	     wc->context3d.double_buffer_owner != file) ||
+	    wc->context3d.hidden_draw_count) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if ((wc->context3d.target_owner &&
+	     wc->context3d.target_owner != file) ||
+	    wc->context3d.msaa_active ||
+	    (wc->context3d.accum_owner &&
+	     wc->context3d.accum_owner != file)) {
+		ret = -EBUSY;
+		goto out;
+	}
 	/*
 	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
@@ -5263,20 +5318,6 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	}
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
-		goto out;
-	}
-	if (wc->context3d.target_owner &&
-	    wc->context3d.target_owner != file) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (wc->context3d.msaa_active) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (wc->context3d.accum_owner &&
-	    wc->context3d.accum_owner != file) {
-		ret = -EBUSY;
 		goto out;
 	}
 	if (!wc->context3d.display_target.valid ||
@@ -5921,6 +5962,10 @@ int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EAGAIN;
 		goto out;
 	}
+	if (!wc_3d_display_write_allowed_locked(wc, file)) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (wc->context3d.msaa_active) {
 		if (wc->context3d.msaa_owner != file) {
 			ret = -EBUSY;
@@ -5934,6 +5979,15 @@ int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EAGAIN;
 		goto out;
 	}
+	/* Keep retirement under the same authorization lock as the DRAW.  A
+	 * rejected competitor must not materialize the owner's armed tag.  Retain
+	 * the draw-retired heuristic from wc_3d_fastclear_retire(): otherwise
+	 * fastclear=2 re-arms on every frame and the next draw pays another fill. */
+	if (wc->context3d.fastclear.armed)
+		wc->context3d.fastclear_draw_retired = true;
+	ret = wc_3d_fastclear_retire_locked(wc);
+	if (ret)
+		goto out;
 	ret = wc_ring_reserve_locked(wc, &slot);
 	if (ret)
 		goto out;

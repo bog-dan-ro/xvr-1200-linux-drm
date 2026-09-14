@@ -309,11 +309,12 @@ struct wc_3d_context {
 	struct drm_file *double_buffer_owner;
 	/*
 	 * ABI 1.55 hidden-draw files: windowed clients that asked to draw into
-	 * the hidden image without ever presenting.  They hold no ownership and
-	 * may coexist with each other and with a fullscreen owner; the device
-	 * stays double-buffered while any remain.  A fixed table because the
-	 * driver keeps no per-file private data; a ninth windowed GL client is
-	 * refused (-ENOSPC) and renders single-buffered as before.
+	 * the hidden image without ever presenting.  They may coexist with each
+	 * other, but not with another file's exclusive owner; the device stays
+	 * double-buffered while any remain.  A fixed table because the driver
+	 * keeps no per-file private data; a ninth windowed GL client gets ENOSPC
+	 * and must use the software fallback.  See
+	 * docs/12-buffers-and-presentation.md section 12.10.5.
 	 */
 #define WC3D_HIDDEN_DRAW_FILES	8
 	struct drm_file *hidden_draw_files[WC3D_HIDDEN_DRAW_FILES];
@@ -846,7 +847,8 @@ void wc_ring_poll(struct wildcat_device *wc);
 void wc_flush_rect32_dma(struct wildcat_device *wc,
 			 struct drm_plane_state *state,
 			 const struct drm_rect *rect);
-int wc_2d_op(struct wildcat_device *wc, bool is_copy,
+int wc_2d_op(struct wildcat_device *wc, struct drm_file *submit_file,
+	     bool is_copy,
 	     u32 dx, u32 dy, u32 w, u32 h, u32 sx, u32 sy, u32 rlow_color,
 	     u64 *out_seq);
 int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
@@ -874,6 +876,8 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 			   const struct drm_file *file);
+bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
+					struct drm_file *file);
 int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file);
 bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
 			      const struct drm_file *file);

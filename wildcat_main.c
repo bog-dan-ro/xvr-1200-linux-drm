@@ -685,7 +685,7 @@ static int wildcat_2d_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
-	ret = wc_2d_op(wc, is_copy, a->dst_x, a->dst_y, a->w, a->h,
+	ret = wc_2d_op(wc, NULL, is_copy, a->dst_x, a->dst_y, a->w, a->h,
 		       a->src_x, a->src_y, wc_xrgb_to_rlow(a->color), NULL);
 	drm_gem_object_put(obj);
 	return ret;
@@ -3686,28 +3686,9 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		goto free_cmd;
 	}
 
-	/*
-	 * Materialize an armed fast-clear tag before ANY draw.
-	 *
-	 * On this silicon a single primitive submitted while CG_FASTCLREN is armed
-	 * destroys the WHOLE tag plane, not just the pixels it covers -- measured
-	 * Measured: with fastclear=1 every offscreen probe that leaves an undrawn
-	 * background (glnativetriangle, glnativescissor, glnativepolyoffset) reads
-	 * that background back BLACK, because the draw wiped the tag and the deferred
-	 * fill then finds nothing left to expand.  (The textured probes passed only
-	 * because their quad covers the whole surface, so there is no background to
-	 * check.)  The vendor never hits this: ogl_ifb_eval_cougar_headers drains the
-	 * tag on its own per-primitive path before geometry reaches the engine.  This
-	 * submit path has no per-primitive hook, so the safe equivalent is to
-	 * materialize before the draw ioctl runs.
-	 *
-	 * The materialize fill runs with CG_IMGWRTMASK=0, so it expands only the
-	 * still-tagged (undrawn) pixels; nothing that drew earlier in the frame is
-	 * touched.  A no-op when nothing is armed.  The one case that still avoids a
-	 * fill entirely -- and is the only real win left -- is a clear followed by a
-	 * present with NO draw, where scanout resolves the tag (wcfcscanout).
-	 */
-	wc_3d_fastclear_retire(wc);
+	/* wc_3d_submit() authorizes the file and retires an armed fast-clear tag
+	 * under one lock before queuing the draw.  See
+	 * docs/12-buffers-and-presentation.md sections 12.4.6 and 12.10.5. */
 	ret = wc_3d_submit(wc, file, cmd, words, target_generation,
 			   validation.msaa_visual,
 			   validation.required_execute_function ?: WC_TC_EXEC_TRI,
@@ -3764,7 +3745,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 							 a->clear_color), 0,
 					  0xffffffff, false, 0, &seq);
 		else
-			ret = wc_2d_op(wc, false, 0, 0,
+			ret = wc_2d_op(wc, file, false, 0, 0,
 				       wc->width, wc->height, 0, 0,
 				       wc_xrgb_to_rlow(a->clear_color), &seq);
 		break;
@@ -3797,6 +3778,11 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		 * whatever wc_3d_settle_buffering() finds necessary.
 		 */
 		if (hidden) {
+			if (wc->context3d.double_buffer_owner &&
+			    wc->context3d.double_buffer_owner != file) {
+				mutex_unlock(&wc->dma_mutex);
+				return -EBUSY;
+			}
 			if (was_hidden) {
 				mutex_unlock(&wc->dma_mutex);
 				return 0;
@@ -3833,6 +3819,11 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		 */
 		if (wc->context3d.double_buffer_owner &&
 		    wc->context3d.double_buffer_owner != file) {
+			mutex_unlock(&wc->dma_mutex);
+			return -EBUSY;
+		}
+		if (enable && wc->context3d.hidden_draw_count >
+		    (was_hidden ? 1 : 0)) {
 			mutex_unlock(&wc->dma_mutex);
 			return -EBUSY;
 		}
@@ -5064,7 +5055,6 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	dst_h = (u32)(((u64)a->height * zy + (1u << 19) - 1) >> 19);
 	if (!dst_w || !dst_h)
 		return -EINVAL;
-	wc_3d_fastclear_retire(wc);
 	mutex_lock(&wc->dma_mutex);
 	if (!wc->context3d.target.valid) {
 		mutex_unlock(&wc->dma_mutex);
@@ -5075,6 +5065,12 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 		mutex_unlock(&wc->dma_mutex);
 		return -EOPNOTSUPP;
 	}
+	if (!wc_3d_display_write_allowed_locked(wc, file)) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EBUSY;
+	}
+	/* Resolve an authorized owner's tag only after ownership is checked. */
+	wc_3d_fastclear_retire_locked(wc);
 	if (a->src_x >= wc->context3d.target.width ||
 	    a->src_y >= wc->context3d.target.height ||
 	    a->width > wc->context3d.target.width - a->src_x ||

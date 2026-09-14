@@ -2,13 +2,14 @@
 # C2 baseline witness. Run on an otherwise empty 1024x768 X :1 desktop.
 set -eu
 
-tag=${1:?usage: run_glwcocclude.sh <tag> [double|single]}
+tag=${1:?usage: run_glwcocclude.sh <tag> [double|single|windowed|late|competitor]}
 mode=${2:-double}
 case "$mode" in
 	double) probe_arg= ;;
 	single) probe_arg=--single ;;
 	windowed) probe_arg=--windowed ;;
 	late) probe_arg=--late-overlay ;;
+	competitor) probe_arg= ;;
 	*) echo "invalid mode: $mode" >&2; exit 2 ;;
 esac
 out=/root/wildcat/occlude-$tag
@@ -40,8 +41,10 @@ cleanup()
 {
 	[ -n "${probe_pid:-}" ] && kill "$probe_pid" 2>/dev/null || true
 	[ -n "${probe_pid:-}" ] && wait "$probe_pid" 2>/dev/null || true
-	exec 3>&-
-	rm -f "$out/control.fifo"
+	[ -n "${holder_pid:-}" ] && kill "$holder_pid" 2>/dev/null || true
+	[ -n "${holder_pid:-}" ] && wait "$holder_pid" 2>/dev/null || true
+	exec 3>&- 4>&-
+	rm -f "$out/control.fifo" "$out/holder.fifo"
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -64,6 +67,18 @@ else
 	wait_for "$out/probe.log" 'READY overlay mapped'
 fi
 sleep 0.3
+if [ "$mode" = competitor ]; then
+	mkfifo "$out/holder.fifo"
+	exec 4<>"$out/holder.fifo"
+	/root/wildcat/probe/wchiddenhold --exclusive \
+		<"$out/holder.fifo" >"$out/holder.log" 2>&1 &
+	holder_pid=$!
+	wait_for "$out/holder.log" 'READY exclusive owner=1'
+	grep -q 'PASS competing hidden claim denied EBUSY' "$out/holder.log"
+	grep -q 'PASS competing COPY denied EBUSY' "$out/holder.log"
+	grep -q 'PASS competing legacy CLEAR denied EBUSY' "$out/holder.log"
+	grep -q 'PASS competing TARGET denied EBUSY' "$out/holder.log"
+fi
 cat "$state" >"$out/state-before.txt"
 before_image=$(display_image)
 DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
@@ -89,7 +104,6 @@ printf x >&3
 wait "$probe_pid"
 probe_pid=
 grep -q '^== PASS: 0 failure(s) ==$' "$out/probe.log"
-grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/probe.log"
 
 python3 - "$out/before.ppm" "$out/after.ppm" "$mode" "$out/middle.ppm" <<'PY'
 from pathlib import Path
@@ -119,9 +133,25 @@ if sys.argv[3] == 'late':
         raise SystemExit('C2 VIOLATION: newly mapped X overlay did not reach the displayed image')
 elif not near(before, (220, 40, 40)):
     raise SystemExit('baseline overlay never reached displayed image')
+if sys.argv[3] == 'competitor':
+    if not near(after, before):
+        raise SystemExit('owner isolation failed: competitor changed displayed overlay')
+    if near(gl_after, (30, 70, 230)):
+        raise SystemExit('competitor unexpectedly drew to the displayed image')
+    print('PASS: competing file did not change the owner display; GL fallback delivery remains open')
+    sys.exit(0)
 if not near(gl_after, (30, 70, 230)):
     raise SystemExit('native GL quad did not reach displayed image')
 if not near(after, before):
     raise SystemExit('C2 VIOLATION: GL covered an X window above it')
 print('PASS: occluded X window retained on displayed image')
 PY
+if [ "$mode" = competitor ]; then
+	grep -q 'typed CLEAR failed: Device or resource busy' "$out/probe.log"
+	grep -q 'SUBMIT/SWAP failed: Device or resource busy' "$out/probe.log"
+	grep -q 'wildcat: 0 batches submitted' "$out/probe.log"
+	grep -q 'X capture GL window GL quad: 30/70/230' "$out/probe.log"
+	grep -q 'X capture root GL quad: 30/70/230' "$out/probe.log"
+else
+	grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/probe.log"
+fi
