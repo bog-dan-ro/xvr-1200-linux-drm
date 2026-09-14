@@ -6,7 +6,7 @@
  * does NOT check pixels: the hardware renders the whole screen into VRAM
  * while DRI3 hands the client a window-sized system-RAM buffer, so what ends
  * up on screen is still wrong by design until the render-target model is
- * settled (the documentation set in docs/ §3).
+ * settled (docs/12-buffers-and-presentation.md section 12.2).
  *
  * What it does check is that the client is a real direct GLX client, that it
  * got our driver rather than swrast, and that a glClear reaches the kernel --

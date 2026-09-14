@@ -39,7 +39,8 @@ static void wc_convert_rect(struct wildcat_device *wc, const void *src,
  *
  * Channel order: the scanout pixel is RED-LOW — memory bytes [R,G,B,X].
  * Ground truth: Solaris X TrueColor masks R=0x0000ff G=0x00ff00 B=0xff0000
- * (sol10 prconf, findings phase6_m8 §4), and the working 8bpp CLUT packs
+ * (Solaris prconf output; docs/04-display-and-modeset.md section 4.13), and
+ * the working 8bpp CLUT packs
  * red low too (b<<20|g<<10|r). Our source is XRGB8888 (X<<24|R<<16|G<<8|B),
  * so swap R<->B while swabbing the row to LE (the naive cpu_to_le32 copy
  * shipped in v0.3..v0.5 put B in byte 0: red/blue swapped on screen —
@@ -288,7 +289,8 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 		 * main routing (== the fresh-boot value 0x010f0103 on this
 		 * board) before touching the FIFO: the fast-clear was proven
 		 * under it, and a FIFO write under a bad routing is a fatal
-		 * machine check (phase5_truecolor_re.md §PANIC). Scanout
+		 * machine check (docs/01-hardware-overview.md section 1.10).
+		 * Scanout
 		 * composition is identical under 0x0103 and 0x01ff (MISR-
 		 * proven), so it stays at gsr_main from here on. */
 		wc_write_gsr(wc, wc->gsr_main);

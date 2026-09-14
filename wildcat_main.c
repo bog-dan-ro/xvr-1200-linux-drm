@@ -6104,8 +6104,9 @@ static const u32 wildcat_formats[] = {
  * console).  With fbdev enabled, each load takes the VT console over to
  * wildcatdrmfb and each unload hands it back; on this kernel that repeated
  * fbcon console handover corrupts driver-core device state and the NEXT
- * insmod oopses in bus_for_each_dev->driver_bound (findings phase6_kernel/
- * phase6_reload_race.md).  nofbdev=1 removes the fbcon handover, making the
+ * insmod oopses in bus_for_each_dev->driver_bound (a host-kernel bug, see
+ * docs/13-linux-reference-drivers.md section 13.2).  nofbdev=1 removes the
+ * fbcon handover, making the
  * module reload cleanly (validated 10/10 reload cycles) — useful for the
  * dev loop when you don't need the framebuffer console. */
 static int param_nofbdev;

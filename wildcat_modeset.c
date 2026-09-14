@@ -28,7 +28,8 @@
  *   out kHz = 67500*M/(N*P1*P2),  M 3..72, N 1..27, P1/P2 1..8,
  *   VCO = 67500*M/N in [vco_min(M) .. 800000] kHz,
  *   vco_min = 400/604/700 MHz for M 3-34 / 35-50 / 51-72.
- * Tables verbatim from /solaris9/jfb .rodata @0x1283ec (== phase5_pll.md). */
+ * Tables verbatim from /solaris9/jfb .rodata @0x1283ec
+ * (docs/04-display-and-modeset.md section 4.6). */
 static const u8 wc_pll_mval[22] = {
 	0x00, 0xbc, 0x70, 0xfa, 0x3b, 0x6e, 0xf1, 0xb3, 0x4d, 0xec, 0x2b,
 	0x29, 0xcb, 0x83, 0x84, 0xa2, 0x7b, 0x72, 0x18, 0x73, 0x69, 0x00,

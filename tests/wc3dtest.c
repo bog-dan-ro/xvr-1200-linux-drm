@@ -380,14 +380,15 @@ static const uint32_t bdu_state[203] = {
  * target state; the validator now rejects those historical client classes. */
 static void build_triangle(uint32_t exec_fn, int order)
 {
-	uint32_t exec_word = (exec_fn << 22) | 0x70000401;	/* §4: fn=0x10 -> 0x74000401 */
+	uint32_t exec_word = (exec_fn << 22) | 0x70000401;	/* fn=0x10 -> 0x74000401 */
 	uint32_t iva = 0x70003400;				/* RGB3+XYZ3 format bits */
 	uint32_t begin1 = (exec_word & 0x8ffffbfe) | iva | 3;	/* count=3 in bits[8:0] */
 	float xscale = (float)W * 0.5f;
 	float yscale = (float)H * 0.5f;
 	float zscale = (float)(0.5 * 4294967040.0);	/* RHEL3 dwDepthMaxValue */
 	/* 3 verts: RGB colour + NDC position. order 0 = colour-first [r,g,b,x,y,z]
-	 * (§16); order 1 = position-first [x,y,z,r,g,b] (tests the IVA layout). */
+	 * (docs/08-command-stream.md section 8.10); order 1 = position-first
+	 * [x,y,z,r,g,b] (tests the IVA layout). */
 	static const float V[3][6] = {
 		{ 1,0,0,  0.0f,  0.8f, 0 },	/* red   top    */
 		{ 0,1,0, -0.8f, -0.8f, 0 },	/* green bottom-left  */

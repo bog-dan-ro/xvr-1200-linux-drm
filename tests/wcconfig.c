@@ -3,8 +3,8 @@
  * wcconfig — Solaris `fbconfig -prconf`-style report for the Sun XVR-1200
  * under the wildcat_kms Linux driver. Root only (mmaps BARs + /dev/mem).
  *
- * Data sources (all reverse-engineered, see docs/03-probe-init-and-safety.md section 3.6
- * phase6_m8_truecolor_xorg.md and the jfb_getfru/prconf decompiles):
+ * Data sources (all reverse-engineered; see docs/03-probe-init-and-safety.md
+ * section 3.6 and the jfb_getfru/prconf decompiles):
  *  - FRU strings: last page of the 64KB FCode ROM (ROM BAR), CPU-readable
  *    after setting the ROM-enable bit. Offsets: product 0xfb3b,
  *    manufacturer 0xfb8b, serial 0xfbcb (13 digits), hw-rev "NNRR" 0xfbda,

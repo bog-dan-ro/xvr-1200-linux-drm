@@ -456,7 +456,7 @@
 #define WC_BLT_BACKWARDS_X	(0x04 | 0x01)
 /* The screen-to-screen copy packet's two fixed words, from the DDX's
  * WCSubsequentScreenToScreenCopy (docs/05-2d-engine.md section 5.9;
- * phase3_ddx_2d_commands.md): the ImageFromTexture-class blit-mode prefix and
+ * docs/05-2d-engine.md section 5.12): the ImageFromTexture-class blit-mode prefix and
  * the RasterizePoint-class dispatcher that takes the WC_BLT_* direction. */
 #define WC_JFB_BLIT_MODE	0x2200010d
 #define WC_JFB_BLIT		0x33f01000
@@ -679,7 +679,8 @@ static inline void wc_fast_clear(void __iomem *regs, int hdisplay, int vdisplay,
  * (only 0xff is transparent; 0xfe renders opaque). So the highest opaque RGB332
  * index is 0xfe; a straight-through 8bpp index path must avoid emitting 0xff.
  * Truecolor mode inverts this: fill BOTH overlay buffers with 0xff so the
- * whole screen shows the IMAGE plane (phase5_truecolor_impl_spec.md §4). */
+ * whole screen shows the IMAGE plane (docs/04-display-and-modeset.md
+ * section 4.4). */
 #define WC_RGB332_OPAQUE_MAX	0xfe
 #define WC_OVERLAY_TRANSPARENT	0xff
 

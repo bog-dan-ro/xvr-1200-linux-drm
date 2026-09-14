@@ -10,7 +10,7 @@
  * console never needed ucode). The 0xa0000000-framed loader stream below is
  * the Tomcat's hardware bootstrap path and works without any ucode present.
  *
- * Container + loader RE (findings phase6_m9 addendum + jfbdaemon
+ * Container + loader RE (docs/07-tomcat-microcode.md + jfbdaemon
  * tomcat_load_ucode @0x12620, full decompile):
  *   "TCAT" | n_init(<=0x400) | n_init init-command words |
  *   "TCAT" | format_version | software_version | packed type/segment counts |
