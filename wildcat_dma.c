@@ -5668,9 +5668,16 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			const __le32 *src = pixel + (rows - 1 - row) * width;
 			u32 *dst = out + (done + row) * width;
 
-			for (column = 0; column < width; column++)
+			for (column = 0; column < width; column++) {
+#ifdef __BIG_ENDIAN
+				/* DMA bytes are RGBA; canonical ARGB on this CPU
+				 * is the same word rotated right by one byte. */
+				dst[column] = ror32((__force u32)src[column], 8);
+#else
 				dst[column] =
 					wc_xrgb_to_rlow(le32_to_cpu(src[column]));
+#endif
+			}
 		}
 		done += rows;
 	}
