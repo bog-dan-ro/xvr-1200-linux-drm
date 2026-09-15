@@ -4211,14 +4211,15 @@ static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
  *      aSegmentIds[mode + 0xc] IS activeVertexExecAddresses[mode].  For
  *      GL_TRIANGLES that is dwTrianglesExecAddress from step 2.
  *
- * Two units + culling + XYZ3 therefore emits 0x78800401, and only two routines
- * are reachable this way, which is why anything else is refused.
+ * Two units + culling + XYZ3 therefore emits 0x78800401.  These are the two
+ * ordinary routines; the user-clip override below is the third accepted state.
  *
  * One boundary the same functions draw, worth knowing before widening this:
  * with user clip planes enabled the vendor overwrites the whole exec table with
  * 0x79000401 (routine 0x24), and (mask & 0x18) == 0x18 with
  * glimCullFaceMode == GL_FRONT_AND_BACK clears mask bit 0x10.  This client emits
- * neither user clip planes nor GL_FRONT_AND_BACK culling (see wc3c_cull_state).
+ * the 0x24 override when clip state is active, but never GL_FRONT_AND_BACK
+ * culling (see wc3c_cull_state).
  */
 static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 						const float *vertices,
@@ -4238,7 +4239,8 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 	    n_vertices > WC3C_MAX_PRIM_TRI_VERTICES ||
 	    (exec_function != WC3C_EXEC_FUNCTION_STR &&
 	     exec_function != WC3C_EXEC_FUNCTION_CULL_STR &&
-	     exec_function != WC3C_EXEC_FUNCTION_STR_POINT)) {
+	     exec_function != WC3C_EXEC_FUNCTION_STR_POINT &&
+	     exec_function != WC3C_EXEC_FUNCTION_CLIP)) {
 		s->failed = 1;
 		return;
 	}

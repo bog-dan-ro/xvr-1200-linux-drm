@@ -967,13 +967,34 @@ int main(void)
 			check(words_ok,
 			      "routine 0x22 emits position word 0x78800401, same 44 words otherwise");
 
+			/* ABI 1.42: user clipping replaces the per-class routine with
+			 * 0x24.  The per-attribute producer otherwise has the identical
+			 * shape, including one position command per vertex. */
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_triangles_attr_exec(&stream, v, 3, 0,
+						      WC3C_EXEC_FUNCTION_CLIP);
+			start = stream.entries[0].offset_words;
+			words_ok = !stream.failed &&
+				stream.entries[0].words ==
+				wc3c_triangles_attr_words(3, 0);
+			for (k = 0; k < 3; k++) {
+				uint32_t g = start + 1 + k * 14;
+
+				if (words[g + 10] != 0x79000401)
+					words_ok = 0;
+			}
+			check(words_ok,
+			      "routine 0x24 emits clipped position word 0x79000401");
+
 			stream.count = 0;
 			stream.entry_count = 0;
 			stream.failed = 0;
 			wc3c_emit_triangles_attr_exec(&stream, v, 3, 0,
 						      WC3C_EXEC_FUNCTION);
 			check(stream.failed,
-			      "a per-attribute execution routine outside 0x20/0x21/0x22 is refused");
+			      "a per-attribute execution routine outside 0x20/0x21/0x22/0x24 is refused");
 		}
 
 		/* Two units are 2D-only, and unit 1 alone never reaches here. */
