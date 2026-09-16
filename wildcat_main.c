@@ -3753,6 +3753,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		bool enable = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_ENABLE;
 		bool hidden = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN;
 		bool claimed = false;
+		bool released = false;
 		bool was_hidden;
 
 		if (a->flags & ~(DRM_WILDCAT_DOUBLE_BUFFER_ENABLE |
@@ -3788,8 +3789,10 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 				return 0;
 			}
 			ret = wc_3d_hidden_draw_add(wc, file);
-			if (!ret && wc->context3d.double_buffer_owner == file)
+			if (!ret && wc->context3d.double_buffer_owner == file) {
 				wc->context3d.double_buffer_owner = NULL;
+				released = true;
+			}
 			mutex_unlock(&wc->dma_mutex);
 			if (ret)
 				return ret;
@@ -3799,6 +3802,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 				wc_3d_hidden_draw_remove(wc, file);
 				mutex_unlock(&wc->dma_mutex);
 			}
+			if (!ret && released)
+				wildcat_restore_scanout(wc);
 			break;
 		}
 		if (!enable && was_hidden) {
@@ -3844,8 +3849,10 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			ret = wc_3d_set_double_buffer(wc, true);
 		else {
 			mutex_lock(&wc->dma_mutex);
-			if (wc->context3d.double_buffer_owner == file)
+			if (wc->context3d.double_buffer_owner == file) {
 				wc->context3d.double_buffer_owner = NULL;
+				released = true;
+			}
 			mutex_unlock(&wc->dma_mutex);
 			ret = wc_3d_settle_buffering(wc);
 		}
@@ -3864,6 +3871,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			wc->context3d.double_buffer_owner = NULL;
 		}
 		mutex_unlock(&wc->dma_mutex);
+		if (!ret && released)
+			wildcat_restore_scanout(wc);
 		break;
 	}
 	case DRM_WILDCAT_SUBMIT_SWAP:
@@ -5205,6 +5214,8 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	 * default. */
 	if (release_double_buffer || release_hidden)
 		wc_3d_settle_buffering(wc);
+	if (release_double_buffer)
+		wildcat_restore_scanout(wc);
 }
 
 static const struct drm_driver wildcat_drm_driver = {

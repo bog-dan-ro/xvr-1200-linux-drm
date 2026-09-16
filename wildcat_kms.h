@@ -791,6 +791,7 @@ extern const u32 wc_cmc_console[4];				/* wildcat_modeset.c */
 extern const u64 wildcat_modifiers[];				/* wildcat_cursor.c */
 extern const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs;
 void wc_install_scanout_position(struct wildcat_device *wc);
+void wildcat_restore_scanout(struct wildcat_device *wc);
 extern const struct drm_connector_funcs wildcat_conn_funcs;
 extern const struct drm_connector_helper_funcs wildcat_conn_helper_funcs;
 extern const struct drm_mode_config_funcs wildcat_mode_config_funcs;

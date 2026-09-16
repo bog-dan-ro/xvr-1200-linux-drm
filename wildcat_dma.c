@@ -5089,10 +5089,9 @@ out:
  * control-plane packet.  The colour-mode bits are re-emitted with every DRAW,
  * so no bootstrap invalidation is needed -- swap does not do one either.
  *
- * Turning it OFF has one extra obligation: if IMAGE1 is the buffer currently
- * being displayed, we would otherwise start drawing into IMAGE0 while the
- * screen still shows the other one.  So select IMAGE0 for display first, with
- * the same packet swap uses.
+ * Turning it OFF must establish IMAGE0 over the full screen with the same
+ * packet swap uses.  The modeset bookkeeping alone cannot prove that every
+ * control-plane pixel selects IMAGE0 after a live layout change.
  */
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 {
@@ -5145,7 +5144,13 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 	}
 	wc_write_gsr(wc, wc->gsr_main);
 
-	if (!enable && wc->context3d.display_image != 0) {
+	/* A modeset resets display_image to zero, but the control planes can
+	 * still select IMAGE1 over part of the new layout.  Repainting IMAGE0
+	 * cannot repair that: the exit witness changed scanout only after this
+	 * full-screen select, with both colour images byte-identical throughout.
+	 * Always establish IMAGE0 when leaving double buffering; see
+	 * docs/12-buffers-and-presentation.md section 12.2.4. */
+	if (!enable) {
 		seq = wc->submit_seq_next;
 		if (seq) {
 			ret = wc_3d_render_finish_locked(wc);

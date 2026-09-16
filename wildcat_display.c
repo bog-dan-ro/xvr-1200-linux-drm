@@ -130,9 +130,10 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 	 *
 	 * Ownership is what makes this safe to skip: `double_buffer_owner` is a
 	 * live GL client's DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER request, released in
-	 * wildcat_postclose(), so a crashed or exited client restores the 2D path
-	 * on the next damage.  This is the fullscreen-exclusive scope option A
-	 * already commits to; it was simply not enforced.
+	 * wildcat_postclose().  The owner release must repaint the full KMS shadow:
+	 * damage skipped here has already been consumed by X.  Waiting for its
+	 * next damage leaves game pixels behind, especially across a stride change.
+	 * See docs/12-buffers-and-presentation.md section 12.2.4.
 	 */
 	if (READ_ONCE(wc->context3d.double_buffer_owner) ||
 	    READ_ONCE(wc->context3d.msaa_active)) {
@@ -167,6 +168,44 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 		memcpy_toio(wc->fb + wc->buf1 + row_off,
 			    wc->scratch + row_off, row_len);
 	}
+}
+
+/* Called after releasing exclusive ownership, with no DMA or modeset locks. */
+void wildcat_restore_scanout(struct wildcat_device *wc)
+{
+	struct drm_plane *plane = &wc->pipe.plane;
+	struct drm_framebuffer *fb;
+	struct drm_clip_rect full;
+	int ret;
+
+	if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping) ||
+	    READ_ONCE(wc->context3d.double_buffer_owner) ||
+	    READ_ONCE(wc->context3d.msaa_active))
+		return;
+
+	/* Pin the current shadow, then let the atomic helper take its own locks
+	 * and establish the mapping used by wildcat_flush_rect().  A concurrent
+	 * modeset may replace this FB; in that case its own full upload wins. */
+	drm_modeset_lock(&plane->mutex, NULL);
+	fb = plane->state ? plane->state->fb : NULL;
+	if (fb)
+		drm_framebuffer_get(fb);
+	drm_modeset_unlock(&plane->mutex);
+	if (!fb)
+		return;
+
+	full = (struct drm_clip_rect) {
+		.x2 = fb->width,
+		.y2 = fb->height,
+	};
+	/* Use an explicit clip: a no-clip, same-FB commit is also how cursor
+	 * updates arrive, and wildcat_pipe_update() deliberately skips those.
+	 * This is the current KMS shadow, not fbcon's independent framebuffer. */
+	ret = drm_atomic_helper_dirtyfb(fb, NULL, 0, 0, &full, 1);
+	if (ret)
+		drm_warn(&wc->drm, "cannot restore scanout after GL release: %d\n",
+			 ret);
+	drm_framebuffer_put(fb);
 }
 
 

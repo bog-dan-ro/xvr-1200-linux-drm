@@ -68,10 +68,14 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	}
 	ret = READ_ONCE(param_display_target) ? display_ret : private_ret;
 	target = READ_ONCE(param_display_target) ? display_target : private_target;
-	/* ABI 1.55: hidden-draw files survive a modeset; keep their image. */
+	/* Both kinds of display lease survive a modeset.  Keep the owner's
+	 * buffering policy as well as the hidden files': Mesa has already enabled
+	 * it and need not repeat the request after X changes the CRTC mode.
+	 * See docs/12-buffers-and-presentation.md section 12.2.4. */
 	if (!ret && READ_ONCE(param_display_target) &&
 	    (READ_ONCE(param_double_buffer) ||
-	     wc->context3d.hidden_draw_count)) {
+	     wc->context3d.hidden_draw_count ||
+	     wc->context3d.double_buffer_owner)) {
 		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
@@ -104,7 +108,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.double_buffered =
 		!ret && READ_ONCE(param_display_target) &&
 		(READ_ONCE(param_double_buffer) ||
-		 wc->context3d.hidden_draw_count);
+		 wc->context3d.hidden_draw_count ||
+		 wc->context3d.double_buffer_owner);
 	wc->context3d.display_image = 0;
 	wc->context3d.draw_image =
 		wc->context3d.double_buffered ? 1 : 0;
