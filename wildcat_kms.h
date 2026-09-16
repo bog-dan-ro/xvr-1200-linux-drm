@@ -44,13 +44,19 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
-#include <drm/drm_aperture.h>
+#include <linux/aperture.h>
+
+#include "wildcat_compat.h"
+
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_fbdev_shmem.h>
+#ifdef DRM_FBDEV_SHMEM_DRIVER_OPS
+#include <drm/clients/drm_client_setup.h>
+#endif
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
@@ -62,6 +68,7 @@
 #include <drm/drm_mode_config.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_print.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_probe_helper.h>

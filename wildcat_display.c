@@ -514,7 +514,7 @@ static int wildcat_conn_get_modes(struct drm_connector *connector)
 
 static enum drm_mode_status
 wildcat_conn_mode_valid(struct drm_connector *connector,
-			struct drm_display_mode *mode)
+			WC_MODE_VALID_CONST struct drm_display_mode *mode)
 {
 	return wc_mode_check(to_wildcat(connector->dev), mode);
 }
@@ -624,10 +624,11 @@ static const struct drm_framebuffer_funcs wildcat_fb_funcs = {
 
 static struct drm_framebuffer *
 wildcat_fb_create(struct drm_device *dev, struct drm_file *file,
+		  WC_FB_CREATE_INFO_ARG
 		  const struct drm_mode_fb_cmd2 *mode_cmd)
 {
-	return drm_gem_fb_create_with_funcs(dev, file, mode_cmd,
-					    &wildcat_fb_funcs);
+	return drm_gem_fb_create_with_funcs(dev, file, WC_FB_CREATE_INFO_PASS
+					    mode_cmd, &wildcat_fb_funcs);
 }
 
 const struct drm_mode_config_funcs wildcat_mode_config_funcs = {

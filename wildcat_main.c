@@ -5242,6 +5242,9 @@ static const struct drm_driver wildcat_drm_driver = {
 	.ioctls			= wildcat_ioctls,
 	.num_ioctls		= ARRAY_SIZE(wildcat_ioctls),
 	.gem_create_object	= wc_gem_create_object,
+#ifdef DRM_FBDEV_SHMEM_DRIVER_OPS
+	DRM_FBDEV_SHMEM_DRIVER_OPS,
+#endif
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
 
@@ -6233,8 +6236,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 
 	/* Evict anything currently owning the FB aperture (e.g. the in-tree
 	 * sunxvr500fb "e3d", or an OF simple-framebuffer). */
-	ret = drm_aperture_remove_conflicting_pci_framebuffers(pdev,
-							&wildcat_drm_driver);
+	ret = aperture_remove_conflicting_pci_devices(pdev,
+						     wildcat_drm_driver.name);
 	if (ret)
 		return ret;
 
@@ -6426,7 +6429,12 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 		return ret;
 
 	if (!param_nofbdev)
+#ifdef DRM_FBDEV_SHMEM_DRIVER_OPS
+		/* preferred_depth (24) picks XRGB8888 */
+		drm_client_setup(dev, NULL);
+#else
 		drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
+#endif
 	else
 		drm_info(dev, "nofbdev=1: no fbdev/fbcon (reload-safe, no /dev/fb0)\n");
 

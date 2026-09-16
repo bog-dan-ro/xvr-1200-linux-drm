@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * The DRM API differences between the kernels this driver is built for.
+ *
+ * Compiled against 6.12.101 (the Gentoo blade) and 7.1.13 (Debian sparc64).
+ * Most of what changed between them can be written once for both and so is
+ * written once, in the driver itself:
+ *
+ *   - <linux/aperture.h> and aperture_remove_conflicting_pci_devices() exist
+ *     in both; only the drm_aperture.h wrapper around them was removed.
+ *   - drm_atomic_get_new_crtc_state() exists in both and returns what
+ *     drm_atomic_get_existing_crtc_state() used to return during a check;
+ *     the latter went away with __drm_crtcs_state.state after 6.18.
+ *   - <drm/drm_print.h> is no longer reached by another header, so the driver
+ *     includes it itself.
+ *
+ * Only a function's own prototype cannot be written twice, which is what is
+ * left here.  The fbdev path is a feature test rather than a version test:
+ * DRM_FBDEV_SHMEM_DRIVER_OPS appears exactly when drm_fbdev_shmem_setup()
+ * goes away.
+ *
+ * 6.13 is where the three below are FIRST KNOWN to differ: 6.12 has the old
+ * form and 6.18 already has the new one.  Nothing was built in between, so a
+ * kernel in that range may need the boundary moved -- move it rather than
+ * growing a third variant.
+ */
+#ifndef WILDCAT_COMPAT_H
+#define WILDCAT_COMPAT_H
+
+#include <linux/version.h>
+
+#define WC_KERNEL_AT_LEAST(a, b, c) \
+	(LINUX_VERSION_CODE >= KERNEL_VERSION(a, b, c))
+
+#if WC_KERNEL_AT_LEAST(6, 13, 0)
+/* &drm_connector_helper_funcs.mode_valid takes the mode by const pointer. */
+#define WC_MODE_VALID_CONST		const
+/* &drm_plane_helper_funcs.atomic_async_check gained the flip flag. */
+#define WC_ASYNC_CHECK_FLIP_ARG		, bool flip
+/*
+ * &drm_mode_config_funcs.fb_create and drm_gem_fb_create_with_funcs() take the
+ * format the caller has already resolved, instead of looking it up again.
+ */
+#define WC_FB_CREATE_INFO_ARG		const struct drm_format_info *info,
+#define WC_FB_CREATE_INFO_PASS		info,
+#else
+#define WC_MODE_VALID_CONST
+#define WC_ASYNC_CHECK_FLIP_ARG
+#define WC_FB_CREATE_INFO_ARG
+#define WC_FB_CREATE_INFO_PASS
+#endif
+
+#endif /* WILDCAT_COMPAT_H */

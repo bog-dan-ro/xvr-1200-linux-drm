@@ -129,7 +129,8 @@ static void wildcat_cursor_disable(struct drm_plane *plane,
  * differs) are rejected here so they take the regular sync path (which reloads
  * the shape RAM). */
 static int wildcat_cursor_async_check(struct drm_plane *plane,
-				      struct drm_atomic_state *state)
+				      struct drm_atomic_state *state
+				      WC_ASYNC_CHECK_FLIP_ARG)
 {
 	struct drm_plane_state *new =
 		drm_atomic_get_new_plane_state(state, plane);
@@ -146,7 +147,7 @@ static int wildcat_cursor_async_check(struct drm_plane *plane,
 	    new->src_w != old->src_w || new->src_h != old->src_h ||
 	    new->crtc_w != old->crtc_w || new->crtc_h != old->crtc_h)
 		return -EINVAL;
-	crtc_state = drm_atomic_get_existing_crtc_state(state, new->crtc);
+	crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
 	if (!crtc_state || !crtc_state->active)
 		return -EINVAL;
 	return drm_atomic_helper_check_plane_state(new, crtc_state,
