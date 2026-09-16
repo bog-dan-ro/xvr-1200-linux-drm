@@ -20,9 +20,17 @@ wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
 		 wildcat_cursor.o wildcat_3d.o wildcat_gem.o
 else
 
-KDIR          ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101
+# Cross-build for the blade by default.  ARCH/CROSS_COMPILE are set ONLY when
+# building against that tree: a native build -- DKMS on the target, or any
+# KDIR= pointing at the running kernel -- must not inherit a sparc64 cross
+# toolchain that either is not installed or is not what the kernel was built
+# with.  `make KDIR=/lib/modules/$(uname -r)/build` therefore just works.
+DEV_KDIR      := $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101
+KDIR          ?= $(DEV_KDIR)
+ifeq ($(KDIR),$(DEV_KDIR))
 ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
+endif
 BLADE         ?= root@192.168.0.195
 SSH_OPTS      ?= -i $(HOME)/.ssh/claude_netblade -o IdentitiesOnly=yes -o PKCS11Provider=none -o BatchMode=yes
 HOSTCC        ?= cc
