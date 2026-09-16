@@ -1,0 +1,31 @@
+xvr-1200-linux-drm (1.55.2-1) unstable; urgency=medium
+
+  * Build from the drm-wildcat git tree's debian branch; the orig tarball
+    is a git archive of it rather than a hand-assembled copy.
+  * No driver change since 1.55.1; DRM ABI is still 1.55.
+
+ -- BogDan Vatra <bogdan@kde.org>  Wed, 16 Sep 2026 15:40:00 +0300
+
+xvr-1200-linux-drm (1.55.1-1) unstable; urgency=medium
+
+  * New upstream snapshot; DRM ABI is still 1.55.
+  * Repaint the KMS shadow when a GL client drops exclusive double
+    buffering, so the desktop is back after a fullscreen game exits.
+  * Keep the owner's buffering across a modeset, and always select
+    IMAGE0 on the way out of double buffering.
+
+ -- BogDan Vatra <bogdan@kde.org>  Wed, 16 Sep 2026 12:30:00 +0300
+
+xvr-1200-linux-drm (1.55-2) unstable; urgency=medium
+
+  * Load wildcat_kms at boot via /etc/modules-load.d/wildcat.conf.
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 15 Sep 2026 14:56:13 +0300
+
+xvr-1200-linux-drm (1.55-1) unstable; urgency=medium
+
+  * Initial package: the XVR-1200 DRM/KMS driver via DKMS, and its
+    userspace interface headers.
+  * Builds against 6.12 and 7.1 kernels from the same source.
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 15 Sep 2026 14:10:50 +0300

@@ -1,0 +1,3 @@
+# The XVR-1200 DRM/KMS driver. Loaded at boot so the card comes up
+# without waiting for something to open /dev/dri.
+wildcat_kms

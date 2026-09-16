@@ -1,0 +1,4 @@
+wildcat_drm.h          usr/include/xvr-1200/
+wildcat_cougar_regs.h  usr/include/xvr-1200/
+wildcat_3d_client.h    usr/include/xvr-1200/
+debian/xvr-1200-drm.pc usr/share/pkgconfig/

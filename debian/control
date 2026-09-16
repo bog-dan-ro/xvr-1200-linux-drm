@@ -1,0 +1,35 @@
+Source: xvr-1200-linux-drm
+Section: kernel
+Priority: optional
+Maintainer: BogDan Vatra <bogdan@kde.org>
+Build-Depends: debhelper-compat (= 13), dh-sequence-dkms
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: xvr-1200-dkms
+Architecture: all
+Depends: ${misc:Depends}, dkms, firmware-xvr-1200
+Recommends: linux-headers-6.12.101-smp-blade | linux-headers-sparc64-smp | linux-headers-sparc64
+Description: DRM/KMS driver for the Sun XVR-1200 (DKMS)
+ Kernel driver for the Sun XVR-1200 / XVR-600 (3Dlabs Wildcat 4) graphics
+ accelerator: modesetting, a hardware cursor, 2D acceleration, DMA, and the
+ command-stream interface Mesa's gallium driver renders through.
+ .
+ Built for the running kernel by DKMS. The module needs the Tomcat microcode
+ from firmware-xvr-1200, which is why that is a hard dependency rather than a
+ suggestion: without it the geometry engine stays down.
+ .
+ The module is named wildcat_kms and the DRM driver it registers is "wildcat";
+ only the packaging carries the board name.
+
+Package: xvr-1200-drm-dev
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}
+Description: DRM interface headers for the Sun XVR-1200
+ The ioctl interface, the Cougar register map and the command-stream emitter
+ that userspace builds against: Mesa's gallium driver and the Xorg driver.
+ .
+ These are the kernel driver's own headers, installed so that the userspace
+ pieces stop carrying private copies of them and drifting out of step with
+ the driver's ABI.
