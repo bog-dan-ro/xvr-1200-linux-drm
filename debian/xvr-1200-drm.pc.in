@@ -3,6 +3,6 @@ includedir=${prefix}/include
 
 Name: xvr-1200-drm
 Description: DRM interface headers for the Sun XVR-1200 (3Dlabs Wildcat 4)
-Version: 1.55
+Version: @ABI_VERSION@
 Requires: libdrm
 Cflags: -I${includedir}/xvr-1200

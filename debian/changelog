@@ -6,6 +6,9 @@ xvr-1200-linux-drm (1.57-1) unstable; urgency=medium
   * Add ownership, bounds, switching and close-cleanup regression coverage.
   * Move per-transition execute-table and buffering diagnostics out of the
     default console log path so a serial console does not throttle rendering.
+  * Generate xvr-1200-drm.pc's Version: from wildcat_drm.h at build time
+    instead of a hand-maintained number; it had been stuck at 1.55 since
+    1.55.2 while the real ABI moved to 1.57.
 
  -- BogDan Vatra <bogdan@kde.org>  Fri, 18 Sep 2026 12:25:00 +0300
 

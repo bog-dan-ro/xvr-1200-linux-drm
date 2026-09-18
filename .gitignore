@@ -18,3 +18,6 @@ tests/check_wc3d_fastclear
 tests/check_wc_pll
 tests/check_wc_scanout
 tests/wc3d_bootstrap_dump
+
+# generated at package build time from wildcat_drm.h; debian/xvr-1200-drm.pc.in is the source
+debian/xvr-1200-drm.pc

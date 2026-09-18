@@ -5,6 +5,14 @@ include /usr/share/dpkg/pkg-info.mk
 MODVER = $(DEB_VERSION_UPSTREAM)
 DKMSDIR = debian/xvr-1200-dkms/usr/src/xvr-1200-$(MODVER)
 
+# The pkg-config Version: field is the ABI contract mesa and the DDX build
+# against (dependency('xvr-1200-drm', version : '>= x.y')), so it has to track
+# wildcat_drm.h and not a number someone remembers to bump by hand -- that is
+# exactly how it went stale at 1.55 for three ABI releases.
+ABI_MAJOR := $(shell awk '/^#define DRM_WILDCAT_ABI_MAJOR/{print $$3}' wildcat_drm.h)
+ABI_MINOR := $(shell awk '/^#define DRM_WILDCAT_ABI_MINOR/{print $$3}' wildcat_drm.h)
+ABI_VERSION := $(ABI_MAJOR).$(ABI_MINOR)
+
 %:
 	dh $@ --with dkms
 
@@ -18,6 +26,15 @@ override_dh_auto_test:
 
 override_dh_dkms:
 	dh_dkms -V $(MODVER)
+
+execute_before_dh_install:
+	test -n "$(ABI_VERSION)" -a "$(ABI_VERSION)" != "." || \
+		{ echo "could not read DRM_WILDCAT_ABI_MAJOR/MINOR from wildcat_drm.h" >&2; exit 1; }
+	sed 's/@ABI_VERSION@/$(ABI_VERSION)/' debian/xvr-1200-drm.pc.in > debian/xvr-1200-drm.pc
+
+override_dh_clean:
+	dh_clean
+	rm -f debian/xvr-1200-drm.pc
 
 execute_after_dh_install:
 	install -d $(DKMSDIR)
