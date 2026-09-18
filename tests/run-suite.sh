@@ -122,6 +122,9 @@ probe() { _run probe      "$@"; }
 group_drm() {
 	have_module || { emit drm SKIP "no $NODE (module not loaded)"; return; }
 	reg wildcat_info 30  ./wildcat_info
+	# W1: the render node exposes read-only discovery, but no KMS, dumb BOs or
+	# native submission.  A future owned-allocation ABI must not weaken these.
+	reg wcrendernode 30 ./wcrendernode
 	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
 	# and restoration of the framebuffer that was active before the test.
 	reg wcvblank     30  ./wcvblank
@@ -288,6 +291,7 @@ group_depth() {
 # not scanout-sized), NATIVE=1 for the real EGL window surfaces.
 MESA_DIR=${MESA_DIR:-/root/mesa}
 MESA_BUILD=${MESA_BUILD:-b-wildcat}
+MESA_RUN=${MESA_RUN:-/root/wildcat/bench/mesa-run.sh}
 
 # mesa_run <tier> <name> <timeout> <native> <relative-binary> [VAR=val ...]
 # Extra env assignments go through `env`, NOT as a shell prefix: a prefix
@@ -296,9 +300,9 @@ MESA_BUILD=${MESA_BUILD:-b-wildcat}
 mesa_run() {
 	tier=$1; name=$2; tmo=$3; native=$4; bin=$5; shift 5
 	[ -x "$DIR/${bin#./}" ] || { emit "$name" SKIP "not built"; return; }
-	[ -d "$MESA_DIR/$MESA_BUILD" ] || {
-		emit "$name" SKIP "no $MESA_DIR/$MESA_BUILD"; return; }
-	"$tier" "$name" "$tmo" env -C "$MESA_DIR" meson devenv -C "$MESA_BUILD" \
+	[ -x "$MESA_RUN" ] || {
+		emit "$name" SKIP "no $MESA_RUN"; return; }
+	"$tier" "$name" "$tmo" "$MESA_RUN" \
 		env "WILDCAT_NATIVE=$native" "$@" "$DIR/${bin#./}"
 }
 mesa_probe() { mesa_run probe "$@"; }

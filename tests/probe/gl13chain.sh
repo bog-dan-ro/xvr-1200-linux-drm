@@ -37,9 +37,23 @@ for p in gaterun.sh ioquake3 yquake2 quake2 wc3dscene glwcscene; do
 	pgrep -x "$p" >/dev/null && { echo "ABORT: $p running"; echo "=== DONE rc=98"; exit 98; }
 done
 sync
-echo "module file:       $(sha256sum /root/wildcat/wildcat_kms.ko | cut -c1-16)"
-echo "loaded srcversion: $(cat /sys/module/wildcat_kms/srcversion)"
-echo "libgallium:        $(readelf -nW /root/mesa/b-wildcat/src/gallium/targets/dri/libgallium-26.1.4.so |
+loaded_src=$(cat /sys/module/wildcat_kms/srcversion)
+module_file=
+for f in /root/wildcat/wildcat_kms.ko /root/work/wildcat_kms-wayland-xr24.ko \
+	 "$(modinfo -n wildcat_kms 2>/dev/null)"; do
+	[ -f "$f" ] || continue
+	[ "$(modinfo -F srcversion "$f" 2>/dev/null)" = "$loaded_src" ] || continue
+	module_file=$f
+	break
+done
+if [ -f /root/mesa/b-wildcat/src/gallium/targets/dri/libgallium-26.1.4.so ]; then
+	gallium=/root/mesa/b-wildcat/src/gallium/targets/dri/libgallium-26.1.4.so
+else
+	gallium=$(dpkg -L mesa-libgallium 2>/dev/null | grep '/libgallium-.*\.so$' | head -1)
+fi
+echo "module file:       ${module_file:-unknown} $(test -n "$module_file" && sha256sum "$module_file" | cut -c1-16)"
+echo "loaded srcversion: $loaded_src"
+echo "libgallium:        $gallium $(readelf -nW "$gallium" |
 	grep -A1 'Build ID' | tr -d '\n' | sed 's/.*Build ID: //')"
 echo "=== gate $TAG $(date -u +%FT%TZ)"
 cd /root/wildcat/probe && ./gaterun.sh "$TAG" > "/root/wildcat/gate-$TAG.log" 2>&1 9>&-

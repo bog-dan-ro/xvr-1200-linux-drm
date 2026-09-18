@@ -30,7 +30,8 @@ set -e
 TAG=${1:-run}
 shift 2>/dev/null || true
 EXTRA="$*"
-Q3DIR=${Q3DIR:-/root/games/ioqauke3/ioq3/b/RelWithDebInfo}
+Q3DIR=${Q3DIR:-/usr/lib/ioquake3}
+Q3DATADIR=${Q3DATADIR:-/usr/share/games/quake3}
 W=${Q3W:-1280}
 H=${Q3H:-720}
 # Q3DEMO/Q3CVARS exist so a run can match an EXTERNAL benchmark's published
@@ -58,13 +59,14 @@ QUIT=${Q3QUIT:-0}
 [ "$QUIT" = "1" ] && CVARS="$CVARS +set nextdemo quit"
 STATE=/sys/kernel/debug/dri/0/wildcat_state
 LOG=/tmp/q3_$TAG.log
+HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
 
 echo "### q3baseline tag=$TAG  ${W}x${H}  demo=$DEMO  WCENV='$EXTRA'"
 echo "### Q3DIR=$Q3DIR"
 [ -n "$CVARS" ] && echo "### extra cvars: $CVARS"
 
 # 1. no client may be alive before we start (SIGTERM hangs it; q3kill SIGKILLs)
-/root/q3count.sh
+"$HERE"/q3count.sh
 if [ "$(pgrep -x ioquake3 | wc -l)" != "0" ]; then
 	echo "REFUSED: a client is already running"; exit 1
 fi
@@ -74,7 +76,7 @@ fi
 
 # 2. warm the page cache -- the 479 MB pak0 dominates a cold first run
 echo "### warming the page cache"
-cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
+cat "$Q3DATADIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
 cat "$Q3DIR"/ioquake3 >/dev/null 2>&1 || true
 
 # 3. counters before
@@ -85,7 +87,7 @@ cat $STATE 2>/dev/null || echo "(no debugfs state)"
 rm -f "$LOG"
 Q3DIR="$Q3DIR" Q3W="$W" Q3H="$H" \
 	Q3GAME="+set timedemo 1 $CVARS +demo $DEMO" WCENV="$EXTRA" \
-	setsid /root/q3run1.sh >"$LOG" 2>&1 </dev/null &
+	setsid "$HERE"/q3run1.sh >"$LOG" 2>&1 </dev/null &
 sleep 5
 # A timedemo does NOT exit when it finishes -- it prints its result and drops
 # back to the game, which keeps rendering and would pollute the counter delta.
@@ -114,6 +116,11 @@ echo "### renderer (must be 'native draw submission', not softpipe)"
 grep -a "GL_RENDERER\|gl_renderer\|native draw submission\|softpipe" "$LOG" | head -4
 echo "### timedemo result"
 grep -a "frames.*seconds" "$LOG" || echo "NO TIMEDEMO LINE -- the run did not complete"
+echo "### native game module (vm_cgame=0)"
+if ! grep -a 'cgame.so) found vmMain' "$LOG"; then
+	echo "INVALID: vm_cgame=0 did not load the native cgame.so"
+	exit 1
+fi
 
 # 7. now stop it.  SIGKILL: ioquake3 catches SIGTERM and hangs in GL shutdown.
 # That also means atexit never runs, so the Mesa wildcat_drops dump is not
@@ -133,14 +140,14 @@ if [ "$QUIT" = "1" ]; then
 	done
 	[ $w -le 60 ] && echo "### client exited cleanly after ${w}s"
 fi
-/root/q3kill.sh
+"$HERE"/q3kill.sh
 # Return the screen to the gate mode/refresh (see screenmode.sh): a killed
 # fullscreen client leaves its mode behind and SDL inherits the refresh.
 /root/wildcat/bench/screenmode.sh || true
 echo "### Mesa driver counters (atexit; needs Q3QUIT=1)"
 grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|texture residency\|texture path TOTAL\|SWAP split\|wildcat_drops\|drops=\|draws=" \
 	"$LOG" | tail -20 || true
-/root/q3count.sh
+"$HERE"/q3count.sh
 # 8. DID THE KERNEL REFUSE ANY DRAW?
 #
 # Nothing used to look, and that is how a validator rejection hid for weeks: a

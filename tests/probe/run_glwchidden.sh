@@ -48,7 +48,7 @@ trap cleanup EXIT HUP INT TERM
 	echo "wrong desktop size" >&2; exit 2;
 }
 sync
-DISPLAY=:1 /root/xroot_clear
+DISPLAY=:1 xsetroot -solid black
 DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word "$out/before.ppm" 1024x768 0
 
 mkfifo "$out/holder.fifo" "$out/probe.fifo"
@@ -66,9 +66,8 @@ if [ "$mode" = accum ]; then
 	}
 fi
 
-(cd /root/mesa && meson devenv -C b-wildcat \
-	env WILDCAT_NATIVE=1 DISPLAY=:1 \
-	/root/wildcat/probe/glwchidden --hold-repaint) \
+/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+	/root/wildcat/probe/glwchidden --hold-repaint \
 	<"$out/probe.fifo" >"$out/probe.log" 2>&1 &
 probe_pid=$!
 wait_for "$out/probe.log" 'READY first draw complete'
@@ -156,16 +155,15 @@ if changed:
     raise SystemExit(1)
 PY
 
-(cd /root/mesa && meson devenv -C b-wildcat \
-	env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwchidden) \
+/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+	/root/wildcat/probe/glwchidden \
 	>"$out/retry.log" 2>&1
 grep -q '^== PASS: 0 failure(s) ==$' "$out/retry.log"
 grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/retry.log"
 [ "$(count)" = 0 ] || { echo "retry left stale files" >&2; exit 1; }
 DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word "$out/shared-before.ppm" 1024x768 0
-(cd /root/mesa && meson devenv -C b-wildcat \
-	env WILDCAT_NATIVE=1 DISPLAY=:1 \
-	/root/wildcat/probe/glwchidden --two-contexts) \
+/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+	/root/wildcat/probe/glwchidden --two-contexts \
 	>"$out/shared.log" 2>&1
 grep -q '^== PASS: 0 failure(s) ==$' "$out/shared.log"
 grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/shared.log"

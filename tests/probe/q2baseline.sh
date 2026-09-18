@@ -28,7 +28,10 @@ set -e
 TAG=${1:-run}
 shift 2>/dev/null || true
 EXTRA="$*"
-Q2DIR=${Q2DIR:-/root/games/yquake2/build/release}
+Q2DIR=${Q2DIR:-/usr/lib/yamagi-quake2}
+Q2DATADIR=${Q2DATADIR:-/usr/share/games/quake2}
+Q2XDG=${Q2XDG:-/root/wildcat/q2home-$TAG}
+Q2PRE=${Q2PRE:-}
 W=${Q2W:-1280}
 H=${Q2H:-720}
 DEMO=${Q2DEMO:-demo1.dm2}
@@ -43,6 +46,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 echo "### q2baseline tag=$TAG  ${W}x${H}  demo=$DEMO  WCENV='$EXTRA'"
 echo "### Q2DIR=$Q2DIR"
+echo "### Q2XDG=$Q2XDG"
+mkdir -p "$Q2XDG/YamagiQ2/baseq2"
 
 # 1. no client may be alive before we start
 "$HERE"/q2count.sh
@@ -55,7 +60,7 @@ fi
 
 # 2. warm the page cache -- the 184 MB pak0 dominates a cold first run
 echo "### warming the page cache"
-cat "$Q2DIR"/baseq2/*.pak >/dev/null 2>&1 || true
+cat "$Q2DATADIR"/baseq2/*.pak >/dev/null 2>&1 || true
 cat "$Q2DIR"/quake2 >/dev/null 2>&1 || true
 cat "$Q2DIR"/ref_gl1.so >/dev/null 2>&1 || true
 
@@ -79,7 +84,7 @@ rm -f "$LOG"
 #       fps, culling on, demo completing.
 #   gl1_overbrightbits 0 -- its GL_COMBINE env has no native shape and
 #       diverts; 0 is also yquake2's default.
-Q2W="$W" Q2H="$H" \
+Q2W="$W" Q2H="$H" Q2DATADIR="$Q2DATADIR" Q2XDG="$Q2XDG" \
 	Q2ARGS="+set gl1_multitexture 1 +set gl1_overbrightbits 0 $Q2PRE +set timedemo 1 +demomap $DEMO" WCENV="$EXTRA" \
 	setsid "$HERE"/q2run1.sh >"$LOG" 2>&1 </dev/null &
 #
@@ -199,3 +204,7 @@ else
 fi
 
 echo "### log kept at $LOG"
+if ! grep -aqE '^[1-9][0-9]* frames,.*seconds:.*fps' "$LOG"; then
+	echo "### INVALID: Quake II did not run a non-empty timedemo"
+	exit 1
+fi

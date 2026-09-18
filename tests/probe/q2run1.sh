@@ -25,6 +25,18 @@ if [ "$n" != "0" ]; then echo "REFUSED: $n client(s) already running"; exit 1; f
 : "${Q2W:=1280}"
 : "${Q2H:=720}"
 : "${Q2ARGS:=}"
-cd /root/mesa
-exec env DISPLAY=:1 meson devenv -C b-wildcat env WILDCAT_NATIVE=1 SDL_VIDEODRIVER=x11 YQ2_ALLOW_ROOT=1 LD_PRELOAD=/root/mesa/b-wildcat/src/glx/libGL.so.1 $WCENV \
-  sh -c "cd /root/games/yquake2/build/release && exec stdbuf -oL -eL ./quake2 +set vid_renderer gl1 +set s_initsound 0 +set r_mode -1 +set r_customwidth $Q2W +set r_customheight $Q2H +set vid_fullscreen 1 $Q2ARGS"
+: "${Q2DIR:=/usr/lib/yamagi-quake2}"
+: "${Q2DATADIR:=/usr/share/games/quake2}"
+: "${Q2XDG:=/root/wildcat/q2home}"
+: "${Q2BIN:=$Q2DIR/quake2}"
+if [ ! -x "$Q2BIN" ]; then
+	echo "q2run1: missing executable $Q2BIN" >&2
+	exit 1
+fi
+preload=
+[ ! -f /root/mesa/b-wildcat/src/glx/libGL.so.1 ] || \
+	preload=LD_PRELOAD=/root/mesa/b-wildcat/src/glx/libGL.so.1
+exec /root/wildcat/bench/mesa-run.sh env DISPLAY=:1 WILDCAT_NATIVE=1 \
+  vblank_mode=0 SDL_VIDEODRIVER=x11 YQ2_ALLOW_ROOT=1 \
+  XDG_DATA_HOME="$Q2XDG" $preload $WCENV \
+  sh -c "cd '$Q2DIR' && exec stdbuf -oL -eL '$Q2BIN' -datadir '$Q2DATADIR' +set vid_renderer gl1 +set s_initsound 0 +set r_mode -1 +set r_customwidth $Q2W +set r_customheight $Q2H +set vid_fullscreen 1 +set gl_swapinterval 0 $Q2ARGS"

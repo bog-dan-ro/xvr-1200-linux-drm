@@ -40,7 +40,15 @@ Q3DEMO=four Q3W=1024 Q3H=768 Q3QUIT=1 Q3CVARS="$HQ" \
 	./benchlock.sh "$LOG" ./q3baseline.sh "$TAG" "$@"
 rc=$?
 echo "### ---- $TAG ----"
-grep -a "frames.*seconds" "$LOG" || echo "NO RESULT"
+if ! grep -a "frames.*seconds" "$LOG"; then
+	echo "NO RESULT"
+	exit 1
+fi
+if ! grep -aq 'cgame.so) found vmMain' "$LOG"; then
+	echo "INVALID: vm_cgame=0 did not load the native cgame.so; this is the"
+	echo "         slower bytecode-interpreter harness, not the canonical run"
+	exit 1
+fi
 grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|texture residency" "$LOG" || true
 echo "### full log: $LOG"
 exit $rc

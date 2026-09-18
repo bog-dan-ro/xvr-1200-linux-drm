@@ -30,11 +30,18 @@
 
 set -e
 
-PIGLIT=${PIGLIT:-/root/work/piglit}
+if [ -d /root/work/piglit/framework ]; then
+	PIGLIT=${PIGLIT:-/root/work/piglit}
+	PIGLIT_CMD=${PIGLIT_CMD:-$PIGLIT/piglit}
+else
+	PIGLIT=${PIGLIT:-/usr/lib/sparc64-linux-gnu/piglit}
+	PIGLIT_CMD=${PIGLIT_CMD:-/usr/bin/piglit}
+fi
 MESA=${MESA:-/root/mesa}
 BUILD=${BUILD:-b-wildcat}
 RESULTS=${RESULTS:-/root/wildcat/piglit-results}
 TIMEOUT=${PIGLIT_TIMEOUT:-900}
+MESA_RUN=${MESA_RUN:-/root/wildcat/bench/mesa-run.sh}
 # NATIVE=1 the native draw path (the thing under test), 2 to render to the
 # screen even when the framebuffer is not scanout-sized, 0 for the softpipe
 # bootstrap.  0 is the control arm: a test that fails there too is not ours.
@@ -76,6 +83,12 @@ done
 # screensaver for the duration, and refuse to run without a scanout.
 DISPLAY=$DISPLAY xset s reset 2>/dev/null || true
 DISPLAY=$DISPLAY xset s off 2>/dev/null || true
+# Xorg's DPMS timer is independent of the screen saver.  Its default 600 s
+# timeout is shorter than this profile: a run can start with a valid CRTC,
+# power the monitor off near the end, and report black-pixel failures.  Force
+# it on before disabling DPMS for the run.
+DISPLAY=$DISPLAY xset dpms force on 2>/dev/null || true
+DISPLAY=$DISPLAY xset -dpms 2>/dev/null || true
 # Resolve this before the script changes to $MESA below.  Keeping `./wccrtcprobe`
 # made the pre-run gate work from /root/wildcat/bench but silently skipped the
 # post-run gate after `cd /root/mesa`.
@@ -97,19 +110,35 @@ fi
 OUT="$RESULTS/$NAME"
 mkdir -p "$OUT"
 
+if [ -f "$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so" ]; then
+	GALLIUM_LIB="$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so"
+	GL_LIB="$MESA/$BUILD/src/glx/libGL.so.1"
+	MESA_ID=$(cd "$MESA" && git rev-parse HEAD)
+else
+	GALLIUM_LIB=$(dpkg -L mesa-libgallium 2>/dev/null | grep '/libgallium-.*\.so$' | head -1)
+	GL_LIB=/usr/lib/sparc64-linux-gnu/libGL.so.1
+	MESA_ID=$(dpkg-query -W -f='${Version}' mesa-libgallium 2>/dev/null)
+fi
+
 # Exactly what was tested, so the result can be reproduced or challenged.
 {
 	echo "date:    $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	echo "profile: $PROFILE"
 	echo "args:    $*"
 	echo "WILDCAT_NATIVE: $([ "$NATIVE" = 0 ] && echo '(unset -- softpipe control arm)' || echo "$NATIVE")"
-	echo "piglit:  $(cd "$PIGLIT" && git rev-parse HEAD)"
-	echo "piglit local changes:"
-	(cd "$PIGLIT" && git status --porcelain) | sed 's/^/    /'
-	echo "mesa:    $(cd "$MESA" && git rev-parse HEAD)"
-	echo "libgallium build-id: $(readelf -nW "$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so" | \
+	if [ -d "$PIGLIT/.git" ]; then
+		echo "piglit:  $(cd "$PIGLIT" && git rev-parse HEAD)"
+		echo "piglit local changes:"
+		(cd "$PIGLIT" && git status --porcelain) | sed 's/^/    /'
+	else
+		echo "piglit:  $(dpkg-query -W -f='${Version}' piglit 2>/dev/null)"
+		echo "piglit root: $PIGLIT"
+	fi
+	echo "mesa:    $MESA_ID"
+	echo "libgallium: $GALLIUM_LIB"
+	echo "libgallium build-id: $(readelf -nW "$GALLIUM_LIB" | \
 		grep -A1 'Build ID' | tr -d '\n' | sed 's/.*Build ID: //')"
-	echo "libGL build-id:      $(readelf -nW "$MESA/$BUILD/src/glx/libGL.so.1" | \
+	echo "libGL build-id:      $(readelf -nW "$GL_LIB" | \
 		grep -A1 'Build ID' | tr -d '\n' | sed 's/.*Build ID: //')"
 	echo "wildcat_kms build-id: $(readelf -nW /root/wildcat/wildcat_kms.ko 2>/dev/null | \
 		grep -A1 'Build ID' | tr -d '\n' | sed 's/.*Build ID: //')"
@@ -127,7 +156,11 @@ mkdir -p "$OUT"
 		printf "    %s=%s\n" "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
 	done
 } > "$OUT/environment.txt"
-(cd "$PIGLIT" && git diff) > "$OUT/piglit-local.diff"
+if [ -d "$PIGLIT/.git" ]; then
+	(cd "$PIGLIT" && git diff) > "$OUT/piglit-local.diff"
+else
+	: > "$OUT/piglit-local.diff"
+fi
 
 echo "=== environment"
 cat "$OUT/environment.txt"
@@ -139,7 +172,6 @@ echo
 # the wildcat build rather than the system libglvnd stack.  The inner script
 # takes everything as positional parameters: extra piglit arguments are
 # regexes and must keep their quoting.
-cd "$MESA"
 # Deliberately unquoted below: this must word-split into "env" plus at most one
 # assignment.  "$@" still carries the extra piglit arguments.
 if [ "$NATIVE" = "0" ]; then
@@ -147,28 +179,28 @@ if [ "$NATIVE" = "0" ]; then
 else
 	ENVPREFIX="env WILDCAT_NATIVE=$NATIVE"
 fi
-meson devenv -C "$BUILD" $ENVPREFIX sh -c '
-	PIGLIT=$1; OUT=$2; TMOUT=$3; PROFILE=$4
-	shift 4
+"$MESA_RUN" $ENVPREFIX sh -c '
+	PIGLIT=$1; PIGLIT_CMD=$2; OUT=$3; TMOUT=$4; PROFILE=$5
+	shift 5
 	cd "$PIGLIT" || exit 1
 	echo "=== GL under test (must say native draw submission)"
 	wflinfo --platform glx --api gl 2>/dev/null | tee "$OUT/wflinfo.txt" | head -6
 	echo
 	echo "=== piglit run"
 	rm -rf "$OUT/results"
-	./piglit run -1 -p glx -s --dmesg --timeout "$TMOUT" "$@" "$PROFILE" "$OUT/results"
+	"$PIGLIT_CMD" run -1 -p glx -s --dmesg --timeout "$TMOUT" "$@" "$PROFILE" "$OUT/results"
 	rc=$?
 	echo "piglit run exit: $rc"
 	echo
 	echo "=== summary"
-	./piglit summary console "$OUT/results" | tee "$OUT/summary.txt" | tail -20
+	"$PIGLIT_CMD" summary console "$OUT/results" | tee "$OUT/summary.txt" | tail -20
 	# The RUN'\''s failure must be this script'\''s failure: a
 	# profile that crashed at load produced no results, the summary then
 	# died on the empty directory, and the pipeline'\''s masked exit let the
 	# chain print DONE rc=0 over a run that never happened -- the
 	# gate-harness-rot failure mode exactly.
 	exit "$rc"
-' sh "$PIGLIT" "$OUT" "$TIMEOUT" "$PROFILE" "$@"
+' sh "$PIGLIT" "$PIGLIT_CMD" "$OUT" "$TIMEOUT" "$PROFILE" "$@"
 rc=$?
 
 # The gate again, at the other end: if the screen blanked mid-run every test
@@ -183,6 +215,16 @@ if [ -x "$CRTCPROBE" ]; then
 		echo "!!! the CRTC lost its mode during the run -- results after the"
 		echo "!!! point it blanked are a measurement of a blank screen, not"
 		echo "!!! of OpenGL.  Re-run."
+		rc=1
 	fi
+fi
+
+# `piglit run` returns success after a completed profile even when individual
+# tests fail.  This is an acceptance harness, so every non-skip failure class
+# is fatal rather than merely printed in the summary.
+if grep -Eq '^ *(fail|crash|timeout|incomplete|dmesg-warn|dmesg-fail): +[1-9]' \
+		"$OUT/summary.txt"; then
+	echo "!!! Piglit reported a nonzero failure category -- see $OUT/summary.txt"
+	rc=1
 fi
 exit $rc

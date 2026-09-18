@@ -183,7 +183,7 @@ mesa-stream-gate:
 # fails and XPASS -- which fails the gate -- if it starts passing again.  The
 # list is empty today.
 
-ON_TARGET_TESTS := wildcat_info wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3ddepth \
+ON_TARGET_TESTS := wildcat_info wcrendernode wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3ddepth \
 		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec \
 		   wcauth wcreadback \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch
@@ -251,7 +251,9 @@ PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold
 # plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
 # two-unit path through the state tracker, its compiled fragment program and the
 # vbuf backend's recognizer, which no direct-DRM probe can reach.
-GL_PROBES ?= glnativemultitex glnativetexborder
+GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
+	      glnativedrawpixels glnativereadpixels glnativescissor \
+	      glnativemultitex glnativetexborder eglgbmtriangle
 # Probes that are GLX clients on the scanout, so they link X11 rather than
 # EGL/GBM.  glwcfog is the hardware-fog gate: piglit's fog tests run in a small
 # window or an FBO and therefore never reach the native path at all, so this is
@@ -285,10 +287,11 @@ GL_PROBES ?= glnativemultitex glnativetexborder
 # with raw holders and compares IMAGE0 outside its window.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
-	      glwccopy glwcla glwccube glwcwindow glwchidden
+	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
+		tests/probe/wcfbgrab.c tests/probe/wccrtcprobe.c \
 		$(BLADE):/root/wildcat/tests/probe/
 	scp $(SSH_OPTS) tests/run-suite.sh $(BLADE):/root/wildcat/tests/
 	scp $(SSH_OPTS) $(TEST_HDRS) $(BLADE):/root/wildcat/
@@ -309,7 +312,14 @@ probe-deploy:
 			gcc -O2 -Wall -Wextra -std=c99 -I/usr/include/libdrm \
 			    -o $$p $$p.c $(GLX_BENCH_LIBS) -ldrm || exit 1; \
 			cp $$p /root/wildcat/probe/$$p; \
-		done && echo "probes rebuilt: $(PROBES) $(GL_PROBES) $(GLX_PROBES)"'
+		done && \
+		gcc -O2 -Wall -Wextra -std=c99 -o wcfbgrab-word wcfbgrab.c && \
+		cp wcfbgrab-word /root/wildcat/probe/wcfbgrab-word && \
+		gcc -O2 -Wall -Wextra -std=gnu99 -I/usr/include/libdrm \
+		    -o wccrtcprobe wccrtcprobe.c -ldrm && \
+		cp wccrtcprobe /root/wildcat/probe/wccrtcprobe && \
+		cp wccrtcprobe /root/wildcat/bench/wccrtcprobe && \
+		echo "probes rebuilt: $(PROBES) $(GL_PROBES) $(GLX_PROBES) wcfbgrab-word wccrtcprobe"'
 
 # Ship the gate/benchmark HARNESS scripts (tests/probe/*.sh).
 #
@@ -328,11 +338,14 @@ probe-deploy:
 # (benchlock.sh, q3vogons.sh, q2baseline.sh).  Everything goes to both, from the
 # one source of truth in the repo, so the two copies cannot drift apart.
 GATE_SCRIPTS := $(wildcard tests/probe/*.sh)
+PIGLIT_SCRIPTS := tests/piglit/piglitrun.sh
 gate-deploy:
 	@test -n "$(GATE_SCRIPTS)" || { echo "no tests/probe/*.sh found"; exit 2; }
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/probe /root/wildcat/bench'
 	scp $(SSH_OPTS) $(GATE_SCRIPTS) $(BLADE):/root/wildcat/probe/
 	scp $(SSH_OPTS) $(GATE_SCRIPTS) $(BLADE):/root/wildcat/bench/
+	scp $(SSH_OPTS) $(PIGLIT_SCRIPTS) $(BLADE):/root/wildcat/probe/
+	scp $(SSH_OPTS) $(PIGLIT_SCRIPTS) $(BLADE):/root/wildcat/bench/
 	ssh $(SSH_OPTS) $(BLADE) 'chmod +x /root/wildcat/probe/*.sh /root/wildcat/bench/*.sh && \
 		echo "gate harness deployed: $(notdir $(GATE_SCRIPTS))"'
 

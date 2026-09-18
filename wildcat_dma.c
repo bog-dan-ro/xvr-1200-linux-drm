@@ -1130,7 +1130,8 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 				(size_t)(y1 + ry + r) * fb->pitches[0] +
 				(size_t)x1 * 4);
 			for (c = 0; c < w; c++)
-				b[i++] = wc_xrgb_to_dma(s[c]);
+				b[i++] = wc_fb_pixel_to_dma(s[c],
+							       fb->format->format);
 		}
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
@@ -1482,7 +1483,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 				(size_t)(y1 + ry + r) * fb->pitches[0] +
 				(size_t)x1 * 4);
 			for (c = 0; c < w; c++)
-				b[i++] = wc_xrgb_to_dma(s[c]);
+				b[i++] = wc_fb_pixel_to_dma(s[c],
+							       fb->format->format);
 		}
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);

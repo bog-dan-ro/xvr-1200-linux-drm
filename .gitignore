@@ -6,6 +6,7 @@
 *.mod.o
 *.cmd
 .*.cmd
+.*.o.d
 Module.symvers
 modules.order
 .tmp_versions/

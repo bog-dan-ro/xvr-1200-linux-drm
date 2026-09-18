@@ -81,6 +81,39 @@ find /lib/modules/$(uname -r)/build/scripts -type f -perm -u+x \
 ```
 Do **not** run `make modules_prepare` on this tree — it infinite-recurses.
 
+## Deploying to the target
+
+The target is a Debian sparc64 machine. `BLADE` in the Makefile still defaults to
+the old address, so pass it explicitly:
+
+    make BLADE=root@<target> test-deploy     # tests/*.c  -> /root/wildcat, built there
+    make BLADE=root@<target> probe-deploy    # tests/probe/*.c, likewise
+    make BLADE=root@<target> gate-deploy     # tests/probe/*.sh -> probe/ and bench/
+
+All three compile on the target, so it needs a toolchain and the headers the probes
+link against: `libdrm-dev libgbm-dev libegl-dev libxrandr-dev mesa-common-dev`
+alongside `build-essential`. The driver's own interface headers come from the
+`xvr-1200-drm-dev` package, in `/usr/include/xvr-1200/`.
+
+⚠ `test-deploy` and `probe-deploy` still copy their own `wildcat_drm.h` and friends
+to `/root/wildcat/`. Mesa and the Xorg driver stopped vendoring those in favour of
+the kernel package's copy; the harness is the last place that has not, and it can
+drift from the kernel exactly the way they did.
+
+### Before profiling or measuring, take the display server down
+
+With no X running, the direct-DRM tests (`wc3dscene`, the `wc3d*` family) own the
+scanout and **what they render lands on the screen**. That is not cosmetic: a GL
+client left on a display manager's greeter display renders on the software
+rasterizer, shows nothing, and still reports the hardware renderer string — so the
+profile looks plausible and measures the wrong thing entirely. Seeing the frame is
+the cheapest guard against measuring softpipe. `glwcscene` is the matched GL arm and
+wants its own server on a private display, never the greeter's.
+
+Profiling also needs the detached debug symbols installed: the driver is linked into
+the gallium megadriver with hidden visibility, so the shipped library carries none of
+its symbols. See `docs/16-testing-and-instruments.md` section 16.12.
+
 ## Loading
 
 `wildcat_kms` is never installed under `/lib/modules` and has no

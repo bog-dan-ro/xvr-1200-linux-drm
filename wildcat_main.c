@@ -6096,16 +6096,16 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 
 /* Primary-plane scanout formats (used only here, at pipe init). */
 static const u32 wildcat_formats[] = {
-	/* The shadow is consumed as CPU-native 0x00RRGGBB words.  This is
+	/* The host-order shadow is consumed as CPU-native 0x00RRGGBB words.  This is
 	 * XRGB8888 on little-endian and BGRX8888 ("BX24") on sparc64.  It must
 	 * match quirk_addfb_prefer_host_byte_order below, which also makes fbdev
 	 * and legacy AddFB select the host-order format.
 	 *
-	 * wlroots' pixman renderer still requests canonical XRGB8888 ("XR24")
-	 * on big-endian hosts even though pixman stores native 0x00RRGGBB words.
-	 * Advertise that compatibility alias as well; on little-endian the two
-	 * macros are identical, so avoid placing the same format in the list
-	 * twice. */
+	 * Software Wayland compositors also request canonical XRGB8888 ("XR24")
+	 * on big-endian hosts.  Advertise it as well and let the scanout upload
+	 * distinguish its canonical [B,G,R,X] bytes from host-order BX24.  On
+	 * little-endian the two macros are identical, so avoid placing the same
+	 * format in the list twice. */
 	DRM_FORMAT_HOST_XRGB8888,
 #ifdef __BIG_ENDIAN
 	DRM_FORMAT_XRGB8888,
@@ -6115,18 +6115,15 @@ static const u32 wildcat_formats[] = {
 /* ---- probe --------------------------------------------------------------- */
 
 /* Skip the generic fbdev/fbcon emulation (no /dev/fb0, no monitor text
- * console).  With fbdev enabled, each load takes the VT console over to
- * wildcatdrmfb and each unload hands it back; on this kernel that repeated
- * fbcon console handover corrupts driver-core device state and the NEXT
- * insmod oopses in bus_for_each_dev->driver_bound (a host-kernel bug, see
- * docs/13-linux-reference-drivers.md section 13.2).  nofbdev=1 removes the
- * fbcon handover, making the
- * module reload cleanly (validated 10/10 reload cycles) — useful for the
- * dev loop when you don't need the framebuffer console. */
+ * console).  This is useful for isolated experiments which must not have a
+ * console damage worker.  Live unload/reload with fbdev is supported on the
+ * Blade's patched kernel: the historical crash was a sparc64 module-memory
+ * bug, not a Wildcat fbdev teardown bug (docs/13-linux-reference-drivers.md
+ * section 13.2). */
 static int param_nofbdev;
 module_param_named(nofbdev, param_nofbdev, int, 0444);
 MODULE_PARM_DESC(nofbdev,
-	"1=skip fbdev/fbcon setup (no /dev/fb0, no monitor console) so the module reloads without reboot; 0=normal fbdev console (default), reboot required between loads");
+	"1=skip fbdev/fbcon setup (no /dev/fb0, no monitor console); 0=normal fbdev console (default)");
 
 /*
  * PCI_INTERRUPT_LINE is free scratch on sun4u: pci_assign_irq()
@@ -6384,9 +6381,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	/* DRM disables the ADDFB2 ioctl on big-endian by default ("addfb2 broken
 	 * on bigendian"): fourcc codes are LE-defined but the fb is host order.
 	 * wlroots (labwc) ONLY uses ADDFB2, so without this it can't create a
-	 * scanout FB and falls back to headless. Opt in: our formats are already
-	 * treated host-native (the scanout flush reads the source CPU-native and
-	 * R/B-swabs, same as the working fbcon/Xorg legacy-AddFB path). */
+	 * scanout FB and falls back to headless. Opt in: the scanout flush handles
+	 * host-order BX24 and canonical XR24 separately, while fbcon/Xorg's legacy
+	 * AddFB path keeps selecting the proven host-order format. */
 	dev->mode_config.quirk_addfb_prefer_host_byte_order = true;
 
 	drm_connector_helper_add(&wc->connector, &wildcat_conn_helper_funcs);

@@ -53,7 +53,7 @@ trap cleanup EXIT HUP INT TERM
 [ "$(awk '$1 == "hidden_draw_files" { print $2 }' "$state")" = 0 ] ||
 	{ echo "hidden owner present" >&2; exit 2; }
 sync
-DISPLAY=:1 /root/xroot_clear
+DISPLAY=:1 xsetroot -solid black
 mkfifo "$out/control.fifo"
 exec 3<>"$out/control.fifo"
 (cd /root/mesa && meson devenv -C b-wildcat \

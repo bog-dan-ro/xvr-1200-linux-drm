@@ -65,7 +65,7 @@ if [ -w /sys/module/printk/parameters/ignore_loglevel ] &&
 	echo "### ignore_loglevel was ON -- turned OFF (still on the boot cmdline)"
 fi
 
-XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
+XCMD='Xorg :1 -modulepath /usr/lib/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 XGBM_BACKENDS_PATH=/root/mesa/b-wildcat/src/gbm/backends/dri
 XLD_LIBRARY_PATH=/root/mesa/b-wildcat/src/gbm:/root/mesa/b-wildcat/src/gallium/targets/dri:/root/mesa/b-wildcat/src/glx:/root/mesa/b-wildcat/src/egl
 XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril
@@ -103,10 +103,14 @@ x_up() {
 	# build's EGL/GBM stack.  Starting X against the system libraries silently
 	# drops the native four-sample GLX configs before the pixel-gate half.
 	# shellcheck disable=SC2086
-	GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH \
-	LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
-	LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH \
-	setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- &
+	if [ -d /root/mesa/b-wildcat/meson-private ]; then
+		GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH \
+		LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
+		LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH \
+		setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- &
+	else
+		setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- &
+	fi
 	n=0
 	while ! pgrep -x Xorg >/dev/null; do
 		n=$((n + 1))
@@ -114,6 +118,7 @@ x_up() {
 		sleep 1
 	done
 	sleep 4
+	DISPLAY=:1 xrandr --output DVI-I-1 --mode 1024x768 >/dev/null 2>&1 || true
 	# The X-up half of this run is well over the screen saver's 600 s default,
 	# and a blanked CRTC does not fail loudly: the driver prints `scanout 0x0`
 	# and `no CRTC is scanning out` while GL_RENDERER keeps saying "native draw
@@ -121,6 +126,36 @@ x_up() {
 	# That happened.  Turn it off every time X comes up.
 	DISPLAY=:1 xset s off s noblank >/dev/null 2>&1 || true
 }
+
+# SDL3's exclusive-fullscreen transition is an EWMH request.  On bare Xorg it
+# waits for a window manager, times out and silently falls back to a centred
+# 640x480 window; the Quake II demo then never starts.  Own a non-compositing
+# WM only for the game arms.  The raw screen-sized GLX probes above must remain
+# undecorated because a WM moves them off the direct scanout path.
+WM_PID=
+wm_down() {
+	[ -n "$WM_PID" ] || return 0
+	kill "$WM_PID" 2>/dev/null || true
+	wait "$WM_PID" 2>/dev/null || true
+	WM_PID=
+}
+wm_up() {
+	pgrep -x xfwm4 >/dev/null && return 0
+	DISPLAY=:1 setsid xfwm4 --compositor=off \
+		>"/tmp/gate_xfwm4_$TAG.log" 2>&1 </dev/null &
+	WM_PID=$!
+	n=0
+	while ! DISPLAY=:1 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null |
+		grep -q 'window id'; do
+		n=$((n + 1))
+		if [ $n -gt 20 ]; then
+			echo "### xfwm4 did not claim the X screen -- refusing game arms"
+			return 1
+		fi
+		sleep 0.5
+	done
+}
+trap wm_down EXIT
 
 gate() {
 	name=$1; shift
@@ -191,7 +226,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		echo 1 > "$fcparam"
 		echo "### fastclear=1 for this probe (module default $fcsaved restored after)"
 	fi
-	env -C /root/mesa meson devenv -C b-wildcat \
+	/root/wildcat/bench/mesa-run.sh \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
 	[ -n "$fcsaved" ] && echo "$fcsaved" > "$fcparam"
@@ -380,11 +415,13 @@ if [ "${SCENE:-1}" = "1" ]; then
 	echo
 	echo "### glwcscene (X up, through GL)"
 	/root/wildcat/bench/benchlock.sh /tmp/gate_glscene_$TAG.log \
-		env -C /root/mesa meson devenv -C b-wildcat \
-		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/glwcscene -n $SCENE_ARGS \
+		/root/wildcat/bench/mesa-run.sh \
+		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwcscene -n $SCENE_ARGS \
 		>/dev/null 2>&1 || true
-	grep -aE "^  MEDIAN|^  rep " /tmp/gate_glscene_$TAG.log ||
+	if ! grep -aE "^  MEDIAN|^  rep " /tmp/gate_glscene_$TAG.log; then
 		echo "### glwcscene produced no result line -- see /tmp/gate_glscene_$TAG.log"
+		exit 1
+	fi
 fi
 
 # matrix_square_rotating: a full-screen double-buffered GLX client, 16000
@@ -404,7 +441,7 @@ if [ "${MATRIX:-1}" = "1" ]; then
 	echo "### matrix_square_rotating (X up, full-screen GLX, double-buffered)"
 	log=/tmp/gate_matrix_$TAG.log
 	/root/wildcat/bench/benchlock.sh "$log" \
-		env -C /root/mesa meson devenv -C b-wildcat \
+		/root/wildcat/bench/mesa-run.sh \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 vblank_mode=0 \
 		/root/wildcat/matrix_square_rotating \
 		>/dev/null 2>&1 || true
@@ -436,7 +473,7 @@ if [ "${PLANET:-1}" = "1" ]; then
 	echo "### planet_asteroid_belt_bench (X up, --no-fog, lit + display lists)"
 	log=/tmp/gate_planet_$TAG.log
 	/root/wildcat/bench/benchlock.sh "$log" \
-		env -C /root/mesa meson devenv -C b-wildcat \
+		/root/wildcat/bench/mesa-run.sh \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 vblank_mode=0 \
 		/root/wildcat/planet_asteroid_belt_bench --no-fog \
 		>/dev/null 2>&1 || true
@@ -452,6 +489,7 @@ fi
 
 echo
 echo "### Quake III"
+wm_up
 /root/wildcat/bench/q3vogons.sh "$TAG" "$@"
 
 # yquake2 second, and NOT exec'd, so its result is reached.  It modesets the
@@ -462,8 +500,9 @@ if [ "${Q2:-1}" = "1" ]; then
 	echo "### yquake2"
 	Q2W=1024 Q2H=768 /root/wildcat/bench/benchlock.sh \
 		/tmp/gate_q2_$TAG.log \
-		/root/wildcat/bench/q2baseline.sh "$TAG" "$@" || true
-	grep -aE "frames,.*seconds:.*fps|REFUSED AT LEAST ONE DRAW|no DRAW was refused" \
-		/tmp/gate_q2_$TAG.log || echo "### yquake2 produced no result line"
+		/root/wildcat/bench/q2baseline.sh "$TAG" "$@"
+	grep -aE "^[1-9][0-9]* frames,.*seconds:.*fps|REFUSED AT LEAST ONE DRAW|no DRAW was refused" \
+		/tmp/gate_q2_$TAG.log
 	DISPLAY=:1 xrandr --output DVI-I-1 --mode 1024x768 >/dev/null 2>&1 || true
 fi
+wm_down

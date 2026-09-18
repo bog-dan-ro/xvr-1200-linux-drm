@@ -731,6 +731,28 @@ static inline u32 wc_xrgb_to_dma(u32 v)
 #endif
 }
 
+/*
+ * Convert one primary-plane pixel to the Wildcat's in-memory [R,G,B,X]
+ * image-write representation.  DRM_FORMAT_HOST_XRGB8888 is a CPU-native
+ * 0x00RRGGBB word, which is what wc_xrgb_to_dma() has always consumed.
+ * Canonical DRM_FORMAT_XRGB8888 is different on a big-endian host: its bytes
+ * are [B,G,R,X], so first turn that byte array into the native XRGB word.
+ *
+ * Both formats are advertised on sparc64: BX24 is used by fbdev/Xorg while
+ * software Wayland compositors such as Weston allocate canonical XR24 dumb
+ * buffers.  Treating XR24 as the host-order alias turns blue into yellow.
+ */
+static inline u32 wc_fb_pixel_to_dma(u32 v, u32 format)
+{
+#ifdef __BIG_ENDIAN
+	if (format == DRM_FORMAT_XRGB8888)
+		return rol32(swab32(v), 8);
+#else
+	(void)format;
+#endif
+	return wc_xrgb_to_dma(v);
+}
+
 /* ---- module parameters (defined in wildcat_main.c) ---------------------- */
 extern int param_heal, param_truecolor, param_dma, param_dmatest;
 extern int param_unwedge;
