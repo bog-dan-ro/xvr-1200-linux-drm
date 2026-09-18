@@ -105,6 +105,20 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
 #define WC_RING_MASK		(WC_RING_SLOTS - 1)
 #define WC_RING_SLOT_BYTES	(256 * 1024)
 
+/*
+ * How long wc_ring_drain()'s two stages poll before they sleep, in their own
+ * units (docs/06-dma-and-memory.md section 6.7.5).
+ *
+ * WC_DRAIN_SPINS x udelay(10) is the ring ladder, kept because the engine is
+ * normally within tens of microseconds of done and a wakeup costs more than the
+ * wait; WC_ROP_SPINS x udelay(1) covers an ordinary 2D op at the register
+ * poll's own granularity.  Past either budget the wait is long enough that
+ * giving the CPU back is the whole point -- a fill-bound frame is ~40 ms, so
+ * 640 us of spin is under 2% of it.
+ */
+#define WC_DRAIN_SPINS		64
+#define WC_ROP_SPINS		200
+
 #define WC_UCODE_SEGMENT_COUNT	13
 #define WC_UCODE_TYPE_COUNT	3
 
@@ -544,6 +558,13 @@ struct wildcat_device {
 	 * so the swap cost can be attributed instead of inferred. */
 	u64 swap_vblank_wait_ns;
 	u32 drain_calls, drain_sleeps;	/* every wc_ring_drain caller */
+	u32 drain_spins;		/* short-spin polls before the first sleep */
+	u32 drain_poll_timeouts;	/* missed-IRQ hrtimer fallback wakeups */
+	u64 drain_wait_ns;		/* wall time in the ring waitqueue */
+	u32 drain_idle_spins;		/* rasterizer DONE spins (was wc_rop_wait) */
+	u32 drain_idle_sleeps;		/* rasterizer DONE polling fallback */
+	u32 drain_idle_timeouts;	/* DONE never arrived; proceeded anyway */
+	u64 drain_idle_ns;
 	/* The ioctls as the client sees them, so the difference from the phase
 	 * totals above is the dma_mutex wait -- which is the only other thing in
 	 * SUBMIT_SWAP, and the DDX holds that lock too. */

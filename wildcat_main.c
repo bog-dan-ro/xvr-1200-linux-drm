@@ -5564,6 +5564,12 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",
 		   wc->wait_count, wc->wait_sleeps);
+	seq_printf(m, "ring_drain        %u calls, %u spins, %u sleeps, %u missed-IRQ wakeups, %llu ns waiting\n",
+		   wc->drain_calls, wc->drain_spins, wc->drain_sleeps,
+		   wc->drain_poll_timeouts, wc->drain_wait_ns);
+	seq_printf(m, "ring_drain_idle   %u spins, %u sleeps, %u ran out, %llu ns waiting for rasterizer\n",
+		   wc->drain_idle_spins, wc->drain_idle_sleeps,
+		   wc->drain_idle_timeouts, wc->drain_idle_ns);
 	seq_printf(m,
 		   "accum_ops        clear %u, load %u, accum %u, return %u, mult %u, add %u; failures %u\n",
 		   wc->accum_ops[DRM_WILDCAT_ACCUM_CLEAR],

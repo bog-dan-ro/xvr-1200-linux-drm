@@ -1341,6 +1341,7 @@ void wc_ring_drain(struct wildcat_device *wc)
 {
 	unsigned long flags;
 	ktime_t deadline;
+	bool idle = false;
 	int spin;
 
 	if (!wc->ring_ok)
@@ -1371,61 +1372,133 @@ void wc_ring_drain(struct wildcat_device *wc)
 		return;
 	wc->drain_calls++;
 	/*
-	 * DO NOT put msleep(1) in this loop.
+	 * Stage one: wait for the ring.  Spin first, then sleep on the reaper --
+	 * docs/06-dma-and-memory.md section 6.7.5 has the measurements for both
+	 * halves and why neither one alone is right.
 	 *
-	 * It was here, and at CONFIG_HZ=100 msleep(1) is a TEN MILLISECOND
-	 * minimum -- longer than the entire frame this drain is waiting for.
-	 * Every SWAP and every FINISH calls this, so any frame that still had
-	 * work queued when it got here paid a full 10 ms tick.  It stayed
-	 * invisible for as long as the GL client waited for source-consumed
-	 * after every single draw, because that kept the ring empty and the
-	 * first poll below almost always found it idle; the moment the client
-	 * stopped doing that, a 4000-triangle frame went from 3.6 to 19.7 ms
-	 * and the 16 ms was one msleep.
+	 * The ladder is short on purpose.  The engine is usually within a few
+	 * tens of microseconds of done by the time anything drains it, so the
+	 * 640 us below covers the whole wait in all but about one drain in ten
+	 * thousand; sleeping on the first poll instead makes every drain pay a
+	 * wakeup, which the arms that drain many times per frame feel directly.
+	 * Past the ladder the wait is long by definition, and then spending a
+	 * core to watch an engine that sets the frame rate anyway is what turns
+	 * a slow composite into an unusable machine.
 	 *
-	 * So: spin briefly first -- the engine is usually within a few tens of
-	 * microseconds of done by the time anything drains it -- then fall back
-	 * to usleep_range(), which is hrtimer-backed and therefore NOT rounded
-	 * up to a jiffy.  The deadline is real wall time, not an iteration
-	 * count, so the timeout means what it says.
+	 * DO NOT put msleep(1) in the tail.  It was here once, and at
+	 * CONFIG_HZ=100 msleep(1) is a TEN MILLISECOND minimum -- longer than
+	 * the entire frame this drain is waiting for.  ring_wq is woken by the
+	 * IRQ reaper on every retired descriptor (every ring CB carries
+	 * WC_CB_INT_EN), and wait_event_hrtimeout's fallback bounds a missed
+	 * interrupt at 1 ms without rounding up to a jiffy.  The deadline is
+	 * real wall time, not an iteration count, so the timeout means what it
+	 * says.
+	 *
+	 * Capture the tail under irq_lock and test it again inside wait_event so
+	 * a completion between unlocking and sleeping cannot be lost.  An empty
+	 * ring alone is not sufficient: BUSY and NEXTCB must also be clear.
 	 */
 	deadline = ktime_add_ms(ktime_get(), 500);
 	for (spin = 1; ; spin++) {
-		bool idle;
-		u32 ctrl, nextcb;
+		ktime_t now, remaining, wait_start;
+		u32 ctrl, nextcb, tail;
+		int ret;
 
 		spin_lock_irqsave(&wc->irq_lock, flags);
+		/* Never read a wedged engine's registers -- see above. */
+		if (wc_engine_is_wedged(wc)) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			return;
+		}
 		wc_ring_reap(wc);
 		ctrl = readl(wc->regs + WC_DMA_CTRL);
 		nextcb = readl(wc->regs + WC_DMA_NEXTCB);
+		tail = wc->ring_tail;
 		idle = wc->ring_head == wc->ring_tail &&
 		       !(ctrl & WC_DMA_BUSY) && !nextcb;
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
-		if (idle) {
-			spin = 0;
+		if (idle)
 			break;
-		}
-		if (ktime_after(ktime_get(), deadline))
+		now = ktime_get();
+		if (ktime_compare(now, deadline) >= 0)
 			break;
-		/* Counted, because that is the difference between "the hardware
-		 * is slow" and "we slept". */
-		wc->drain_sleeps++;
-		if (spin < 64)
+		if (spin < WC_DRAIN_SPINS) {
+			/* Counted, because that is the difference between "the
+			 * hardware is slow" and "we slept". */
+			wc->drain_spins++;
 			udelay(10);		/* ~640 us of cheap polling */
-		else
-			usleep_range(50, 200);
+			continue;
+		}
+		remaining = ktime_sub(deadline, now);
+		wc->drain_sleeps++;
+		wait_start = ktime_get();
+		ret = wait_event_hrtimeout(wc->ring_wq,
+			READ_ONCE(wc->ring_tail) != tail ||
+			wc_engine_is_wedged(wc),
+			min_t(ktime_t, remaining, ms_to_ktime(1)));
+		wc->drain_wait_ns += ktime_to_ns(ktime_sub(ktime_get(), wait_start));
+		if (ret == -ETIME)
+			wc->drain_poll_timeouts++;
 	}
-	if (spin) {
+	if (!idle) {
 		drm_warn(&wc->drm,
-			 "ring drain timeout: %u in-flight, ctrl %08x next %08x cur %08x\n",
+			 "ring drain timeout in %pS: %u in-flight, ctrl %08x next %08x cur %08x\n",
+			 __builtin_return_address(0),
 			 (u32)(wc->ring_head - wc->ring_tail),
 			 readl(wc->regs + WC_DMA_CTRL),
 			 readl(wc->regs + WC_DMA_NEXTCB),
 			 readl(wc->regs + WC_DMA_CURCB));
 		if (!READ_ONCE(wc->dma_stopping))
 			wc_engine_wedge(wc, "ring drain timeout");
+		return;
 	}
-	wc_rop_wait(wc->regs);
+	/*
+	 * Stage two: a drained ring is not a finished frame.  Source DMA retires
+	 * long before a large composite leaves the fragment pipeline, so this is
+	 * the wc_rop_wait() every caller used to get here at the end -- and on a
+	 * fill-bound frame it is where nearly all of the drain's time sits, one
+	 * udelay(1) + MMIO read per microsecond for the whole fill.
+	 *
+	 * DONE carries no enabled completion interrupt in this driver, so there
+	 * is nothing to sleep on and it has to be polled; spin the first
+	 * WC_ROP_SPINS microseconds, which covers an ordinary 2D op outright,
+	 * then sleep between polls.  docs/06-dma-and-memory.md section 6.7.5.
+	 *
+	 * Do NOT wedge when it runs out.  wc_rop_wait() returned a failure its
+	 * callers ignored, its real budget was ~1e6 * (udelay(1) + an MMIO
+	 * read), and a wedge on this board is recovered only by a power cycle
+	 * (docs/06-dma-and-memory.md section 6.7.6).  Keep that tolerant
+	 * boundary; just say so, loudly enough that the gate refuses to quote a
+	 * timing measured across one.
+	 */
+	deadline = ktime_add_ms(ktime_get(), 2000);
+	for (spin = 1; ; spin++) {
+		ktime_t wait_start;
+
+		/* Re-tested every iteration, not just after the sleep: another
+		 * thread can wedge the engine while this one polls, and the
+		 * read below is exactly the MMIO that then panics. */
+		if (wc_engine_is_wedged(wc))
+			return;
+		if (readl(wc->regs + WC_STATUS) & WC_STATUS_DONE)
+			break;
+		if (spin < WC_ROP_SPINS) {
+			wc->drain_idle_spins++;
+			udelay(1);
+			continue;
+		}
+		if (ktime_compare(ktime_get(), deadline) >= 0) {
+			wc->drain_idle_timeouts++;
+			drm_err_ratelimited(&wc->drm,
+				"2D engine still busy 2 s after the ring drained (status %08x); proceeding, as the register poll did\n",
+				readl(wc->regs + WC_STATUS));
+			return;
+		}
+		wc->drain_idle_sleeps++;
+		wait_start = ktime_get();
+		usleep_range(100, 300);
+		wc->drain_idle_ns += ktime_to_ns(ktime_sub(ktime_get(), wait_start));
+	}
 }
 
 /* SYNCHRONOUS DMA scanout (dma_ring=0): upload the damaged rect to IMAGE0 as
@@ -6593,22 +6666,24 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	 * before the ring and the dedicated CBs it touches are torn down. */
 	wc_swap_flush_work_cancel(wc);
 
-	/* Where SUBMIT_SWAP's time actually went, reported once per module life
-	 * because there is nowhere else to put it: a per-swap print would bury
-	 * the log at 3 swaps a second.  drain_sleeps * 10 ms is the floor those
-	 * msleep(1) calls cost at CONFIG_HZ=100, which is what makes it possible
-	 * to say whether the fragment pipeline or this driver owned the time. */
+	/* Report the wait time actually spent, not a jiffy-based estimate: past
+	 * the short spin, drains sleep on completion IRQs with an hrtimer
+	 * fallback (docs/06-dma-and-memory.md section 6.7.5), so "spins" and
+	 * "sleeps" are the two halves of the answer to whether this driver or
+	 * the fragment pipeline owned the time. */
 	if (wc->swap_count)
 		drm_info(&wc->drm,
-			 "3D swap: %u swaps, ioctl avg %llu us = lock %llu + drain %llu + finish %llu + packet %llu; ring drains %u with %u sleeps (>= %u ms slept)\n",
+			 "3D swap: %u swaps, ioctl avg %llu us = lock %llu + drain %llu + finish %llu + packet %llu; ring drains %u with %u spins and %u sleeps (%llu us, %u missed-IRQ wakeups); raster idle %u spins, %u sleeps (%llu us, %u ran out)\n",
 			 wc->swap_count,
 			 div_u64(wc->swap_ioctl_ns, wc->swap_count * 1000ull),
 			 div_u64(wc->swap_lock_ns, wc->swap_count * 1000ull),
 			 div_u64(wc->swap_drain_ns, wc->swap_count * 1000ull),
 			 div_u64(wc->swap_finish_ns, wc->swap_count * 1000ull),
 			 div_u64(wc->swap_packet_ns, wc->swap_count * 1000ull),
-			 wc->drain_calls, wc->drain_sleeps,
-			 wc->drain_sleeps * (1000u / HZ));
+			 wc->drain_calls, wc->drain_spins, wc->drain_sleeps,
+			 div_u64(wc->drain_wait_ns, 1000), wc->drain_poll_timeouts,
+			 wc->drain_idle_spins, wc->drain_idle_sleeps,
+			 div_u64(wc->drain_idle_ns, 1000), wc->drain_idle_timeouts);
 	if (wc->swap_handler_count)
 		drm_info(&wc->drm,
 			 "3D swap: SUBMIT_SWAP handler %u calls, avg %llu us (client-side was 100 ms/swap)\n",
