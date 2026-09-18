@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.56-1) unstable; urgency=medium
+
+  * Add render-node-safe, bounded shmem GEM create and mmap-offset ioctls.
+  * Advertise file-owned CPU-map/PRIME sharing as FEATURE_RENDER_GEM while
+    keeping KMS, dumb allocation and native submission unavailable there.
+  * Extend wcrendernode to verify exact XR24 bytes across two render-node files.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 18 Sep 2026 11:35:00 +0300
+
 xvr-1200-linux-drm (1.55.3-1) unstable; urgency=medium
 
   * Convert canonical XR24 scanout correctly on big-endian systems while

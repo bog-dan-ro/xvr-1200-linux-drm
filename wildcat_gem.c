@@ -52,6 +52,58 @@ struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size)
 	return &gem->shmem.base;
 }
 
+int wc_gem_create_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file)
+{
+	struct drm_wildcat_gem_create *args = data;
+	struct drm_gem_shmem_object *shmem;
+	size_t size;
+	int ret;
+
+	if (!args->size || args->size > DRM_WILDCAT_RENDER_GEM_MAX_BYTES ||
+	    args->flags || args->handle)
+		return -EINVAL;
+	size = PAGE_ALIGN((size_t)args->size);
+	if (!size || size > DRM_WILDCAT_RENDER_GEM_MAX_BYTES)
+		return -EINVAL;
+
+	shmem = drm_gem_shmem_create(dev, size);
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+	ret = drm_gem_handle_create(file, &shmem->base, &args->handle);
+	/* The file handle owns the surviving reference on success. */
+	drm_gem_object_put(&shmem->base);
+	if (ret)
+		return ret;
+	args->size = size;
+	return 0;
+}
+
+int wc_gem_mmap_offset_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_wildcat_gem_mmap_offset *args = data;
+	struct drm_gem_object *obj;
+	int ret;
+
+	(void)dev;
+	if (args->flags || args->offset)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	if (obj->size > DRM_WILDCAT_RENDER_GEM_MAX_BYTES) {
+		ret = -E2BIG;
+		goto out;
+	}
+	ret = drm_gem_create_mmap_offset(obj);
+	if (!ret)
+		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
+out:
+	drm_gem_object_put(obj);
+	return ret;
+}
+
 /*
  * sun4u's virtually indexed D-cache does not keep different-colour aliases
  * coherent. X writes a cached userspace mapping; drm_gem_shmem_vmap() can

@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: MIT
+#define _GNU_SOURCE
 /*
- * Pin the pre-allocation Wildcat render-node trust boundary.
+ * Pin the Wildcat render-node trust boundary and its allocation-only ABI.
  *
  * GET_INFO is deliberately render-safe.  KMS discovery, dumb allocation and
- * native submission must remain unavailable through a render fd; a future
- * file-owned GEM/target ABI is added beside these checks, never by weakening
- * them.  This test does not open the primary node or use DRM authentication.
+ * native submission remain unavailable through a render fd.  The only positive
+ * path here is file-owned shmem GEM create/map and standard PRIME sharing; it
+ * has no hardware target or submission semantics.  This test does not open the
+ * primary node or use DRM authentication.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -41,6 +46,33 @@ static void expect_denied(int ret, int error, const char *what)
 	fail(what);
 }
 
+static int close_handle(int fd, uint32_t handle)
+{
+	struct drm_gem_close close = { .handle = handle };
+
+	return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close);
+}
+
+static void fill_xr24(unsigned char *pixels, unsigned char *expected,
+		      uint32_t width, uint32_t height, uint32_t stride)
+{
+	uint32_t x, y;
+
+	memset(expected, 0x5a, (size_t)stride * height);
+	for (y = 0; y < height; y++) {
+		for (x = 0; x < width; x++) {
+			unsigned char *p = expected + (size_t)y * stride + x * 4;
+
+			/* Canonical DRM_FORMAT_XRGB8888 bytes: B, G, R, X. */
+			p[0] = (unsigned char)(x * 3 + y);
+			p[1] = (unsigned char)(x + y * 5);
+			p[2] = (unsigned char)(x * 7 + y * 11);
+			p[3] = 0xff;
+		}
+	}
+	memcpy(pixels, expected, (size_t)stride * height);
+}
+
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "/dev/dri/renderD128";
@@ -54,8 +86,19 @@ int main(int argc, char **argv)
 		.size = sizeof(submit),
 		.op = DRM_WILDCAT_SUBMIT_FINISH,
 	};
+	const uint32_t width = 127, height = 73;
+	const uint32_t stride = (width * 4 + 63) & ~63u;
+	struct drm_wildcat_gem_create create = {
+		.size = (uint64_t)stride * height,
+	};
+	struct drm_wildcat_gem_mmap_offset map = { 0 };
+	struct drm_wildcat_gem_create oversized = {
+		.size = DRM_WILDCAT_RENDER_GEM_MAX_BYTES + 1,
+	};
 	drmModeRes *resources;
-	int fd, ret, error;
+	unsigned char *pixels = MAP_FAILED, *expected = NULL;
+	uint32_t imported_handle = 0;
+	int fd, fd2 = -1, prime_fd = -1, ret, error;
 
 	fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
@@ -68,7 +111,9 @@ int main(int argc, char **argv)
 		fail("fd is not a render node");
 
 	if (!drmIoctl(fd, DRM_IOCTL_WILDCAT_GET_INFO, &info) &&
-	    info.abi_major == DRM_WILDCAT_ABI_MAJOR)
+	    info.abi_major == DRM_WILDCAT_ABI_MAJOR &&
+	    info.abi_minor >= 56 &&
+	    (info.features & DRM_WILDCAT_FEATURE_RENDER_GEM))
 		pass("GET_INFO is render-safe");
 	else
 		fail("GET_INFO failed on render node");
@@ -93,6 +138,90 @@ int main(int argc, char **argv)
 	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
 	error = errno;
 	expect_denied(ret, error, "native submission");
+
+	errno = 0;
+	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_GEM_CREATE, &oversized);
+	error = errno;
+	expect_denied(ret, error, "oversized render GEM allocation");
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_GEM_CREATE, &create)) {
+		fail("render GEM allocation");
+		goto out;
+	}
+	pass("render GEM allocation");
+	map.handle = create.handle;
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_GEM_MMAP_OFFSET, &map)) {
+		fail("render GEM mmap offset");
+		goto out;
+	}
+	pixels = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+		      fd, (off_t)map.offset);
+	if (pixels == MAP_FAILED) {
+		fail("render GEM mmap");
+		goto out;
+	}
+	expected = malloc(create.size);
+	if (!expected) {
+		fail("XR24 expected-buffer allocation");
+		goto out;
+	}
+	fill_xr24(pixels, expected, width, height, stride);
+	munmap(pixels, create.size);
+	pixels = MAP_FAILED;
+	pass("mapped XR24 fill");
+
+	if (drmPrimeHandleToFD(fd, create.handle, DRM_CLOEXEC | DRM_RDWR,
+			       &prime_fd)) {
+		fail("PRIME export from render node");
+		goto out;
+	}
+	pass("PRIME export from render node");
+	if (close_handle(fd, create.handle)) {
+		fail("close exporting GEM handle");
+		goto out;
+	}
+	create.handle = 0;
+
+	fd2 = open(path, O_RDWR | O_CLOEXEC);
+	if (fd2 < 0 || drmGetNodeTypeFromFd(fd2) != DRM_NODE_RENDER) {
+		fail("second independent render-node file");
+		goto out;
+	}
+	if (drmPrimeFDToHandle(fd2, prime_fd, &imported_handle)) {
+		fail("PRIME import on second render-node file");
+		goto out;
+	}
+	pass("PRIME import on second render-node file");
+	map.handle = imported_handle;
+	map.flags = 0;
+	map.offset = 0;
+	if (drmIoctl(fd2, DRM_IOCTL_WILDCAT_GEM_MMAP_OFFSET, &map)) {
+		fail("imported GEM mmap offset");
+		goto out;
+	}
+	pixels = mmap(NULL, create.size, PROT_READ, MAP_SHARED, fd2,
+		      (off_t)map.offset);
+	if (pixels == MAP_FAILED) {
+		fail("imported GEM mmap");
+		goto out;
+	}
+	if (!memcmp(pixels, expected, create.size))
+		pass("XR24 bytes survive PRIME export/import exactly");
+	else
+		fail("XR24 bytes changed across PRIME export/import");
+
+out:
+	if (pixels != MAP_FAILED)
+		munmap(pixels, create.size);
+	if (imported_handle)
+		close_handle(fd2, imported_handle);
+	if (prime_fd >= 0)
+		close(prime_fd);
+	if (fd2 >= 0)
+		close(fd2);
+	if (create.handle)
+		close_handle(fd, create.handle);
+	free(expected);
 
 	close(fd);
 	printf("SUMMARY: %d failure(s); no primary node or authentication used\n",

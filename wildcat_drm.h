@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	55	/* ABI 1.55: DOUBLE_BUFFER HIDDEN -- a
+#define DRM_WILDCAT_ABI_MINOR	56	/* ABI 1.56: render-safe file-owned shmem
+					 * GEM create/map-offset ioctls plus PRIME
+					 * export/import (FEATURE_RENDER_GEM).
+					 * ABI 1.55: DOUBLE_BUFFER HIDDEN -- a
 					 * windowed client draws into the hidden
 					 * IMAGE and never swaps; X keeps IMAGE0
 					 * (DRM_WILDCAT_FEATURE_HIDDEN_DRAW).
@@ -559,6 +562,12 @@
  */
 #define DRM_WILDCAT_FEATURE_HIDDEN_DRAW		(1ULL << 41)
 /*
+ * ABI 1.56: an unprivileged render-node file can allocate and CPU-map a
+ * bounded, file-owned shmem GEM object, then use DRM PRIME to export/import
+ * it.  This bit grants no KMS, dumb-buffer, target-selection or submit access.
+ */
+#define DRM_WILDCAT_FEATURE_RENDER_GEM		(1ULL << 42)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -658,6 +667,40 @@ struct drm_wildcat_get_info {
 #define DRM_IOCTL_WILDCAT_GET_INFO \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_GET_INFO, \
 		 struct drm_wildcat_get_info)
+
+/*
+ * Render-node-safe system-memory buffer allocation (ABI 1.56).
+ *
+ * The object is ordinary shmem GEM, owned by the calling drm_file and usable
+ * with the DRM PRIME handle/fd ioctls.  It does not identify a Wildcat VRAM or
+ * tiled render target and cannot be submitted to the hardware.  `size` is
+ * rounded up to a page and returned as the actual size.  flags and handle must
+ * be zero on entry.  Allocation is capped so a malformed client cannot create
+ * an unbounded single object; 64 MiB covers several 4K XR24 client buffers.
+ */
+#define DRM_WILDCAT_RENDER_GEM_MAX_BYTES	(64ULL * 1024ULL * 1024ULL)
+
+struct drm_wildcat_gem_create {
+	__u64 size;		/* in: requested bytes; out: page-aligned bytes */
+	__u32 flags;		/* must be 0 */
+	__u32 handle;		/* out: file-owned GEM handle; must be 0 on entry */
+};
+
+#define DRM_WILDCAT_GEM_CREATE	0x0d
+#define DRM_IOCTL_WILDCAT_GEM_CREATE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_GEM_CREATE, \
+		 struct drm_wildcat_gem_create)
+
+struct drm_wildcat_gem_mmap_offset {
+	__u32 handle;		/* file-owned GEM handle */
+	__u32 flags;		/* must be 0 */
+	__u64 offset;		/* out: fake offset for mmap; must be 0 on entry */
+};
+
+#define DRM_WILDCAT_GEM_MMAP_OFFSET	0x0e
+#define DRM_IOCTL_WILDCAT_GEM_MMAP_OFFSET \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_GEM_MMAP_OFFSET, \
+		 struct drm_wildcat_gem_mmap_offset)
 
 /*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).

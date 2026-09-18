@@ -81,6 +81,10 @@
 #include "wildcat_scanout.h"
 
 struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size);
+int wc_gem_create_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file);
+int wc_gem_mmap_offset_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file);
 const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
 
 /* Scanout ring geometry. WC_RING_SLOTS must be a power of two (masked

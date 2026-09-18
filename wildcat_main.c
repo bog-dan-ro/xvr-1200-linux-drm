@@ -553,6 +553,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	info->resident_group_a = wc->ucode_resident[1];
 	info->resident_group_b = wc->ucode_resident[2];
 	info->vram_bytes = pci_resource_len(pdev, 0);
+	info->features |= DRM_WILDCAT_FEATURE_RENDER_GEM;
 	if (wc->dma_ok)
 		info->features |= DRM_WILDCAT_FEATURE_DMA;
 	if (wc->geometry_fw)
@@ -5116,6 +5117,10 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
+			  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_GEM_CREATE, wc_gem_create_ioctl,
+			  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_GEM_MMAP_OFFSET, wc_gem_mmap_offset_ioctl,
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,
