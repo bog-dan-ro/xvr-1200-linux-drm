@@ -122,9 +122,10 @@ probe() { _run probe      "$@"; }
 group_drm() {
 	have_module || { emit drm SKIP "no $NODE (module not loaded)"; return; }
 	reg wildcat_info 30  ./wildcat_info
-	# W1: the render node exposes read-only discovery, but no KMS, dumb BOs or
-	# native submission.  A future owned-allocation ABI must not weaken these.
+	# W1/W2: render-safe GEM and serialized colour targets must not expose KMS,
+	# dumb BOs, display selection or native DRAW submission.
 	reg wcrendernode 30 ./wcrendernode
+	reg wcrendertarget 30 ./wcrendertarget
 	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
 	# and restoration of the framebuffer that was active before the test.
 	reg wcvblank     30  ./wcvblank

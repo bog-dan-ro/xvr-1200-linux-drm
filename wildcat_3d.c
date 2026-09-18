@@ -30,6 +30,10 @@ void wc_3d_context_init(struct wildcat_device *wc)
 	wc->context3d = (struct wc_3d_context) {
 		.saved_bdu_valid = false,
 	};
+	mutex_init(&wc->render_target_mutex);
+	INIT_LIST_HEAD(&wc->render_targets);
+	wc->bound_render_target = NULL;
+	wc->render_target_cookie_next = 0;
 }
 
 /*
@@ -84,6 +88,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	private_target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 	target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 
+	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.display_target = display_target;
 	wc->context3d.private_target = private_target;
@@ -113,8 +118,14 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.display_image = 0;
 	wc->context3d.draw_image =
 		wc->context3d.double_buffered ? 1 : 0;
+	/*
+	 * A modeset changes the private reservation.  Logical objects survive,
+	 * but no old binding/address is allowed to survive with them.
+	 */
+	wc->bound_render_target = NULL;
 	generation = ++wc->context3d.target_generation;
 	mutex_unlock(&wc->dma_mutex);
+	mutex_unlock(&wc->render_target_mutex);
 
 	if (ret) {
 		drm_info(&wc->drm,

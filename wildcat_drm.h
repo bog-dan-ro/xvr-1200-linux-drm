@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	56	/* ABI 1.56: render-safe file-owned shmem
+#define DRM_WILDCAT_ABI_MINOR	57	/* ABI 1.57: file-owned serialized colour
+					 * render-target objects (FEATURE_RENDER_TARGET).
+					 * ABI 1.56: render-safe file-owned shmem
 					 * GEM create/map-offset ioctls plus PRIME
 					 * export/import (FEATURE_RENDER_GEM).
 					 * ABI 1.55: DOUBLE_BUFFER HIDDEN -- a
@@ -568,6 +570,14 @@
  */
 #define DRM_WILDCAT_FEATURE_RENDER_GEM		(1ULL << 42)
 /*
+ * ABI 1.57: render-node files can create logical, file-owned colour targets
+ * and bind one at a time to the device's bounded private VRAM reservation.
+ * The object carries no userspace-selected address and grants no display/KMS
+ * access.  Colour CLEAR is render-safe only while such an object is bound;
+ * WAIT and native DRAW remain unavailable to render nodes in this increment.
+ */
+#define DRM_WILDCAT_FEATURE_RENDER_TARGET	(1ULL << 43)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -701,6 +711,37 @@ struct drm_wildcat_gem_mmap_offset {
 #define DRM_IOCTL_WILDCAT_GEM_MMAP_OFFSET \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_GEM_MMAP_OFFSET, \
 		 struct drm_wildcat_gem_mmap_offset)
+
+/*
+ * ABI 1.57 serialized render-target object lifetime.
+ *
+ * CREATE takes width/height and returns a non-zero opaque cookie.  BIND,
+ * UNBIND and DESTROY take only that cookie.  The cookie is scoped to its
+ * drm_file: another file receives EACCES, and a destroyed cookie receives
+ * ENOENT.  DESTROY of the bound object returns EBUSY.  File close unbinds and
+ * destroys all of that file's objects.  The first implementation is colour
+ * only and maps every bound object onto one kernel-owned private reservation,
+ * so a second file's BIND returns EBUSY.
+ */
+#define DRM_WILDCAT_RENDER_TARGET_CREATE	1
+#define DRM_WILDCAT_RENDER_TARGET_BIND		2
+#define DRM_WILDCAT_RENDER_TARGET_UNBIND	3
+#define DRM_WILDCAT_RENDER_TARGET_DESTROY	4
+
+struct drm_wildcat_render_target {
+	__u32 size;		/* = sizeof(struct drm_wildcat_render_target) */
+	__u32 op;		/* DRM_WILDCAT_RENDER_TARGET_* */
+	__u32 flags;		/* must be 0 */
+	__u32 cookie;		/* out for CREATE; in for other operations */
+	__u32 width;		/* CREATE only */
+	__u32 height;		/* CREATE only */
+	__u32 reserved[4];	/* must be 0 */
+};
+
+#define DRM_WILDCAT_RENDER_TARGET	0x0f
+#define DRM_IOCTL_WILDCAT_RENDER_TARGET \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_RENDER_TARGET, \
+		 struct drm_wildcat_render_target)
 
 /*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).

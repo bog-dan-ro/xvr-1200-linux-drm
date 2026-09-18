@@ -3568,6 +3568,14 @@ int wc_3d_fastclear_retire(struct wildcat_device *wc)
 bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 					struct drm_file *file)
 {
+	/*
+	 * A render-node file is never allowed to select the display target.  Its
+	 * only writable destination is an explicit private target that the same
+	 * drm_file bound through the ABI 1.57 object interface.
+	 */
+	if (file->minor && file->minor->type == DRM_MINOR_RENDER)
+		return wc->context3d.target.explicit_base &&
+		       wc->context3d.target_owner == file;
 	if (wc->context3d.target.explicit_base)
 		return wc->context3d.target_owner == file;
 	if (wc->context3d.double_buffer_owner)
@@ -3623,7 +3631,8 @@ int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	if (!wc_3d_display_write_allowed_locked(wc, file)) {
-		ret = -EBUSY;
+		ret = file->minor && file->minor->type == DRM_MINOR_RENDER ?
+			-EACCES : -EBUSY;
 		goto out;
 	}
 	if (wc->context3d.draw_image > 1) {
@@ -5180,7 +5189,7 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 		wc->context3d.target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		wc->context3d.target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
-	drm_info(&wc->drm,
+	drm_dbg(&wc->drm,
 		 "3D buffering: %s (display IMAGE%u, draw IMAGE%u, colour mode %08x)\n",
 		 enable ? "double" : "single", wc->context3d.display_image,
 		 wc->context3d.draw_image, wc->context3d.target.color_mode);
@@ -6051,7 +6060,7 @@ int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
 			 (unsigned long long)seq,
 			 clear_probe == 2 ? "colour+depth" : "colour");
 	if (execute_table)
-		drm_info(&wc->drm,
+		drm_dbg(&wc->drm,
 			 "Tomcat execute table: DRAW installed five primitive slots from segment-0 function 0x%x (%u words)\n",
 			 execute_function, WC3D_EXEC_ADDRESS_WORDS);
 

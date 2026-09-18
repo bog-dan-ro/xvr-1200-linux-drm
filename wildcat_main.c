@@ -607,7 +607,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		if (wc->context3d.display_target.valid &&
 		    wc->context3d.private_target.valid) {
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
-					  DRM_WILDCAT_FEATURE_ACCUM;
+					  DRM_WILDCAT_FEATURE_ACCUM |
+					  DRM_WILDCAT_FEATURE_RENDER_TARGET;
 		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
@@ -4656,6 +4657,7 @@ static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_target *a = data;
 	bool offscreen;
+	int ret;
 
 	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
 	    a->reserved[1] || a->reserved[2])
@@ -4670,7 +4672,176 @@ static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 	default:
 		return -EINVAL;
 	}
-	return wc_3d_set_target(wc, file, offscreen, a->width, a->height);
+	mutex_lock(&wc->render_target_mutex);
+	ret = wc_3d_set_target(wc, file, offscreen, a->width, a->height);
+	if (!ret)
+		wc->bound_render_target = NULL;
+	mutex_unlock(&wc->render_target_mutex);
+	return ret;
+}
+
+#define WC_RENDER_TARGET_MAX_OBJECTS	64
+
+static struct wc_render_target *
+wc_render_target_find_locked(struct wildcat_device *wc, u32 cookie)
+{
+	struct wc_render_target *target;
+
+	list_for_each_entry(target, &wc->render_targets, link)
+		if (target->cookie == cookie)
+			return target;
+	return NULL;
+}
+
+static u32 wc_render_target_cookie_locked(struct wildcat_device *wc)
+{
+	u32 cookie;
+
+	do {
+		cookie = ++wc->render_target_cookie_next;
+		if (!cookie)
+			cookie = ++wc->render_target_cookie_next;
+	} while (wc_render_target_find_locked(wc, cookie));
+	return cookie;
+}
+
+static int wc_render_target_validate_locked(struct wildcat_device *wc,
+					    u32 width, u32 height)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_target target;
+	u64 reservation_end;
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	if (!wc->context3d.display_target.valid ||
+	    !wc->context3d.private_target.valid) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (!width || !height ||
+	    width > wc->context3d.display_target.width ||
+	    height > wc->context3d.display_target.height) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = wc3d_plan_target(&target, width, height, width,
+				 wc->num_cougars, pci_resource_len(pdev, 0),
+				 0);
+	if (ret) {
+		ret = -EINVAL;
+		goto out;
+	}
+	reservation_end =
+		(u64)wc->context3d.private_target.global_byte_offset +
+		wc->context3d.private_target.total_bytes;
+	ret = wc3d_rebase_target(&target,
+				 wc->context3d.private_target.global_byte_offset,
+				 reservation_end) ? -ENOSPC : 0;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
+				       struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_render_target *a = data;
+	struct wc_render_target *target = NULL, *iter;
+	unsigned int count = 0;
+	int ret = 0;
+
+	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
+	    a->reserved[1] || a->reserved[2] || a->reserved[3])
+		return -EINVAL;
+	if (a->op == DRM_WILDCAT_RENDER_TARGET_CREATE) {
+		if (a->cookie || !a->width || !a->height)
+			return -EINVAL;
+		target = kzalloc(sizeof(*target), GFP_KERNEL);
+		if (!target)
+			return -ENOMEM;
+	} else if (!a->cookie || a->width || a->height) {
+		return -EINVAL;
+	}
+
+	mutex_lock(&wc->render_target_mutex);
+	switch (a->op) {
+	case DRM_WILDCAT_RENDER_TARGET_CREATE:
+		list_for_each_entry(iter, &wc->render_targets, link)
+			count++;
+		if (count >= WC_RENDER_TARGET_MAX_OBJECTS) {
+			ret = -ENOSPC;
+			break;
+		}
+		ret = wc_render_target_validate_locked(wc, a->width, a->height);
+		if (ret)
+			break;
+		target->owner = file;
+		target->cookie = wc_render_target_cookie_locked(wc);
+		target->width = a->width;
+		target->height = a->height;
+		list_add_tail(&target->link, &wc->render_targets);
+		a->cookie = target->cookie;
+		target = NULL;
+		break;
+	case DRM_WILDCAT_RENDER_TARGET_BIND:
+		iter = wc_render_target_find_locked(wc, a->cookie);
+		if (!iter) {
+			ret = -ENOENT;
+			break;
+		}
+		if (iter->owner != file) {
+			ret = -EACCES;
+			break;
+		}
+		ret = wc_3d_set_target(wc, file, true,
+				       iter->width, iter->height);
+		if (!ret)
+			wc->bound_render_target = iter;
+		break;
+	case DRM_WILDCAT_RENDER_TARGET_UNBIND:
+		iter = wc_render_target_find_locked(wc, a->cookie);
+		if (!iter) {
+			ret = -ENOENT;
+			break;
+		}
+		if (iter->owner != file) {
+			ret = -EACCES;
+			break;
+		}
+		if (wc->bound_render_target != iter) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = wc_3d_set_target(wc, file, false, 0, 0);
+		if (!ret)
+			wc->bound_render_target = NULL;
+		break;
+	case DRM_WILDCAT_RENDER_TARGET_DESTROY:
+		iter = wc_render_target_find_locked(wc, a->cookie);
+		if (!iter) {
+			ret = -ENOENT;
+			break;
+		}
+		if (iter->owner != file) {
+			ret = -EACCES;
+			break;
+		}
+		if (wc->bound_render_target == iter) {
+			ret = -EBUSY;
+			break;
+		}
+		list_del(&iter->link);
+		kfree(iter);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&wc->render_target_mutex);
+	kfree(target);
+	return ret;
 }
 
 static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
@@ -5122,12 +5293,15 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_GEM_MMAP_OFFSET, wc_gem_mmap_offset_ioctl,
 			  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_RENDER_TARGET, wildcat_render_target_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_AUTH),
-	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_COPY, wildcat_copy_ioctl, DRM_AUTH),
@@ -5139,6 +5313,23 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 };
 
 DEFINE_DRM_GEM_FOPS(wildcat_fops);
+
+static void wc_render_targets_release_file(struct wildcat_device *wc,
+					   struct drm_file *file)
+{
+	struct wc_render_target *target, *tmp;
+
+	mutex_lock(&wc->render_target_mutex);
+	list_for_each_entry_safe(target, tmp, &wc->render_targets, link) {
+		if (target->owner != file)
+			continue;
+		if (wc->bound_render_target == target)
+			wc->bound_render_target = NULL;
+		list_del(&target->link);
+		kfree(target);
+	}
+	mutex_unlock(&wc->render_target_mutex);
+}
 
 /*
  * The texture allocator is a single device-wide slot.  A client that exits
@@ -5193,18 +5384,31 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	 * drawing into whichever IMAGE happens to be hidden.  Takes dma_mutex
 	 * itself, hence outside the section above.
 	 */
-	if (release_target && wc_3d_set_target(wc, file, false, 0, 0)) {
+	if (release_target) {
+		int target_ret;
+
+		mutex_lock(&wc->render_target_mutex);
+		target_ret = wc_3d_set_target(wc, file, false, 0, 0);
+		if (!target_ret)
+			wc->bound_render_target = NULL;
+		mutex_unlock(&wc->render_target_mutex);
+		if (target_ret) {
 		/* A wedged/stopping device cannot execute the ordering boundary.
 		 * It rejects further work anyway, but never retain a closing file's
 		 * pointer or private-target policy in persistent context state. */
-		mutex_lock(&wc->dma_mutex);
-		if (wc->context3d.target_owner == file) {
-			wc->context3d.target_owner = NULL;
-			wc->context3d.target = wc->context3d.display_target;
-			wc->context3d.target_generation++;
+			mutex_lock(&wc->render_target_mutex);
+			mutex_lock(&wc->dma_mutex);
+			if (wc->context3d.target_owner == file) {
+				wc->context3d.target_owner = NULL;
+				wc->context3d.target = wc->context3d.display_target;
+				wc->context3d.target_generation++;
+			}
+			wc->bound_render_target = NULL;
+			mutex_unlock(&wc->dma_mutex);
+			mutex_unlock(&wc->render_target_mutex);
 		}
-		mutex_unlock(&wc->dma_mutex);
 	}
+	wc_render_targets_release_file(wc, file);
 	/* Target restoration must come first: an explicit target deliberately
 	 * refuses double buffering.  Once DISPLAY is live, restore the configured
 	 * buffering default for a file that owned both policies. */
@@ -5229,12 +5433,11 @@ static const struct drm_driver wildcat_drm_driver = {
 	 * usable by a real GL client at all: Mesa's EGL device model assumes that
 	 * a device without one cannot render, and refuses to initialize (both
 	 * loader_is_device_render_capable() and EGL's own device enumeration skip
-	 * such a device).  It relaxes nothing by itself: only WILDCAT_GET_INFO, a
-	 * read-only device description, is DRM_RENDER_ALLOW, and DRM core does not
-	 * render-allow the dumb-buffer ioctls, so a render-node client can neither
-	 * allocate nor submit.  Submission is DRM_AUTH -- an authenticated primary
-	 * client, which is how a direct GL client under X reaches the engine; see
-	 * the wildcat_ioctls comment above.
+	 * such a device).  ABI 1.56 permits bounded shmem GEM allocation; ABI 1.57
+	 * permits one owned private colour target and CLEAR while it is bound.
+	 * KMS, dumb buffers, display selection, WAIT and native DRAW submission
+	 * remain unavailable.  DRAW is DRM_AUTH -- an authenticated primary client,
+	 * which is how a direct GL client under X reaches the engine.
 	 */
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
 				  DRIVER_RENDER,

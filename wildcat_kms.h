@@ -306,6 +306,15 @@ struct wc_tex_pool {
 	struct wc_tex_alloc **pby_block;
 };
 
+/* ABI 1.57 logical owner of the single serialized private VRAM target. */
+struct wc_render_target {
+	struct list_head link;
+	struct drm_file *owner;
+	u32 cookie;
+	u32 width;
+	u32 height;
+};
+
 struct wc_3d_context {
 	bool bootstrap_emitted;
 	bool execute_table_emitted;
@@ -508,6 +517,8 @@ struct wildcat_device {
 	bool subsys_stormed;
 	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
 	struct mutex dma_mutex;		/* single producer for both paths */
+	/* Lock order is render_target_mutex -> dma_mutex. */
+	struct mutex render_target_mutex;
 	struct completion dma_done;
 	bool dma_irq_seen;		/* set by ISR on DMA-done; polled by submit */
 	__le32 *cb;			/* one control block (coherent) */
@@ -702,6 +713,9 @@ struct wildcat_device {
 	u64 submit_seq_render_done;	/* last fragment-drained sequence (FINISH) */
 	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
+	struct list_head render_targets;
+	struct wc_render_target *bound_render_target;
+	u32 render_target_cookie_next;
 	struct wc_tex_pool tex;		/* texture memory, multi-slot (ABI 1.15) */
 	u32 tex_mem_bytes;		/* strap-reported texture memory, 0 = unknown */
 	u32 tex_wrap_bit;		/* bank span in dwords; bit 31 selects bank 1 */

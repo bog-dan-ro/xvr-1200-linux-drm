@@ -1,3 +1,14 @@
+xvr-1200-linux-drm (1.57-1) unstable; urgency=medium
+
+  * Add serialized, file-owned colour render targets for render-node clients.
+  * Allow render-safe clears only while a file owns and binds an explicit
+    target; keep native draw, display targets, KMS and waits unavailable.
+  * Add ownership, bounds, switching and close-cleanup regression coverage.
+  * Move per-transition execute-table and buffering diagnostics out of the
+    default console log path so a serial console does not throttle rendering.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 18 Sep 2026 12:25:00 +0300
+
 xvr-1200-linux-drm (1.56-1) unstable; urgency=medium
 
   * Add render-node-safe, bounded shmem GEM create and mmap-offset ioctls.
