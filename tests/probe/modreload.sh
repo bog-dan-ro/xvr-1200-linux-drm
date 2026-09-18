@@ -3,14 +3,20 @@
 # X down (waiting for the process, not an interval), sync, rmmod, insmod with the
 # production parameters, sync, perf symbols, X up (the gate's exact XCMD and
 # library paths), screen pinned.  Refuses while any client or bench lock holder
-# is alive.  The DDX is the INSTALLED xorg-video-wildcat in /usr/lib64/xorg/modules,
-# the same file a config-less Xorg loads; the config only pins the mode/options.  Rule: sync before anything that can wedge the box.
+# is alive.  The DDX is the INSTALLED xorg-video-wildcat, which a config-less
+# Xorg picks on its own.  Rule: sync before anything that can wedge the box.
+#
+# XCMD and the library paths below must stay byte-identical to gaterun.sh's.
+# They drifted once and it cost a session: this script kept Gentoo's
+# /usr/lib64/xorg/modules and a -config file after the move to Debian, so every
+# reload reported "reload done" while Xorg had already died with "no screens
+# found", and every X-up arm then failed with "cannot open display".
 #
 #   usage: modreload.sh [insmod params...]     default: indirect_exec=1
 set -e
 KO=/root/wildcat/wildcat_kms.ko
 PARAMS=${*:-indirect_exec=1}
-XCMD='Xorg :1 -config /root/wildcat/xorg.conf.1024x768 -modulepath /usr/lib64/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
+XCMD='Xorg :1 -modulepath /usr/lib/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
 XGBM_BACKENDS_PATH=/root/mesa/b-wildcat/src/gbm/backends/dri
 XLD_LIBRARY_PATH=/root/mesa/b-wildcat/src/gbm:/root/mesa/b-wildcat/src/gallium/targets/dri:/root/mesa/b-wildcat/src/glx:/root/mesa/b-wildcat/src/egl
 XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril
@@ -40,15 +46,31 @@ sync; sleep 1
 dmesg | tail -4 | cut -c1-140
 perf buildid-cache --add $KO 2>/dev/null || true
 echo "### module loaded: $(cat /sys/module/wildcat_kms/srcversion) ($PARAMS)"
+# Point X at a local Mesa build only when there is one, exactly as gaterun.sh
+# does; against the installed Debian Mesa those paths are empty directories and
+# the AIGLX provider silently falls back.
 # shellcheck disable=SC2086
-GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
-LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- </dev/null &
+if [ -d /root/mesa/b-wildcat/meson-private ]; then
+	GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
+	LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH \
+	setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- </dev/null &
+else
+	setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- </dev/null &
+fi
 n=0
 while ! pgrep -x Xorg >/dev/null; do
 	n=$((n + 1)); [ $n -gt 30 ] && { echo "### X failed to start"; exit 1; }
 	sleep 1
 done
 sleep 4
+# pgrep sees the process before the server is usable, and it can still die on
+# its own after that -- which is exactly how the stale module path stayed
+# invisible.  Fail here instead of handing the caller a dead display.
+if ! DISPLAY=:1 xdpyinfo >/dev/null 2>&1; then
+	echo "### X started but :1 is not usable -- see /var/log/Xorg.1.log"
+	tail -5 /var/log/Xorg.1.log 2>/dev/null
+	exit 1
+fi
 DISPLAY=:1 xset s off s noblank >/dev/null 2>&1 || true
 /root/wildcat/bench/screenmode.sh || true
 grep -E "^(ring_full|swap_async)" /sys/kernel/debug/dri/0/wildcat_state 2>/dev/null || true

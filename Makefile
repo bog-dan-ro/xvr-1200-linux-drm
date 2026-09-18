@@ -31,7 +31,17 @@ ifeq ($(KDIR),$(DEV_KDIR))
 ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
 endif
-BLADE         ?= root@192.168.0.195
+# Pass ARCH/CROSS_COMPILE only when they have a value.  Handing the kernel
+# `ARCH=` explicitly is not the same as leaving it unset: it beats the kernel
+# Makefile's `ARCH ?= $(SUBARCH)` and the build dies on `arch//Makefile: No
+# such file or directory`, which is what a native `make KDIR=/lib/modules/
+# $(uname -r)/build` on the blade used to do.
+KBUILD_ARCH   := $(if $(ARCH),ARCH=$(ARCH))
+KBUILD_CROSS  := $(if $(CROSS_COMPILE),CROSS_COMPILE=$(CROSS_COMPILE))
+# The blade takes its address by DHCP, so this drifts.  It was root@192.168.0.195
+# and answered nothing for long enough that `make deploy`/`gate-deploy` had to be
+# given BLADE= by hand every time.  Override it rather than working around it.
+BLADE         ?= root@192.168.0.25
 SSH_OPTS      ?= -i $(HOME)/.ssh/claude_netblade -o IdentitiesOnly=yes -o PKCS11Provider=none -o BatchMode=yes
 HOSTCC        ?= cc
 HOSTCFLAGS    ?= -O2 -std=gnu11 -Wall -Wextra -Werror
@@ -55,10 +65,10 @@ MESA_UAPI     := ../mesa/include/drm-uapi/wildcat_drm.h
 MESA_DRM      := ../mesa/src/gallium/drivers/wildcat/wildcat_drm.h
 
 all:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) modules
 
 clean:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
+	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) clean
 	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE) \
 		$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE)
 
