@@ -150,10 +150,18 @@ int main(int argc, char **argv)
 	if (fd_render < 0) {
 		printf("  [SKIP] %s: %s\n", render, strerror(errno));
 	} else {
+		/*
+		 * ABI 1.58 opened WAIT to a render node deliberately: it blocks
+		 * on sequence numbers and has no destination, and a client that
+		 * may DRAW must be able to wait for its own work.  CLEAR below
+		 * is the one that still matters here -- it is refused because
+		 * this fd owns no bound target, which is the gate, not the flag.
+		 */
 		rc = try_wait(fd_render);
 		printf("  WAIT  on the render fd: %s\n",
 		       rc ? strerror(rc) : "accepted");
-		check(rc == EACCES, "WAIT is refused on a render node");
+		check(rc == 0 || rc == ETIME || rc == ETIMEDOUT,
+		      "WAIT is reachable on a render node (ABI 1.58)");
 		rc = try_clear(fd_render, 0x00204060);
 		printf("  CLEAR on the render fd: %s\n",
 		       rc ? strerror(rc) : "accepted");

@@ -3,11 +3,16 @@
 /*
  * Pin the Wildcat render-node trust boundary and its allocation-only ABI.
  *
- * GET_INFO is deliberately render-safe.  KMS discovery, dumb allocation and
- * native submission remain unavailable through a render fd.  The only positive
- * path here is file-owned shmem GEM create/map and standard PRIME sharing; it
- * has no hardware target or submission semantics.  This test does not open the
+ * GET_INFO is deliberately render-safe.  KMS discovery and dumb allocation
+ * remain unavailable through a render fd.  The positive path here is file-owned
+ * shmem GEM create/map and standard PRIME sharing.  This test does not open the
  * primary node or use DRM authentication.
+ *
+ * ABI 1.58 moved one line of this boundary on purpose: a render fd may now
+ * submit, but only DRAW and FINISH, and only into a target it owns and has
+ * bound.  The presenting and device-global ops stay refused, and those are
+ * asserted here so the ones that must never open cannot drift open unnoticed.
+ * The ownership half is tests/wcrendersubmit.c.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -134,10 +139,37 @@ int main(int argc, char **argv)
 	error = errno;
 	expect_denied(ret, error, "dumb-buffer allocation");
 
+	/*
+	 * ABI 1.58: FINISH is reachable -- it drains and publishes a sequence
+	 * and has no destination.  What must stay shut is everything that can
+	 * reach the screen or the device-global buffering policy.
+	 */
+	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+	if (ret)
+		fail("FINISH submission rejected on a render node");
+	else
+		printf("PASS: FINISH submission accepted (ABI 1.58)\n");
+
+	submit.op = DRM_WILDCAT_SUBMIT_SWAP;
 	errno = 0;
 	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
 	error = errno;
-	expect_denied(ret, error, "native submission");
+	expect_denied(ret, error, "SWAP submission (a render node never presents)");
+
+	submit.op = DRM_WILDCAT_SUBMIT_CLEAR;
+	errno = 0;
+	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+	error = errno;
+	expect_denied(ret, error, "SUBMIT_CLEAR (it reaches the ungated 2D engine)");
+
+	submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
+	submit.flags = DRM_WILDCAT_DOUBLE_BUFFER_ENABLE;
+	errno = 0;
+	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+	error = errno;
+	expect_denied(ret, error, "DOUBLE_BUFFER (scanout buffering is device-global)");
+	submit.op = DRM_WILDCAT_SUBMIT_FINISH;
+	submit.flags = 0;
 
 	errno = 0;
 	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_GEM_CREATE, &oversized);
