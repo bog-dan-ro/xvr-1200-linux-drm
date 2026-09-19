@@ -4442,6 +4442,59 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 	return 0;
 }
 
+/* ---- W2.5: does the engine copy the framebuffer into texture memory? --------
+ *
+ * The question this answers is in
+ * findings/phase7_dri/w2_5_direct_import_feasibility_2026-09-19.md: a colour
+ * target is SPLIT across the two Cougars while a sampled texture must be
+ * MIRRORED in both, so no target can ever be sampled in place.  The vendor's
+ * answer is an engine-side copy -- __TCCopyTexels / ICDCopyTexels, whose
+ * decompilation says it "copies live hardware framebuffer contents directly
+ * into texture memory and never reads a CPU color shadow" -- and its packet is
+ * reconstructed in wildcat_texcopy_probe.h.  This runs it.
+ *
+ * A lab instrument, not production state: keep it behind texcopy_probe=1 and a
+ * named debugfs read (docs/16-testing-and-instruments.md section 16.2.5).
+ */
+struct wc_texcopy_emit {
+	__le32 *dst;
+	u32 index;
+};
+
+static int wc_texcopy_emit_le(void *opaque, wc3d_u32 word)
+{
+	struct wc_texcopy_emit *state = opaque;
+
+	state->dst[state->index++] = cpu_to_le32(word);
+	return 0;
+}
+
+/* Build and run the copy packet.  Caller holds dma_mutex and has drained. */
+static int wc_tex_copy_locked(struct wildcat_device *wc, u32 address,
+			      u32 tex_w, u32 tex_h, u32 src_x, u32 src_y,
+			      u32 dst_x, u32 dst_y, u32 w, u32 h)
+{
+	struct wc_texcopy_emit emit = { .dst = wc->dmabuf };
+	struct wc3d_writer writer = {
+		.emit_word = wc_texcopy_emit_le,
+		.opaque = &emit,
+		.capacity = WC_DMABUF_SIZE / sizeof(__le32),
+	};
+	int ret;
+
+	if (wc3d_build_texcopy_probe(&writer, &wc->context3d.target, address,
+				     tex_w, tex_h, src_x, src_y, dst_x, dst_y,
+				     w, h))
+		return -EINVAL;
+	if (writer.count != emit.index)
+		return -EIO;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  writer.count * sizeof(__le32), WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	return wc_3d_render_finish_locked(wc);
+}
+
 static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 				  u32 width, u32 height, u32 depth,
 				  u32 address, void *out)
@@ -5796,6 +5849,217 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 
 	return 0;
 }
+
+/*
+ * W2.5: run the engine-side framebuffer-to-texture copy and say whether it
+ * moved the right pixels.  Caller holds dma_mutex and has already taken the
+ * texture allocation, because the pool helpers live in wildcat_main.c.
+ *
+ * Deliberately an ODD, non-power-of-two rectangle at a NON-ZERO destination:
+ * a full-texture copy at (0,0) would pass on a packet that ignored both
+ * rectangles entirely, which is the failure this exists to catch.
+ */
+/* The colour readback and the texture readback need not agree on byte order --
+ * one reassembles the engine's ordered pixel words, the other memcpy's raw
+ * texels.  Measure the relationship instead of assuming it. */
+static u32 wc_texcopy_rot(u32 v, unsigned int bytes)
+{
+	return bytes ? (v << (8 * bytes)) | (v >> (32 - 8 * bytes)) : v;
+}
+
+int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
+			 u32 address, u32 tex_w, u32 tex_h)
+{
+	const u32 src_x = 13, src_y = 7, dst_x = 5, dst_y = 9;
+	const u32 w = 37, h = 23;
+	const struct wc3d_target *t = &wc->context3d.target;
+	size_t tex_texels = (size_t)tex_w * tex_h;
+	size_t rect_texels = (size_t)w * h;
+	u32 *tex = NULL, *fb = NULL, *fill = NULL;
+	u32 still_poison = 0, match[4][2] = { { 0 } };
+	u32 match_top = 0, match_flip = 0;
+	unsigned int best_rot = 0, best_flip = 0, k;
+	u32 first_bad_r = 0, first_bad_c = 0;
+	u32 distinct = 0;
+	bool have_bad = false, painted = false;
+	u32 r, c;
+	int ret;
+
+	if (!t->valid) {
+		seq_puts(m, "no valid 3D target: nothing to copy from\n");
+		return -ENODEV;
+	}
+	if (src_x + w > t->width || src_y + h > t->height ||
+	    dst_x + w > tex_w || dst_y + h > tex_h)
+		return -EINVAL;
+
+	tex = kvmalloc_array(tex_texels, sizeof(u32), GFP_KERNEL);
+	fb = kvmalloc_array(rect_texels, sizeof(u32), GFP_KERNEL);
+	fill = kvmalloc_array(tex_texels, sizeof(u32), GFP_KERNEL);
+	if (!tex || !fb || !fill) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	seq_printf(m,
+		   "target %ux%u %s (colour mode %08x, base %08x); texture %ux%u at %08x\n",
+		   t->width, t->height,
+		   t->explicit_base ? "private" : "display",
+		   t->color_mode, t->pixel_pitch_base, tex_w, tex_h, address);
+	seq_printf(m, "copy %ux%u from source (%u,%u) to texel (%u,%u)\n",
+		   w, h, src_x, src_y, dst_x, dst_y);
+
+	/*
+	 * Paint an ASYMMETRIC pattern into the source first.  The first run of
+	 * this probe reported a clean pass against an all-zero source rectangle,
+	 * which proves only that zeros equal zeros: every orientation matches, a
+	 * transposed copy matches, and a packet that ignored the source entirely
+	 * would match too.  Three nested rectangles in three colours, none of
+	 * them symmetric in x or y, make every one of those distinguishable.
+	 *
+	 * This draws on the visible screen, inside the source rectangle only.  It
+	 * is a lab probe behind texcopy_probe=1; X repaints over it.
+	 */
+	if (!t->explicit_base) {
+		wc_rop_wait(wc->regs);
+		wc_fill_jfb(wc->regs, src_x, src_y, w, h,
+			    wc_xrgb_to_rlow(0x00204060), WC_ROP_COPY, 0xffffffff);
+		wc_fill_jfb(wc->regs, src_x + 3, src_y + 2, w - 11, h - 9,
+			    wc_xrgb_to_rlow(0x00c08040), WC_ROP_COPY, 0xffffffff);
+		wc_fill_jfb(wc->regs, src_x + w - 4, src_y, 1, h - 6,
+			    wc_xrgb_to_rlow(0x00ff00ff), WC_ROP_COPY, 0xffffffff);
+		wc_rop_wait(wc->regs);
+		painted = true;
+	} else {
+		seq_puts(m,
+			 "source is a private target: cannot paint it from the 2D engine, using its current contents\n");
+	}
+
+	/* Poison first: "the engine wrote nothing" must not look like black. */
+	memset(fill, WC_POISON_BYTE, tex_texels * sizeof(u32));
+	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
+				   1, address, fill);
+	if (ret) {
+		seq_printf(m, "poison upload failed (%d)\n", ret);
+		goto out;
+	}
+
+	/* What the engine itself says is in the source rectangle right now. */
+	ret = wc_color_readback_locked(wc, src_x, src_y, w, h, fb);
+	if (ret) {
+		seq_printf(m, "source colour readback failed (%d)\n", ret);
+		goto out;
+	}
+
+	ret = wc_tex_copy_locked(wc, address, tex_w, tex_h, src_x, src_y,
+				 dst_x, dst_y, w, h);
+	if (ret) {
+		seq_printf(m, "COPY PACKET FAILED (%d)\n", ret);
+		goto out;
+	}
+
+	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
+				     tex_h, 1, address, tex);
+	if (ret) {
+		seq_printf(m, "texture readback failed (%d)\n", ret);
+		goto out;
+	}
+
+	for (r = 0; r < tex_texels; r++)
+		if (tex[r] == WC_POISON_WORD)
+			still_poison++;
+	for (r = 0; r < h; r++) {
+		for (c = 0; c < w; c++) {
+			u32 got = tex[(dst_y + r) * tex_w + dst_x + c];
+			u32 want = fb[r * w + c];
+			u32 want_flipped = fb[(h - 1 - r) * w + c];
+
+			for (k = 0; k < 4; k++) {
+				if (got == wc_texcopy_rot(want, k))
+					match[k][0]++;
+				if (got == wc_texcopy_rot(want_flipped, k))
+					match[k][1]++;
+			}
+		}
+	}
+	for (k = 0; k < 4; k++) {
+		if (match[k][0] > match[best_rot][best_flip]) {
+			best_rot = k;
+			best_flip = 0;
+		}
+		if (match[k][1] > match[best_rot][best_flip]) {
+			best_rot = k;
+			best_flip = 1;
+		}
+	}
+	match_top = match[0][0];
+	match_flip = match[0][1];
+	for (r = 0; r < h && !have_bad; r++)
+		for (c = 0; c < w && !have_bad; c++)
+			if (tex[(dst_y + r) * tex_w + dst_x + c] !=
+			    wc_texcopy_rot(fb[(best_flip ? h - 1 - r : r) * w + c],
+					   best_rot)) {
+				have_bad = true;
+				first_bad_r = r;
+				first_bad_c = c;
+			}
+
+	for (r = 0; r < rect_texels; r++)
+		if (fb[r] != fb[0])
+			distinct++;
+
+	seq_printf(m,
+		   "still poison %u of %zu texels (%zu outside the destination rectangle)\n",
+		   still_poison, tex_texels, tex_texels - rect_texels);
+	seq_printf(m, "source painted %s, %u of %zu texels differ from the first\n",
+		   painted ? "yes" : "no", distinct, rect_texels);
+	seq_printf(m, "destination matches source: %u/%zu top-origin, %u/%zu row-flipped (identical byte order)\n",
+		   match_top, rect_texels, match_flip, rect_texels);
+	seq_printf(m, "best fit: %u/%zu at byte rotation %u, %s\n",
+		   match[best_rot][best_flip], rect_texels, best_rot,
+		   best_flip ? "row-flipped" : "top-origin");
+	for (k = 0; k < 4; k++)
+		seq_printf(m, "  rotation %u: %u top-origin, %u row-flipped\n",
+			   k, match[k][0], match[k][1]);
+	/* Raw words beside the verdict: a byte-order or channel-order
+	 * difference has to be visible, not inferred from a count. */
+	for (r = 0; r < 3 && r < h; r++)
+		seq_printf(m, "  row %u: texture %08x %08x %08x | source %08x %08x %08x\n",
+			   r,
+			   tex[(dst_y + r) * tex_w + dst_x + 0],
+			   tex[(dst_y + r) * tex_w + dst_x + 1],
+			   tex[(dst_y + r) * tex_w + dst_x + 2],
+			   fb[r * w + 0], fb[r * w + 1], fb[r * w + 2]);
+	if (have_bad)
+		seq_printf(m, "  first top-origin mismatch at (%u,%u)\n",
+			   first_bad_c, first_bad_r);
+
+	/* A uniform source makes every orientation match and proves nothing.
+	 * The first run of this probe did exactly that and read as a pass. */
+	if (!distinct)
+		seq_puts(m,
+			 "INCONCLUSIVE: the source rectangle is uniform, so any result matches it\n");
+	else if (match_top == rect_texels && match_flip == rect_texels)
+		seq_puts(m,
+			 "INCONCLUSIVE: both orientations match a pattern that cannot tell them apart\n");
+	else if (match[best_rot][best_flip] == rect_texels)
+		seq_printf(m,
+			   "PASS: the engine copied the framebuffer into texture memory (%s, byte rotation %u)\n",
+			   best_flip ? "row-flipped" : "top-origin", best_rot);
+	else if (still_poison == tex_texels)
+		seq_puts(m, "FAIL: the texture is entirely poison -- the packet moved nothing\n");
+	else
+		seq_puts(m, "FAIL: the texture changed but does not match the source rectangle\n");
+	seq_puts(m,
+		 "NOTE: the readback path reads Cougar 0 only, so this does not prove both replicas\n");
+	ret = 0;
+out:
+	kvfree(fill);
+	kvfree(fb);
+	kvfree(tex);
+	return ret;
+}
+
 
 /*
  * ABI 1.45: one in-framebuffer rectangle copy -- the vendor's ICDCopyPixels

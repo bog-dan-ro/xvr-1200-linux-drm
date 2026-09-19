@@ -376,6 +376,11 @@ module_param_named(unwedge, param_unwedge, int, 0644);
 MODULE_PARM_DESC(unwedge,
 	"lab only, default 0: 1=wildcat_recover clears the wedge latch and re-tests (does the silicon actually recover?), 0=report only");
 
+static int param_texcopy_probe;
+module_param_named(texcopy_probe, param_texcopy_probe, int, 0444);
+MODULE_PARM_DESC(texcopy_probe,
+	"1=allow the W2.5 framebuffer-to-texture copy probe at debugfs wildcat_texcopy_probe; 0=refuse (default). It writes only its own texture allocation, but it does submit an unproven command packet to the engine.");
+
 int param_msaa_probe;
 module_param_named(msaa_probe, param_msaa_probe, int, 0444);
 MODULE_PARM_DESC(msaa_probe,
@@ -6006,6 +6011,37 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static int wildcat_debugfs_texcopy_probe(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	const u32 tex_w = 128, tex_h = 128;
+	u32 blocks, logical = 0, address;
+	int ret;
+
+	if (!READ_ONCE(param_texcopy_probe))
+		return -EPERM;
+	blocks = wc3d_tex_rgba8_target_blocks(DRM_WILDCAT_TEX_TARGET_2D,
+					      tex_w, tex_h, 1);
+	mutex_lock(&wc->dma_mutex);
+	if (!wc_tex_pool_ready(wc)) {
+		mutex_unlock(&wc->dma_mutex);
+		seq_puts(m, "texture pool not ready\n");
+		return -EOPNOTSUPP;
+	}
+	ret = wc_tex_pool_take(wc, blocks, -1, &logical);
+	if (ret) {
+		mutex_unlock(&wc->dma_mutex);
+		seq_printf(m, "texture allocation failed (%d)\n", ret);
+		return ret;
+	}
+	address = wc_tex_encode_address(wc, logical);
+	ret = wc_texcopy_probe_run(m, wc, address, tex_w, tex_h);
+	wc_tex_pool_give(wc, logical, blocks);
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
@@ -6308,6 +6344,7 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_state", wildcat_debugfs_state, 0 },
 	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
 	{ "wildcat_msaa_probe", wildcat_debugfs_msaa_probe, 0 },
+	{ "wildcat_texcopy_probe", wildcat_debugfs_texcopy_probe, 0 },
 	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
 	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
 	{ "wildcat_recover", wildcat_debugfs_recover, 0 },

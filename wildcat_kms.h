@@ -78,6 +78,7 @@
 #include "wildcat_regs.h"
 #include "wildcat_drm.h"
 #include "wildcat_3d_bootstrap.h"
+#include "wildcat_texcopy_probe.h"
 #include "wildcat_scanout.h"
 
 struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size);
@@ -1041,6 +1042,11 @@ int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			       u32 width, u32 height, u32 *out);
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
+/* W2.5 lab probe: run the engine-side framebuffer-to-texture copy and report
+ * whether it moved the right pixels.  Behind texcopy_probe=1 and a named
+ * debugfs read; caller holds dma_mutex and owns the texture allocation. */
+int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
+			 u32 address, u32 tex_w, u32 tex_h);
 /* ABI 1.45: one in-framebuffer rectangle copy through the ordered engine
  * FIFO (the ICDCopyPixels frame); coordinates are top-origin device rows.
  * Caller holds dma_mutex, has retired any fast-clear tag and drained the
