@@ -190,6 +190,21 @@ if [ "${SCENE:-1}" = "1" ]; then
 		echo "### wc3dscene produced no result line -- see /tmp/gate_scene_$TAG.log"
 fi
 
+# The accelerated Wayland client, also X down: the compositor takes KMS.  This
+# is the only arm that exercises the render node end to end, and the only one
+# that would have caught a path reporting native draws while submitting none.
+if [ "${WAYLAND:-1}" = "1" ]; then
+	echo
+	echo "### wcwaylandgl (X down, render node under a compositor)"
+	log=/tmp/gate_wcwaylandgl_arm_$TAG.log
+	if ! /root/wildcat/probe/run_wcwaylandgl.sh "$TAG" >"$log" 2>&1; then
+		echo "### GATE FAILED: wcwaylandgl -- see $log"
+		tail -12 "$log"
+		exit 1
+	fi
+	tail -3 "$log"
+fi
+
 x_up
 
 # ---------------------------------------------------------------------------

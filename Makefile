@@ -248,7 +248,12 @@ GL_TEST_LIBS    := -ldrm -lgbm -lEGL -lGL -lm
 # Plain GLX + Xlib, so they need neither libdrm nor GBM.
 GLX_BENCHES     := matrix_square_rotating planet_asteroid_belt_bench glwcpace
 GLX_BENCH_LIBS  := -lGL -lX11 -lXrandr -lm
-TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS) $(GLX_BENCHES)))
+# Wayland EGL clients.  Their xdg-shell glue is wayland-scanner output, so it is
+# generated on the target at deploy time rather than committed; the protocol XML
+# comes from wayland-protocols.  gaterun.sh runs these under a compositor with X
+# down, so they are not part of run-suite.sh's tiers either.
+WAYLAND_TESTS   := wcwaylandgl
+TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS) $(GLX_BENCHES) $(WAYLAND_TESTS)))
 TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h \
 		   wildcat_cougar_regs.h
 
@@ -271,7 +276,20 @@ test-deploy:
 		for t in $(GLX_BENCHES); do \
 			gcc -O2 -Wall -Wextra -std=c99 -o $$t tests/$$t.c \
 			    $(GLX_BENCH_LIBS) || exit 1; \
-		done && echo "test binaries rebuilt"'
+		done && \
+		if pkg-config --exists wayland-client wayland-egl wayland-protocols; then \
+			xml=$$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml && \
+			wayland-scanner client-header $$xml tests/xdg-shell-client-protocol.h && \
+			wayland-scanner private-code $$xml tests/xdg-shell-protocol.c && \
+			for t in $(WAYLAND_TESTS); do \
+				gcc -O2 -Wall -Itests -o $$t tests/$$t.c \
+				    tests/xdg-shell-protocol.c \
+				    $$(pkg-config --cflags --libs wayland-client wayland-egl egl gl) \
+				    || exit 1; \
+			done; \
+		else \
+			echo "wayland-protocols absent: $(WAYLAND_TESTS) not built"; \
+		fi && echo "test binaries rebuilt"'
 
 test-depth: test-deploy
 	ssh $(SSH_OPTS) $(BLADE) '/root/wildcat/tests/run-suite.sh depth'
