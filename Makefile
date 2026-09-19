@@ -25,11 +25,51 @@ else
 # KDIR= pointing at the running kernel -- must not inherit a sparc64 cross
 # toolchain that either is not installed or is not what the kernel was built
 # with.  `make KDIR=/lib/modules/$(uname -r)/build` therefore just works.
-DEV_KDIR      := $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101
+# Cross-build objdir.  Overridable, and the default is deliberately left alone
+# because other things in this tree expect it:
+#
+#   make DEV_KDIR=$(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101-smp-blade
+#
+# WHICH ONE YOU WANT depends on what the module is for.  The objdir's release
+# string is stamped into every module and a mismatch is refused outright:
+#
+#   wildcat_kms: version magic '6.12.101-blade SMP mod_unload '
+#                should be '6.12.101-smp-blade SMP mod_unload '
+#
+# The default below is configured CONFIG_LOCALVERSION="-blade" and predates
+# several of the packaged kernel's options (AUTOFS_FS, CGROUP_PIDS, I2C_CHARDEV,
+# FB_XVR500 off), so it compiles but the blade will NOT load the result.  It is
+# fine for a compile test and is what the rest of this tree is set up around.
+#
+# To build something the blade can actually load, override DEV_KDIR with an
+# objdir configured as the kernel that boots there.  Build one like this:
+#
+#   cp <blade>:/boot/config-6.12.101-smp-blade <objdir>/.config
+#   make -C linux-6.12.101 O=<objdir> ARCH=sparc CROSS_COMPILE=sparc64-linux-gnu- \
+#        LOCALVERSION= olddefconfig modules_prepare
+#   scp <blade>:/usr/src/linux-headers-6.12.101-smp-blade/Module.symvers <objdir>/
+#
+# Building on the blade itself against its own headers works too and needs no
+# objdir at all -- see the KDIR note below.
+#
+# This went unnoticed for weeks because the vermagic is compiled into a hidden
+# .module-common.o in THIS directory and incremental builds reuse it, so modules
+# kept loading with a stamp the tree no longer produced.  The first `make clean`
+# exposed it.  Check the artefact, not the build:
+#
+#   strings wildcat_kms.ko | grep ^vermagic=
+#
+DEV_KDIR      ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101
 KDIR          ?= $(DEV_KDIR)
 ifeq ($(KDIR),$(DEV_KDIR))
 ARCH          ?= sparc
 CROSS_COMPILE ?= sparc64-linux-gnu-
+# SET (to empty), not left unset, and passed to the kernel's make rather than
+# exported: scripts/setlocalversion appends the scm suffix when LOCALVERSION is
+# unset, and linux-6.12.101 carries the execmem fix uncommitted, so the release
+# would become ...-dirty and the module refused for the same reason as above.
+# Nothing else in this Makefile, and nothing DKMS or debian/rules runs, sees it.
+KBUILD_LOCALVER := LOCALVERSION=
 endif
 # Pass ARCH/CROSS_COMPILE only when they have a value.  Handing the kernel
 # `ARCH=` explicitly is not the same as leaving it unset: it beats the kernel
@@ -65,10 +105,10 @@ MESA_UAPI     := ../mesa/include/drm-uapi/wildcat_drm.h
 MESA_DRM      := ../mesa/src/gallium/drivers/wildcat/wildcat_drm.h
 
 all:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) $(KBUILD_LOCALVER) modules
 
 clean:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) clean
+	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) $(KBUILD_LOCALVER) clean
 	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE) \
 		$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE)
 
