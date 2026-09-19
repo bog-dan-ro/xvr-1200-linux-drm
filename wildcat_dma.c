@@ -4380,7 +4380,7 @@ static u32 wc_tex_cougar_mask(struct wildcat_device *wc)
  */
 static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 				u32 width, u32 height, u32 depth,
-				u32 address, const void *texels)
+				u32 address, u32 load_mask, const void *texels)
 {
 	const u8 *src = texels;
 	u64 left = (u64)width * height * depth * 4;
@@ -4398,7 +4398,7 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 						     WC3D_TEX_UPLOAD_HDR_WORDS,
 						     target, width, height,
 						     depth, address,
-						     wc_tex_cougar_mask(wc),
+						     load_mask,
 						     wc_tex_cougar_mask(wc),
 						     chunk / sizeof(__le32),
 						     &cmd_words);
@@ -4497,7 +4497,7 @@ static int wc_tex_copy_locked(struct wildcat_device *wc, u32 address,
 
 static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 				  u32 width, u32 height, u32 depth,
-				  u32 address, void *out)
+				  u32 address, u32 cougar, void *out)
 {
 	__le32 *cmd = (__le32 *)((u8 *)wc->dmabuf + WC_TEX_CMD_OFFSET);
 	u8 *data = (u8 *)wc->dmabuf + WC_TEX_READ_DATA_OFFSET;
@@ -4520,12 +4520,14 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 		return -E2BIG;
 	close = (__le32 *)((u8 *)wc->dmabuf + close_offset);
 
-	/* readMask is 1 for the bounded case: Cougar 0 owns the allocation and
-	 * is the one read back (findings p3_texture_word_level_spec section 3). */
+	/* Cougar 0 owns the allocation and is the one the ABI reads back
+	 * (findings p3_texture_word_level_spec section 3).  The parameter exists
+	 * so the W2.5 probe can read the OTHER replica and show the mirroring,
+	 * which is the half that packet's transform is inferred from. */
 	ret = wc_3d_build_tex_readback(cmd,
 				       WC_TEX_READ_DATA_OFFSET / sizeof(__le32),
-				       target, width, height, depth, address, 0,
-				       &cmd_words);
+				       target, width, height, depth, address,
+				       cougar, &cmd_words);
 	if (ret)
 		return ret;
 	ret = wc_3d_build_tex_close(close, WC3D_TEX_CLOSE_WORDS, &close_words);
@@ -4686,8 +4688,8 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 	wc_write_gsr(wc, wc->gsr_main);
 	ret = upload ?
 		wc_tex_upload_locked(wc, target, width, height, depth, address,
-				     buffer) :
-		wc_tex_readback_locked(wc, target, width, height, depth, address,
+				     wc_tex_cougar_mask(wc), buffer) :
+		wc_tex_readback_locked(wc, target, width, height, depth, address, 0,
 				       buffer);
 out:
 	mutex_unlock(&wc->dma_mutex);
@@ -5875,7 +5877,9 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	const struct wc3d_target *t = &wc->context3d.target;
 	size_t tex_texels = (size_t)tex_w * tex_h;
 	size_t rect_texels = (size_t)w * h;
-	u32 *tex = NULL, *fb = NULL, *fill = NULL;
+	u32 *tex = NULL, *fb = NULL, *fill = NULL, *mirror = NULL;
+	u32 mirror_diff = 0, control_diff = 0;
+	bool mirror_ok = false, control_ok = false;
 	u32 still_poison = 0, match[4][2] = { { 0 } };
 	u32 match_top = 0, match_flip = 0;
 	unsigned int best_rot = 0, best_flip = 0, k;
@@ -5894,9 +5898,10 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 		return -EINVAL;
 
 	tex = kvmalloc_array(tex_texels, sizeof(u32), GFP_KERNEL);
+	mirror = kvmalloc_array(tex_texels, sizeof(u32), GFP_KERNEL);
 	fb = kvmalloc_array(rect_texels, sizeof(u32), GFP_KERNEL);
 	fill = kvmalloc_array(tex_texels, sizeof(u32), GFP_KERNEL);
-	if (!tex || !fb || !fill) {
+	if (!tex || !mirror || !fb || !fill) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -5935,12 +5940,52 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 			 "source is a private target: cannot paint it from the 2D engine, using its current contents\n");
 	}
 
-	/* Poison first: "the engine wrote nothing" must not look like black. */
+	/*
+	 * Poison first, so "the engine wrote nothing" cannot look like black --
+	 * and poison each replica DIFFERENTLY, which is the control for the
+	 * mirroring check below.  "Cougar 1 equals Cougar 0" proves nothing if
+	 * the readback's replica selector is ignored and both reads return the
+	 * same replica; a distinct fill per replica is what makes the selector
+	 * demonstrably work before the result is believed.
+	 */
 	memset(fill, WC_POISON_BYTE, tex_texels * sizeof(u32));
 	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
-				   1, address, fill);
+				   1, address, 1, fill);
 	if (ret) {
-		seq_printf(m, "poison upload failed (%d)\n", ret);
+		seq_printf(m, "poison upload to Cougar 0 failed (%d)\n", ret);
+		goto out;
+	}
+	memset(fill, WC_TEXCOPY_POISON2_BYTE, tex_texels * sizeof(u32));
+	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
+				   1, address, 2, fill);
+	if (ret) {
+		seq_printf(m, "poison upload to Cougar 1 failed (%d)\n", ret);
+		goto out;
+	}
+	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
+				     tex_h, 1, address, 0, tex);
+	if (!ret)
+		ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D,
+					     tex_w, tex_h, 1, address, 1, mirror);
+	if (ret) {
+		seq_printf(m, "control readback failed (%d)\n", ret);
+		goto out;
+	}
+	for (r = 0; r < tex_texels; r++)
+		if (mirror[r] != tex[r])
+			control_diff++;
+	control_ok = (control_diff == tex_texels);
+	seq_printf(m,
+		   "control: per-replica poison %08x / %08x differs in %u of %zu texels%s\n",
+		   tex[0], mirror[0], control_diff, tex_texels,
+		   control_ok ? " -- the replica selector works" :
+				" -- SELECTOR SUSPECT, the mirroring result below is not evidence");
+	/* Restore the uniform poison both replicas started from. */
+	memset(fill, WC_POISON_BYTE, tex_texels * sizeof(u32));
+	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
+				   1, address, wc_tex_cougar_mask(wc), fill);
+	if (ret) {
+		seq_printf(m, "poison restore failed (%d)\n", ret);
 		goto out;
 	}
 
@@ -5959,10 +6004,30 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	}
 
 	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
-				     tex_h, 1, address, tex);
+				     tex_h, 1, address, 0, tex);
 	if (ret) {
 		seq_printf(m, "texture readback failed (%d)\n", ret);
 		goto out;
+	}
+
+	/*
+	 * The mirrored half.  A texture must be present in BOTH Cougars to be
+	 * sampled, while the colour target it came from is split across them, so
+	 * "the copy performed the split-to-mirrored transform" is the claim that
+	 * actually matters -- and reading only Cougar 0 cannot support it.
+	 */
+	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
+				     tex_h, 1, address, 1, mirror);
+	if (ret) {
+		seq_printf(m, "second-replica readback failed (%d); mirroring unproven\n",
+			   ret);
+		mirror_ok = false;
+		ret = 0;
+	} else {
+		mirror_ok = true;
+		for (r = 0; r < tex_texels; r++)
+			if (mirror[r] != tex[r])
+				mirror_diff++;
 	}
 
 	for (r = 0; r < tex_texels; r++)
@@ -6050,12 +6115,23 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 		seq_puts(m, "FAIL: the texture is entirely poison -- the packet moved nothing\n");
 	else
 		seq_puts(m, "FAIL: the texture changed but does not match the source rectangle\n");
-	seq_puts(m,
-		 "NOTE: the readback path reads Cougar 0 only, so this does not prove both replicas\n");
+	if (!mirror_ok)
+		seq_puts(m, "MIRROR: not read; the second replica is unproven\n");
+	else if (mirror_diff)
+		seq_printf(m,
+			   "MIRROR FAIL: Cougar 1 differs from Cougar 0 in %u of %zu texels -- the copy did NOT mirror\n",
+			   mirror_diff, tex_texels);
+	else if (!control_ok)
+		seq_puts(m,
+			 "MIRROR INCONCLUSIVE: the replicas match, but the control did not show the selector distinguishes them\n");
+	else
+		seq_puts(m,
+			 "MIRROR PASS: Cougar 1 is identical to Cougar 0, and the control proved the selector distinguishes them\n");
 	ret = 0;
 out:
 	kvfree(fill);
 	kvfree(fb);
+	kvfree(mirror);
 	kvfree(tex);
 	return ret;
 }

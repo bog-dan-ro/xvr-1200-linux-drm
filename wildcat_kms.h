@@ -840,6 +840,10 @@ extern int param_lifecycle;
 /* The driver's own poison for buffers it expects the engine to overwrite. */
 #define WC_POISON_BYTE		0xa5
 #define WC_POISON_WORD		0xa5a5a5a5u
+/* A second, distinct poison: the W2.5 probe fills the two Cougar replicas with
+ * different bytes to prove the readback's replica selector actually selects,
+ * before believing "the replicas are identical". */
+#define WC_TEXCOPY_POISON2_BYTE	0x5c
 
 #define WC_MARK_CLEAR	0x00	/* clean shutdown; board believed sane */
 #define WC_MARK_ACTIVE	0x5a	/* driving the engine right now */
