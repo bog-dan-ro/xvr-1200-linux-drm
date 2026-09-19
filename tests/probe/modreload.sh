@@ -38,6 +38,16 @@ if dmesg | grep -q "engine wedged"; then
 fi
 flock -n /var/lock/wildcat-bench.lock true || { echo "REFUSED: the bench lock is held"; exit 1; }
 
+# Serial logging off, always.  This console is 9600 baud: a single WARN backtrace
+# is ~2 s of printk, which wrecks any timing taken across it and is a suspected
+# route into the ring wedge (findings/phase4_memory_dma/
+# ring_wedge_nextcb_equals_curcb_2026-09-19.md).  The boot command line keeps
+# ignore_loglevel on purpose, to preserve early Oops capture; this turns it off for
+# the working session only, and says so rather than leaving it to memory.
+echo N > /sys/module/printk/parameters/ignore_loglevel 2>/dev/null || true
+dmesg -n 1 2>/dev/null || true
+echo "### serial logging off for this session (ignore_loglevel=N, console level 1)"
+
 echo "### module now: $(cat /sys/module/wildcat_kms/srcversion 2>/dev/null || echo none); file: $(modinfo -F srcversion $KO)"
 sync
 pkill -x Xorg 2>/dev/null || true
