@@ -126,6 +126,7 @@ group_drm() {
 	# dumb BOs, display selection or native DRAW submission.
 	reg wcrendernode 30 ./wcrendernode
 	reg wcrendertarget 30 ./wcrendertarget
+	reg wcrendersubmit 30 ./wcrendersubmit
 	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
 	# and restoration of the framebuffer that was active before the test.
 	reg wcvblank     30  ./wcvblank

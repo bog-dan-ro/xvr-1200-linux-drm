@@ -613,7 +613,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		    wc->context3d.private_target.valid) {
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
 					  DRM_WILDCAT_FEATURE_ACCUM |
-					  DRM_WILDCAT_FEATURE_RENDER_TARGET;
+					  DRM_WILDCAT_FEATURE_RENDER_TARGET |
+					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT;
 		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
@@ -3737,6 +3738,26 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	if (READ_ONCE(wc->context3d.msaa_active) &&
 	    READ_ONCE(wc->context3d.msaa_owner) != file)
 		return -EBUSY;
+	/*
+	 * ABI 1.58.  A render node may DRAW and FINISH; the rest of this
+	 * ioctl is not safe to hand it, and the reasons are specific:
+	 *
+	 *   CLEAR falls through to wc_2d_op() when the context is not
+	 *     double buffered -- which is always, for an explicit target --
+	 *     and that path has no ownership gate at all: it would clear the
+	 *     whole screen.  A render client clears with
+	 *     DRM_IOCTL_WILDCAT_CLEAR, which is gated.
+	 *   DOUBLE_BUFFER changes scanout buffering, which is device-global.
+	 *   SWAP can select the displayed IMAGE, i.e. present.
+	 *
+	 * DRAW needs no special case here because wc_3d_submit() already
+	 * runs wc_3d_display_write_allowed_locked(), and FINISH has no
+	 * destination -- it drains and publishes a sequence.
+	 */
+	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
+	    a->op != DRM_WILDCAT_SUBMIT_DRAW &&
+	    a->op != DRM_WILDCAT_SUBMIT_FINISH)
+		return -EACCES;
 
 	switch (a->op) {
 	case DRM_WILDCAT_SUBMIT_DRAW:
@@ -5303,11 +5324,14 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,
 			  DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl, DRM_AUTH),
-	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_SUBMIT, wildcat_submit_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_WAIT, wildcat_wait_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_COPY, wildcat_copy_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,

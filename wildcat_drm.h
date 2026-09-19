@@ -9,7 +9,12 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	57	/* ABI 1.57: file-owned serialized colour
+#define DRM_WILDCAT_ABI_MINOR	58	/* ABI 1.58: a render node may submit native
+					 * DRAW and FINISH, and use WAIT and TEXTURE,
+					 * bounded by the target it owns and bound
+					 * (FEATURE_RENDER_SUBMIT).  SWAP, CLEAR and
+					 * DOUBLE_BUFFER stay refused to it.
+					 * ABI 1.57: file-owned serialized colour
 					 * render-target objects (FEATURE_RENDER_TARGET).
 					 * ABI 1.56: render-safe file-owned shmem
 					 * GEM create/map-offset ioctls plus PRIME
@@ -577,6 +582,24 @@
  * WAIT and native DRAW remain unavailable to render nodes in this increment.
  */
 #define DRM_WILDCAT_FEATURE_RENDER_TARGET	(1ULL << 43)
+/*
+ * ABI 1.58.  A render-node file may issue DRM_IOCTL_WILDCAT_SUBMIT with
+ * DRM_WILDCAT_SUBMIT_DRAW or _FINISH, and may use WAIT and TEXTURE.
+ *
+ * DRAW is bounded by the same gate CLEAR uses: wc_3d_display_write_allowed()
+ * gives a render file no destination but an explicit private target that the
+ * same drm_file bound through the ABI 1.57 object interface, and the command
+ * validator resolves every sampler address through the caller's own texture
+ * allocations.  FINISH has no destination at all -- it drains and publishes a
+ * sequence.
+ *
+ * SWAP, CLEAR and DOUBLE_BUFFER remain refused to a render node, and that is
+ * not conservatism: SUBMIT_CLEAR falls through to the 2D engine, which has no
+ * ownership gate and would clear the whole screen; DOUBLE_BUFFER changes
+ * scanout buffering; SWAP can present.  A render client clears through
+ * DRM_IOCTL_WILDCAT_CLEAR, which is gated.
+ */
+#define DRM_WILDCAT_FEATURE_RENDER_SUBMIT	(1ULL << 44)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
