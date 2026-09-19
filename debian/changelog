@@ -1,3 +1,14 @@
+xvr-1200-linux-drm (1.60-1) unstable; urgency=medium
+
+  * ABI 1.60: a render target can be named by a GEM object
+    (RENDER_TARGET_ATTACH_GEM) and copied into another file's texture by the
+    engine (DRM_IOCTL_WILDCAT_TEXCOPY, FEATURE_TEXCOPY).  This is the
+    accelerated composition transport: the alternative reads the target back
+    into a shared buffer and has the consumer upload it again, which measured
+    ~8 Mpixel/s and put 88% of a compositor's CPU in pixel unpacking.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 21:55:00 +0300
+
 xvr-1200-linux-drm (1.59-1) unstable; urgency=medium
 
   * ABI 1.59: a render node's own render target now coexists with a display
