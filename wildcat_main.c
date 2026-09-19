@@ -5537,6 +5537,40 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->context3d.fastclear_owner,
 		   (unsigned long long)wc->context3d.fastclear_auto_skipped,
 		   wc->context3d.fastclear_draw_retired);
+	/* The two live destinations and which one is programmed: a draw that
+	 * lands in neither the caller's target nor the scanout is answered here
+	 * rather than by inference.  docs/12-buffers-and-presentation.md 12.2.6 */
+	seq_printf(m,
+		   "target programmed %s owner=%s%s\n",
+		   wc->context3d.explicit_programmed ? "explicit" : "shared",
+		   wc->context3d.target_owner ? "held" : "none",
+		   wc->context3d.target_owner_render_node ? " (render node)" : "");
+	seq_printf(m,
+		   "  shared   %ux%u base +%08x percougar +%08x colour %08x clear %08x expl=%u\n",
+		   wc->context3d.shared_target.width,
+		   wc->context3d.shared_target.height,
+		   wc->context3d.shared_target.global_byte_offset,
+		   wc->context3d.shared_target.per_cougar_byte_offset,
+		   wc->context3d.shared_target.color_mode,
+		   wc->context3d.shared_target.clear_mode,
+		   wc->context3d.shared_target.explicit_base);
+	seq_printf(m,
+		   "  explicit %ux%u base +%08x percougar +%08x colour %08x clear %08x expl=%u\n",
+		   wc->context3d.explicit_target.width,
+		   wc->context3d.explicit_target.height,
+		   wc->context3d.explicit_target.global_byte_offset,
+		   wc->context3d.explicit_target.per_cougar_byte_offset,
+		   wc->context3d.explicit_target.color_mode,
+		   wc->context3d.explicit_target.clear_mode,
+		   wc->context3d.explicit_target.explicit_base);
+	seq_printf(m,
+		   "  current  %ux%u base +%08x percougar +%08x colour %08x clear %08x expl=%u\n",
+		   wc->context3d.target.width, wc->context3d.target.height,
+		   wc->context3d.target.global_byte_offset,
+		   wc->context3d.target.per_cougar_byte_offset,
+		   wc->context3d.target.color_mode,
+		   wc->context3d.target.clear_mode,
+		   wc->context3d.target.explicit_base);
 	seq_printf(m, "double_buffered   %u\n", wc->context3d.double_buffered);
 	seq_printf(m, "display_image     %u\n", wc->context3d.display_image);
 	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
