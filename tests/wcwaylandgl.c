@@ -254,5 +254,80 @@ int main(int argc, char **argv)
       wl_display_dispatch_pending(display);
    }
    printf("PASS: %d frames swapped\n", frames);
+
+   /*
+    * Frames swapped and draws counted are not the same as the right image, and
+    * for a long time nobody here had compared a single pixel.  Render one
+    * deterministic frame and read it back: flat green triangle on black, with
+    * the readback going through the engine's ordered chain -- which on a
+    * render node reads the target this file bound and nothing else.
+    */
+   {
+      unsigned char centre[4] = {0}, corner[4] = {0};
+      int bad = 0;
+
+      glViewport(0, 0, 256, 256);
+      glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
+      glBegin(GL_TRIANGLES);
+      glColor3f(0.0f, 1.0f, 0.0f);
+      glVertex2f(-0.6f, -0.5f);
+      glVertex2f(0.6f, -0.5f);
+      glVertex2f(0.0f, 0.6f);
+      glEnd();
+      glFinish();
+
+      /* (128,100) is well inside the triangle; (8,248) is outside every edge. */
+      glReadPixels(128, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, centre);
+      glReadPixels(8, 248, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+
+      /*
+       * When a probe point disagrees, print the frame rather than reason about
+       * it: one whole-buffer read, reduced to a coarse map, says at once
+       * whether the triangle is absent, displaced or the wrong colour.
+       */
+      if (getenv("WCWL_MAP")) {
+         unsigned char *buf = malloc(256 * 256 * 4);
+
+         if (buf) {
+            int gy, gx;
+
+            glReadPixels(0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+            printf("frame map (row 0 = top, '#' green, '.' black, '?' other):\n");
+            for (gy = 15; gy >= 0; gy--) {
+               printf("  ");
+               for (gx = 0; gx < 16; gx++) {
+                  const unsigned char *px =
+                     buf + (((size_t)gy * 16 + 8) * 256 + gx * 16 + 8) * 4;
+                  char c = '?';
+
+                  if (px[1] > 200 && px[0] < 40 && px[2] < 40)
+                     c = '#';
+                  else if (px[0] < 40 && px[1] < 40 && px[2] < 40)
+                     c = '.';
+                  putchar(c);
+               }
+               putchar('\n');
+            }
+            free(buf);
+         }
+      }
+
+      if (centre[0] > 40 || centre[1] < 200 || centre[2] > 40) {
+         printf("FAIL: inside the triangle reads %u,%u,%u, wanted green\n",
+                centre[0], centre[1], centre[2]);
+         bad = 1;
+      }
+      if (corner[0] > 40 || corner[1] > 40 || corner[2] > 40) {
+         printf("FAIL: outside the triangle reads %u,%u,%u, wanted black\n",
+                corner[0], corner[1], corner[2]);
+         bad = 1;
+      }
+      if (bad)
+         return 1;
+      printf("PASS: pixels verified -- inside %u,%u,%u  outside %u,%u,%u\n",
+             centre[0], centre[1], centre[2],
+             corner[0], corner[1], corner[2]);
+   }
    return 0;
 }
