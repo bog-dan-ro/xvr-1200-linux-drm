@@ -150,6 +150,38 @@ int main(int argc, char **argv)
 	else
 		printf("PASS: FINISH submission accepted (ABI 1.58)\n");
 
+	/*
+	 * ABI 1.59: READBACK is reachable from a render node, but ONLY for a
+	 * target it bound itself.  Nothing is bound here, so the shared target
+	 * is what a successful read would return -- and that is the screen.
+	 * This asserts the refusal, which is the whole reason the ioctl could
+	 * be opened at all.
+	 */
+	{
+		struct drm_wildcat_readback readback = {0};
+		uint32_t pixels[4];
+
+		readback.size = sizeof(readback);
+		readback.x = 0;
+		readback.y = 0;
+		readback.width = 2;
+		readback.height = 2;
+		readback.data = (uintptr_t)pixels;
+		readback.data_size = sizeof(pixels);
+		errno = 0;
+		ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_READBACK, &readback);
+		error = errno;
+		if (!ret)
+			fail("READBACK of the shared target succeeded on a "
+			     "render node -- that is screen capture");
+		else if (error != EACCES)
+			fail("READBACK without a bound target refused, but not "
+			     "with EACCES");
+		else
+			printf("PASS: READBACK without a bound target refused: "
+			       "%s (%d) (ABI 1.59)\n", strerror(error), error);
+	}
+
 	submit.op = DRM_WILDCAT_SUBMIT_SWAP;
 	errno = 0;
 	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);

@@ -614,7 +614,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
 					  DRM_WILDCAT_FEATURE_ACCUM |
 					  DRM_WILDCAT_FEATURE_RENDER_TARGET |
-					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT;
+					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT |
+					  DRM_WILDCAT_FEATURE_RENDER_COEXIST;
 		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
@@ -3583,7 +3584,10 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	int ret;
 
 	mutex_lock(&wc->dma_mutex);
-	target = wc->context3d.target;
+	/* The caller's own destination, not whichever is programmed right now:
+	 * another file may hold the engine between here and wc_3d_submit(),
+	 * which re-selects under the same generation. */
+	target = *wc_3d_target_for_locked(wc, file);
 	target_generation = wc->context3d.target_generation;
 	validation.msaa_visual =
 		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
@@ -5088,6 +5092,23 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
+	/*
+	 * ABI 1.59.  A render node reads back only an explicit target it bound
+	 * itself: the shared target is the screen, and handing its contents to
+	 * an unauthenticated client is screen capture.  The owner check below
+	 * then covers every file, and depth and stencil stay out of an explicit
+	 * target's reach for both.
+	 */
+	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
+	    wc->context3d.target_owner != file) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EACCES;
+	}
+	ret = wc_3d_select_target_locked(wc, file);
+	if (ret) {
+		mutex_unlock(&wc->dma_mutex);
+		return ret;
+	}
 	if (!wc->context3d.target.valid) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EOPNOTSUPP;
@@ -5263,18 +5284,18 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	if (!dst_w || !dst_h)
 		return -EINVAL;
 	mutex_lock(&wc->dma_mutex);
-	if (!wc->context3d.target.valid) {
-		mutex_unlock(&wc->dma_mutex);
-		return -EOPNOTSUPP;
-	}
-	if (wc->context3d.target.explicit_base &&
-	    wc->context3d.target_owner != file) {
-		mutex_unlock(&wc->dma_mutex);
-		return -EOPNOTSUPP;
-	}
 	if (!wc_3d_display_write_allowed_locked(wc, file)) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EBUSY;
+	}
+	ret = wc_3d_select_target_locked(wc, file);
+	if (ret) {
+		mutex_unlock(&wc->dma_mutex);
+		return ret;
+	}
+	if (!wc->context3d.target.valid) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EOPNOTSUPP;
 	}
 	/* Resolve an authorized owner's tag only after ownership is checked. */
 	wc_3d_fastclear_retire_locked(wc);
@@ -5332,7 +5353,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_COPY, wildcat_copy_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,
 			  DRM_MASTER),
@@ -5429,7 +5451,13 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 			mutex_lock(&wc->dma_mutex);
 			if (wc->context3d.target_owner == file) {
 				wc->context3d.target_owner = NULL;
-				wc->context3d.target = wc->context3d.display_target;
+				wc->context3d.target_owner_render_node = false;
+				/* The shared descriptor, which is the display
+				 * target only when that is what unbound files
+				 * draw into; no boundary is possible here. */
+				wc->context3d.explicit_programmed = false;
+				wc->context3d.target =
+					wc->context3d.shared_target;
 				wc->context3d.target_generation++;
 			}
 			wc->bound_render_target = NULL;

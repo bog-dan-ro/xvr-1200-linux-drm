@@ -1655,6 +1655,9 @@ int wc_2d_op(struct wildcat_device *wc, struct drm_file *submit_file,
 	 * legacy clear arm, and a hidden lease owns IMAGE1.  Check before
 	 * touching an owner's fast-clear tag; see
 	 * docs/12-buffers-and-presentation.md section 12.10.5. */
+	ret = wc_3d_select_shared_locked(wc);
+	if (ret)
+		goto out;
 	if (submit_file &&
 	    (wc->context3d.target.explicit_base ||
 	     wc->context3d.hidden_draw_count ||
@@ -3757,11 +3760,8 @@ const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
  *
  * Caller holds dma_mutex.
  */
-int wc_3d_select_target_locked(struct wildcat_device *wc,
-			       struct drm_file *file)
+static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit)
 {
-	bool want_explicit = wc->context3d.target_owner &&
-			     wc->context3d.target_owner == file;
 	unsigned long irq_flags;
 	u64 seq;
 	int ret;
@@ -3796,8 +3796,31 @@ int wc_3d_select_target_locked(struct wildcat_device *wc,
 		}
 		wc->context3d.explicit_programmed = want_explicit;
 	}
-	wc->context3d.target = *wc_3d_target_for_locked(wc, file);
+	wc->context3d.target = want_explicit ? wc->context3d.explicit_target :
+					       wc->context3d.shared_target;
 	return 0;
+}
+
+int wc_3d_select_target_locked(struct wildcat_device *wc,
+			       struct drm_file *file)
+{
+	return __wc_3d_select_locked(wc, wc->context3d.target_owner &&
+					 wc->context3d.target_owner == file);
+}
+
+/*
+ * Program the shared display target.  SWAP, DOUBLE_BUFFER and the 2D engine
+ * belong to whoever holds the display and can never write a private target, so
+ * they select it outright rather than by file -- and they must select, because
+ * otherwise a render client's descriptor stays programmed under them.  That is
+ * what left DOUBLE_BUFFER refusing with -EOPNOTSUPP on target.explicit_base
+ * after a render client exited.
+ *
+ * Caller holds dma_mutex.
+ */
+int wc_3d_select_shared_locked(struct wildcat_device *wc)
+{
+	return __wc_3d_select_locked(wc, false);
 }
 
 int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
@@ -5027,6 +5050,9 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	ret = wc_3d_select_shared_locked(wc);
+	if (ret)
+		goto out;
 	if (!wc->context3d.double_buffered ||
 	    wc->context3d.target.explicit_base ||
 	    !wc->context3d.target.valid ||
@@ -5404,6 +5430,9 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 		ret = -EIO;
 		goto out;
 	}
+	ret = wc_3d_select_shared_locked(wc);
+	if (ret)
+		goto out;
 	/* A private pbuffer has no second physical image to alternate with. */
 	if (wc->context3d.target.explicit_base || !wc->context3d.target.valid) {
 		ret = -EOPNOTSUPP;
@@ -5596,11 +5625,12 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	if (render_node && !offscreen) {
 		/*
 		 * A render node cannot select the display target, so this is an
-		 * unbind of its own private one.  Ownership is dropped here but
-		 * `explicit_programmed` is left alone: the next operation from
-		 * any file takes the ordering boundary when it selects the
-		 * shared target, which is also how the release path unwinds a
-		 * client that closed mid-frame.
+		 * unbind of its own private one.  Drop ownership and then finish
+		 * the switch here rather than leaving it to the next operation:
+		 * SWAP and DOUBLE_BUFFER do not select a target, so a deferred
+		 * switch left context3d.target holding the explicit descriptor
+		 * and DOUBLE_BUFFER refused with -EOPNOTSUPP on
+		 * target.explicit_base for the next client of the display.
 		 */
 		if (wc->context3d.target_owner != file) {
 			ret = -EACCES;
@@ -5608,6 +5638,9 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		}
 		wc->context3d.target_owner = NULL;
 		wc->context3d.target_owner_render_node = false;
+		ret = wc_3d_select_target_locked(wc, file);
+		if (ret)
+			goto out;
 		generation = ++wc->context3d.target_generation;
 		drm_dbg(&wc->drm, "3D target gen %llu: render node unbound\n",
 			(unsigned long long)generation);

@@ -365,6 +365,10 @@ struct wc_3d_context {
 	/* The explicit offscreen target is one kernel reservation shared by the
 	 * device.  Its binding is therefore exclusive and restored on close. */
 	struct drm_file *target_owner;
+	/* Whether that owner holds a render node.  Such a file can never select
+	 * the display target, so its binding does not bar the presenting file
+	 * from the display one; a primary-node owner still does. */
+	bool target_owner_render_node;
 	/*
 	 * Hardware fast clear (docs/10-fragment-pipeline.md section 10.17).  An
 	 * armed tag means the colour (and optionally
@@ -406,6 +410,19 @@ struct wc_3d_context {
 	u32 msaa_saved_wr_base;
 	struct wc3d_target display_target;
 	struct wc3d_target private_target;
+	/*
+	 * Two destinations can be live at once: `shared_target` is what a file
+	 * that has bound nothing draws into (the display target under a display
+	 * lease, the private pbuffer otherwise), and `explicit_target` is the one
+	 * render-target object `target_owner` bound.  `target` is whichever of
+	 * them is programmed at this instant: wc_3d_select_target_locked() puts
+	 * the submitting file's own descriptor there before its commands are
+	 * built.  With nothing bound the two are the same and no switch occurs.
+	 * See docs/12-buffers-and-presentation.md section 12.2.6.
+	 */
+	struct wc3d_target shared_target;
+	struct wc3d_target explicit_target;
+	bool explicit_programmed;
 	struct wc3d_target target;
 };
 
@@ -965,6 +982,11 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 			   const struct drm_file *file);
+const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
+						  struct drm_file *file);
+int wc_3d_select_target_locked(struct wildcat_device *wc,
+			       struct drm_file *file);
+int wc_3d_select_shared_locked(struct wildcat_device *wc);
 bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 					struct drm_file *file);
 int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file);
