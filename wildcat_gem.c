@@ -10,6 +10,14 @@ struct wc_gem_object {
 	struct drm_gem_shmem_object shmem;
 	/* Read-only to the display code; owns one shmem page pin. */
 	void *scanout_read_map;
+	/*
+	 * ABI 1.60.  The render target this object NAMES, or zero.  The object's
+	 * own pages carry nothing in that case: the pixels stay in VRAM and a
+	 * consumer reaches them with DRM_IOCTL_WILDCAT_TEXCOPY, so what crosses
+	 * the process boundary is a reference rather than memory.  Read and
+	 * written under render_target_mutex.
+	 */
+	u32 rt_cookie;
 };
 
 static struct wc_gem_object *to_wc_gem(struct drm_gem_object *obj)
@@ -156,4 +164,20 @@ out:
 #else
 	return NULL;
 #endif
+}
+
+/*
+ * The render target a GEM object names, or zero.  Caller holds
+ * render_target_mutex; the cookie is validated against the live target list by
+ * the caller, so a destroyed target simply stops resolving.
+ */
+u32 wc_gem_render_target_cookie(struct drm_gem_object *obj)
+{
+	return obj ? to_wc_gem(obj)->rt_cookie : 0;
+}
+
+void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie)
+{
+	if (obj)
+		to_wc_gem(obj)->rt_cookie = cookie;
 }

@@ -615,7 +615,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_ACCUM |
 					  DRM_WILDCAT_FEATURE_RENDER_TARGET |
 					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT |
-					  DRM_WILDCAT_FEATURE_RENDER_COEXIST;
+					  DRM_WILDCAT_FEATURE_RENDER_COEXIST |
+					  DRM_WILDCAT_FEATURE_TEXCOPY;
 		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
@@ -4783,7 +4784,9 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 	int ret = 0;
 
 	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
-	    a->reserved[1] || a->reserved[2] || a->reserved[3])
+	    a->reserved[1] || a->reserved[2])
+		return -EINVAL;
+	if ((a->op == DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM) != !!a->gem_handle)
 		return -EINVAL;
 	if (a->op == DRM_WILDCAT_RENDER_TARGET_CREATE) {
 		if (a->cookie || !a->width || !a->height)
@@ -4848,6 +4851,34 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		if (!ret)
 			wc->bound_render_target = NULL;
 		break;
+	case DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM: {
+		struct drm_gem_object *obj;
+
+		/*
+		 * Name this target by a GEM object so a process holding that
+		 * object's PRIME fd can copy out of it (ABI 1.60).  The object's
+		 * pages stay untouched and meaningless: the pixels never leave
+		 * VRAM, so what is shared is a reference.  The association dies
+		 * with the object, which is why there is no detach.
+		 */
+		iter = wc_render_target_find_locked(wc, a->cookie);
+		if (!iter) {
+			ret = -ENOENT;
+			break;
+		}
+		if (iter->owner != file) {
+			ret = -EACCES;
+			break;
+		}
+		obj = drm_gem_object_lookup(file, a->gem_handle);
+		if (!obj) {
+			ret = -ENOENT;
+			break;
+		}
+		wc_gem_set_render_target_cookie(obj, a->cookie);
+		drm_gem_object_put(obj);
+		break;
+	}
 	case DRM_WILDCAT_RENDER_TARGET_DESTROY:
 		iter = wc_render_target_find_locked(wc, a->cookie);
 		if (!iter) {
@@ -4872,6 +4903,60 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 	mutex_unlock(&wc->render_target_mutex);
 	kfree(target);
 	return ret;
+}
+
+/*
+ * ABI 1.60.  Copy the render target named by an imported GEM handle into one of
+ * this file's textures, with the engine.  See the struct's comment in
+ * wildcat_drm.h for why this exists rather than a readback and re-upload.
+ */
+static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
+				 struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_texcopy *a = data;
+	struct drm_file *src_owner = NULL;
+	struct drm_gem_object *obj;
+	struct wc_render_target *src;
+	u32 cookie;
+
+	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
+	    a->reserved[1] || a->reserved[2] || a->reserved[3])
+		return -EINVAL;
+
+	/*
+	 * The handle is looked up in the CALLER's table, so possession is the
+	 * grant -- the same trust model as a dma-buf, and the reason no
+	 * additional permission check on the source is needed.
+	 */
+	obj = drm_gem_object_lookup(file, a->src_gem_handle);
+	if (!obj)
+		return -ENOENT;
+	mutex_lock(&wc->render_target_mutex);
+	cookie = wc_gem_render_target_cookie(obj);
+	src = cookie ? wc_render_target_find_locked(wc, cookie) : NULL;
+	if (src)
+		src_owner = src->owner;
+	mutex_unlock(&wc->render_target_mutex);
+	drm_gem_object_put(obj);
+	if (!src_owner)
+		return -ENOENT;
+
+	/*
+	 * The destination must be a texture THIS file allocated.  A file can
+	 * only ever sample its own (wc_tex_find), so the copy has nowhere else
+	 * useful to land and one client can never be handed another's texture.
+	 */
+	mutex_lock(&wc->dma_mutex);
+	if (!wc_tex_find(wc, file, a->dst_address)) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EACCES;
+	}
+	mutex_unlock(&wc->dma_mutex);
+
+	return wc_3d_texcopy(wc, file, src_owner, a->dst_address, a->tex_width,
+			     a->tex_height, a->src_x, a->src_y, a->dst_x,
+			     a->dst_y, a->width, a->height);
 }
 
 static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
@@ -5341,6 +5426,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GEM_MMAP_OFFSET, wc_gem_mmap_offset_ioctl,
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_RENDER_TARGET, wildcat_render_target_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_TEXCOPY, wildcat_texcopy_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,

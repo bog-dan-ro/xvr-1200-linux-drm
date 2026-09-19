@@ -4643,6 +4643,93 @@ static int wc_tex_copy_locked(struct wildcat_device *wc, u32 address,
 	return wc_3d_render_finish_locked(wc);
 }
 
+/*
+ * ABI 1.60.  Copy `src_owner`'s render target into a texture `file` owns, with
+ * the engine.
+ *
+ * This is composition without a RAM round trip.  The alternative -- read the
+ * target back into a shared buffer and have the consumer upload it again --
+ * measured ~8 Mpixel/s and put 88% of a compositor's CPU in pixel unpacking,
+ * against ~157 Mpixel/s for the hardware's own fill.  The copy stays in VRAM
+ * and does the split-across-two-Cougars to mirrored transform in silicon, which
+ * is the transform no dma-buf modifier can describe.
+ *
+ * The caller has already established that it may read the source (it holds a
+ * handle the producer attached) and that `address` is its own texture.  What is
+ * enforced here is ordering: the producer's drawing must have landed before it
+ * is read.  See docs/12-buffers-and-presentation.md section 12.2.6 for how the
+ * source target is selected.
+ */
+int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
+		  struct drm_file *src_owner, u32 address, u32 tex_w, u32 tex_h,
+		  u32 src_x, u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h)
+{
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+	if (!w || !h || !tex_w || !tex_h)
+		return -EINVAL;
+	if (dst_x + w < w || dst_y + h < h || src_x + w < w || src_y + h < h)
+		return -EINVAL;
+	if (dst_x + w > tex_w || dst_y + h > tex_h)
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	/* The multisample store re-points the resolver; a copy under it would
+	 * read a surface that is not the one the producer drew. */
+	if (wc->context3d.msaa_active) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = wc_3d_select_target_locked(wc, src_owner);
+	if (ret)
+		goto out;
+	if (!wc->context3d.target.valid) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (src_x + w > wc->context3d.target.width ||
+	    src_y + h > wc->context3d.target.height) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/*
+	 * A drained ring is not a finished frame, so take the production
+	 * boundary explicitly: selection only takes one when it had to switch.
+	 */
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out;
+	/* Materialize a fast-clear tag: the copy reads the colour planes, and a
+	 * tag is not resolved by a texture load. */
+	wc_3d_fastclear_retire_locked(wc);
+	ret = wc_tex_copy_locked(wc, address, tex_w, tex_h, src_x, src_y,
+				 dst_x, dst_y, w, h);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 				  u32 width, u32 height, u32 depth,
 				  u32 address, u32 cougar, void *out)

@@ -984,6 +984,11 @@ bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 			   const struct drm_file *file);
 const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
 						  struct drm_file *file);
+u32 wc_gem_render_target_cookie(struct drm_gem_object *obj);
+void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie);
+int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
+		  struct drm_file *src_owner, u32 address, u32 tex_w, u32 tex_h,
+		  u32 src_x, u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h);
 int wc_3d_select_target_locked(struct wildcat_device *wc,
 			       struct drm_file *file);
 int wc_3d_select_shared_locked(struct wildcat_device *wc);

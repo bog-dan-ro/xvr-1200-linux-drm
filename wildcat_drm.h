@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	59	/* ABI 1.59: a render node's own target coexists
+#define DRM_WILDCAT_ABI_MINOR	60	/* ABI 1.60: a render target can be named by a GEM
+					 * object and copied into another file's texture
+					 * by the engine (FEATURE_TEXCOPY).
+					 * ABI 1.59: a render node's own target coexists
 					 * with a display owner, and it may read that
 					 * target back (FEATURE_RENDER_COEXIST).
 					 * ABI 1.58: a render node may submit native
@@ -619,6 +622,11 @@
  */
 #define DRM_WILDCAT_FEATURE_RENDER_COEXIST	(1ULL << 45)
 /*
+ * ABI 1.60.  DRM_IOCTL_WILDCAT_TEXCOPY, and RENDER_TARGET_ATTACH_GEM to name
+ * the source across processes.  Composition without a RAM round trip.
+ */
+#define DRM_WILDCAT_FEATURE_TEXCOPY		(1ULL << 46)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -768,6 +776,13 @@ struct drm_wildcat_gem_mmap_offset {
 #define DRM_WILDCAT_RENDER_TARGET_BIND		2
 #define DRM_WILDCAT_RENDER_TARGET_UNBIND	3
 #define DRM_WILDCAT_RENDER_TARGET_DESTROY	4
+/*
+ * ABI 1.60.  Name this target by a GEM object, so that a process holding the
+ * object's PRIME fd can ask for DRM_IOCTL_WILDCAT_TEXCOPY out of it.  The
+ * object's own pages are untouched and stay meaningless: what is shared is a
+ * reference, not the pixels, because the pixels never leave VRAM.
+ */
+#define DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM	5
 
 struct drm_wildcat_render_target {
 	__u32 size;		/* = sizeof(struct drm_wildcat_render_target) */
@@ -776,13 +791,50 @@ struct drm_wildcat_render_target {
 	__u32 cookie;		/* out for CREATE; in for other operations */
 	__u32 width;		/* CREATE only */
 	__u32 height;		/* CREATE only */
-	__u32 reserved[4];	/* must be 0 */
+	__u32 gem_handle;	/* ATTACH_GEM only; 0 detaches */
+	__u32 reserved[3];	/* must be 0 */
 };
 
 #define DRM_WILDCAT_RENDER_TARGET	0x0f
 #define DRM_IOCTL_WILDCAT_RENDER_TARGET \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_RENDER_TARGET, \
 		 struct drm_wildcat_render_target)
+
+/*
+ * ABI 1.60.  Copy another process's render target into one of THIS file's
+ * textures, with the engine (the vendor's ICDCopyTexels shape).
+ *
+ * This is the accelerated composition transport.  The alternative -- read the
+ * target back into a shared buffer and have the consumer upload it again -- is
+ * two full-frame trips through system memory per frame, measured at ~8 Mpixel/s
+ * against ~157 Mpixel/s for the hardware's own fill, with 88% of the
+ * compositor's CPU in pixel unpacking.  The copy stays in VRAM and performs the
+ * split-across-two-Cougars to mirrored transform in silicon, which is the one
+ * thing no dma-buf modifier can describe.
+ *
+ * `src_gem_handle` is a handle in the CALLER's table, naming a GEM object the
+ * producer attached its target to; possession of it is the grant, exactly as
+ * for a dma-buf.  `dst_address` must be a texture this file allocated -- a file
+ * can only ever sample its own -- so the copy always lands in the consumer's
+ * own allocation and never exposes one client's texture to another.
+ */
+struct drm_wildcat_texcopy {
+	__u32 size;		/* = sizeof(struct drm_wildcat_texcopy) */
+	__u32 flags;		/* must be 0 */
+	__u32 src_gem_handle;	/* names the producer's render target */
+	__u32 dst_address;	/* a texture allocation owned by this file */
+	__u32 tex_width;	/* the destination texture's dimensions */
+	__u32 tex_height;
+	__u32 src_x, src_y;	/* rectangle in the source target */
+	__u32 dst_x, dst_y;	/* its destination texel */
+	__u32 width, height;
+	__u32 reserved[4];	/* must be 0 */
+};
+
+#define DRM_WILDCAT_TEXCOPY	0x10
+#define DRM_IOCTL_WILDCAT_TEXCOPY \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXCOPY, \
+		 struct drm_wildcat_texcopy)
 
 /*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).
