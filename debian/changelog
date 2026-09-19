@@ -1,3 +1,20 @@
+xvr-1200-linux-drm (1.59-1) unstable; urgency=medium
+
+  * ABI 1.59: a render node's own render target now coexists with a display
+    owner (DRM_WILDCAT_FEATURE_RENDER_COEXIST). Two target descriptors are
+    live at once and every operation programs the submitting file's own before
+    its commands are built, so binding is no longer refused for as long as a
+    compositor is running. An accelerated Wayland client renders on the
+    geometry engine instead of falling to software.
+  * DRM_IOCTL_WILDCAT_READBACK is reachable from a render node, for a target it
+    bound itself and no other; the shared target is the screen and stays
+    refused with -EACCES.
+  * A draw into a private target no longer marks the display's back buffer as
+    having new content, which would have made the presenting file swap a stale
+    frame.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 18:10:00 +0300
+
 xvr-1200-linux-drm (1.58-1) unstable; urgency=medium
 
   * ABI 1.58: a render node may submit native DRAW and FINISH, and use WAIT
