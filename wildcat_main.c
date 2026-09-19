@@ -6683,6 +6683,31 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wc_thermal_monitor_start(wc);
 	return 0;
 }
+/*
+ * Clear the breadcrumb only when there is something clean to record.
+ *
+ * A wedged engine poisons the aperture until PCI RST#, which is why
+ * wc_engine_wedge() persists WC_MARK_WEDGED in config space: so the next probe
+ * refuses instead of walking into it.  Clearing the mark on the way out defeats
+ * that, and it is not hypothetical -- it cost a machine:
+ *
+ *   planet wedges the engine
+ *   rmmod   -> this path wrote WC_MARK_CLEAR over the wedge mark
+ *   insmod  -> preflight read breadcrumb 00, found nothing to refuse
+ *           -> wildcat_pipe_enable's first MMIO took a Cheetah deferred error
+ *           -> "Bus error response from system bus", unrecoverable panic
+ *
+ * Leaving the mark set after a warm reboot is deliberate too: a reboot does not
+ * assert PCI RST#, so the board is still poisoned and the next boot must still
+ * refuse.  The preflight message says how to override it.
+ */
+static void wc_mark_teardown(struct pci_dev *pdev, struct wildcat_device *wc)
+{
+	if (wc_engine_is_wedged(wc))
+		return;
+	wc_mark_write(pdev, WC_MARK_CLEAR);
+}
+
 static void wildcat_pci_remove(struct pci_dev *pdev)
 {
 	struct drm_device *dev = pci_get_drvdata(pdev);
@@ -6690,7 +6715,7 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 
 	WRITE_ONCE(wc->dma_stopping, true);
 	wc_thermal_monitor_stop(wc);
-	wc_mark_write(pdev, WC_MARK_CLEAR);	/* clean teardown */
+	wc_mark_teardown(pdev, wc);
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
 	wc_dma_shutdown(wc, pdev);
@@ -6704,7 +6729,7 @@ static void wildcat_pci_shutdown(struct pci_dev *pdev)
 
 	WRITE_ONCE(wc->dma_stopping, true);
 	wc_thermal_monitor_stop(wc);
-	wc_mark_write(pdev, WC_MARK_CLEAR);	/* clean teardown */
+	wc_mark_teardown(pdev, wc);
 	drm_atomic_helper_shutdown(dev);
 	wc_dma_shutdown(wc, pdev);
 }

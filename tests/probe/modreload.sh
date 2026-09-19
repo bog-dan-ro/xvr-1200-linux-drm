@@ -24,6 +24,18 @@ XLIBGL_DRIVERS_PATH=/root/mesa/b-wildcat/src/gallium/targets/dril
 for p in ioquake3 quake2 perf glxgears piglit matrix_square_r planet_asteroid glwcscene glwcpace; do
 	pgrep -x "$p" >/dev/null && { echo "REFUSED: $p is running"; exit 1; }
 done
+
+# Never reload onto a wedged engine.  A wedge poisons the aperture until PCI
+# RST#, so the next probe's first MMIO is an unrecoverable panic -- which is
+# exactly how an unattended A/B loop turned one wedge into a dead machine.  The
+# driver refuses by itself now (the config-space breadcrumb survives teardown),
+# but this loop must not get that far: a panic here costs the whole run and the
+# evidence with it.
+if dmesg | grep -q "engine wedged"; then
+	echo "REFUSED: the engine is wedged -- only a PHYSICAL POWER CYCLE recovers."
+	dmesg | grep -m2 -E "ring drain timeout|engine wedged"
+	exit 1
+fi
 flock -n /var/lock/wildcat-bench.lock true || { echo "REFUSED: the bench lock is held"; exit 1; }
 
 echo "### module now: $(cat /sys/module/wildcat_kms/srcversion 2>/dev/null || echo none); file: $(modinfo -F srcversion $KO)"
