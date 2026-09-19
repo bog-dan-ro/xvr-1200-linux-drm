@@ -792,7 +792,14 @@ struct drm_wildcat_render_target {
 	__u32 width;		/* CREATE only */
 	__u32 height;		/* CREATE only */
 	__u32 gem_handle;	/* ATTACH_GEM only; 0 detaches */
-	__u32 reserved[3];	/* must be 0 */
+	/*
+	 * ATTACH_GEM: out, how many times a consumer has copied out of this
+	 * target with DRM_IOCTL_WILDCAT_TEXCOPY.  A producer that sees a
+	 * non-zero count can stop staging a CPU-readable copy of its frame,
+	 * because somebody is reading the pixels straight out of VRAM.
+	 */
+	__u32 copies;		/* ATTACH_GEM: out; must be 0 on entry */
+	__u32 reserved[2];	/* must be 0 */
 };
 
 #define DRM_WILDCAT_RENDER_TARGET	0x0f

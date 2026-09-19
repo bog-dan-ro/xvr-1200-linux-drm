@@ -4783,8 +4783,8 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 	unsigned int count = 0;
 	int ret = 0;
 
-	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
-	    a->reserved[1] || a->reserved[2])
+	if (a->size != sizeof(*a) || a->flags || a->copies ||
+	    a->reserved[0] || a->reserved[1])
 		return -EINVAL;
 	if ((a->op == DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM) != !!a->gem_handle)
 		return -EINVAL;
@@ -4877,6 +4877,8 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		}
 		wc_gem_set_render_target_cookie(obj, a->cookie);
 		drm_gem_object_put(obj);
+		/* Tell the producer whether anybody is copying out of it yet. */
+		a->copies = iter->copies;
 		break;
 	}
 	case DRM_WILDCAT_RENDER_TARGET_DESTROY:
@@ -4919,6 +4921,7 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	struct drm_gem_object *obj;
 	struct wc_render_target *src;
 	u32 cookie;
+	int ret;
 
 	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
 	    a->reserved[1] || a->reserved[2] || a->reserved[3])
@@ -4954,9 +4957,21 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	}
 	mutex_unlock(&wc->dma_mutex);
 
-	return wc_3d_texcopy(wc, file, src_owner, a->dst_address, a->tex_width,
-			     a->tex_height, a->src_x, a->src_y, a->dst_x,
-			     a->dst_y, a->width, a->height);
+	ret = wc_3d_texcopy(wc, file, src_owner, a->dst_address, a->tex_width,
+			    a->tex_height, a->src_x, a->src_y, a->dst_x,
+			    a->dst_y, a->width, a->height);
+	if (!ret) {
+		/*
+		 * Record it, so the producer can stop staging a CPU-readable
+		 * copy of a frame that nobody reads that way.
+		 */
+		mutex_lock(&wc->render_target_mutex);
+		src = wc_render_target_find_locked(wc, cookie);
+		if (src && src->copies != U32_MAX)
+			src->copies++;
+		mutex_unlock(&wc->render_target_mutex);
+	}
+	return ret;
 }
 
 static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,

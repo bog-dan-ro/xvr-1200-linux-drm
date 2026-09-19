@@ -328,6 +328,15 @@ struct wc_render_target {
 	u32 cookie;
 	u32 width;
 	u32 height;
+	/*
+	 * ABI 1.60.  How many times a consumer has copied out of this target with
+	 * the engine.  The producer reads it back from ATTACH_GEM and stops
+	 * staging a CPU-readable copy once it is non-zero: somebody is taking the
+	 * pixels straight out of VRAM, so the readback is pure waste (measured at
+	 * 93% of the producer's CPU).  A consumer that is not this driver never
+	 * copies, so the count stays zero and the staged path continues.
+	 */
+	u32 copies;
 };
 
 struct wc_3d_context {
