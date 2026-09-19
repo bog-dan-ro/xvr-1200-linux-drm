@@ -1,3 +1,17 @@
+xvr-1200-linux-drm (1.58-1) unstable; urgency=medium
+
+  * ABI 1.58: a render node may submit native DRAW and FINISH, and use WAIT
+    and TEXTURE, bounded by the target it owns and has bound
+    (DRM_WILDCAT_FEATURE_RENDER_SUBMIT). SWAP, SUBMIT_CLEAR and
+    DOUBLE_BUFFER stay refused to it.
+  * The ring drain sleeps past its spin ladder instead of burning a CPU.
+  * Keep the wedge breadcrumb across a teardown that was not clean, so the
+    reload after a wedge refuses instead of panicking the machine.
+  * W2.5: a debugfs probe for the engine-side framebuffer-to-texture copy,
+    behind texcopy_probe=1.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 14:00:00 +0300
+
 xvr-1200-linux-drm (1.57-1) unstable; urgency=medium
 
   * Add serialized, file-owned colour render targets for render-node clients.
