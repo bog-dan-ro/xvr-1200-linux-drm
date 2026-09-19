@@ -92,8 +92,14 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	mutex_lock(&wc->dma_mutex);
 	wc->context3d.display_target = display_target;
 	wc->context3d.private_target = private_target;
+	/* A re-plan invalidates any bound render target: its base came from the
+	 * private reservation this call just moved. */
+	wc->context3d.shared_target = target;
+	wc->context3d.explicit_target = target;
+	wc->context3d.explicit_programmed = false;
 	wc->context3d.target = target;
 	wc->context3d.target_owner = NULL;
+	wc->context3d.target_owner_render_node = false;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
 	wc->context3d.execute_table_function = 0;

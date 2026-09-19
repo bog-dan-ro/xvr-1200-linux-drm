@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	58	/* ABI 1.58: a render node may submit native
+#define DRM_WILDCAT_ABI_MINOR	59	/* ABI 1.59: a render node's own target coexists
+					 * with a display owner, and it may read that
+					 * target back (FEATURE_RENDER_COEXIST).
+					 * ABI 1.58: a render node may submit native
 					 * DRAW and FINISH, and use WAIT and TEXTURE,
 					 * bounded by the target it owns and bound
 					 * (FEATURE_RENDER_SUBMIT).  SWAP, CLEAR and
@@ -600,6 +603,21 @@
  * DRM_IOCTL_WILDCAT_CLEAR, which is gated.
  */
 #define DRM_WILDCAT_FEATURE_RENDER_SUBMIT	(1ULL << 44)
+/*
+ * ABI 1.59.  Two destinations can be live at once.  A render node binds its own
+ * target while another file holds the display -- the two live in disjoint
+ * memory, the private pbuffer reservation being planned after every display
+ * span -- and each operation selects the submitting file's own descriptor
+ * before its commands are built.  Until this bit, binding a target was refused
+ * outright for as long as any file was double buffered, which is to say for as
+ * long as a compositor was running, and a Wayland client could only render in
+ * software.
+ *
+ * DRM_IOCTL_WILDCAT_READBACK follows: a render node may read back the target it
+ * bound itself, and only that one.  The shared target is the screen, so it
+ * stays refused -- reading it from an unauthenticated client is screen capture.
+ */
+#define DRM_WILDCAT_FEATURE_RENDER_COEXIST	(1ULL << 45)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
