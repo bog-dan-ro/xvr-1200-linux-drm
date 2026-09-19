@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT
+/*
+ * W5: the smallest accelerated Wayland client that can answer a yes/no.
+ *
+ * eglgears and weston-simple-egl each answer a different question than the one
+ * being asked -- one wants a depth buffer, the other wants GLES2, which this
+ * build does not have -- so neither can distinguish "the render-node path does
+ * not work" from "this client wanted something else".  This one asks for
+ * exactly the narrow contract the driver claims to support and nothing more:
+ * desktop OpenGL, one 32-bit colour buffer, NO depth, NO stencil, no
+ * multisample.
+ *
+ * It prints GL_RENDERER, because a client reaching the screen is not evidence
+ * that it reached the hardware (docs/16 section 16.6.2), and -d adds a depth
+ * buffer so the same binary can show whether depth is what excludes a drawable
+ * from the native path.
+ *
+ *   usage: wcwaylandgl [-d] [-f frames]
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <wayland-client.h>
+#include <wayland-egl.h>
+#include <EGL/egl.h>
+#include <GL/gl.h>
+
+#include "xdg-shell-client-protocol.h"
+
+static struct wl_display *display;
+static struct wl_compositor *compositor;
+static struct xdg_wm_base *wm_base;
+static struct wl_surface *surface;
+static struct xdg_surface *xsurf;
+static struct xdg_toplevel *toplevel;
+static int configured;
+
+static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial)
+{
+   (void)d;
+   xdg_wm_base_pong(b, serial);
+}
+static const struct xdg_wm_base_listener wm_listener = { wm_ping };
+
+static void xsurf_configure(void *d, struct xdg_surface *s, uint32_t serial)
+{
+   (void)d;
+   xdg_surface_ack_configure(s, serial);
+   configured = 1;
+}
+static const struct xdg_surface_listener xsurf_listener = { xsurf_configure };
+
+static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
+                         struct wl_array *states)
+{
+   (void)d; (void)t; (void)w; (void)h; (void)states;
+}
+static void tl_close(void *d, struct xdg_toplevel *t) { (void)d; (void)t; }
+static const struct xdg_toplevel_listener tl_listener = {
+   tl_configure, tl_close,
+};
+
+static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
+                       const char *iface, uint32_t version)
+{
+   (void)data; (void)version;
+   if (!strcmp(iface, "wl_compositor"))
+      compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 1);
+   else if (!strcmp(iface, "xdg_wm_base"))
+      wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
+}
+static void reg_remove(void *d, struct wl_registry *r, uint32_t n)
+{
+   (void)d; (void)r; (void)n;
+}
+static const struct wl_registry_listener reg_listener = {
+   reg_global, reg_remove,
+};
+
+int main(int argc, char **argv)
+{
+   int want_depth = 0, frames = 30, i;
+   EGLDisplay edpy;
+   EGLConfig config;
+   EGLContext ctx;
+   EGLSurface esurf;
+   struct wl_egl_window *egl_window;
+   struct wl_registry *registry;
+   EGLint n = 0, major, minor;
+   EGLint attrs[] = {
+      EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+      EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+      EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+      EGL_DEPTH_SIZE, 0,
+      EGL_NONE
+   };
+   const EGLint ctx_attrs[] = { EGL_NONE };
+
+   for (i = 1; i < argc; i++) {
+      if (!strcmp(argv[i], "-d"))
+         want_depth = 1;
+      else if (!strcmp(argv[i], "-f") && i + 1 < argc)
+         frames = atoi(argv[++i]);
+   }
+   if (want_depth)
+      attrs[11] = 16;			/* EGL_DEPTH_SIZE's value */
+
+   display = wl_display_connect(NULL);
+   if (!display) {
+      fprintf(stderr, "FAIL: no Wayland display\n");
+      return 1;
+   }
+   registry = wl_display_get_registry(display);
+   wl_registry_add_listener(registry, &reg_listener, NULL);
+   wl_display_roundtrip(display);
+   if (!compositor || !wm_base) {
+      fprintf(stderr, "FAIL: compositor=%p xdg_wm_base=%p\n",
+              (void *)compositor, (void *)wm_base);
+      return 1;
+   }
+   xdg_wm_base_add_listener(wm_base, &wm_listener, NULL);
+
+   edpy = eglGetDisplay((EGLNativeDisplayType)display);
+   if (!eglInitialize(edpy, &major, &minor)) {
+      fprintf(stderr, "FAIL: eglInitialize\n");
+      return 1;
+   }
+   if (!eglBindAPI(EGL_OPENGL_API)) {
+      fprintf(stderr, "FAIL: eglBindAPI(EGL_OPENGL_API)\n");
+      return 1;
+   }
+   /*
+    * EGL config attributes are MINIMUMS, not equalities: asking for
+    * EGL_DEPTH_SIZE 0 happily returns a config with 24-bit depth, so "I did not
+    * ask for depth" is not the same as "this surface has none".  That caught me
+    * once already -- a no-depth and a with-depth run behaved identically and
+    * looked like proof that depth was irrelevant.  Enumerate and pick exactly.
+    */
+   {
+      EGLConfig all[64];
+      EGLint count = 0, j, d, s, samples;
+      int found = -1;
+
+      if (!eglChooseConfig(edpy, attrs, all, 64, &count) || count < 1) {
+         fprintf(stderr, "FAIL: no EGL config at all\n");
+         return 1;
+      }
+      for (j = 0; j < count; j++) {
+         EGLint r, g, b;
+
+         eglGetConfigAttrib(edpy, all[j], EGL_DEPTH_SIZE, &d);
+         eglGetConfigAttrib(edpy, all[j], EGL_STENCIL_SIZE, &s);
+         eglGetConfigAttrib(edpy, all[j], EGL_SAMPLES, &samples);
+         eglGetConfigAttrib(edpy, all[j], EGL_RED_SIZE, &r);
+         eglGetConfigAttrib(edpy, all[j], EGL_GREEN_SIZE, &g);
+         eglGetConfigAttrib(edpy, all[j], EGL_BLUE_SIZE, &b);
+         if (samples)
+            continue;
+         /*
+          * EXACTLY 8 bits per channel.  EGL_RED_SIZE 8 in the attribute list
+          * is a MINIMUM, and this driver's 24 configs include 10-bit ones --
+          * asking for 8 selected XR30 (rgba 10/10/10/0), which the hardware
+          * does not do, and the driver correctly refused the framebuffer.
+          * That read as a driver limitation for an embarrassingly long time.
+          * The same minimum-not-equality rule already cost one wrong
+          * conclusion about depth; it applies to every channel.
+          */
+         if (r != 8 || g != 8 || b != 8)
+            continue;
+         if (want_depth ? (d > 0) : (d == 0 && s == 0)) {
+            found = j;
+            break;
+         }
+      }
+      if (found < 0) {
+         fprintf(stderr, "FAIL: no 8-bit config with depth %s among %d\n",
+                 want_depth ? "> 0" : "== 0 and stencil == 0", count);
+         return 1;
+      }
+      config = all[found];
+      eglGetConfigAttrib(edpy, config, EGL_DEPTH_SIZE, &d);
+      eglGetConfigAttrib(edpy, config, EGL_STENCIL_SIZE, &s);
+      eglGetConfigAttrib(edpy, config, EGL_SAMPLES, &samples);
+      {
+         EGLint vid = 0, r = 0, g = 0, b = 0, a = 0;
+
+         eglGetConfigAttrib(edpy, config, EGL_NATIVE_VISUAL_ID, &vid);
+         eglGetConfigAttrib(edpy, config, EGL_RED_SIZE, &r);
+         eglGetConfigAttrib(edpy, config, EGL_GREEN_SIZE, &g);
+         eglGetConfigAttrib(edpy, config, EGL_BLUE_SIZE, &b);
+         eglGetConfigAttrib(edpy, config, EGL_ALPHA_SIZE, &a);
+         /* The native visual id on the Wayland platform IS the DRM fourcc,
+          * which is what names the pixel layout the driver will be handed. */
+         printf("config: depth=%d stencil=%d samples=%d rgba=%d%d%d%d "
+                "fourcc=0x%08x '%c%c%c%c' (of %d configs)\n",
+                d, s, samples, r, g, b, a, vid,
+                (char)(vid & 0xff), (char)((vid >> 8) & 0xff),
+                (char)((vid >> 16) & 0xff), (char)((vid >> 24) & 0xff),
+                count);
+      }
+   }
+   ctx = eglCreateContext(edpy, config, EGL_NO_CONTEXT, ctx_attrs);
+   if (ctx == EGL_NO_CONTEXT) {
+      fprintf(stderr, "FAIL: eglCreateContext\n");
+      return 1;
+   }
+
+   surface = wl_compositor_create_surface(compositor);
+   xsurf = xdg_wm_base_get_xdg_surface(wm_base, surface);
+   xdg_surface_add_listener(xsurf, &xsurf_listener, NULL);
+   toplevel = xdg_surface_get_toplevel(xsurf);
+   xdg_toplevel_add_listener(toplevel, &tl_listener, NULL);
+   xdg_toplevel_set_title(toplevel, "wcwaylandgl");
+   wl_surface_commit(surface);
+   wl_display_roundtrip(display);
+   while (!configured && wl_display_dispatch(display) != -1)
+      ;
+
+   egl_window = wl_egl_window_create(surface, 256, 256);
+   esurf = eglCreateWindowSurface(edpy, config,
+                                  (EGLNativeWindowType)egl_window, NULL);
+   if (esurf == EGL_NO_SURFACE) {
+      fprintf(stderr, "FAIL: eglCreateWindowSurface\n");
+      return 1;
+   }
+   if (!eglMakeCurrent(edpy, esurf, esurf, ctx)) {
+      fprintf(stderr, "FAIL: eglMakeCurrent\n");
+      return 1;
+   }
+
+   printf("GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
+   printf("GL_VERSION:  %s\n", (const char *)glGetString(GL_VERSION));
+   printf("depth requested: %d\n", want_depth ? 16 : 0);
+
+   for (i = 0; i < frames; i++) {
+      /* An asymmetric colour per frame, so a screenshot cannot be mistaken for
+       * a still one, and a flat clear is enough to exercise the whole path. */
+      glViewport(0, 0, 256, 256);
+      glClearColor((i % 16) / 15.0f, 0.25f, 0.75f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
+      glBegin(GL_TRIANGLES);
+      glColor3f(1.0f, 0.0f, 0.0f); glVertex2f(-0.6f, -0.5f);
+      glColor3f(0.0f, 1.0f, 0.0f); glVertex2f(0.6f, -0.5f);
+      glColor3f(0.0f, 0.0f, 1.0f); glVertex2f(0.0f, 0.6f);
+      glEnd();
+      if (!eglSwapBuffers(edpy, esurf)) {
+         fprintf(stderr, "FAIL: eglSwapBuffers at frame %d, eglGetError %#x\n",
+                 i, eglGetError());
+         return 1;
+      }
+      wl_display_dispatch_pending(display);
+   }
+   printf("PASS: %d frames swapped\n", frames);
+   return 0;
+}
