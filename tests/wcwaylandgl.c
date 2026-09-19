@@ -15,10 +15,11 @@
  * buffer so the same binary can show whether depth is what excludes a drawable
  * from the native path.
  *
- *   usage: wcwaylandgl [-d] [-f frames]
+ *   usage: wcwaylandgl [-d] [-s WxH] [-f frames]
  */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -83,6 +84,9 @@ static const struct wl_registry_listener reg_listener = {
 int main(int argc, char **argv)
 {
    int want_depth = 0, frames = 30, i;
+   /* The transport cost per frame scales with area, and 256x256 hides it
+    * entirely under a 60 Hz frame callback. */
+   int win_w = 256, win_h = 256;
    EGLDisplay edpy;
    EGLConfig config;
    EGLContext ctx;
@@ -102,6 +106,13 @@ int main(int argc, char **argv)
    for (i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-d"))
          want_depth = 1;
+      else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
+         if (sscanf(argv[++i], "%dx%d", &win_w, &win_h) != 2 ||
+             win_w <= 0 || win_h <= 0) {
+            fprintf(stderr, "FAIL: -s wants WxH\n");
+            return 1;
+         }
+      }
       else if (!strcmp(argv[i], "-f") && i + 1 < argc)
          frames = atoi(argv[++i]);
    }
@@ -219,7 +230,7 @@ int main(int argc, char **argv)
    while (!configured && wl_display_dispatch(display) != -1)
       ;
 
-   egl_window = wl_egl_window_create(surface, 256, 256);
+   egl_window = wl_egl_window_create(surface, win_w, win_h);
    esurf = eglCreateWindowSurface(edpy, config,
                                   (EGLNativeWindowType)egl_window, NULL);
    if (esurf == EGL_NO_SURFACE) {
@@ -235,10 +246,12 @@ int main(int argc, char **argv)
    printf("GL_VERSION:  %s\n", (const char *)glGetString(GL_VERSION));
    printf("depth requested: %d\n", want_depth ? 16 : 0);
 
+   struct timespec t0, t1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
    for (i = 0; i < frames; i++) {
       /* An asymmetric colour per frame, so a screenshot cannot be mistaken for
        * a still one, and a flat clear is enough to exercise the whole path. */
-      glViewport(0, 0, 256, 256);
+      glViewport(0, 0, win_w, win_h);
       glClearColor((i % 16) / 15.0f, 0.25f, 0.75f, 1.0f);
       glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
       glBegin(GL_TRIANGLES);
@@ -253,7 +266,13 @@ int main(int argc, char **argv)
       }
       wl_display_dispatch_pending(display);
    }
-   printf("PASS: %d frames swapped\n", frames);
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   {
+      const double secs = (t1.tv_sec - t0.tv_sec) +
+                          (t1.tv_nsec - t0.tv_nsec) / 1e9;
+      printf("PASS: %d frames swapped, %dx%d, %.2f s = %.1f fps (%.2f ms/frame)\n",
+             frames, win_w, win_h, secs, frames / secs, secs * 1000.0 / frames);
+   }
 
    /*
     * Frames swapped and draws counted are not the same as the right image, and
@@ -266,7 +285,7 @@ int main(int argc, char **argv)
       unsigned char centre[4] = {0}, corner[4] = {0};
       int bad = 0;
 
-      glViewport(0, 0, 256, 256);
+      glViewport(0, 0, win_w, win_h);
       glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
       glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
       glBegin(GL_TRIANGLES);
@@ -277,9 +296,15 @@ int main(int argc, char **argv)
       glEnd();
       glFinish();
 
-      /* (128,100) is well inside the triangle; (8,248) is outside every edge. */
-      glReadPixels(128, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, centre);
-      glReadPixels(8, 248, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+      /*
+       * The triangle is in NDC, so it scales with the viewport and the sample
+       * points have to as well: hardcoded 256x256 points read black on a larger
+       * surface and look exactly like a rendering failure.
+       */
+      glReadPixels(win_w / 2, (int)(win_h * 0.40), 1, 1, GL_RGBA,
+                   GL_UNSIGNED_BYTE, centre);
+      glReadPixels(win_w / 32 + 1, win_h - win_h / 32 - 1, 1, 1, GL_RGBA,
+                   GL_UNSIGNED_BYTE, corner);
 
       /*
        * When a probe point disagrees, print the frame rather than reason about
