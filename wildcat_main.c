@@ -5888,6 +5888,11 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 	 * behind a held swap that is the client re-coupling to the vblank edge. */
 	seq_printf(m, "ring_full         %u waits, %u timeouts (%u slots)\n",
 		   wc->ring_full_waits, wc->ring_timeouts, WC_RING_SLOTS);
+	seq_printf(m,
+		   "ring              %u submitted, %u reaped, %u restarts (producer %u, reaper %u), last NEXTCB %08x slot %u\n",
+		   wc->ring_submitted, wc->ring_reaped, wc->ring_restarts,
+		   wc->ring_restart_producer, wc->ring_restart_reaper,
+		   wc->ring_restart_addr, wc->ring_restart_slot);
 	seq_printf(m, "draw_rejects      entry %u, tail %u, build %u; last: index %u type %#x hdr %#08x ret %d\n",
 		   wc->draw_reject_entry, wc->draw_reject_tail,
 		   wc->draw_reject_build, wc->draw_reject_last_index,

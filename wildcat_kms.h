@@ -611,6 +611,21 @@ struct wildcat_device {
 	wait_queue_head_t ring_wq;	/* producer waits here for a free slot */
 	u32 ring_submitted, ring_reaped;/* debug counters */
 	u32 ring_restarts;		/* engine-drained-before-link race restarts */
+	/*
+	 * Both restart sites write NEXTCB and issue GO on an engine they have
+	 * just sampled as parked, from three separate MMIO reads.  If the engine
+	 * moves between the sample and the write, NEXTCB can end up pointing at
+	 * the block the engine is already executing -- which is exactly the
+	 * state both observed wedges reported (`ctrl 00000007, NEXTCB == CURCB`,
+	 * docs/06-dma-and-memory.md section 6.7.6).  That is a hypothesis, not a
+	 * finding, so the evidence to test it is captured here and printed by the
+	 * drain timeout rather than acted on.
+	 */
+	u32 ring_restart_producer;	/* kicked from wc_ring_append_ctrl_locked */
+	u32 ring_restart_reaper;	/* kicked from wc_ring_reap */
+	u32 ring_restart_addr;		/* the last value written to NEXTCB */
+	u32 ring_restart_slot;		/* the ring slot it was kicked for */
+	ktime_t ring_restart_at;	/* when, so the drain can say "N ms ago" */
 	u32 ring_full_waits, ring_timeouts;
 	u32 tex_ring_uploads;		/* uploads that went through the ring */
 	/* DRAW rejections by site, for debugfs: the per-entry validator, the

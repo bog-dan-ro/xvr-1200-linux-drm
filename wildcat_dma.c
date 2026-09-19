@@ -228,6 +228,10 @@ static void wc_ring_reap(struct wildcat_device *wc)
 				break;
 			if (link) {		/* engine parked before a late link */
 				wc->ring_restarts++;
+				wc->ring_restart_reaper++;
+				wc->ring_restart_addr = link;
+				wc->ring_restart_slot = slot;
+				wc->ring_restart_at = ktime_get();
 				writel(link, wc->regs + WC_DMA_NEXTCB);
 				readl(wc->regs + WC_DMA_CTRL);
 				writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
@@ -913,6 +917,10 @@ static void wc_ring_append_ctrl_locked(struct wildcat_device *wc, u32 len,
 		if (nextcb == 0 && curcb == prev_bus &&
 		    !(ctrl & WC_DMA_BUSY)) {
 			wc->ring_restarts++;
+			wc->ring_restart_producer++;
+			wc->ring_restart_addr = cb_bus;
+			wc->ring_restart_slot = wc->ring_head & WC_RING_MASK;
+			wc->ring_restart_at = ktime_get();
 			writel(cb_bus, wc->regs + WC_DMA_NEXTCB);
 			readl(wc->regs + WC_DMA_CTRL);
 			writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
@@ -1441,13 +1449,28 @@ void wc_ring_drain(struct wildcat_device *wc)
 			wc->drain_poll_timeouts++;
 	}
 	if (!idle) {
+		u32 next = readl(wc->regs + WC_DMA_NEXTCB);
+		u32 cur = readl(wc->regs + WC_DMA_CURCB);
+
 		drm_warn(&wc->drm,
-			 "ring drain timeout in %pS: %u in-flight, ctrl %08x next %08x cur %08x\n",
+			 "ring drain timeout in %pS: %u in-flight, ctrl %08x next %08x cur %08x%s\n",
 			 __builtin_return_address(0),
 			 (u32)(wc->ring_head - wc->ring_tail),
-			 readl(wc->regs + WC_DMA_CTRL),
-			 readl(wc->regs + WC_DMA_NEXTCB),
-			 readl(wc->regs + WC_DMA_CURCB));
+			 readl(wc->regs + WC_DMA_CTRL), next, cur,
+			 next && next == cur ? "  (NEXTCB == CURCB)" : "");
+		/* Both wedges seen so far reported NEXTCB == CURCB, and the only
+		 * thing that writes NEXTCB behind the engine's back is a restart
+		 * kick.  Say whether one had fired, from where, and how long ago:
+		 * that is what decides whether the kick is the cause or a
+		 * bystander. */
+		drm_warn(&wc->drm,
+			 "  restarts %u (producer %u, reaper %u); last wrote NEXTCB %08x for slot %u, %lld ms ago\n",
+			 wc->ring_restarts, wc->ring_restart_producer,
+			 wc->ring_restart_reaper, wc->ring_restart_addr,
+			 wc->ring_restart_slot,
+			 wc->ring_restart_at ?
+				ktime_to_ms(ktime_sub(ktime_get(),
+						      wc->ring_restart_at)) : -1);
 		if (!READ_ONCE(wc->dma_stopping))
 			wc_engine_wedge(wc, "ring drain timeout");
 		return;
