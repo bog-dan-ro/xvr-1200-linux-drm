@@ -883,6 +883,7 @@ extern int param_fastclear;
 extern int param_pbuffer_bar0_probe;
 extern int param_msaa_probe;
 extern int param_readback_engine;
+extern int param_zs_readback_explicit;
 extern int param_line_aa_quality;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;

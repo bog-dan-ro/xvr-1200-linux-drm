@@ -5905,8 +5905,21 @@ static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 		return -ENODEV;
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
+	/*
+	 * An explicit offscreen target moves COLOUR into the private
+	 * reservation and nothing else: there is no per-target depth
+	 * allocation, the depth buffer is device-global and placed by the
+	 * modeset (CG_DEPTHBUFBASE sits in the display register block and no
+	 * code in any of the four binaries ever writes it).  The readback
+	 * frame's base word is the private COLOUR base, so what a depth read
+	 * addresses under an explicit target is exactly the open question --
+	 * hence the refusal, and hence the parameter that lifts it for the
+	 * experiment.  tests/probe/glwcoffdepth.c is the verdict: its
+	 * depth-only arm reads 0.0 where the clear put 1.0 while this refuses.
+	 */
 	if (!wc->context3d.target.valid ||
-	    wc->context3d.target.explicit_base ||
+	    (wc->context3d.target.explicit_base &&
+	     !READ_ONCE(param_zs_readback_explicit)) ||
 	    !width || !height || width > WC_READBACK_MAX_WIDTH ||
 	    x >= wc->context3d.target.width ||
 	    y >= wc->context3d.target.height ||

@@ -189,6 +189,9 @@ MODULE_PARM_DESC(copy_anchor, "debug: override the copy frame's float destinatio
 int param_copy_pos_scale;
 module_param_named(copy_pos_scale, param_copy_pos_scale, int, 0644);
 MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 4096)");
+int param_zs_readback_explicit;
+module_param_named(zs_readback_explicit, param_zs_readback_explicit, int, 0644);
+MODULE_PARM_DESC(zs_readback_explicit, "experiment: 1 = let a depth/stencil readback run against an EXPLICIT offscreen target (0 = refuse, the default). The private target moves colour only -- the depth buffer is device-global and placed by the modeset -- so what the read addresses is the open question; tests/probe/glwcoffdepth.c is the verdict");
 module_param_named(readback_engine, param_readback_engine, int, 0644);
 MODULE_PARM_DESC(readback_engine, "1=colour readback through the vendor engine chain, ordered behind the draws (default), 0=CPU aperture read");
 
