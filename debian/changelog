@@ -1,3 +1,25 @@
+xvr-1200-linux-drm (1.60.1-1) unstable; urgency=medium
+
+  * No ABI change: 1.60's interface is untouched, so this is a content release
+    at the same ABI, the way 1.55.1 to 1.55.3 were.
+  * zs_readback_explicit: a module parameter that lets a depth/stencil readback
+    run against an EXPLICIT offscreen target, for the experiment that has to
+    settle what such a read addresses.  Default 0 keeps the refusal, so nothing
+    the gate or piglit measures changes.
+  * Say WHY that readback refuses an explicit target instead of leaving it as a
+    bare condition: the private target moves COLOUR only -- there is no
+    per-target depth allocation, and the depth buffer is device-global, placed
+    by the modeset -- so the readback frame's base word is the private colour
+    base and what a depth read then addresses is the open question.
+  * tests/probe/glwcoffdepth.c: the probe that measured it.  The hardware depth
+    test is CORRECT against an explicit offscreen target (20/20 both ways, 100
+    batches, zero diverts) while the readback is not, and separating those two
+    is what the probe exists for.
+  * tests/probe/q3wayland.sh: the Wayland counterpart of q3baseline.sh, so a
+    game's number under a compositor can be put beside its number under X.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 20 Sep 2026 12:30:00 +0300
+
 xvr-1200-linux-drm (1.60-1) unstable; urgency=medium
 
   * ABI 1.60: a render target can be named by a GEM object
