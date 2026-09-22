@@ -337,6 +337,38 @@ struct wc_render_target {
 	 * copies, so the count stays zero and the staged path continues.
 	 */
 	u32 copies;
+	/* Latest GEM object naming this target.  The target owns this reference;
+	 * updates take render_target_mutex -> dma_mutex so a scanout lease can
+	 * snapshot a frame object while holding dma_mutex alone. */
+	struct drm_gem_object *attached_obj;
+};
+
+enum wc_scanout_frame_state {
+	WC_SCANOUT_FRAME_IDLE,
+	WC_SCANOUT_FRAME_DRAWING,
+	WC_SCANOUT_FRAME_READY,
+};
+
+/* ABI 1.62 exclusive fullscreen handoff.  All fields are protected by
+ * dma_mutex; object/target lifetime changes additionally hold
+ * render_target_mutex in the established lock order. */
+struct wc_scanout_lease {
+	bool active;
+	struct drm_file *master;
+	struct drm_file *producer;
+	struct wc_render_target *target;
+	enum wc_scanout_frame_state state;
+	struct drm_gem_object *frame_obj;
+	u8 frame_image;
+	struct drm_gem_object *presented_obj;
+	u8 presented_image;
+	/* One image retained across explicit REVOKE for the first TEXCOPY fallback. */
+	struct drm_file *retired_producer;
+	struct drm_gem_object *retired_obj;
+	struct wc3d_target retired_target;
+	u64 acquired;
+	u64 presented;
+	u64 revoked;
 };
 
 struct wc_3d_context {
@@ -596,6 +628,14 @@ struct wildcat_device {
 	 * totals above is the dma_mutex wait -- which is the only other thing in
 	 * SUBMIT_SWAP, and the DDX holds that lock too. */
 	u64 swap_ioctl_ns, swap_lock_ns;
+	/* Successful PRESENT_COPY calls, serialized by dma_mutex. */
+	u32 present_copy_count;
+	u64 present_copy_lock_ns, present_copy_select_ns;
+	u64 present_copy_prepare_ns, present_copy_dma_ns, present_copy_idle_ns;
+	u64 present_copy_total_ns;
+	u32 target_switch_count[2]; /* shared / explicit destination */
+	u64 target_switch_drain_ns[2], target_switch_finish_ns[2];
+	u32 target_switch_queued;
 	u32 swap_handler_count;		/* the whole SUBMIT_SWAP handler */
 	u64 swap_handler_ns;
 	u32 wait_count, wait_sleeps;
@@ -779,6 +819,8 @@ struct wildcat_device {
 	struct list_head render_targets;
 	struct wc_render_target *bound_render_target;
 	u32 render_target_cookie_next;
+	struct wc_scanout_lease scanout_lease;
+	wait_queue_head_t scanout_lease_wq;
 	struct wc_tex_pool tex;		/* texture memory, multi-slot (ABI 1.15) */
 	u32 tex_mem_bytes;		/* strap-reported texture memory, 0 = unknown */
 	u32 tex_wrap_bit;		/* bank span in dwords; bit 31 selects bank 1 */
@@ -889,6 +931,7 @@ extern int param_line_aa_quality;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
 extern int param_swap_queue;
+extern int param_target_switch_queued;
 extern int param_thermal_irq;
 /* The single computer of the PY_CSR enable byte.  Every site that writes the
  * enable byte must go through this, or it will silently drop a demand-armed
@@ -985,7 +1028,10 @@ int wc_3d_accum(struct wildcat_device *wc, struct drm_file *file,
 		u64 *out_seq);
 void wc_3d_accum_release(struct wildcat_device *wc, struct drm_file *file,
 			 u32 context_cookie);
-int wc_3d_render_finish(struct wildcat_device *wc, u64 *out_seq);
+int wc_3d_render_finish(struct wildcat_device *wc, struct drm_file *file,
+			u64 *out_seq);
+int wc_3d_frame_finish(struct wildcat_device *wc, struct drm_file *file,
+		       u64 *out_seq);
 int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc);
 int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		   u32 samples);
@@ -998,13 +1044,16 @@ const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
 u32 wc_gem_render_target_cookie(struct drm_gem_object *obj);
 void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie);
 int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
-		  struct drm_file *src_owner, u32 address, u32 tex_w, u32 tex_h,
+		  struct drm_file *src_owner, struct drm_gem_object *src_obj,
+		  u32 address, u32 tex_w, u32 tex_h,
 		  u32 src_x, u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h);
 int wc_3d_select_target_locked(struct wildcat_device *wc,
 			       struct drm_file *file);
 int wc_3d_select_shared_locked(struct wildcat_device *wc);
 bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 					struct drm_file *file);
+void wc_3d_note_drawn_locked(struct wildcat_device *wc,
+			     struct drm_file *file);
 int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file);
 bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
 			      const struct drm_file *file);
@@ -1103,6 +1152,21 @@ int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
 			u32 zoom_x, u32 zoom_y);
 int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		       struct drm_file *src_owner, u32 width, u32 height);
+int wc_scanout_lease_acquire(struct wildcat_device *wc,
+			     struct drm_file *master,
+			     struct wc_render_target *target,
+			     struct drm_gem_object *obj,
+			     u32 width, u32 height);
+int wc_scanout_lease_present(struct wildcat_device *wc,
+			     struct drm_file *master,
+			     struct drm_gem_object *obj,
+			     u32 width, u32 height, u64 *out_seq);
+int wc_scanout_lease_revoke(struct wildcat_device *wc,
+			    struct drm_file *master,
+			    struct drm_gem_object *obj, u64 *out_seq);
+void wc_scanout_lease_drop_locked(struct wildcat_device *wc);
+void wc_scanout_lease_drop_file(struct wildcat_device *wc,
+				struct drm_file *file);
 int wc_3d_build_present_copy_locked(struct wildcat_device *wc, __le32 *dst,
 				    u32 capacity_words, u32 *out_words);
 int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,

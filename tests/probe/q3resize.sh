@@ -1,8 +1,10 @@
 #!/bin/sh
 # Two demos in one process, with a renderer restart/resolution change between
-# them, followed by a clean exit. B.QS must already own bqs-0.
+# them, followed by a clean exit. B.QS must already own WAYLAND_DISPLAY.
 set -eu
-export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=bqs-0
+: "${XDG_RUNTIME_DIR:=/run/user/0}"
+: "${WAYLAND_DISPLAY:=bqs-0}"
+export XDG_RUNTIME_DIR WAYLAND_DISPLAY
 pgrep -x bqs >/dev/null || { echo 'REFUSED: no compositor'; exit 1; }
 if pgrep -x ioquake3 >/dev/null; then
 	echo 'REFUSED: ioquake3 is already running'

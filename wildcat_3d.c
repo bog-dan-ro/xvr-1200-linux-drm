@@ -50,6 +50,7 @@ void wc_3d_context_init(struct wildcat_device *wc)
 	INIT_LIST_HEAD(&wc->render_targets);
 	wc->bound_render_target = NULL;
 	wc->render_target_cookie_next = 0;
+	init_waitqueue_head(&wc->scanout_lease_wq);
 }
 
 /*
@@ -61,9 +62,12 @@ void wc_3d_context_init(struct wildcat_device *wc)
 void wc_3d_target_update(struct wildcat_device *wc)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
-	struct wc3d_target display_target, private_target, target;
+	struct wc3d_target display_target, private_target, target, rebound;
+	struct wc_render_target *bound;
 	u64 bar0_bytes = pci_resource_len(pdev, 0);
+	u64 reservation_end;
 	u64 generation;
+	bool keep_bound = false;
 	int display_ret, private_ret, ret;
 
 	display_ret = wc3d_plan_target(&display_target, wc->width, wc->height,
@@ -106,17 +110,46 @@ void wc_3d_target_update(struct wildcat_device *wc)
 
 	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
+	bound = wc->bound_render_target;
 	wc_3d_trace_target_locked(wc, NULL, "modeset-drop", 0);
+	/* Every address and both physical image roles are about to be replanned. */
+	wc_scanout_lease_drop_locked(wc);
 	wc->context3d.display_target = display_target;
 	wc->context3d.private_target = private_target;
-	/* A re-plan invalidates any bound render target: its base came from the
-	 * private reservation this call just moved. */
+	/*
+	 * A render-target OBJECT survives a modeset.  Preserve its BINDING too
+	 * when the same dimensions fit the new mode: its old base is invalid, but
+	 * the object carries everything needed to re-plan it into the new private
+	 * reservation.  Dropping a compatible binding made the producer discover
+	 * the modeset only when its first DRAW returned -EBUSY, visibly losing one
+	 * draw at every B.QS fullscreen transition.  An object larger than the new
+	 * display remains unbound and follows the established userspace rebind
+	 * path; no stale address is ever retained.
+	 */
+	if (!display_ret && !private_ret && bound && bound->width && bound->height &&
+	    bound->width <= display_target.width &&
+	    bound->height <= display_target.height &&
+	    !wc3d_plan_target(&rebound, bound->width, bound->height,
+			       bound->width, wc->num_cougars, bar0_bytes, 0)) {
+		reservation_end =
+			(u64)private_target.global_byte_offset +
+			private_target.total_bytes;
+		if (!wc3d_rebase_target(&rebound,
+					private_target.global_byte_offset,
+					reservation_end)) {
+			rebound.alpha_buffer =
+				READ_ONCE(param_alpha_buffer) ? 1 : 0;
+			keep_bound = true;
+		}
+	}
 	wc->context3d.shared_target = target;
-	wc->context3d.explicit_target = target;
+	wc->context3d.explicit_target = keep_bound ? rebound : target;
 	wc->context3d.explicit_programmed = false;
 	wc->context3d.target = target;
-	wc->context3d.target_owner = NULL;
-	wc->context3d.target_owner_render_node = false;
+	wc->context3d.target_owner = keep_bound ? bound->owner : NULL;
+	wc->context3d.target_owner_render_node =
+		keep_bound && bound->owner->minor &&
+		bound->owner->minor->type == DRM_MINOR_RENDER;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
 	wc->context3d.execute_table_function = 0;
@@ -141,11 +174,9 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.display_image = 0;
 	wc->context3d.draw_image =
 		wc->context3d.double_buffered ? 1 : 0;
-	/*
-	 * A modeset changes the private reservation.  Logical objects survive,
-	 * but no old binding/address is allowed to survive with them.
-	 */
-	wc->bound_render_target = NULL;
+	/* An incompatible object survives logically but loses its binding. */
+	if (!keep_bound)
+		wc->bound_render_target = NULL;
 	generation = ++wc->context3d.target_generation;
 	wc_3d_trace_target_locked(wc, NULL, "modeset-done", ret);
 	mutex_unlock(&wc->dma_mutex);

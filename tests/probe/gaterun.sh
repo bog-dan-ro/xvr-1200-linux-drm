@@ -13,7 +13,9 @@
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
-#   4b X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
+#   4b X down  -> wcwaylandgl                  render-node pixel gate
+#   4c X down  -> B.QS at 1080p + Quake III/II fullscreen/mode-change gate
+#   4d X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
 #                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum,
 #                 glwcfcalpha                  hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
@@ -54,6 +56,27 @@ SCENE_ARGS="-t 4000 -s 0.05 -r 3 -T 10"
 set -e
 TAG=${1:-run}
 shift 2>/dev/null || true
+
+require_param() {
+	name=$1
+	expected=$2
+	path=/sys/module/wildcat_kms/parameters/$name
+	actual=$(cat "$path" 2>/dev/null || echo absent)
+	if [ "$actual" != "$expected" ]; then
+		echo "### GATE REFUSED: wildcat_kms $name=$actual, expected $expected"
+		echo "### reload with: indirect_exec=1 present_copy=1"
+		exit 1
+	fi
+}
+
+# The exact 4x FBConfig exists only with the indirect execution table, and the
+# B.QS game arm is specifically a scanout-lease test.  Discovering either
+# missing parameter after minutes of otherwise-valid tests wastes a full gate
+# and makes the later symptom look like a rendering regression.
+require_param indirect_exec Y
+if [ "${BQS_GAMES:-1}" = "1" ]; then
+	require_param present_copy 1
+fi
 
 # See run-suite.sh: this blade boots with ignore_loglevel and a 9600-baud serial
 # console, which alone is enough to fail a timing-sensitive test and to depress
@@ -203,6 +226,23 @@ if [ "${WAYLAND:-1}" = "1" ]; then
 		exit 1
 	fi
 	tail -3 "$log"
+fi
+
+# A render-node triangle proves import and composition, but it does not cover
+# exclusive fullscreen, mode changes, lease back-pressure or returning to the
+# desktop.  Keep the two real games mandatory under B.QS as well as X.  The
+# helper starts B.QS at 1920x1080, and rejects the historical false pass where
+# the timedemo completed while the monitor retained a frozen frame.
+if [ "${BQS_GAMES:-1}" = "1" ]; then
+	echo
+	echo "### B.QS + Quake III/II (X down, 1080p desktop and mode changes)"
+	log=/tmp/gate_bqs_games_arm_$TAG.log
+	if ! /root/wildcat/probe/run_bqs_games.sh "$TAG" >"$log" 2>&1; then
+		echo "### GATE FAILED: B.QS games -- see $log"
+		tail -30 "$log"
+		exit 1
+	fi
+	tail -8 "$log"
 fi
 
 x_up

@@ -24,7 +24,13 @@ TAG=${1:-run}
 OUT=/tmp/gate_wcwaylandgl_$TAG.log
 FRAMES=${WCWL_FRAMES:-1000}
 SOCK=wcwl-gate-$$
-BQS_BINARY=${BQS_BINARY:-/usr/bin/bqs}
+if [ -z "${BQS_BINARY:-}" ]; then
+	if [ -x /root/src/B.QS/build/bqs ]; then
+		BQS_BINARY=/root/src/B.QS/build/bqs
+	else
+		BQS_BINARY=/usr/bin/bqs
+	fi
+fi
 MESA_RUN=${MESA_RUN:-/root/wildcat/bench/mesa-run.sh}
 
 [ -x "$BQS_BINARY" ] || { echo "SKIP: $BQS_BINARY is not installed"; exit 0; }

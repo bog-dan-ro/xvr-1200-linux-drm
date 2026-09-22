@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 /* Opt-in PRESENT_COPY probe. X/BQS must be stopped; this takes DRM master.
  * No mode changes. Exercise both hidden images and the handle/lifetime gates.
- * Solid colours do NOT prove orientation; that requires the patterned arm. */
+ * Solid colours do NOT prove orientation; that requires the patterned arm.
+ * WC_PRESENT_FRAMES=100 repeats the target switch / swap ordering checks. */
 #include <errno.h>
 #include <endian.h>
 #include <fcntl.h>
@@ -31,6 +32,18 @@ static void refused(int fd, struct drm_wildcat_present_copy *copy,
 {
 	int ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_PRESENT_COPY, copy);
 	int error = ret ? errno : 0;
+	printf("%s: %s (errno %d, expected %d)\n",
+	       ret && error == expected ? "PASS" : "FAIL", what, error, expected);
+	if (!ret || error != expected)
+		failures++;
+}
+
+static void refused_lease(int fd, struct drm_wildcat_scanout_lease *lease,
+			  int expected, const char *what)
+{
+	int ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SCANOUT_LEASE, lease);
+	int error = ret ? errno : 0;
+
 	printf("%s: %s (errno %d, expected %d)\n",
 	       ret && error == expected ? "PASS" : "FAIL", what, error, expected);
 	if (!ret || error != expected)
@@ -81,6 +94,19 @@ int main(void)
 	uint32_t cookie = 0, handle = 0;
 	int producer = -1, consumer = -1, dmafd = -1, i, frame;
 	int patterned = getenv("WC_PRESENT_PATTERN") != NULL;
+	const char *frame_count = getenv("WC_PRESENT_FRAMES");
+	long frames = 4;
+
+	if (frame_count) {
+		char *end;
+
+		errno = 0;
+		frames = strtol(frame_count, &end, 10);
+		if (errno || end == frame_count || *end || frames < 1 || frames > 10000) {
+			fprintf(stderr, "WC_PRESENT_FRAMES must be in 1..10000\n");
+			return 2;
+		}
+	}
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	consumer = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -142,11 +168,12 @@ int main(void)
 		goto out;
 	}
 	copy.src_gem_handle = handle;
-	for (frame = 0; frame < 4; frame++) {
+	for (frame = 0; frame < frames; frame++) {
 		const uint32_t colors[] = { 0x003e7fc1, 0x00d24b19,
 					    0x004eb729, 0x009d23e8 };
+		const uint32_t color = colors[frame % 4];
 		struct drm_wildcat_clear clear = { .size = sizeof(clear),
-			.buffers = DRM_WILDCAT_CLEAR_COLOR, .color = colors[frame] };
+			.buffers = DRM_WILDCAT_CLEAR_COLOR, .color = color };
 		int wrong = 0;
 		uint32_t samples[9];
 
@@ -162,8 +189,8 @@ int main(void)
 				.data_size = sizeof(pixel) };
 			if (call(producer, DRM_IOCTL_WILDCAT_READBACK, &read, "read source"))
 				goto out;
-			printf("Source centre = %08x, expected %08x\n", pixel, colors[frame]);
-			if ((pixel & 0xffffff) != colors[frame]) {
+			printf("Source centre = %08x, expected %08x\n", pixel, color);
+			if ((pixel & 0xffffff) != color) {
 				failures++;
 				goto out;
 			}
@@ -201,7 +228,7 @@ int main(void)
 				.data_size = sizeof(pixel) };
 			if (call(consumer, DRM_IOCTL_WILDCAT_READBACK, &read, "read hidden image"))
 				goto out;
-			uint32_t expected = patterned ? samples[i] & 0xffffff : colors[frame];
+			uint32_t expected = patterned ? samples[i] & 0xffffff : color;
 			if ((pixel & 0xffffff) != expected) {
 				printf("pixel %u,%u = %08x wanted %08x\n",
 				       read.x, read.y, pixel, expected);
@@ -216,6 +243,69 @@ int main(void)
 		}
 		if (call(consumer, DRM_IOCTL_WILDCAT_SUBMIT, &swap, "swap"))
 			goto out;
+	}
+	if (getenv("WC_SCANOUT_LEASE")) {
+		struct drm_wildcat_scanout_lease lease = {
+			.size = sizeof(lease),
+			.op = DRM_WILDCAT_SCANOUT_LEASE_ACQUIRE,
+			.src_gem_handle = handle,
+			.width = copy.width,
+			.height = copy.height,
+			.format = DRM_WILDCAT_FORMAT_XRGB8888,
+		};
+		struct drm_wildcat_submit finish = { .size = sizeof(finish),
+			.op = DRM_WILDCAT_SUBMIT_FRAME };
+
+		if (call(consumer, DRM_IOCTL_WILDCAT_SCANOUT_LEASE, &lease,
+			 "acquire scanout lease"))
+			goto out;
+		printf("PASS: scanout lease acquired after copied bootstrap\n");
+		for (frame = 0; frame < 8; frame++) {
+			const uint32_t color = 0x00102030u + (uint32_t)frame * 0x000a0703u;
+			struct drm_wildcat_clear clear = { .size = sizeof(clear),
+				.buffers = DRM_WILDCAT_CLEAR_COLOR, .color = color };
+			uint32_t pixel = 0;
+			struct drm_wildcat_readback read = { .size = sizeof(read),
+				.x = copy.width / 2, .y = copy.height / 2,
+				.width = 1, .height = 1, .data = (uintptr_t)&pixel,
+				.data_size = sizeof(pixel) };
+
+			if (call(producer, DRM_IOCTL_WILDCAT_CLEAR, &clear,
+				 "leased source clear") ||
+			    call(producer, DRM_IOCTL_WILDCAT_SUBMIT, &finish,
+				 "leased source frame boundary") ||
+			    call(producer, DRM_IOCTL_WILDCAT_READBACK, &read,
+				 "leased hidden readback"))
+				goto out;
+			if ((pixel & 0xffffff) != color) {
+				printf("FAIL: leased frame %d hidden pixel %08x wanted %08x\n",
+				       frame, pixel, color);
+				failures++;
+				goto out;
+			}
+			lease.op = DRM_WILDCAT_SCANOUT_LEASE_PRESENT;
+			lease.out_sequence = 0;
+			if (call(consumer, DRM_IOCTL_WILDCAT_SCANOUT_LEASE, &lease,
+				 "present leased image"))
+				goto out;
+			printf("PASS: leased frame %d selected, sequence %llu\n", frame,
+			       (unsigned long long)lease.out_sequence);
+		}
+		lease.op = DRM_WILDCAT_SCANOUT_LEASE_REVOKE;
+		lease.width = lease.height = lease.format = 0;
+		lease.out_sequence = 0;
+		if (call(consumer, DRM_IOCTL_WILDCAT_SCANOUT_LEASE, &lease,
+			 "revoke scanout lease"))
+			goto out;
+		if (call(consumer, DRM_IOCTL_WILDCAT_SCANOUT_LEASE, &lease,
+			 "idempotent lease revoke"))
+			goto out;
+		lease.op = DRM_WILDCAT_SCANOUT_LEASE_ACQUIRE;
+		lease.width = copy.width;
+		lease.height = copy.height;
+		lease.format = DRM_WILDCAT_FORMAT_XRGB8888;
+		refused_lease(producer, &lease, EACCES,
+			      "render node cannot grant scanout lease");
 	}
 	refused(producer, &copy, EACCES, "render node cannot present");
 	copy.flags = 1;

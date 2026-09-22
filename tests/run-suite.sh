@@ -127,6 +127,20 @@ group_drm() {
 	reg wcrendernode 30 ./wcrendernode
 	reg wcrendertarget 30 ./wcrendertarget
 	reg wcrendersubmit 30 ./wcrendersubmit
+	# A render-node target may queue its next frame behind the presenting
+	# file's sole, already-flushed held swap. Exercise 100 target switches,
+	# both hidden images and asymmetric pixels, then every lifetime/refusal
+	# guard. PRESENT_COPY itself remains opt-in, so enable only for this test.
+	present_copy_param=/sys/module/wildcat_kms/parameters/present_copy
+	if [ -w "$present_copy_param" ]; then
+		present_copy_saved=$(cat "$present_copy_param")
+		echo 1 > "$present_copy_param"
+		reg wcpresentcopy 120 env WC_PRESENT_PATTERN=1 WC_SCANOUT_LEASE=1 \
+			WC_PRESENT_FRAMES=100 ./wcpresentcopy
+		echo "$present_copy_saved" > "$present_copy_param"
+	else
+		emit wcpresentcopy SKIP "no writable present_copy parameter"
+	fi
 	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
 	# and restoration of the framebuffer that was active before the test.
 	reg wcvblank     30  ./wcvblank

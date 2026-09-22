@@ -135,6 +135,17 @@ int param_swap_queue;
 module_param_named(swap_queue, param_swap_queue, int, 0644);
 MODULE_PARM_DESC(swap_queue, "0=drain+finish in the ioctl then hold the FILL (default, proven); 3=queued swap, the WORKER runs the finish triplet at the quiesced boundary (client never blocks); 1/2=broken diagnostics kept for the record (1 chains the triplet and wedges; 2 skips the flush and presents dirty caches)");
 
+/*
+ * A default SWAP has already drained and fragment-finished the shared target
+ * before it parks its display-select FILL. Let the render-node client queue
+ * its next private-target frame behind that sole, flushed hold instead of
+ * waiting for the blanking edge a second time. Set to 0 for the legacy
+ * drain-on-every-target-switch diagnostic.
+ */
+int param_target_switch_queued = 1;
+module_param_named(target_switch_queued, param_target_switch_queued, int, 0644);
+MODULE_PARM_DESC(target_switch_queued, "1=queue a private target behind a sole, already-flushed held swap (default), 0=drain at every target switch");
+
 /* occlusion_probe=1: reset and read the geometry depth-visibility bits through
  * Solaris' ordered DMA path.  This is a debug measurement of whether any
  * samples passed; it is not a render-completion ABI. */
@@ -627,7 +638,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_RENDER_COEXIST |
 					  DRM_WILDCAT_FEATURE_TEXCOPY;
 			if (READ_ONCE(param_present_copy))
-				info->features |= DRM_WILDCAT_FEATURE_PRESENT_COPY;
+				info->features |= DRM_WILDCAT_FEATURE_PRESENT_COPY |
+						  DRM_WILDCAT_FEATURE_SCANOUT_LEASE;
 		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
@@ -3755,7 +3767,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	    READ_ONCE(wc->context3d.msaa_owner) != file)
 		return -EBUSY;
 	/*
-	 * ABI 1.58.  A render node may DRAW and FINISH; the rest of this
+	 * ABI 1.58/1.63.  A render node may DRAW, FINISH and FRAME; the rest of this
 	 * ioctl is not safe to hand it, and the reasons are specific:
 	 *
 	 *   CLEAR falls through to wc_2d_op() when the context is not
@@ -3772,7 +3784,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 	 */
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
 	    a->op != DRM_WILDCAT_SUBMIT_DRAW &&
-	    a->op != DRM_WILDCAT_SUBMIT_FINISH)
+	    a->op != DRM_WILDCAT_SUBMIT_FINISH &&
+	    a->op != DRM_WILDCAT_SUBMIT_FRAME)
 		return -EACCES;
 
 	switch (a->op) {
@@ -3808,6 +3821,10 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (a->commands || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
+		/* Fullscreen exit is an ownership boundary even if userspace omitted
+		 * the explicit REVOKE (crash/error paths). */
+		if (!enable)
+			wc_scanout_lease_drop_file(wc, file);
 		mutex_lock(&wc->dma_mutex);
 		if ((wc->context3d.msaa_active &&
 		     wc->context3d.msaa_owner != file) ||
@@ -3942,7 +3959,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			 * fragment pipeline has drained, the image is on screen.
 			 * SWAP is therefore exactly the render-finished boundary.
 			 */
-			ret = wc_3d_render_finish(wc, &seq);
+			ret = wc_3d_render_finish(wc, file, &seq);
 			break;
 		}
 		/*
@@ -3970,7 +3987,21 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (a->commands || a->command_words ||
 		    a->num_entries || a->entries || a->clear_color)
 			return -EINVAL;
-		ret = wc_3d_render_finish(wc, &seq);
+		ret = wc_3d_render_finish(wc, file, &seq);
+		break;
+	case DRM_WILDCAT_SUBMIT_FRAME:
+		/*
+		 * FINISH is a generic GL synchronization primitive and is also used
+		 * while uploading resources.  Only FRAME means that the producer has
+		 * reached its window-system swap boundary and that a scanout lease may
+		 * stop further rendering until the compositor presents this image.
+		 */
+		if (!file->minor || file->minor->type != DRM_MINOR_RENDER)
+			return -EACCES;
+		if (a->commands || a->command_words ||
+		    a->num_entries || a->entries || a->clear_color)
+			return -EINVAL;
+		ret = wc_3d_frame_finish(wc, file, &seq);
 		break;
 	default:
 		return -EINVAL;
@@ -4839,6 +4870,13 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EACCES;
 			break;
 		}
+		mutex_lock(&wc->dma_mutex);
+		if (wc->scanout_lease.active) {
+			mutex_unlock(&wc->dma_mutex);
+			ret = -EBUSY;
+			break;
+		}
+		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_target(wc, file, true,
 				       iter->width, iter->height);
 		if (!ret)
@@ -4858,6 +4896,11 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EINVAL;
 			break;
 		}
+		mutex_lock(&wc->dma_mutex);
+		if (wc->scanout_lease.active &&
+		    wc->scanout_lease.target == iter)
+			wc_scanout_lease_drop_locked(wc);
+		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_target(wc, file, false, 0, 0);
 		if (!ret)
 			wc->bound_render_target = NULL;
@@ -4887,6 +4930,16 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			break;
 		}
 		wc_gem_set_render_target_cookie(obj, a->cookie);
+		mutex_lock(&wc->dma_mutex);
+		if (iter->attached_obj != obj) {
+			struct drm_gem_object *old = iter->attached_obj;
+
+			drm_gem_object_get(obj);
+			iter->attached_obj = obj;
+			if (old)
+				drm_gem_object_put(old);
+		}
+		mutex_unlock(&wc->dma_mutex);
 		drm_gem_object_put(obj);
 		/* Tell the producer whether anybody is copying out of it yet. */
 		a->copies = iter->copies;
@@ -4906,6 +4959,8 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EBUSY;
 			break;
 		}
+		if (iter->attached_obj)
+			drm_gem_object_put(iter->attached_obj);
 		list_del(&iter->link);
 		kfree(iter);
 		break;
@@ -4949,12 +5004,13 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	mutex_lock(&wc->render_target_mutex);
 	cookie = wc_gem_render_target_cookie(obj);
 	src = cookie ? wc_render_target_find_locked(wc, cookie) : NULL;
-	if (src)
+	if (src && src == wc->bound_render_target)
 		src_owner = src->owner;
-	mutex_unlock(&wc->render_target_mutex);
-	drm_gem_object_put(obj);
-	if (!src_owner)
+	if (!src_owner) {
+		mutex_unlock(&wc->render_target_mutex);
+		drm_gem_object_put(obj);
 		return -ENOENT;
+	}
 
 	/*
 	 * The destination must be a texture THIS file allocated.  A file can
@@ -4964,11 +5020,12 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	mutex_lock(&wc->dma_mutex);
 	if (!wc_tex_find(wc, file, a->dst_address)) {
 		mutex_unlock(&wc->dma_mutex);
-		return -EACCES;
+		ret = -EACCES;
+		goto out_unlock;
 	}
 	mutex_unlock(&wc->dma_mutex);
 
-	ret = wc_3d_texcopy(wc, file, src_owner, a->dst_address, a->tex_width,
+	ret = wc_3d_texcopy(wc, file, src_owner, obj, a->dst_address, a->tex_width,
 			    a->tex_height, a->src_x, a->src_y, a->dst_x,
 			    a->dst_y, a->width, a->height);
 	if (!ret) {
@@ -4976,12 +5033,13 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 		 * Record it, so the producer can stop staging a CPU-readable
 		 * copy of a frame that nobody reads that way.
 		 */
-		mutex_lock(&wc->render_target_mutex);
 		src = wc_render_target_find_locked(wc, cookie);
 		if (src && src->copies != U32_MAX)
 			src->copies++;
-		mutex_unlock(&wc->render_target_mutex);
 	}
+out_unlock:
+	mutex_unlock(&wc->render_target_mutex);
+	drm_gem_object_put(obj);
 	return ret;
 }
 
@@ -5021,6 +5079,75 @@ static int wildcat_present_copy_ioctl(struct drm_device *dev, void *data,
 	}
 	mutex_unlock(&wc->render_target_mutex);
 	drm_gem_object_put(obj);
+	return ret;
+}
+
+static int wildcat_scanout_lease_ioctl(struct drm_device *dev, void *data,
+				       struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_scanout_lease *a = data;
+	struct drm_gem_object *obj = NULL;
+	int ret;
+
+	if (a->size != sizeof(*a) || a->flags || a->reserved || a->out_sequence)
+		return -EINVAL;
+	if (!READ_ONCE(param_present_copy))
+		return -EOPNOTSUPP;
+	switch (a->op) {
+	case DRM_WILDCAT_SCANOUT_LEASE_ACQUIRE:
+	case DRM_WILDCAT_SCANOUT_LEASE_PRESENT:
+		if (!a->src_gem_handle || !a->width || !a->height ||
+		    a->format != DRM_WILDCAT_FORMAT_XRGB8888)
+			return -EINVAL;
+		break;
+	case DRM_WILDCAT_SCANOUT_LEASE_REVOKE:
+		if (a->width || a->height || a->format)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (a->src_gem_handle) {
+		obj = drm_gem_object_lookup(file, a->src_gem_handle);
+		if (!obj)
+			return -ENOENT;
+	}
+	switch (a->op) {
+	case DRM_WILDCAT_SCANOUT_LEASE_ACQUIRE: {
+		struct wc_render_target *target;
+		u32 cookie;
+
+		/* Only grant creation consults the mutable target registry.  Once
+		 * acquired, the lease and the ioctl's GEM reference are the stable
+		 * per-frame capability; PRESENT must not serialize with unrelated
+		 * target management. */
+		mutex_lock(&wc->render_target_mutex);
+		cookie = wc_gem_render_target_cookie(obj);
+		target = cookie ? wc_render_target_find_locked(wc, cookie) : NULL;
+		if (!target)
+			ret = -ENOENT;
+		else
+			ret = wc_scanout_lease_acquire(wc, file, target, obj,
+						   a->width, a->height);
+		mutex_unlock(&wc->render_target_mutex);
+		break;
+	}
+	case DRM_WILDCAT_SCANOUT_LEASE_PRESENT:
+		ret = wc_scanout_lease_present(wc, file, obj,
+					       a->width, a->height,
+					       &a->out_sequence);
+		break;
+	case DRM_WILDCAT_SCANOUT_LEASE_REVOKE:
+		ret = wc_scanout_lease_revoke(wc, file, obj, &a->out_sequence);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	if (obj)
+		drm_gem_object_put(obj);
 	return ret;
 }
 
@@ -5441,6 +5568,12 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 		mutex_unlock(&wc->dma_mutex);
 		return -EBUSY;
 	}
+	if (wc->scanout_lease.active &&
+	    wc->scanout_lease.producer == file &&
+	    wc->scanout_lease.state == WC_SCANOUT_FRAME_READY) {
+		mutex_unlock(&wc->dma_mutex);
+		return -EBUSY;
+	}
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret) {
 		mutex_unlock(&wc->dma_mutex);
@@ -5482,6 +5615,8 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	}
 	ret = wc_copy_rect_locked(wc, a->src_x, a->src_y, a->dst_x, a->dst_y,
 				  a->width, a->height, zx, zy);
+	if (!ret)
+		wc_3d_note_drawn_locked(wc, file);
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
 }
@@ -5498,6 +5633,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXCOPY, wildcat_texcopy_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_PRESENT_COPY, wildcat_present_copy_ioctl,
+			  DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(WILDCAT_SCANOUT_LEASE, wildcat_scanout_lease_ioctl,
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,
@@ -5533,6 +5670,8 @@ static void wc_render_targets_release_file(struct wildcat_device *wc,
 			continue;
 		if (wc->bound_render_target == target)
 			wc->bound_render_target = NULL;
+		if (target->attached_obj)
+			drm_gem_object_put(target->attached_obj);
 		list_del(&target->link);
 		kfree(target);
 	}
@@ -5547,6 +5686,7 @@ static void wc_render_targets_release_file(struct wildcat_device *wc,
  */
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
+	wc_scanout_lease_drop_file(to_wildcat(dev), file);
 	/*
 	 * A tag must never outlive the file that armed it.  Retire
 	 * UNCONDITIONALLY -- do not gate on task identity.  Gating is exactly how
@@ -5642,6 +5782,34 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 		wildcat_restore_scanout(wc);
 }
 
+void wc_scanout_lease_drop_file(struct wildcat_device *wc,
+				struct drm_file *file)
+{
+	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	if ((wc->scanout_lease.active &&
+	     (wc->scanout_lease.master == file ||
+	      wc->scanout_lease.producer == file)) ||
+	    wc->scanout_lease.retired_producer == file)
+		wc_scanout_lease_drop_locked(wc);
+	mutex_unlock(&wc->dma_mutex);
+	mutex_unlock(&wc->render_target_mutex);
+}
+
+static void wildcat_master_drop(struct drm_device *dev,
+				struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+
+	(void)file;
+	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	/* The sole DRM master owns every grant and every fallback snapshot. */
+	wc_scanout_lease_drop_locked(wc);
+	mutex_unlock(&wc->dma_mutex);
+	mutex_unlock(&wc->render_target_mutex);
+}
+
 static const struct drm_driver wildcat_drm_driver = {
 	/*
 	 * DRIVER_RENDER creates the render node, which is what makes this device
@@ -5657,6 +5825,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
 				  DRIVER_RENDER,
 	.postclose		= wildcat_postclose,
+	.master_drop		= wildcat_master_drop,
 	.name			= "wildcat",
 	.desc			= "3DLabs Wildcat 4 / Sun XVR-600/1200 (DRM/KMS)",
 	.major			= 0,
@@ -5685,7 +5854,6 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
 	struct wildcat_device *wc = to_wildcat(ent->dev);
-
 	seq_printf(m,
 		   "fastclear      %s armed=%llu retired=%llu outstanding=%u owner=%p auto-skipped=%llu draw-retired=%u\n",
 		   param_fastclear == 2 ? "auto" : param_fastclear ? "on" : "off",
@@ -5842,6 +6010,22 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_drain_ns, wc->swap_finish_ns, wc->swap_packet_ns,
 		   wc->swap_vblank_wait_ns, wc->swap_ioctl_ns,
 		   wc->swap_lock_ns);
+	seq_printf(m, "present_copy_ns   %u copies: lock %llu, select %llu, prepare %llu, dma %llu, idle %llu, total %llu\n",
+		   wc->present_copy_count, wc->present_copy_lock_ns,
+		   wc->present_copy_select_ns, wc->present_copy_prepare_ns,
+		   wc->present_copy_dma_ns, wc->present_copy_idle_ns,
+		   wc->present_copy_total_ns);
+	seq_printf(m, "target_switch_ns  shared %u: retire/drain %llu, finish %llu; explicit %u: retire/drain %llu, finish %llu\n",
+		   wc->target_switch_count[0], wc->target_switch_drain_ns[0],
+		   wc->target_switch_finish_ns[0], wc->target_switch_count[1],
+		   wc->target_switch_drain_ns[1], wc->target_switch_finish_ns[1]);
+	seq_printf(m, "target_queued     %u private switches behind a flushed swap\n",
+		   wc->target_switch_queued);
+	seq_printf(m, "scanout_lease    active %u state %u acquired %llu presented %llu revoked %llu producer %p master %p\n",
+		   wc->scanout_lease.active, wc->scanout_lease.state,
+		   wc->scanout_lease.acquired, wc->scanout_lease.presented,
+		   wc->scanout_lease.revoked, wc->scanout_lease.producer,
+		   wc->scanout_lease.master);
 	seq_printf(m, "scanout_writes    %u (suppressed %u)\n",
 		   wc->scanout_writes, wc->scanout_writes_suppressed);
 	seq_printf(m, "tex_blocks        %u total, %u free, %u allocs, peak %u; %u uploads via the ring; %u bank-placed levels\n",

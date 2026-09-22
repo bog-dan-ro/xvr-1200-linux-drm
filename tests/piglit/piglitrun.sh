@@ -39,6 +39,10 @@ else
 fi
 MESA=${MESA:-/root/mesa}
 BUILD=${BUILD:-b-wildcat}
+MESA_SOURCE=${MESA_SOURCE:-$MESA}
+if [ ! -d "$MESA_SOURCE/.git" ] && [ -d "$MESA/src/.git" ]; then
+	MESA_SOURCE=$MESA/src
+fi
 RESULTS=${RESULTS:-/root/wildcat/piglit-results}
 TIMEOUT=${PIGLIT_TIMEOUT:-900}
 MESA_RUN=${MESA_RUN:-/root/wildcat/bench/mesa-run.sh}
@@ -110,10 +114,19 @@ fi
 OUT="$RESULTS/$NAME"
 mkdir -p "$OUT"
 
-if [ "${MESA_INSTALLED:-0}" != 1 ] && [ -f "$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so" ]; then
-	GALLIUM_LIB="$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so"
+DEV_GALLIUM=$(find "$MESA/$BUILD/src/gallium/targets/dri" -maxdepth 1 \
+	-name 'libgallium-*.so' -type f 2>/dev/null | sort | tail -1)
+if [ "${MESA_INSTALLED:-0}" != 1 ] && [ -n "$DEV_GALLIUM" ]; then
+	GALLIUM_LIB=$DEV_GALLIUM
 	GL_LIB="$MESA/$BUILD/src/glx/libGL.so.1"
-	MESA_ID=$(cd "$MESA" && git rev-parse HEAD)
+	if git -C "$MESA_SOURCE" rev-parse HEAD >/dev/null 2>&1; then
+		MESA_ID=$(git -C "$MESA_SOURCE" rev-parse HEAD)
+	else
+		MESA_VERSION=$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' \
+			"$MESA/$BUILD/meson-info/intro-projectinfo.json" 2>/dev/null |
+			head -1)
+		MESA_ID="${MESA_VERSION:-unknown} (exported source at $MESA_SOURCE)"
+	fi
 else
 	GALLIUM_LIB=$(dpkg -L mesa-libgallium 2>/dev/null | grep '/libgallium-.*\.so$' | head -1)
 	GL_LIB=/usr/lib/sparc64-linux-gnu/libGL.so.1

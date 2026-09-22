@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	61	/* ABI 1.61: opt-in master-only PRESENT_COPY.
+#define DRM_WILDCAT_ABI_MINOR	63	/* ABI 1.63: explicit render-node frame boundary.
+					 * ABI 1.62: exclusive full-screen scanout lease.
+					 * ABI 1.61: opt-in master-only PRESENT_COPY.
 					 * ABI 1.60: a render target can be named by a GEM
 					 * object and copied into another file's texture
 					 * by the engine (FEATURE_TEXCOPY).
@@ -629,6 +631,8 @@
 #define DRM_WILDCAT_FEATURE_TEXCOPY		(1ULL << 46)
 /* ABI 1.61; advertised only while the present_copy experiment is enabled. */
 #define DRM_WILDCAT_FEATURE_PRESENT_COPY		(1ULL << 47)
+/* ABI 1.62: master-granted direct rendering into the hidden display image. */
+#define DRM_WILDCAT_FEATURE_SCANOUT_LEASE		(1ULL << 48)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -871,6 +875,55 @@ struct drm_wildcat_present_copy {
 		 struct drm_wildcat_present_copy)
 
 /*
+ * ABI 1.62.  An exclusive, master-owned lease which lets one render-node
+ * producer draw directly into the hidden physical display image.
+ *
+ * ACQUIRE follows one successful PRESENT_COPY + SWAP bootstrap.  Possession
+ * of src_gem_handle is the grant to the target named by that object; the
+ * kernel additionally requires that target to be the sole bound render-node
+ * target, that the caller own the display double buffer, and that its extent
+ * exactly match the live XRGB8888 mode.  The kernel clears the hidden image
+ * before exposing it, so the producer cannot read pixels left by the desktop.
+ *
+ * FINISH turns the producer's current image into a ready frame.  PRESENT only
+ * accepts the object belonging to that ready frame, selects it at vblank, and
+ * returns the ordinary swap sequence.  Further producer drawing is held until
+ * PRESENT consumes the ready frame; once it does, commands for the next frame
+ * are ordered behind the held display-select packet and cannot overwrite the
+ * scanned image.
+ *
+ * REVOKE is idempotent.  When src_gem_handle is non-zero and names a ready
+ * frame, that frame is selected before the lease is dropped.  The selected
+ * image remains associated with the object long enough for TEXCOPY to move it
+ * into the compositor's texture during the first fallback frame.  A zero
+ * handle retains the last presented image.  Modeset, file close and DRM-master
+ * loss revoke automatically.
+ */
+#define DRM_WILDCAT_SCANOUT_LEASE_ACQUIRE	1
+#define DRM_WILDCAT_SCANOUT_LEASE_PRESENT	2
+#define DRM_WILDCAT_SCANOUT_LEASE_REVOKE	3
+
+/* Fixed value of DRM_FORMAT_XRGB8888 without adding a drm_fourcc dependency. */
+#define DRM_WILDCAT_FORMAT_XRGB8888		0x34325258u
+
+struct drm_wildcat_scanout_lease {
+	__u32 size;
+	__u32 op;		/* DRM_WILDCAT_SCANOUT_LEASE_* */
+	__u32 flags;		/* must be 0 */
+	__u32 src_gem_handle;	/* ACQUIRE/PRESENT; optional for REVOKE */
+	__u32 width;		/* ACQUIRE/PRESENT; 0 for REVOKE */
+	__u32 height;
+	__u32 format;		/* DRM_WILDCAT_FORMAT_XRGB8888, or 0 for REVOKE */
+	__u32 reserved;		/* must be 0 */
+	__u64 out_sequence;	/* PRESENT/REVOKE; must be 0 on entry */
+};
+
+#define DRM_WILDCAT_SCANOUT_LEASE	0x12
+#define DRM_IOCTL_WILDCAT_SCANOUT_LEASE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SCANOUT_LEASE, \
+		 struct drm_wildcat_scanout_lease)
+
+/*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).
  *
  * Exposes exactly two whitelisted, kernel-constructed primitives — a solid
@@ -1007,6 +1060,7 @@ struct drm_wildcat_2d_upload {
 #define DRM_WILDCAT_SUBMIT_CLEAR	2
 #define DRM_WILDCAT_SUBMIT_SWAP		3
 #define DRM_WILDCAT_SUBMIT_FINISH	4	/* ABI 1.3: fragment-pipeline drain */
+#define DRM_WILDCAT_SUBMIT_FRAME	6	/* ABI 1.63: render-node end of frame */
 /*
  * ABI 1.14: ask for double buffering, per client, at runtime.
  *
@@ -1296,7 +1350,7 @@ struct drm_wildcat_cmd_entry {
 struct drm_wildcat_submit {
 	__u32 size;		/* = sizeof(struct drm_wildcat_submit) */
 	__u32 flags;		/* DOUBLE_BUFFER: DRM_WILDCAT_DOUBLE_BUFFER_*; else 0 */
-	__u32 op;		/* DRM_WILDCAT_SUBMIT_{DRAW,CLEAR,SWAP,FINISH,DOUBLE_BUFFER} */
+	__u32 op;		/* DRM_WILDCAT_SUBMIT_* */
 	__u32 command_words;	/* DRAW: 32-bit word count, <= max_command_bytes/4; else 0 */
 	__u32 num_entries;	/* DRAW: <= DRM_WILDCAT_SUBMIT_MAX_ENTRIES; else 0 */
 	__u32 clear_color;	/* CLEAR: canonical XRGB8888; else 0 */
