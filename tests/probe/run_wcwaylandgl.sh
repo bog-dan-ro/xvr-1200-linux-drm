@@ -24,8 +24,10 @@ TAG=${1:-run}
 OUT=/tmp/gate_wcwaylandgl_$TAG.log
 FRAMES=${WCWL_FRAMES:-1000}
 SOCK=wcwl-gate-$$
+BQS_BINARY=${BQS_BINARY:-/usr/bin/bqs}
+MESA_RUN=${MESA_RUN:-/root/wildcat/bench/mesa-run.sh}
 
-[ -x /usr/bin/bqs ] || { echo "SKIP: /usr/bin/bqs is not installed"; exit 0; }
+[ -x "$BQS_BINARY" ] || { echo "SKIP: $BQS_BINARY is not installed"; exit 0; }
 [ -x /root/wildcat/wcwaylandgl ] || { echo "SKIP: wcwaylandgl was not built"; exit 0; }
 if pgrep -x Xorg >/dev/null; then
 	echo "REFUSED: X is up -- the compositor needs KMS"
@@ -48,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 dmesg -c >/dev/null 2>&1 || true
-QT_QPA_PLATFORM=offscreen /usr/bin/bqs --kms --wayland-socket-name "$SOCK" \
+QT_QPA_PLATFORM=offscreen "$MESA_RUN" "$BQS_BINARY" --kms --wayland-socket-name "$SOCK" \
 	>/tmp/gate_wcwaylandgl_bqs_$TAG.log 2>&1 &
 BQS_PID=$!
 
@@ -64,7 +66,7 @@ if [ ! -S "$XDG_RUNTIME_DIR/$SOCK" ]; then
 fi
 
 WAYLAND_DISPLAY=$SOCK WILDCAT_TRACE=1 \
-	/root/wildcat/wcwaylandgl -f "$FRAMES" >"$OUT" 2>&1 || true
+	"$MESA_RUN" /root/wildcat/wcwaylandgl -f "$FRAMES" >"$OUT" 2>&1 || true
 
 rc=0
 grep -aq "^PASS: pixels verified" "$OUT" || {

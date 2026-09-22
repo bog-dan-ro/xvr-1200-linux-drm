@@ -190,6 +190,12 @@ int param_copy_pos_scale;
 module_param_named(copy_pos_scale, param_copy_pos_scale, int, 0644);
 MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 4096)");
 int param_zs_readback_explicit;
+int param_target_trace;
+static int param_present_copy;
+module_param_named(present_copy, param_present_copy, int, 0644);
+MODULE_PARM_DESC(present_copy, "Enable experimental master-only full-frame presentation copy (default 0)");
+module_param_named(target_trace, param_target_trace, int, 0644);
+MODULE_PARM_DESC(target_trace, "log target ownership transitions and selection results (default 0)");
 module_param_named(zs_readback_explicit, param_zs_readback_explicit, int, 0644);
 MODULE_PARM_DESC(zs_readback_explicit, "experiment: 1 = let a depth/stencil readback run against an EXPLICIT offscreen target (0 = refuse, the default). The private target moves colour only -- the depth buffer is device-global and placed by the modeset -- so what the read addresses is the open question; tests/probe/glwcoffdepth.c is the verdict");
 module_param_named(readback_engine, param_readback_engine, int, 0644);
@@ -620,6 +626,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT |
 					  DRM_WILDCAT_FEATURE_RENDER_COEXIST |
 					  DRM_WILDCAT_FEATURE_TEXCOPY;
+			if (READ_ONCE(param_present_copy))
+				info->features |= DRM_WILDCAT_FEATURE_PRESENT_COPY;
 		}
 		if (READ_ONCE(param_alpha_buffer))
 			info->features |= DRM_WILDCAT_FEATURE_DEST_ALPHA;
@@ -4977,6 +4985,45 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	return ret;
 }
 
+static int wildcat_present_copy_ioctl(struct drm_device *dev, void *data,
+				     struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_present_copy *a = data;
+	struct drm_gem_object *obj;
+	struct wc_render_target *src;
+	u32 cookie;
+	int ret;
+
+	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
+	    a->reserved[1] || a->reserved[2] || !a->width || !a->height)
+		return -EINVAL;
+	if (!READ_ONCE(param_present_copy))
+		return -EOPNOTSUPP;
+	obj = drm_gem_object_lookup(file, a->src_gem_handle);
+	if (!obj)
+		return -ENOENT;
+	/* Keep the owner/object alive until DMA finishes. Lock order matches
+	 * bind, modeset and close: render_target_mutex -> dma_mutex. */
+	mutex_lock(&wc->render_target_mutex);
+	cookie = wc_gem_render_target_cookie(obj);
+	src = cookie ? wc_render_target_find_locked(wc, cookie) : NULL;
+	if (!src) {
+		ret = -ENOENT;
+	} else if (src != wc->bound_render_target) {
+		ret = -ESTALE;
+	} else if (src->width != a->width || src->height != a->height) {
+		ret = -EINVAL;
+	} else {
+		ret = wc_3d_present_copy(wc, file, src->owner, a->width, a->height);
+		if (!ret && src->copies != U32_MAX)
+			src->copies++;
+	}
+	mutex_unlock(&wc->render_target_mutex);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
 static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file)
 {
@@ -5199,8 +5246,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * ABI 1.59.  A render node reads back only an explicit target it bound
 	 * itself: the shared target is the screen, and handing its contents to
 	 * an unauthenticated client is screen capture.  The owner check below
-	 * then covers every file, and depth and stencil stay out of an explicit
-	 * target's reach for both.
+	 * then covers every file. Explicit depth/stencil readback additionally
+	 * requires the experimental module parameter below.
 	 */
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
 	    wc->context3d.target_owner != file) {
@@ -5217,7 +5264,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EOPNOTSUPP;
 	}
 	if (wc->context3d.target.explicit_base &&
-	    (wc->context3d.target_owner != file || depth || stencil)) {
+	    (wc->context3d.target_owner != file ||
+	     ((depth || stencil) && !READ_ONCE(param_zs_readback_explicit)))) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EOPNOTSUPP;
 	}
@@ -5236,7 +5284,9 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	engine = !depth && !stencil && READ_ONCE(param_readback_engine) &&
 		 a->width <= WC_READBACK_MAX_WIDTH;
-	if (wc->context3d.target.explicit_base && !engine) {
+	/* Only colour has a CPU-aperture fallback. ZS always uses the engine
+	 * read path and has already passed its separate experimental gate. */
+	if (wc->context3d.target.explicit_base && !depth && !stencil && !engine) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EOPNOTSUPP;
 	}
@@ -5447,6 +5497,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXCOPY, wildcat_texcopy_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_PRESENT_COPY, wildcat_present_copy_ioctl,
+			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D, wildcat_2d_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_2D_UPLOAD, wildcat_2d_upload_ioctl,
 			  DRM_MASTER),
@@ -5555,6 +5607,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 			mutex_lock(&wc->render_target_mutex);
 			mutex_lock(&wc->dma_mutex);
 			if (wc->context3d.target_owner == file) {
+				wc_3d_trace_target_locked(wc, file, "postclose-drop", target_ret);
 				wc->context3d.target_owner = NULL;
 				wc->context3d.target_owner_render_node = false;
 				/* The shared descriptor, which is the display

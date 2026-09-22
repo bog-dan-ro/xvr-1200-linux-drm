@@ -4730,6 +4730,86 @@ out:
 	return ret;
 }
 
+/* Caller holds render_target_mutex, pinning src_owner and the bound object. */
+int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
+		       struct drm_file *src_owner, u32 width, u32 height)
+{
+	const struct wc3d_target *source, *target;
+	u32 words;
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY ||
+	    !wc->context3d.bootstrap_emitted) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (wc->context3d.msaa_active ||
+	    wc->context3d.target_owner != src_owner ||
+	    wc->context3d.double_buffer_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
+	source = &wc->context3d.explicit_target;
+	target = &wc->context3d.shared_target;
+	if (!source->valid || !source->explicit_base ||
+	    !target->valid || target->explicit_base ||
+	    !wc->context3d.double_buffered ||
+	    wc->context3d.draw_image > 1 ||
+	    wc->context3d.display_image > 1 ||
+	    wc->context3d.draw_image == wc->context3d.display_image ||
+	    source->width != width || source->height != height ||
+	    target->width != width || target->height != height ||
+	    wc->width != width || wc->height != height ||
+	    /* plan_target places the private reservation after all display
+	     * planes. Require that proven, disjoint allocation here. */
+	    source->global_byte_offset !=
+			wc->context3d.private_target.global_byte_offset ||
+	    source->total_bytes > wc->context3d.private_target.total_bytes) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = wc_3d_select_shared_locked(wc);
+	if (ret)
+		goto out;
+	wc_3d_fastclear_retire_locked(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out;
+	ret = wc_3d_build_present_copy_locked(wc, wc->dmabuf,
+					    WC_DMABUF_SIZE / sizeof(__le32),
+					    &words);
+	if (ret)
+		goto out;
+	wc->context3d.machine_3d = true;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (!ret && !wc_rop_wait(wc->regs)) {
+		wc_engine_wedge(wc, "present-copy completion timeout");
+		ret = -ETIMEDOUT;
+	}
+	if (!ret)
+		wc->context3d.drawn_since_swap = true;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 				  u32 width, u32 height, u32 depth,
 				  u32 address, u32 cougar, void *out)
@@ -5688,6 +5768,8 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_3d_trace_target_locked(wc, file,
+				  offscreen ? "bind-enter" : "unbind-enter", 0);
 	/* Target and IMAGE selection are device-global.  A competing file must
 	 * not reset an owner's target during the claim-to-enable interval, and
 	 * no file may reset a hidden lease's IMAGE1 routing.  Check before
@@ -5868,6 +5950,8 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		 target.per_cougar_byte_offset, target.pixel_pitch_base);
 	ret = 0;
 out:
+	wc_3d_trace_target_locked(wc, file,
+				  offscreen ? "bind-exit" : "unbind-exit", ret);
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
 }

@@ -884,6 +884,7 @@ extern int param_pbuffer_bar0_probe;
 extern int param_msaa_probe;
 extern int param_readback_engine;
 extern int param_zs_readback_explicit;
+extern int param_target_trace;
 extern int param_line_aa_quality;
 extern int param_alpha_buffer;
 extern int param_pbuffer_clear, param_swap_vblank, param_swap_async;
@@ -1021,6 +1022,8 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 /* ---- wildcat_3d.c ------------------------------------------------------- */
 void wc_3d_context_init(struct wildcat_device *wc);
 void wc_3d_target_update(struct wildcat_device *wc);
+void wc_3d_trace_target_locked(struct wildcat_device *wc, struct drm_file *file,
+			       const char *event, int ret);
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, u32 clear_probe,
@@ -1098,6 +1101,10 @@ extern int param_copy_pos_scale;
 int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
 			u32 dst_x, u32 dst_y, u32 width, u32 height,
 			u32 zoom_x, u32 zoom_y);
+int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
+		       struct drm_file *src_owner, u32 width, u32 height);
+int wc_3d_build_present_copy_locked(struct wildcat_device *wc, __le32 *dst,
+				    u32 capacity_words, u32 *out_words);
 int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,
 			    u32 capacity_words, u32 src_x, u32 src_y,
 			    u32 dst_x, u32 dst_y, u32 width, u32 height,

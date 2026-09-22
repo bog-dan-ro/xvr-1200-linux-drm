@@ -40,13 +40,19 @@ echo "### 1. desktop CRTC: $(crtc)   (expect 1920x1080)"
 
 export WAYLAND_DISPLAY=bqs-0
 setsid weston-terminal >/tmp/wterm.log 2>&1 </dev/null & sleep 4
-setsid xterm >/tmp/xterm.log 2>&1 </dev/null & sleep 6
+BQS_DISPLAY=$(sed -n 's/^B.QS X11 display: //p' /tmp/bqsFS.log | tail -1)
+if [ -n "$BQS_DISPLAY" ]; then
+	DISPLAY=$BQS_DISPLAY setsid xterm >/tmp/xterm.log 2>&1 </dev/null &
+else
+	echo "### XWayland has not reported a display"
+fi
+sleep 6
 echo "### 2. apps open: $(apps)"
 echo "###    compositor CPU so far: $(bqscpu)"
 
 rm -f /tmp/q3fs.log
 setsid /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 vblank_mode=0 \
-	SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=0 \
+	SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=${SDL_VIDEO_WAYLAND_MODE_EMULATION:-1} \
 	WILDCAT_OFFSCREEN_DEPTH=1 /usr/lib/ioquake3/ioquake3 \
 	+set fs_basepath /usr/share/games/quake3 +set fs_homepath /root/wildcat/q3home \
 	+set cl_renderer opengl1 +set s_initsound 0 +set r_fullscreen 1 +set r_mode -1 \

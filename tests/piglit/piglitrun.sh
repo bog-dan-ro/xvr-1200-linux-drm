@@ -110,7 +110,7 @@ fi
 OUT="$RESULTS/$NAME"
 mkdir -p "$OUT"
 
-if [ -f "$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so" ]; then
+if [ "${MESA_INSTALLED:-0}" != 1 ] && [ -f "$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so" ]; then
 	GALLIUM_LIB="$MESA/$BUILD/src/gallium/targets/dri/libgallium-26.1.4.so"
 	GL_LIB="$MESA/$BUILD/src/glx/libGL.so.1"
 	MESA_ID=$(cd "$MESA" && git rev-parse HEAD)

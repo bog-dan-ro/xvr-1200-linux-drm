@@ -103,7 +103,7 @@ x_up() {
 	# build's EGL/GBM stack.  Starting X against the system libraries silently
 	# drops the native four-sample GLX configs before the pixel-gate half.
 	# shellcheck disable=SC2086
-	if [ -d /root/mesa/b-wildcat/meson-private ]; then
+	if [ "${MESA_INSTALLED:-0}" != 1 ] && [ -d /root/mesa/b-wildcat/meson-private ]; then
 		GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH \
 		LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
 		LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH \

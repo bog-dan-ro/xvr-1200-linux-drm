@@ -2295,7 +2295,8 @@ static inline wc3d_u32 wc3d_copy_direction(int ddx, int ddy,
  * (WC3D_COLOR_MODE_DISPLAY/PBUFFER carry 0x104/0x2184), which is the vendor's
  * own same-drawable condition for the overlap analysis.
  */
-static inline int wc3d_build_copy(struct wc3d_writer *writer,
+static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
+				  const struct wc3d_target *source,
 				  const struct wc3d_target *target,
 				  wc3d_u32 src_x, wc3d_u32 src_y,
 				  wc3d_u32 dst_x, wc3d_u32 dst_y,
@@ -2303,7 +2304,8 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 				  wc3d_u32 zoom_x, wc3d_u32 zoom_y)
 {
 	wc3d_u32 start = writer->count;
-	wc3d_u32 route, base, dir, sx, sy, src_gl_y, dst_gl_y;
+	wc3d_u32 route, src_base, dst_base, mode, dir, sx, sy, src_gl_y, dst_gl_y;
+	const int separate = source != target;
 	/*
 	 * ABI 1.49: positive s12.19 zoom (1.0 = 0x00080000).  The scaled
 	 * destination extents drive the bounds and the frame's GL-origin
@@ -2319,19 +2321,40 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 	if ((wc3d_s32)zoom_x <= 0 || (wc3d_s32)zoom_y <= 0 ||
 	    !dst_w || !dst_h)
 		return -1;
-	if (!target->valid || target->num_cougars != 2 ||
+	if (!source->valid || source->num_cougars != 2 ||
+	    !target->valid || target->num_cougars != 2 ||
 	    !width || !height || width > 0xffff || height > 0xffff ||
-	    src_x >= target->width || src_y >= target->height ||
-	    width > target->width - src_x || height > target->height - src_y ||
+	    src_x >= source->width || src_y >= source->height ||
+	    width > source->width - src_x || height > source->height - src_y ||
 	    dst_x >= target->width || dst_y >= target->height ||
 	    dst_w > target->width - dst_x || dst_h > target->height - dst_y)
 		return -1;
-	route = target->explicit_base ? target->route | 0x0000ff00u :
+	/* ICDCopyPixels supplies distinct source and destination base words.
+	 * Solaris ogl_ifb_eval_buffers@11a020 proves 0x2000 enables the read
+	 * base, independently of 0x80 for the draw base. Read-image selects are
+	 * bits 10:8; preserve every other bit from the destination, including
+	 * its physical IMAGE1 selector. See gl_sparc_fbmem_allocator_and_target_
+	 * bind_2026-07-24f.md section 2.1 and copypixels_frame_re_2026-08-21.md.
+	 * Separate descriptors MUST name disjoint memory; the caller owns that
+	 * proof. Such a copy never uses same-drawable overlap directions. */
+	route = source->explicit_base ? target->route | 0x0000ff00u :
 					target->route;
-	base = target->explicit_base ? target->pixel_pitch_base : 0;
-	src_gl_y = target->height - src_y - height;
+	src_base = source->explicit_base ? source->pixel_pitch_base : 0;
+	dst_base = target->explicit_base ? target->pixel_pitch_base : 0;
+	mode = (target->color_mode & ~0x00002700u) |
+	       (source->color_mode & 0x00002700u);
+	/* Physical-image polarity is shared by read and draw. ICDCopyPixels
+	 * @0001deca flips read selector 1 <-> 2 (xor 0x300) when the two
+	 * drawables' image-polarity flags differ. TCProcessRequestBuffer
+	 * @00033f2f maps that destination flag to bit 24. Re-decompiled
+	 * 2026-09-21; omitting this read-selector correction copies the wrong
+	 * private plane whenever the destination is IMAGE1. */
+	if (((source->color_mode ^ target->color_mode) & WC3D_COLOR_MODE_IMAGE1) &&
+	    ((mode & 0x700u) == 0x100u || (mode & 0x700u) == 0x200u))
+		mode ^= 0x300u;
+	src_gl_y = source->height - src_y - height;
 	dst_gl_y = target->height - dst_y - dst_h;
-	dir = zoomed ? 0x8u :
+	dir = (zoomed || separate) ? 0x8u :
 	      wc3d_copy_direction((int)src_x - (int)dst_x,
 				  (int)src_gl_y - (int)dst_gl_y,
 				  width, height);
@@ -2386,9 +2409,9 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 	    wc3d_put(writer, route) ||
 	    wc3d_put(writer, 0x5c0000ff) ||
 	    wc3d_put(writer, 0x64080a00) ||
-	    wc3d_put(writer, target->color_mode) ||
-	    wc3d_put(writer, base) ||		/* destination base/pitch */
-	    wc3d_put(writer, base) ||		/* source base/pitch */
+	    wc3d_put(writer, mode) ||
+	    wc3d_put(writer, dst_base) ||
+	    wc3d_put(writer, src_base) ||
 	    wc3d_put(writer, 0x33f01300u | dir) ||
 	    wc3d_put(writer, wc3d_f32_bits_uint((dir & 0x1u) ?
 						2048u + width : 2048u)) ||
@@ -2417,6 +2440,19 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 		    (zoomed ? WC3D_COPY_ZOOM_WORDS : WC3D_COPY_WORDS))
 		return -1;
 	return 0;
+}
+
+/* Existing same-drawable ABI; its word stream and overlap handling are
+ * unchanged. Distinct-descriptor copies are not exposed by that ioctl. */
+static inline int wc3d_build_copy(struct wc3d_writer *writer,
+				  const struct wc3d_target *target,
+				  wc3d_u32 src_x, wc3d_u32 src_y,
+				  wc3d_u32 dst_x, wc3d_u32 dst_y,
+				  wc3d_u32 width, wc3d_u32 height,
+				  wc3d_u32 zoom_x, wc3d_u32 zoom_y)
+{
+	return wc3d_build_copy_between(writer, target, target, src_x, src_y,
+				       dst_x, dst_y, width, height, zoom_x, zoom_y);
 }
 
 /* ---- Texture memory upload/readback ------------------------------------ *

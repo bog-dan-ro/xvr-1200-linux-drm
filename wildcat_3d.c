@@ -25,6 +25,22 @@ static int wc_3d_emit_le(void *opaque, wc3d_u32 word)
 	return 0;
 }
 
+void wc_3d_trace_target_locked(struct wildcat_device *wc, struct drm_file *file,
+			       const char *event, int ret)
+{
+	if (!READ_ONCE(param_target_trace))
+		return;
+	drm_info(&wc->drm,
+		 "target-trace %s pid=%d comm=%s file=%p owner=%p render=%u explicit=%u gen=%llu display=%ux%u target=%ux%u ret=%d\n",
+		 event, task_pid_nr(current), current->comm, file,
+		 wc->context3d.target_owner,
+		 wc->context3d.target_owner_render_node,
+		 wc->context3d.explicit_programmed,
+		 (unsigned long long)wc->context3d.target_generation,
+		 wc->width, wc->height, wc->context3d.explicit_target.width,
+		 wc->context3d.explicit_target.height, ret);
+}
+
 void wc_3d_context_init(struct wildcat_device *wc)
 {
 	wc->context3d = (struct wc_3d_context) {
@@ -90,6 +106,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 
 	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
+	wc_3d_trace_target_locked(wc, NULL, "modeset-drop", 0);
 	wc->context3d.display_target = display_target;
 	wc->context3d.private_target = private_target;
 	/* A re-plan invalidates any bound render target: its base came from the
@@ -130,6 +147,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	 */
 	wc->bound_render_target = NULL;
 	generation = ++wc->context3d.target_generation;
+	wc_3d_trace_target_locked(wc, NULL, "modeset-done", ret);
 	mutex_unlock(&wc->dma_mutex);
 	mutex_unlock(&wc->render_target_mutex);
 
@@ -670,6 +688,44 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
  * descriptor between halves -- see wc3d_build_copy() for the word layout and
  * its RE citations.
  */
+int wc_3d_build_present_copy_locked(struct wildcat_device *wc, __le32 *dst,
+				    u32 capacity_words, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = { .dst = dst };
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+	const struct wc3d_target *target = &wc->context3d.shared_target;
+	const struct wc3d_target *source = &wc->context3d.explicit_target;
+
+	*out_words = 0;
+	/* GCR in the copy disables alpha/depth/blend/texture/scissor tests.
+	 * DLCTRL has no enable bit; use the proved COPY default, and reset the
+	 * colour write mask. Source: __CGValidateFragmentRegisters, the same
+	 * 0x63004000/0x63008000 pairs as wc3c_emit_fragment. */
+	if (wc3d_build_preamble(&writer, target, false) ||
+	    wc3d_put(&writer, 0x00400008) ||
+	    wc3d_put(&writer, 0x5b000002) ||
+	    wc3d_put(&writer, 0x5a000000) ||
+	    wc3d_put(&writer, 0x63004000) ||
+	    wc3d_put(&writer, WC3D_ACCUM_DLCTRL_NORMAL) ||
+	    wc3d_put(&writer, 0x63008000) ||
+	    wc3d_put(&writer, 0xffffffff) ||
+	    wc3d_put(&writer, 0x5a000001) ||
+	    wc3d_put(&writer, 0x5b000001) ||
+	    wc3d_build_copy_between(&writer, source, target, 0, 0, 0, 0,
+				    target->width, target->height,
+				    0x00080000, 0x00080000) ||
+	    wc3d_build_preamble(&writer, target, false))
+		return -EINVAL;
+	if (emit.index != writer.count)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
 int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,
 			    u32 capacity_words, u32 src_x, u32 src_y,
 			    u32 dst_x, u32 dst_y, u32 width, u32 height,

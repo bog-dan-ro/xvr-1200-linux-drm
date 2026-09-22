@@ -6,7 +6,8 @@ set -eu
 MESA=${MESA:-/root/mesa}
 BUILD=${BUILD:-b-wildcat}
 
-if [ -d "$MESA/$BUILD/meson-private" ]; then
+# Release validation must never silently prefer an existing development tree.
+if [ "${MESA_INSTALLED:-0}" != 1 ] && [ -d "$MESA/$BUILD/meson-private" ]; then
 	exec env -C "$MESA" meson devenv -C "$BUILD" "$@"
 fi
 

@@ -51,6 +51,12 @@
 #define GL_DEPTH_ATTACHMENT_EXT		0x8D00
 #define GL_FRAMEBUFFER_COMPLETE_EXT	0x8CD5
 #define GL_DEPTH_COMPONENT24		0x81A6
+#ifndef GL_DEPTH24_STENCIL8_EXT
+#define GL_DEPTH24_STENCIL8_EXT		0x88F0
+#endif
+#ifndef GL_STENCIL_ATTACHMENT_EXT
+#define GL_STENCIL_ATTACHMENT_EXT	0x8D20
+#endif
 
 typedef void (*PFNglGenFramebuffers)(GLsizei, GLuint *);
 typedef void (*PFNglBindFramebuffer)(GLenum, GLuint);
@@ -128,6 +134,9 @@ int main(int argc, char **argv)
 	unsigned char rgb[3];
 	int near_won = 0, far_rejected = 0;
 	int verbose = getenv("GLWCOFFDEPTH_VERBOSE") != NULL;
+	int verify_zs = getenv("GLWCOFFDEPTH_VERIFY_ZS") != NULL;
+	int want_stencil = getenv("GLWCOFFDEPTH_STENCIL") != NULL;
+	int bad_depth = 0, bad_stencil = 0;
 	/*
 	 * Clear COLOUR as well as depth every iteration.  A full native colour
 	 * clear is the one operation that makes the driver hardware-authoritative
@@ -139,7 +148,8 @@ int main(int argc, char **argv)
 	 */
 	int clear_colour = getenv("GLWCOFFDEPTH_CLEAR_COLOUR") != NULL;
 	GLbitfield clear_bits = GL_DEPTH_BUFFER_BIT |
-		(clear_colour ? GL_COLOR_BUFFER_BIT : 0);
+		(clear_colour ? GL_COLOR_BUFFER_BIT : 0) |
+		(want_stencil ? GL_STENCIL_BUFFER_BIT : 0);
 
 	dpy = XOpenDisplay(NULL);
 	if (!dpy) {
@@ -183,7 +193,8 @@ int main(int argc, char **argv)
 
 	p_glGenRenderbuffers(1, &depth);
 	p_glBindRenderbuffer(GL_RENDERBUFFER_EXT, depth);
-	p_glRenderbufferStorage(GL_RENDERBUFFER_EXT, GL_DEPTH_COMPONENT24,
+	p_glRenderbufferStorage(GL_RENDERBUFFER_EXT,
+				want_stencil ? GL_DEPTH24_STENCIL8_EXT : GL_DEPTH_COMPONENT24,
 				FBO_W, FBO_H);
 
 	p_glGenFramebuffers(1, &fbo);
@@ -191,7 +202,10 @@ int main(int argc, char **argv)
 	p_glFramebufferTexture2D(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
 				 GL_TEXTURE_2D, colour, 0);
 	p_glFramebufferRenderbuffer(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT,
-				    GL_RENDERBUFFER_EXT, depth);
+				   GL_RENDERBUFFER_EXT, depth);
+	if (want_stencil)
+		p_glFramebufferRenderbuffer(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT,
+					   GL_RENDERBUFFER_EXT, depth);
 	check(p_glCheckFramebufferStatus(GL_FRAMEBUFFER_EXT) ==
 	      GL_FRAMEBUFFER_COMPLETE_EXT, "FBO with a depth renderbuffer is complete");
 
@@ -202,6 +216,13 @@ int main(int argc, char **argv)
 	glLoadIdentity();
 	glEnable(GL_DEPTH_TEST);
 	glDepthFunc(GL_LESS);
+	if (want_stencil) {
+		glEnable(GL_STENCIL_TEST);
+		glStencilMask(0xff);
+		glClearStencil(0x5a);
+		glStencilFunc(GL_ALWAYS, 0x7e, 0xff);
+		glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+	}
 
 	/* One full colour clear, ONCE, so the first iteration starts from a
 	 * known page.  Every iteration after this clears depth alone -- which
@@ -233,22 +254,42 @@ int main(int argc, char **argv)
 
 		/* and again the other way round: the far quad must be rejected. */
 		glClear(clear_bits);
-		if (verbose) {
+		if (verbose || verify_zs) {
 			float z;
 
 			glReadPixels(FBO_W / 2, FBO_H / 2, 1, 1,
 				     GL_DEPTH_COMPONENT, GL_FLOAT, &z);
-			printf("    iter %d depth after clear: %.4f (want 1.0000)\n",
-			       i, z);
+			if (verbose)
+				printf("    iter %d depth after clear: %.4f (want 1.0000)\n", i, z);
+			if (!(z >= 0.999f && z <= 1.001f))
+				bad_depth++;
+		}
+		if (want_stencil && verify_zs) {
+			unsigned char s = 0;
+
+			glReadPixels(FBO_W / 2, FBO_H / 2, 1, 1, GL_STENCIL_INDEX,
+				     GL_UNSIGNED_BYTE, &s);
+			if (s != 0x5a)
+				bad_stencil++;
 		}
 		quad(-0.8f, 0.0f, 0.0f, 1.0f);
-		if (verbose) {
+		if (verbose || verify_zs) {
 			float z;
 
 			glReadPixels(FBO_W / 2, FBO_H / 2, 1, 1,
 				     GL_DEPTH_COMPONENT, GL_FLOAT, &z);
-			printf("    iter %d depth after near: %.4f (want 0.1000)\n",
-			       i, z);
+			if (verbose)
+				printf("    iter %d depth after near: %.4f (want 0.1000)\n", i, z);
+			if (!(z >= 0.099f && z <= 0.101f))
+				bad_depth++;
+		}
+		if (want_stencil && verify_zs) {
+			unsigned char s = 0;
+
+			glReadPixels(FBO_W / 2, FBO_H / 2, 1, 1, GL_STENCIL_INDEX,
+				     GL_UNSIGNED_BYTE, &s);
+			if (s != 0x7e)
+				bad_stencil++;
 		}
 		quad(0.8f, 1.0f, 1.0f, 0.0f);
 		pixel(FBO_W / 2, FBO_H / 2, rgb);
@@ -264,6 +305,15 @@ int main(int argc, char **argv)
 	       far_rejected, iterations);
 	check(near_won == iterations, "depth test keeps the nearer fragment");
 	check(far_rejected == iterations, "depth test rejects the farther fragment");
+	if (verify_zs) {
+		printf("  bad depth samples: %d/%d\n", bad_depth, 2 * iterations);
+		check(!bad_depth, "depth readback matches clear and draw");
+		if (want_stencil) {
+			printf("  bad stencil samples: %d/%d\n", bad_stencil, 2 * iterations);
+			check(!bad_stencil, "stencil readback matches clear and draw");
+		}
+	}
+	check(glGetError() == GL_NO_ERROR, "no GL error");
 
 	p_glBindFramebuffer(GL_FRAMEBUFFER_EXT, 0);
 	glXMakeCurrent(dpy, None, NULL);

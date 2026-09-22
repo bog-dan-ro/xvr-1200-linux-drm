@@ -803,6 +803,22 @@ def main() -> int:
     expected_display_copy_16 = copy_words(
         display_target, 112, 48, 300, 200, 16, 16, display=True
     )
+    # ICDCopyPixels' independent draw/read bases, with Solaris' separate
+    # draw-explicit (0x80) and read-explicit (0x2000) switches. The source is
+    # a rebased 256x128 pbuffer; the destination is the 1280x1024 display.
+    # Equal x/y is still a disjoint copy, so the source anchor is bottom-left.
+    expected_present_copy_16 = copy_words(
+        display_target, 112, 48, 112, 48, 16, 16, display=True
+    )
+    expected_present_copy_16[20] = 0x54C0FF03
+    expected_present_copy_16[23] = 0x02002104
+    expected_present_copy_16[25] = small_target["pixel_pitch_base"]
+    expected_present_copy_16[26] = 0x33F01308
+    expected_present_copy_16[30] = 112 | (63 << 16)
+    expected_present_copy_image1_16 = expected_present_copy_16.copy()
+    # ICDCopyPixels corrects read selector 1 -> 2 when source/destination
+    # drawable physical-image flags differ (xor 0x300), not only bit 24.
+    expected_present_copy_image1_16[23] = 0x03002204
     if (expected_copy_16[26] & 0xF, expected_copy_up_16[26] & 0xF,
             expected_copy_right_16[26] & 0xF) != (0x8, 0x2, 0x7):
         raise AssertionError("copy direction selector lost its three arms")
@@ -909,6 +925,10 @@ def main() -> int:
     actual_copy_up_16, _ = run_dump(executable, "copy-up-16x16")
     actual_copy_right_16, _ = run_dump(executable, "copy-right-16x16")
     actual_display_copy_16, _ = run_dump(executable, "display-copy-16x16")
+    actual_present_copy_16, _ = run_dump(executable, "present-copy-16x16")
+    actual_present_copy_image1_16, _ = run_dump(
+        executable, "present-copy-image1-16x16"
+    )
     (
         actual_display_depth_readback_16,
         display_depth_readback_16_metadata_raw,
@@ -958,6 +978,9 @@ def main() -> int:
     compare(
         "display-copy-16x16", actual_display_copy_16, expected_display_copy_16
     )
+    compare("present-copy-16x16", actual_present_copy_16, expected_present_copy_16)
+    compare("present-copy-image1-16x16", actual_present_copy_image1_16,
+            expected_present_copy_image1_16)
     compare(
         "descriptor-covered rebased dynamic target",
         actual_rebased_dynamic,

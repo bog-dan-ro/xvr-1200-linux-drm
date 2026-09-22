@@ -72,7 +72,7 @@ echo "### module loaded: $(cat /sys/module/wildcat_kms/srcversion) ($PARAMS)"
 # does; against the installed Debian Mesa those paths are empty directories and
 # the AIGLX provider silently falls back.
 # shellcheck disable=SC2086
-if [ -d /root/mesa/b-wildcat/meson-private ]; then
+if [ "${MESA_INSTALLED:-0}" != 1 ] && [ -d /root/mesa/b-wildcat/meson-private ]; then
 	GBM_BACKENDS_PATH=$XGBM_BACKENDS_PATH LD_LIBRARY_PATH=$XLD_LIBRARY_PATH \
 	LIBGL_DRIVERS_PATH=$XLIBGL_DRIVERS_PATH \
 	setsid $XCMD >/dev/null 2>&1 3>&- 4>&- 5>&- </dev/null &

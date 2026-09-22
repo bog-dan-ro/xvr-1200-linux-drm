@@ -86,6 +86,8 @@ int main(int argc, char **argv)
 		DUMP_COPY_UP_16X16,
 		DUMP_COPY_RIGHT_16X16,
 		DUMP_DISPLAY_COPY_16X16,
+		DUMP_PRESENT_COPY_16X16,
+		DUMP_PRESENT_COPY_IMAGE1_16X16,
 		DUMP_EXEC_ADDRESS_TABLE,
 		DUMP_FIRST_USE_CLEAR_DEPTHVIS_EXEC,
 		DUMP_DISPLAY_FIRST_USE,
@@ -171,6 +173,10 @@ int main(int argc, char **argv)
 			mode = DUMP_COPY_RIGHT_16X16;
 		else if (!strcmp(argv[1], "display-copy-16x16"))
 			mode = DUMP_DISPLAY_COPY_16X16;
+		else if (!strcmp(argv[1], "present-copy-16x16"))
+			mode = DUMP_PRESENT_COPY_16X16;
+		else if (!strcmp(argv[1], "present-copy-image1-16x16"))
+			mode = DUMP_PRESENT_COPY_IMAGE1_16X16;
 		else if (!strcmp(argv[1], "execute-address-table"))
 			mode = DUMP_EXEC_ADDRESS_TABLE;
 		else if (!strcmp(argv[1], "first-use-clear-depthvis-exec"))
@@ -230,18 +236,44 @@ int main(int argc, char **argv)
 				     mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
 				     mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
 				     mode == DUMP_DISPLAY_DEPTH_READBACK_16X16 ||
-				     mode == DUMP_DISPLAY_COPY_16X16))
+				     mode == DUMP_DISPLAY_COPY_16X16 ||
+				     mode == DUMP_PRESENT_COPY_16X16 ||
+				     mode == DUMP_PRESENT_COPY_IMAGE1_16X16))
 			return 2;
 		if (mode == DUMP_REBASED_DYNAMIC &&
 		    wc3d_rebase_target(&target, 0x00800000, 0x08000000))
 			return 2;
 	}
 	if (mode == DUMP_DISPLAY_CLEAR_IMAGE1 ||
-	    mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1) {
+	    mode == DUMP_DISPLAY_FIRST_CLEAR_IMAGE1 ||
+	    mode == DUMP_PRESENT_COPY_IMAGE1_16X16) {
 		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
-	if (mode == DUMP_COPY_16X16 || mode == DUMP_DISPLAY_COPY_16X16) {
+	if (mode == DUMP_PRESENT_COPY_16X16 ||
+	    mode == DUMP_PRESENT_COPY_IMAGE1_16X16) {
+		struct wc3d_target source;
+
+		if (wc3d_plan_target(&source, 256, 128, 256, 2, 0x08000000, 0) ||
+		    wc3d_rebase_target(&source, 0x02000000, 0x03e00000))
+			return 2;
+		/* Source bounds must not accidentally use the larger display. */
+		if (!wc3d_build_copy_between(&writer, &source, &target,
+					     250, 48, 112, 48, 16, 16,
+					     0x00080000, 0x00080000) ||
+		    !wc3d_build_copy_between(&writer, &source, &target,
+					     112, 120, 112, 48, 16, 16,
+					     0x00080000, 0x00080000) ||
+		    !wc3d_build_copy_between(&writer, &source, &target,
+					     112, 48, 1270, 48, 16, 16,
+					     0x00080000, 0x00080000) || writer.count)
+			return 3;
+		/* Equal coordinates are disjoint memory, not an identity copy. */
+		if (wc3d_build_copy_between(&writer, &source, &target,
+					    112, 48, 112, 48, 16, 16,
+					    0x00080000, 0x00080000))
+			return 3;
+	} else if (mode == DUMP_COPY_16X16 || mode == DUMP_DISPLAY_COPY_16X16) {
 		if (wc3d_build_copy(&writer, &target, 112, 48, 300, 200, 16, 16,
 				    0x00080000, 0x00080000))
 			return 3;

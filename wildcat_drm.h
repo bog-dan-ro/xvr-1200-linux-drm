@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	60	/* ABI 1.60: a render target can be named by a GEM
+#define DRM_WILDCAT_ABI_MINOR	61	/* ABI 1.61: opt-in master-only PRESENT_COPY.
+					 * ABI 1.60: a render target can be named by a GEM
 					 * object and copied into another file's texture
 					 * by the engine (FEATURE_TEXCOPY).
 					 * ABI 1.59: a render node's own target coexists
@@ -626,6 +627,8 @@
  * the source across processes.  Composition without a RAM round trip.
  */
 #define DRM_WILDCAT_FEATURE_TEXCOPY		(1ULL << 46)
+/* ABI 1.61; advertised only while the present_copy experiment is enabled. */
+#define DRM_WILDCAT_FEATURE_PRESENT_COPY		(1ULL << 47)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -842,6 +845,30 @@ struct drm_wildcat_texcopy {
 #define DRM_IOCTL_WILDCAT_TEXCOPY \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXCOPY, \
 		 struct drm_wildcat_texcopy)
+
+/*
+ * ABI 1.61. Master-only, opt-in full-frame engine copy from an imported
+ * render-target GEM handle into the current hidden display image. This does
+ * NOT swap: the double-buffer owner uses the ordinary SWAP afterwards.
+ *
+ * The handle must name the currently bound target (not just the same owner),
+ * and both its dimensions and the display must exactly equal width/height.
+ * There are no user-supplied addresses, image selectors, scaling or offsets.
+ * Completion is synchronous; success consumes the source before returning.
+ */
+struct drm_wildcat_present_copy {
+	__u32 size;
+	__u32 flags;		/* must be 0 */
+	__u32 src_gem_handle;
+	__u32 width;
+	__u32 height;
+	__u32 reserved[3];	/* must be 0 */
+};
+
+#define DRM_WILDCAT_PRESENT_COPY	0x11
+#define DRM_IOCTL_WILDCAT_PRESENT_COPY \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_PRESENT_COPY, \
+		 struct drm_wildcat_present_copy)
 
 /*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).

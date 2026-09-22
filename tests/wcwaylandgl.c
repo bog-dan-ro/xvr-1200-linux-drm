@@ -15,7 +15,11 @@
  * buffer so the same binary can show whether depth is what excludes a drawable
  * from the native path.
  *
- *   usage: wcwaylandgl [-d] [-s WxH] [-f frames]
+ *   usage: wcwaylandgl [-d] [-s WxH] [-f frames] [-r WxH]
+ * -r resizes to a second size for the middle third, then returns. A size
+ * larger than the CRTC exercises failed target replacement and recovery.
+ * WCWL_TEXTURE_CHURN=1 also checks that deleted native textures are reclaimed
+ * before context exit (requires readable debugfs wildcat_state).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -81,19 +85,100 @@ static const struct wl_registry_listener reg_listener = {
    reg_global, reg_remove,
 };
 
+static int free_texture_blocks(void)
+{
+   FILE *f = fopen("/sys/kernel/debug/dri/0/wildcat_state", "r");
+   char line[512];
+   unsigned total, available;
+   int result = -1;
+
+   if (!f)
+      return -1;
+   while (fgets(line, sizeof(line), f)) {
+      if (sscanf(line, "tex_blocks %u total, %u free", &total, &available) == 2) {
+         result = (int)available;
+         break;
+      }
+   }
+   fclose(f);
+   return result;
+}
+
+/* No swaps in this phase: keep the compositor quiet while deleting textures
+ * in a still-live GL context. Process exit would hide a residency leak. */
+static int texture_churn(void)
+{
+   unsigned char *pixels = malloc(256 * 256 * 4);
+   int before = free_texture_blocks(), after;
+
+   if (!pixels || before < 0) {
+      free(pixels);
+      fprintf(stderr, "FAIL: churn needs memory and readable wildcat_state\n");
+      return 1;
+   }
+   for (int i = 0; i < 256 * 256; ++i) {
+      pixels[i * 4] = pixels[i * 4 + 2] = 0;
+      pixels[i * 4 + 1] = pixels[i * 4 + 3] = 255;
+   }
+   for (int i = 0; i < 64; ++i) {
+      GLuint tex;
+      unsigned char sample[4] = {0};
+
+      glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+      glEnable(GL_TEXTURE_2D);
+      glColor3f(1, 1, 1);
+      glBegin(GL_QUADS);
+      glTexCoord2f(0, 0); glVertex2f(-1, -1);
+      glTexCoord2f(1, 0); glVertex2f(1, -1);
+      glTexCoord2f(1, 1); glVertex2f(1, 1);
+      glTexCoord2f(0, 1); glVertex2f(-1, 1);
+      glEnd();
+      glFinish();
+      glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample);
+      glDisable(GL_TEXTURE_2D);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      glDeleteTextures(1, &tex);
+      glFinish();
+      if (glGetError() != GL_NO_ERROR || sample[0] > 40 ||
+          sample[1] < 200 || sample[2] > 40) {
+         free(pixels);
+         fprintf(stderr, "FAIL: churn texture %d did not render green\n", i);
+         return 1;
+      }
+   }
+   free(pixels);
+   after = free_texture_blocks();
+   /* Allow two 256x256 allocations for the last bound sampler and a pending
+    * compositor frame. The broken cache retains all 64 (8192 blocks). */
+   if (after < 0 || before - after > 256) {
+      printf("FAIL: texture churn retained %d blocks (%d -> %d free)\n",
+             before - after, before, after);
+      return 1;
+   }
+   printf("PASS: 64 deleted textures, %d -> %d free blocks, context still alive\n",
+          before, after);
+   return 0;
+}
+
 int main(int argc, char **argv)
 {
    int want_depth = 0, frames = 30, i;
    /* The transport cost per frame scales with area, and 256x256 hides it
     * entirely under a 60 Hz frame callback. */
    int win_w = 256, win_h = 256;
+   int original_w, original_h, resize_w = 0, resize_h = 0;
    EGLDisplay edpy;
    EGLConfig config;
    EGLContext ctx;
    EGLSurface esurf;
    struct wl_egl_window *egl_window;
    struct wl_registry *registry;
-   EGLint n = 0, major, minor;
+   EGLint major, minor;
    EGLint attrs[] = {
       EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
       EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
@@ -115,7 +200,20 @@ int main(int argc, char **argv)
       }
       else if (!strcmp(argv[i], "-f") && i + 1 < argc)
          frames = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "-r") && i + 1 < argc) {
+         if (sscanf(argv[++i], "%dx%d", &resize_w, &resize_h) != 2 ||
+             resize_w <= 0 || resize_h <= 0) {
+            fprintf(stderr, "FAIL: -r wants WxH\n");
+            return 1;
+         }
+      }
    }
+   if (frames < (resize_w ? 3 : 1)) {
+      fprintf(stderr, "FAIL: too few frames\n");
+      return 1;
+   }
+   original_w = win_w;
+   original_h = win_h;
    if (want_depth)
       attrs[11] = 16;			/* EGL_DEPTH_SIZE's value */
 
@@ -249,6 +347,12 @@ int main(int argc, char **argv)
    struct timespec t0, t1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
    for (i = 0; i < frames; i++) {
+      if (resize_w && (i == frames / 3 || i == 2 * frames / 3)) {
+         win_w = i == frames / 3 ? resize_w : original_w;
+         win_h = i == frames / 3 ? resize_h : original_h;
+         wl_egl_window_resize(egl_window, win_w, win_h, 0, 0);
+         fprintf(stderr, "RESIZE: frame %d to %dx%d\n", i, win_w, win_h);
+      }
       /* An asymmetric colour per frame, so a screenshot cannot be mistaken for
        * a still one, and a flat clear is enough to exercise the whole path. */
       glViewport(0, 0, win_w, win_h);
@@ -274,6 +378,9 @@ int main(int argc, char **argv)
              frames, win_w, win_h, secs, frames / secs, secs * 1000.0 / frames);
    }
 
+   if (getenv("WCWL_TEXTURE_CHURN") && texture_churn())
+      return 1;
+
    /*
     * Frames swapped and draws counted are not the same as the right image, and
     * for a long time nobody here had compared a single pixel.  Render one
@@ -288,6 +395,10 @@ int main(int argc, char **argv)
       glViewport(0, 0, win_w, win_h);
       glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
       glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
+      if (want_depth) {
+         glEnable(GL_DEPTH_TEST);
+         glDepthFunc(GL_LESS);
+      }
       glBegin(GL_TRIANGLES);
       glColor3f(0.0f, 1.0f, 0.0f);
       glVertex2f(-0.6f, -0.5f);
@@ -305,6 +416,23 @@ int main(int argc, char **argv)
                    GL_UNSIGNED_BYTE, centre);
       glReadPixels(win_w / 32 + 1, win_h - win_h / 32 - 1, 1, 1, GL_RGBA,
                    GL_UNSIGNED_BYTE, corner);
+      if (want_depth) {
+         GLfloat centre_z = -1, corner_z = -1;
+
+         glReadPixels(win_w / 2, (int)(win_h * 0.40), 1, 1,
+                      GL_DEPTH_COMPONENT, GL_FLOAT, &centre_z);
+         glReadPixels(win_w / 32 + 1, win_h - win_h / 32 - 1, 1, 1,
+                      GL_DEPTH_COMPONENT, GL_FLOAT, &corner_z);
+         if (!(centre_z > 0.499f && centre_z < 0.501f &&
+               corner_z > 0.999f && corner_z < 1.001f)) {
+            printf("FAIL: depth inside %.4f outside %.4f, wanted 0.5 and 1\n",
+                   centre_z, corner_z);
+            bad = 1;
+         } else {
+            printf("PASS: depth verified -- inside %.4f outside %.4f\n",
+                   centre_z, corner_z);
+         }
+      }
 
       /*
        * When a probe point disagrees, print the frame rather than reason about
