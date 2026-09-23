@@ -1,3 +1,14 @@
+xvr-1200-linux-drm (1.63-1) unstable; urgency=medium
+
+  * ABI 1.61: opt-in master-only PRESENT_COPY with cross-image read selection.
+  * Enable guarded explicit depth/stencil readback and extend fullscreen, copy,
+    depth and texture-lifetime probes.
+  * ABI 1.62: exclusive full-screen scanout lease.
+  * ABI 1.63: explicit render-node frame boundary (DRM_WILDCAT_SUBMIT_FRAME).
+  * Add BQS game gate and regression test coverage.
+
+ -- BogDan Vatra <bogdan@kde.org>  Wed, 23 Sep 2026 10:25:00 +0300
+
 xvr-1200-linux-drm (1.60.1-1) unstable; urgency=medium
 
   * No ABI change: 1.60's interface is untouched, so this is a content release
