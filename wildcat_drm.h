@@ -9,7 +9,13 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	63	/* ABI 1.63: explicit render-node frame boundary.
+#define DRM_WILDCAT_ABI_MINOR	64	/* ABI 1.64: a cross-file target copy is accepted
+					 * only from a completed render-node frame;
+					 * ATTACH_GEM.copies now means the producer
+					 * may omit its CPU-readable staging copy;
+					 * PRESENT_COPY returns EAGAIN while that
+					 * exact target is awaiting its FRAME token.
+					 * ABI 1.63: explicit render-node frame boundary.
 					 * ABI 1.62: exclusive full-screen scanout lease.
 					 * ABI 1.61: opt-in master-only PRESENT_COPY.
 					 * ABI 1.60: a render target can be named by a GEM
@@ -800,10 +806,11 @@ struct drm_wildcat_render_target {
 	__u32 height;		/* CREATE only */
 	__u32 gem_handle;	/* ATTACH_GEM only; 0 detaches */
 	/*
-	 * ATTACH_GEM: out, how many times a consumer has copied out of this
-	 * target with DRM_IOCTL_WILDCAT_TEXCOPY.  A producer that sees a
-	 * non-zero count can stop staging a CPU-readable copy of its frame,
-	 * because somebody is reading the pixels straight out of VRAM.
+	 * ATTACH_GEM: out, non-zero only while a scanout lease makes the
+	 * producer's completed frame independently persistent.  The producer may
+	 * then omit its CPU-readable staging copy.  A merely attempted TEXCOPY is
+	 * not enough: without a lease the one private target can already contain
+	 * the next frame when the consumer gets around to sampling this object.
 	 */
 	__u32 copies;		/* ATTACH_GEM: out; must be 0 on entry */
 	__u32 reserved[2];	/* must be 0 */
@@ -818,13 +825,12 @@ struct drm_wildcat_render_target {
  * ABI 1.60.  Copy another process's render target into one of THIS file's
  * textures, with the engine (the vendor's ICDCopyTexels shape).
  *
- * This is the accelerated composition transport.  The alternative -- read the
- * target back into a shared buffer and have the consumer upload it again -- is
- * two full-frame trips through system memory per frame, measured at ~8 Mpixel/s
- * against ~157 Mpixel/s for the hardware's own fill, with 88% of the
- * compositor's CPU in pixel unpacking.  The copy stays in VRAM and performs the
- * split-across-two-Cougars to mirrored transform in silicon, which is the one
- * thing no dma-buf modifier can describe.
+ * This is the accelerated composition transport.  ABI 1.64 accepts the live
+ * private target only between the producer's SUBMIT_FRAME and its next write
+ * or attachment change.  If the consumer loses that race it gets EBUSY and
+ * must sample the CPU-readable buffer staged at SUBMIT_FRAME instead.  A
+ * scanout-lease frame (including the retained first fallback image) is already
+ * independently persistent and remains copyable through its lease object.
  *
  * `src_gem_handle` is a handle in the CALLER's table, naming a GEM object the
  * producer attached its target to; possession of it is the grant, exactly as
@@ -859,6 +865,9 @@ struct drm_wildcat_texcopy {
  * and both its dimensions and the display must exactly equal width/height.
  * There are no user-supplied addresses, image selectors, scaling or offsets.
  * Completion is synchronous; success consumes the source before returning.
+ * ABI 1.64 returns EAGAIN without engine work when the named live target has
+ * not established its completed-frame token yet.  The caller may retain the
+ * current scanout and retry; a stale object is reported separately as ESTALE.
  */
 struct drm_wildcat_present_copy {
 	__u32 size;

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -30,7 +31,9 @@ static int call(int fd, unsigned long request, void *args, const char *what)
 static void refused(int fd, struct drm_wildcat_present_copy *copy,
 		    int expected, const char *what)
 {
-	int ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_PRESENT_COPY, copy);
+	/* libdrm retries EAGAIN internally, but ABI 1.64 deliberately uses it as
+	 * the nonblocking "FRAME has not arrived yet" result. */
+	int ret = ioctl(fd, DRM_IOCTL_WILDCAT_PRESENT_COPY, copy);
 	int error = ret ? errno : 0;
 	printf("%s: %s (errno %d, expected %d)\n",
 	       ret && error == expected ? "PASS" : "FAIL", what, error, expected);
@@ -87,6 +90,8 @@ int main(void)
 		.flags = DRM_WILDCAT_DOUBLE_BUFFER_ENABLE };
 	struct drm_wildcat_submit swap = { .size = sizeof(swap),
 		.op = DRM_WILDCAT_SUBMIT_SWAP };
+	struct drm_wildcat_submit frame_boundary = { .size = sizeof(frame_boundary),
+		.op = DRM_WILDCAT_SUBMIT_FRAME };
 	struct drm_wildcat_render_target rt = { .size = sizeof(rt),
 		.op = DRM_WILDCAT_RENDER_TARGET_CREATE };
 	struct drm_wildcat_gem_create gem = { .size = 4096 };
@@ -215,6 +220,12 @@ int main(void)
 			}
 			printf("Pattern source: %d/9 red samples\n", red);
 		}
+		if (!frame)
+			refused(consumer, &copy, EAGAIN,
+				"present copy requires a completed-frame token");
+		if (call(producer, DRM_IOCTL_WILDCAT_SUBMIT, &frame_boundary,
+			 "source frame boundary"))
+			goto out;
 		if (call(consumer, DRM_IOCTL_WILDCAT_PRESENT_COPY, &copy, "present copy"))
 			goto out;
 		for (i = 0; i < 9; i++) {

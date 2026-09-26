@@ -4365,6 +4365,73 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
 }
 
 /*
+ * Standard DRM memory accounting.  Texture RAM is the card's allocatable VRAM
+ * pool; framebuffer storage is fixed-function scanout storage and is not handed
+ * to GEM clients.  Match amdgpu's established byte-valued sysfs ABI so desktop
+ * monitors do not need to parse Wildcat's detailed debugfs report.
+ *
+ * These attributes live on the PCI device.  /sys/class/drm/cardN/device is a
+ * symlink to it, yielding the conventional paths:
+ *
+ *   mem_info_vram_total
+ *   mem_info_vram_used
+ */
+static ssize_t mem_info_vram_total_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct wildcat_device *wc;
+	u64 bytes;
+
+	if (!drm)
+		return -ENODEV;
+	wc = to_wildcat(drm);
+	mutex_lock(&wc->dma_mutex);
+	bytes = (u64)wc->tex.total_blocks << WC_TEX_BLOCK_BYTES_LOG2;
+	mutex_unlock(&wc->dma_mutex);
+	return sysfs_emit(buf, "%llu\n", bytes);
+}
+
+static ssize_t mem_info_vram_used_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct wildcat_device *wc;
+	u64 bytes;
+
+	if (!drm)
+		return -ENODEV;
+	wc = to_wildcat(drm);
+	mutex_lock(&wc->dma_mutex);
+	bytes = (u64)(wc->tex.total_blocks - wc->tex.free_blocks) <<
+		WC_TEX_BLOCK_BYTES_LOG2;
+	mutex_unlock(&wc->dma_mutex);
+	return sysfs_emit(buf, "%llu\n", bytes);
+}
+
+static DEVICE_ATTR_RO(mem_info_vram_total);
+static DEVICE_ATTR_RO(mem_info_vram_used);
+
+static struct attribute *wc_mem_info_attrs[] = {
+	&dev_attr_mem_info_vram_total.attr,
+	&dev_attr_mem_info_vram_used.attr,
+	NULL,
+};
+
+static const struct attribute_group wc_mem_info_group = {
+	.attrs = wc_mem_info_attrs,
+};
+
+static void wc_mem_info_unregister(struct pci_dev *pdev,
+				   struct wildcat_device *wc)
+{
+	if (!wc->mem_info_sysfs)
+		return;
+	sysfs_remove_group(&pdev->dev.kobj, &wc_mem_info_group);
+	wc->mem_info_sysfs = false;
+}
+
+/*
  * Best fit; on a tie the lowest address, so the pool stays packed low.
  *
  * tex_alloc_high inverts both: the highest-address extent wins a tie and the
@@ -4876,6 +4943,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EBUSY;
 			break;
 		}
+		iter->frame_ready = false;
 		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_target(wc, file, true,
 				       iter->width, iter->height);
@@ -4900,6 +4968,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		if (wc->scanout_lease.active &&
 		    wc->scanout_lease.target == iter)
 			wc_scanout_lease_drop_locked(wc);
+		iter->frame_ready = false;
 		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_target(wc, file, false, 0, 0);
 		if (!ret)
@@ -4934,15 +5003,21 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		if (iter->attached_obj != obj) {
 			struct drm_gem_object *old = iter->attached_obj;
 
+			/* A rotating winsys buffer names the next logical frame.  The
+			 * previous FRAME token cannot authorize a copy through this object. */
+			iter->frame_ready = false;
 			drm_gem_object_get(obj);
 			iter->attached_obj = obj;
 			if (old)
 				drm_gem_object_put(old);
 		}
+		/* ABI 1.64: only a scanout lease owns a persistent hardware copy of
+		 * every frame.  Opportunistic TEXCOPY does not let the producer stop
+		 * staging -- it may lose the race with the producer's next draw. */
+		a->copies = wc->scanout_lease.active &&
+			    wc->scanout_lease.target == iter;
 		mutex_unlock(&wc->dma_mutex);
 		drm_gem_object_put(obj);
-		/* Tell the producer whether anybody is copying out of it yet. */
-		a->copies = iter->copies;
 		break;
 	}
 	case DRM_WILDCAT_RENDER_TARGET_DESTROY:
@@ -5073,7 +5148,8 @@ static int wildcat_present_copy_ioctl(struct drm_device *dev, void *data,
 	} else if (src->width != a->width || src->height != a->height) {
 		ret = -EINVAL;
 	} else {
-		ret = wc_3d_present_copy(wc, file, src->owner, a->width, a->height);
+		ret = wc_3d_present_copy(wc, file, src, obj,
+					 a->width, a->height);
 		if (!ret && src->copies != U32_MAX)
 			src->copies++;
 	}
@@ -7126,6 +7202,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
+	ret = sysfs_create_group(&pdev->dev.kobj, &wc_mem_info_group);
+	if (ret)
+		drm_warn(dev, "could not create standard VRAM sysfs attributes (%d)\n",
+			 ret);
+	else
+		wc->mem_info_sysfs = true;
+
 	if (!param_nofbdev)
 #ifdef DRM_FBDEV_SHMEM_DRIVER_OPS
 		/* preferred_depth (24) picks XRGB8888 */
@@ -7200,6 +7283,7 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 	struct drm_device *dev = pci_get_drvdata(pdev);
 	struct wildcat_device *wc = to_wildcat(dev);
 
+	wc_mem_info_unregister(pdev, wc);
 	WRITE_ONCE(wc->dma_stopping, true);
 	wc_thermal_monitor_stop(wc);
 	wc_mark_teardown(pdev, wc);

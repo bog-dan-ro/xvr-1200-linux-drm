@@ -55,8 +55,12 @@ int main(void)
 	struct drm_wildcat_texture tex = {0};
 	struct drm_wildcat_texcopy copy = {0};
 	struct drm_wildcat_clear clear = {0};
+	struct drm_wildcat_submit frame = {
+		.size = sizeof(frame),
+		.op = DRM_WILDCAT_SUBMIT_FRAME,
+	};
 	int producer, consumer, dmafd = -1;
-	uint32_t imported = 0, address;
+	uint32_t imported = 0, address, cookie;
 	uint32_t *texels;
 	size_t i, wrong = 0;
 
@@ -77,7 +81,7 @@ int main(void)
 		return 1;
 	}
 	{
-		const uint32_t cookie = rt.cookie;
+		cookie = rt.cookie;
 
 		memset(&rt, 0, sizeof(rt));
 		rt.size = sizeof(rt);
@@ -144,11 +148,52 @@ int main(void)
 	copy.tex_height = TEX_H;
 	copy.width = TEX_W;
 	copy.height = TEX_H;
+	errno = 0;
+	if (!drmIoctl(consumer, DRM_IOCTL_WILDCAT_TEXCOPY, &copy))
+		fail("live target copied without a completed-frame token");
+	else if (errno != EBUSY)
+		fail("unfinished live target was refused, but not with EBUSY");
+	else
+		ok("unfinished live target is refused without engine work");
+	if (drmIoctl(producer, DRM_IOCTL_WILDCAT_SUBMIT, &frame)) {
+		fprintf(stderr, "FAIL: SUBMIT_FRAME: %s\n", strerror(errno));
+		return 1;
+	}
 	if (drmIoctl(consumer, DRM_IOCTL_WILDCAT_TEXCOPY, &copy)) {
 		fprintf(stderr, "FAIL: TEXCOPY: %s\n", strerror(errno));
 		return 1;
 	}
 	ok("engine copy accepted across the two files");
+
+	memset(&rt, 0, sizeof(rt));
+	rt.size = sizeof(rt);
+	rt.op = DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM;
+	rt.cookie = cookie;
+	rt.gem_handle = create.handle;
+	if (drmIoctl(producer, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt))
+		fail("repeat ATTACH_GEM");
+	else if (rt.copies)
+		fail("a non-leased TEXCOPY incorrectly disabled producer staging");
+	else
+		ok("a non-leased target continues to require producer staging");
+
+	if (drmIoctl(producer, DRM_IOCTL_WILDCAT_CLEAR, &clear)) {
+		fprintf(stderr, "FAIL: second CLEAR: %s\n", strerror(errno));
+		return 1;
+	}
+	errno = 0;
+	if (!drmIoctl(consumer, DRM_IOCTL_WILDCAT_TEXCOPY, &copy))
+		fail("next-frame write did not consume the completed-frame token");
+	else if (errno != EBUSY)
+		fail("copy after next-frame write was refused, but not with EBUSY");
+	else
+		ok("the next target write consumes the completed-frame token");
+	if (drmIoctl(producer, DRM_IOCTL_WILDCAT_SUBMIT, &frame) ||
+	    drmIoctl(consumer, DRM_IOCTL_WILDCAT_TEXCOPY, &copy)) {
+		fprintf(stderr, "FAIL: second FRAME/TEXCOPY: %s\n", strerror(errno));
+		return 1;
+	}
+	ok("a new completed-frame token enables the next copy");
 
 	texels = calloc((size_t)TEX_W * TEX_H, sizeof(*texels));
 	if (!texels)

@@ -328,15 +328,17 @@ struct wc_render_target {
 	u32 cookie;
 	u32 width;
 	u32 height;
-	/*
-	 * ABI 1.60.  How many times a consumer has copied out of this target with
-	 * the engine.  The producer reads it back from ATTACH_GEM and stops
-	 * staging a CPU-readable copy once it is non-zero: somebody is taking the
-	 * pixels straight out of VRAM, so the readback is pure waste (measured at
-	 * 93% of the producer's CPU).  A consumer that is not this driver never
-	 * copies, so the count stays zero and the staged path continues.
-	 */
+	/* ABI 1.60 diagnostic count of successful engine copies. */
 	u32 copies;
+	/*
+	 * ABI 1.64 completed-frame token.  The private render target is one scratch
+	 * store shared by every rotating window-system buffer.  FRAME establishes
+	 * a stable point; the next target write or attachment change consumes it.
+	 * TEXCOPY/PRESENT_COPY may read the live private target only while this is
+	 * true and attached_obj is the object supplied by the consumer.
+	 * Protected by dma_mutex; target lifetime also by render_target_mutex.
+	 */
+	bool frame_ready;
 	/* Latest GEM object naming this target.  The target owns this reference;
 	 * updates take render_target_mutex -> dma_mutex so a scanout lease can
 	 * snapshot a frame object while holding dma_mutex alone. */
@@ -495,6 +497,7 @@ struct wildcat_device {
 	struct wc_i2c_bus i2c_sensor;	/* LM75 thermal (WC_I2C_SENSOR) */
 	struct wc_i2c_bus i2c_ddc;	/* head-0 monitor DDC (WC_I2C_DDC) */
 	bool have_sensor, have_ddc;
+	bool mem_info_sysfs;		/* standard DRM VRAM attributes registered */
 	struct delayed_work thermal_work;
 	bool thermal_monitor_active;
 	bool thermal_sensor_present;
@@ -1158,7 +1161,9 @@ int wc_copy_rect_locked(struct wildcat_device *wc, u32 src_x, u32 src_y,
 			u32 dst_x, u32 dst_y, u32 width, u32 height,
 			u32 zoom_x, u32 zoom_y);
 int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
-		       struct drm_file *src_owner, u32 width, u32 height);
+		       struct wc_render_target *src_target,
+		       struct drm_gem_object *src_obj,
+		       u32 width, u32 height);
 int wc_scanout_lease_acquire(struct wildcat_device *wc,
 			     struct drm_file *master,
 			     struct wc_render_target *target,

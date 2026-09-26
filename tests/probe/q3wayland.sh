@@ -28,14 +28,25 @@ EXTRA="$*"
 : "${Q3BIN:=$Q3DIR/ioquake3}"
 : "${Q3DATADIR:=/usr/share/games/quake3}"
 : "${Q3HOME:=/root/wildcat/q3home}"
-: "${Q3W:=1280}"
-: "${Q3H:=720}"
+: "${Q3W:=1024}"
+: "${Q3H:=768}"
 : "${Q3MTX:=0}"
 : "${Q3DEMO:=four}"
 : "${WAYLAND_DISPLAY:=bqs-0}"
 : "${XDG_RUNTIME_DIR:=/run/user/0}"
 export WAYLAND_DISPLAY XDG_RUNTIME_DIR
 LOG=/tmp/q3wl_$TAG.log
+
+# Two otherwise unattributed engine wedges have occurred during larger
+# Wayland Quake III runs (1280x720 and 1920x1080).  Keep the standalone helper
+# on the repeatedly gated 1024x768 ceiling until that command-stream fault is
+# isolated.  Deliberate reproductions must opt in explicitly.
+if [ $((Q3W * Q3H)) -gt $((1024 * 768)) ] &&
+   [ "${Q3_UNSAFE_HIGHRES:-0}" != 1 ]; then
+	echo "REFUSED: ${Q3W}x${Q3H} Wayland Quake III is above the proved-safe ceiling" >&2
+	echo "         set Q3_UNSAFE_HIGHRES=1 only for a controlled wedge investigation" >&2
+	exit 1
+fi
 
 pgrep -x bqs >/dev/null || { echo "REFUSED: no compositor on $WAYLAND_DISPLAY"; exit 1; }
 if pgrep -x Xorg >/dev/null; then

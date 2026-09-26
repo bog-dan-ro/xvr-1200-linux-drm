@@ -3638,6 +3638,8 @@ static void wc_scanout_lease_deactivate_locked(struct wildcat_device *wc,
 	struct wc_scanout_lease *lease = &wc->scanout_lease;
 
 	lockdep_assert_held(&wc->dma_mutex);
+	if (lease->target)
+		lease->target->frame_ready = false;
 	lease->active = false;
 	lease->master = NULL;
 	lease->producer = NULL;
@@ -3705,6 +3707,16 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 			     struct drm_file *file)
 {
 	struct wc_scanout_lease *lease = &wc->scanout_lease;
+	struct wc_render_target *target = wc->bound_render_target;
+
+	/*
+	 * The completed-frame token describes the private target before this write.
+	 * Consume it while holding the same mutex that serializes TEXCOPY: if the
+	 * consumer wins the mutex it copies the complete frame first; if this write
+	 * wins, the later copy is refused and consumes the staged GEM backing.
+	 */
+	if (target && target->owner == file)
+		target->frame_ready = false;
 
 	if (lease->active && lease->producer == file) {
 		if (lease->state == WC_SCANOUT_FRAME_IDLE) {
@@ -4659,6 +4671,10 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 		WRITE_ONCE(wc->submit_seq_dma_done, seq);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	*out_seq = seq;
+	if (frame_boundary && wc->bound_render_target &&
+	    wc->bound_render_target->owner == file &&
+	    wc->bound_render_target->attached_obj)
+		wc->bound_render_target->frame_ready = true;
 	if (frame_boundary && wc->scanout_lease.active &&
 	    wc->scanout_lease.producer == file &&
 	    wc->scanout_lease.state == WC_SCANOUT_FRAME_DRAWING) {
@@ -4876,8 +4892,10 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		  u32 src_x, u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h)
 {
 	struct wc_scanout_lease *lease = &wc->scanout_lease;
+	struct wc_render_target *live_target = NULL;
 	struct wc3d_target source_snapshot;
 	const struct wc3d_target *source;
+	bool live_frame = false;
 	int ret;
 
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
@@ -4917,7 +4935,7 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 	 * exactly the compositor's current object/image pair alive for this first
 	 * fallback copy. */
 	if (lease->active && lease->producer == src_owner &&
-	    lease->state != WC_SCANOUT_FRAME_IDLE &&
+	    lease->state == WC_SCANOUT_FRAME_READY &&
 	    lease->frame_obj == src_obj) {
 		source_snapshot = wc_scanout_target_image_locked(wc,
 							 lease->frame_image);
@@ -4932,7 +4950,22 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		source_snapshot = lease->retired_target;
 		source = &source_snapshot;
 	} else {
+		/*
+		 * A window-system dma-buf does not own the private target's pixels: all
+		 * of a producer's rotating buffers share that one scratch allocation.
+		 * Copy it only while FRAME still proves this exact attached object is
+		 * complete.  If the producer has rebound or started its next draw, refuse
+		 * without touching the engine; Mesa then maps the stable buffer which the
+		 * producer staged at FRAME.
+		 */
+		live_target = wc->bound_render_target;
+		if (!live_target || live_target->owner != src_owner ||
+		    !live_target->frame_ready || live_target->attached_obj != src_obj) {
+			ret = -EBUSY;
+			goto out;
+		}
 		source = &wc->context3d.target;
+		live_frame = true;
 	}
 	if (!source->valid) {
 		ret = -EOPNOTSUPP;
@@ -4960,16 +4993,22 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 	wc_3d_fastclear_retire_locked(wc);
 	ret = wc_tex_copy_locked(wc, source, address, tex_w, tex_h, src_x, src_y,
 				 dst_x, dst_y, w, h);
+	if (!ret && live_frame && wc->bound_render_target == live_target &&
+	    live_target->attached_obj == src_obj)
+		live_target->frame_ready = true;
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;
 }
 
-/* Caller holds render_target_mutex, pinning src_owner and the bound object. */
+/* Caller holds render_target_mutex, pinning src_target and src_obj. */
 int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
-		       struct drm_file *src_owner, u32 width, u32 height)
+		       struct wc_render_target *src_target,
+		       struct drm_gem_object *src_obj,
+		       u32 width, u32 height)
 {
 	const struct wc3d_target *source, *target;
+	struct drm_file *src_owner;
 	ktime_t entry, locked, selected, prepared, consumed, finished;
 	u32 words;
 	int ret;
@@ -4977,6 +5016,7 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 	entry = ktime_get();
 	mutex_lock(&wc->dma_mutex);
 	locked = ktime_get();
+	src_owner = src_target ? src_target->owner : NULL;
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping)) {
 		ret = -ENODEV;
 		goto out;
@@ -4989,6 +5029,28 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY ||
 	    !wc->context3d.bootstrap_emitted) {
 		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	/*
+	 * PRESENT_COPY bootstraps a scanout lease from a committed Wayland buffer.
+	 * The private target is one scratch allocation, not storage belonging to
+	 * that buffer.  Copying it after the producer has started the next frame can
+	 * capture the next clear with none of its geometry -- the observed black
+	 * flash -- and used to make the fullscreen transition submit engine work at
+	 * an arbitrary mid-frame point.  FRAME is the only proof that this object and
+	 * the scratch target still describe the same completed frame.
+	 */
+	if (!src_target || !src_owner || src_target != wc->bound_render_target ||
+	    src_target->attached_obj != src_obj) {
+		ret = -ESTALE;
+		goto out;
+	}
+	/* The committed object is still the live target, but its FRAME boundary
+	 * has not reached the kernel yet (or the next target write won the race).
+	 * This is transient and distinct from an incompatible engine owner: BQS
+	 * retains the current scanout and retries without issuing any engine work. */
+	if (!src_target->frame_ready) {
+		ret = -EAGAIN;
 		goto out;
 	}
 	if (wc->context3d.msaa_active ||
@@ -5054,6 +5116,11 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		wc->present_copy_dma_ns += ktime_to_ns(ktime_sub(consumed, prepared));
 		wc->present_copy_idle_ns += ktime_to_ns(ktime_sub(finished, consumed));
 		wc->present_copy_total_ns += ktime_to_ns(ktime_sub(finished, entry));
+		/* Fast-clear retirement counts as a target write and consumes the token.
+		 * The completed copy re-establishes it for the immediately following
+		 * scanout-lease ACQUIRE; a real producer write wins dma_mutex later and
+		 * clears it again. */
+		src_target->frame_ready = true;
 	}
 out:
 	mutex_unlock(&wc->dma_mutex);
@@ -5098,7 +5165,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 	if (!target || target != wc->bound_render_target ||
 	    target->owner != wc->context3d.target_owner ||
 	    !wc->context3d.target_owner_render_node ||
-	    target->attached_obj != obj) {
+	    target->attached_obj != obj || !target->frame_ready) {
 		ret = -ESTALE;
 		goto out;
 	}
@@ -5156,6 +5223,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 	lease->master = master;
 	lease->producer = target->owner;
 	lease->target = target;
+	target->frame_ready = false;
 	lease->state = WC_SCANOUT_FRAME_IDLE;
 	lease->presented_image = wc->context3d.display_image;
 	wc_scanout_obj_replace(&lease->presented_obj, obj);
@@ -5219,6 +5287,8 @@ int wc_scanout_lease_present(struct wildcat_device *wc,
 	lease->presented_image = image;
 	wc_scanout_obj_replace(&lease->frame_obj, NULL);
 	lease->state = WC_SCANOUT_FRAME_IDLE;
+	if (lease->target)
+		lease->target->frame_ready = false;
 	lease->presented++;
 	wake_up_all(&wc->scanout_lease_wq);
 	ret = 0;

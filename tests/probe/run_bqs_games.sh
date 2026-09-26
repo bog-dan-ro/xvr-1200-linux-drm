@@ -196,6 +196,8 @@ wait "$Q2_PID" 2>/dev/null || true
 grep -aq "GL_RENDERER.*Wildcat" "$Q2_LOG" ||
 	grep -aq "native draw submission" "$Q2_LOG" ||
 	fail "Quake II did not use the Wildcat native renderer"
+! grep -aq "compositor lacks support for.*zwp_relative_pointer_manager_v1" "$Q2_LOG" ||
+	fail "B.QS did not advertise relative-pointer support to Quake II"
 ! grep -aq "SUBMIT/DRAW failed" "$Q2_LOG" || fail "the kernel refused a Quake II draw"
 sleep 1
 q2_presented_after=$(lease_field presented)
