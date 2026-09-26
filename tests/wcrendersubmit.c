@@ -105,6 +105,21 @@ static int tex_alloc(int fd, uint32_t *out_address)
 	return ret;
 }
 
+static int read_depth(int fd)
+{
+	uint32_t pixel;
+	struct drm_wildcat_readback readback = {
+		.size = sizeof(readback),
+		.flags = DRM_WILDCAT_READBACK_DEPTH,
+		.width = 1,
+		.height = 1,
+		.data = (uintptr_t)&pixel,
+		.data_size = sizeof(pixel),
+	};
+
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_READBACK, &readback);
+}
+
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "/dev/dri/renderD128";
@@ -188,6 +203,11 @@ int main(int argc, char **argv)
 	error = errno;
 	expect_error(ret, error, EACCES,
 		     "the OTHER file cannot clear into the bound target");
+	errno = 0;
+	ret = read_depth(fd2);
+	error = errno;
+	expect_error(ret, error, EACCES,
+		     "the OTHER file cannot read the bound target's depth store");
 
 	if (phase2) {
 		/*

@@ -23,7 +23,7 @@ MODE_BEFORE=${MODE_BEFORE:-0}
 
 setsid /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 vblank_mode=0 \
 	SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=${SDL_VIDEO_WAYLAND_MODE_EMULATION:-1} \
-	WILDCAT_OFFSCREEN_DEPTH=1 /usr/lib/ioquake3/ioquake3 \
+	/usr/lib/ioquake3/ioquake3 \
 	+set fs_basepath /usr/share/games/quake3 +set fs_homepath /root/wildcat/q3home \
 	+set cl_renderer opengl1 +set s_initsound 0 +set r_fullscreen 1 +set r_mode -1 \
 	+set r_customwidth "$Q3_WIDTH" +set r_customheight "$Q3_HEIGHT" +set r_ext_multitexture 0 \

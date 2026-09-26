@@ -210,7 +210,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, u32 clear_probe,
-			      bool reset_depthvis, u32 execute_function,
+			      bool reset_depthvis, bool use_execute_table,
+			      u32 execute_function,
 			      u32 *out_words,
 			      bool *out_first_use,
 			      bool *out_execute_table)
@@ -253,7 +254,16 @@ int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(function_ids); i++)
 		function_ids[i] = execute_function;
-	execute_table = wc->indirect_exec_enabled &&
+	/*
+	 * Ordinary client primitives carry their execution function directly in
+	 * WC_TC_VERTEX_EXEC_WORD and run correctly without touching live Tomcat
+	 * instruction RAM.  Native MSAA is the consumer that needs all five
+	 * primitive slots redirected to its selected routine.  Rewriting those
+	 * 92 words for an ordinary direct-function draw is redundant.  Keep the
+	 * feature available globally, but patch only for a caller that actually
+	 * uses the indirect path.
+	 */
+	execute_table = wc->indirect_exec_enabled && use_execute_table &&
 		(!wc->context3d.execute_table_emitted ||
 		 wc->context3d.execute_table_function != execute_function);
 	if (!wc->context3d.target.valid || !wc->context3d.target.width ||
@@ -933,5 +943,9 @@ void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 	if (execute_table) {
 		wc->context3d.execute_table_emitted = true;
 		wc->context3d.execute_table_function = execute_function;
+		wc->execute_table_updates++;
+		if (execute_function <
+		    ARRAY_SIZE(wc->execute_table_function_updates))
+			wc->execute_table_function_updates[execute_function]++;
 	}
 }

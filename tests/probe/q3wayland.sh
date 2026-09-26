@@ -14,12 +14,12 @@
 #     the back-buffer adoption rule exists for.  Without that rule the whole
 #     game runs in softpipe and this script reports about a quarter of a frame
 #     per second.
-#   - it needs WILDCAT_OFFSCREEN_DEPTH=1, because a game asks for depth.  Read
-#     the caveat in tests/probe/glwcoffdepth.c before quoting a number from a
-#     run that mixes native and software draws.
+#   - it needs the default offscreen depth path because a game asks for depth.
+#     tests/probe/glwcoffdepth.c gates the device-global depth/stencil store and
+#     WILDCAT_OFFSCREEN_DEPTH=0 remains available for fail-closed diagnosis.
 #
 #   usage: q3wayland.sh <tag> [extra WCENV assignments]
-#     e.g. Q3W=640 Q3H=480 q3wayland.sh adopt WILDCAT_OFFSCREEN_DEPTH=1
+#     e.g. Q3W=640 Q3H=480 q3wayland.sh adopt
 set -eu
 TAG=${1:-wl}
 shift 2>/dev/null || true

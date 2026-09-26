@@ -162,7 +162,7 @@ cat "$Q2DATADIR"/baseq2/*.pak >/dev/null 2>&1 || true
 
 q2_presented_before=$(lease_field presented)
 q2_acquired_before=$(lease_field acquired)
-setsid "$MESA_RUN" env WILDCAT_NATIVE=1 WILDCAT_OFFSCREEN_DEPTH=1 vblank_mode=0 \
+setsid "$MESA_RUN" env WILDCAT_NATIVE=1 vblank_mode=0 \
 	SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=1 YQ2_ALLOW_ROOT=1 \
 	XDG_DATA_HOME="$Q2XDG" LD_PRELOAD="$Q2PRELOAD" \
 	sh -c 'cd "$1" && shift && exec stdbuf -oL -eL "$@"' sh "$Q2DIR" \

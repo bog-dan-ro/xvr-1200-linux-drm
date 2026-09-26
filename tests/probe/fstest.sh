@@ -53,7 +53,7 @@ echo "###    compositor CPU so far: $(bqscpu)"
 rm -f /tmp/q3fs.log
 setsid /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 vblank_mode=0 \
 	SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=${SDL_VIDEO_WAYLAND_MODE_EMULATION:-1} \
-	WILDCAT_OFFSCREEN_DEPTH=1 /usr/lib/ioquake3/ioquake3 \
+	/usr/lib/ioquake3/ioquake3 \
 	+set fs_basepath /usr/share/games/quake3 +set fs_homepath /root/wildcat/q3home \
 	+set cl_renderer opengl1 +set s_initsound 0 +set r_fullscreen 1 +set r_mode -1 \
 	+set r_customwidth 640 +set r_customheight 480 +set r_ext_multitexture 0 \

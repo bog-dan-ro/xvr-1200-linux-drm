@@ -64,7 +64,7 @@ require_param() {
 	actual=$(cat "$path" 2>/dev/null || echo absent)
 	if [ "$actual" != "$expected" ]; then
 		echo "### GATE REFUSED: wildcat_kms $name=$actual, expected $expected"
-		echo "### reload with: indirect_exec=1 present_copy=1"
+		echo "### reload with: indirect_exec=1 present_copy=1 zs_readback_explicit=1"
 		exit 1
 	fi
 }
@@ -74,6 +74,7 @@ require_param() {
 # missing parameter after minutes of otherwise-valid tests wastes a full gate
 # and makes the later symptom look like a rendering regression.
 require_param indirect_exec Y
+require_param zs_readback_explicit 1
 if [ "${BQS_GAMES:-1}" = "1" ]; then
 	require_param present_copy 1
 fi
@@ -447,6 +448,52 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		grep -aE "^  \[FAIL\]|^== FAIL|native draw path" "$log" | head -20
 		exit 1
 	fi
+done
+
+# Explicit offscreen colour targets share the modeset's device-global depth
+# store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
+# mixed path and a colour+depth-clear path that must stay wholly native.  Each
+# arm performs 200 leave/rebind transitions and reads Z/S back through the
+# owner-bound kernel ABI.  Do not set WILDCAT_OFFSCREEN_DEPTH here: this gate is
+# specifically the witness that the promoted Mesa default is active.
+for zs in depth stencil; do
+	for path in mixed native; do
+		echo
+		echo "### glwcoffdepth $zs/$path (X up, 200 target transitions)"
+		log=/tmp/gate_glwcoffdepth_${zs}_${path}_$TAG.log
+		case "$zs/$path" in
+		depth/mixed)
+			/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+				GLWCOFFDEPTH_VERIFY_ZS=1 DISPLAY=:1 \
+				/root/wildcat/probe/glwcoffdepth 200 ;;
+		depth/native)
+			/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+				GLWCOFFDEPTH_VERIFY_ZS=1 GLWCOFFDEPTH_CLEAR_COLOUR=1 \
+				DISPLAY=:1 /root/wildcat/probe/glwcoffdepth 200 ;;
+		stencil/mixed)
+			/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+				GLWCOFFDEPTH_VERIFY_ZS=1 GLWCOFFDEPTH_STENCIL=1 \
+				DISPLAY=:1 /root/wildcat/probe/glwcoffdepth 200 ;;
+		stencil/native)
+			/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+				GLWCOFFDEPTH_VERIFY_ZS=1 GLWCOFFDEPTH_STENCIL=1 \
+				GLWCOFFDEPTH_CLEAR_COLOUR=1 DISPLAY=:1 \
+				/root/wildcat/probe/glwcoffdepth 200 ;;
+		esac >"$log" 2>&1 || true
+		if ! grep -aq '^== PASS' "$log"; then
+			echo "### GATE FAILED: glwcoffdepth $zs/$path -- see $log"
+			grep -aE '^  \[FAIL\]|^== FAIL|bad (depth|stencil)' "$log" | head -20
+			exit 1
+		fi
+		if [ "$path" = native ] &&
+		   { ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+		     ! grep -aq 'DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log"; }; then
+			echo "### GATE FAILED: glwcoffdepth $zs/$path passed without clean native statistics -- see $log"
+			grep -aE 'wildcat: .*batches submitted|wildcat: diverted to softpipe:|DROPPED' "$log" || true
+			exit 1
+		fi
+		grep -aE '^  (200/200|bad (depth|stencil))|^== PASS' "$log"
+	done
 done
 
 # The normal window probes above must stay native.  Under table

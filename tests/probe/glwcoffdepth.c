@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
- * Offscreen colour target WITH a depth attachment -- the path behind
- * WILDCAT_OFFSCREEN_DEPTH.
+ * Offscreen colour target WITH a depth attachment -- the default path, with
+ * WILDCAT_OFFSCREEN_DEPTH=0 retained as a fail-closed diagnostic override.
  *
  * The kernel's offscreen colour target is planned into the private reservation
  * and repointed per bind, while the depth buffer is device-global and placed by
@@ -320,6 +320,6 @@ int main(int argc, char **argv)
 	glXDestroyContext(dpy, ctx);
 	XDestroyWindow(dpy, win);
 	XCloseDisplay(dpy);
-	printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);
+	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS", failures);
 	return failures ? 1 : 0;
 }

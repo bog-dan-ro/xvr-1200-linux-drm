@@ -82,7 +82,7 @@ MODULE_PARM_DESC(overlays,
 static bool param_indirect_exec;
 module_param_named(indirect_exec, param_indirect_exec, bool, 0444);
 MODULE_PARM_DESC(indirect_exec,
-	"1=install the default five-entry Tomcat primitive execute table (experimental)");
+	"1=make the five-entry Tomcat primitive execute table available to paths that require it (native MSAA); ordinary direct-function draws do not rewrite it");
 
 /* Send one segment: framed code chunks, then init commands + JFB tail
  * (jfbdaemon emits init+tail after EVERY segment; kept faithful). */

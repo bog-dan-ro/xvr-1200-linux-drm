@@ -2327,7 +2327,7 @@ static int wc_msaa_submit_client_locked(struct wildcat_device *wc,
 
 	ret = wc_3d_build_stream_locked(
 		wc, wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
-		(const u32 *)client, count, 0, false, execute_function,
+		(const u32 *)client, count, 0, false, true, execute_function,
 		&stream_words, &first_use, &execute_table);
 	if (ret)
 		return ret;
@@ -6449,16 +6449,12 @@ static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 	/*
-	 * An explicit offscreen target moves COLOUR into the private
-	 * reservation and nothing else: there is no per-target depth
-	 * allocation, the depth buffer is device-global and placed by the
-	 * modeset (CG_DEPTHBUFBASE sits in the display register block and no
-	 * code in any of the four binaries ever writes it).  The readback
-	 * frame's base word is the private COLOUR base, so what a depth read
-	 * addresses under an explicit target is exactly the open question --
-	 * hence the refusal, and hence the parameter that lifts it for the
-	 * experiment.  tests/probe/glwcoffdepth.c is the verdict: its
-	 * depth-only arm reads 0.0 where the clear put 1.0 while this refuses.
+	 * An explicit offscreen target moves COLOUR into the private reservation;
+	 * depth remains in the device-global store placed by the modeset.  The
+	 * four glwcoffdepth hardware arms validate depth, packed stencil and 200
+	 * leave/rebind transitions for both mixed and fully native rendering.
+	 * Keep a fail-closed parameter for diagnosis, but enable this owner-bound
+	 * path by default.
 	 */
 	if (!wc->context3d.target.valid ||
 	    (wc->context3d.target.explicit_base &&
@@ -7330,7 +7326,8 @@ retry_lease:
 	ret = wc_3d_build_stream_locked(wc, wc->slot_buf[slot],
 					WC_RING_SLOT_BYTES / sizeof(u32),
 					cmd_le, n_words, clear_probe,
-					reset_depthvis, execute_function,
+					reset_depthvis, expected_msaa,
+					execute_function,
 					&stream_words,
 					&first_use,
 					&execute_table);

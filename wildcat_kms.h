@@ -702,6 +702,12 @@ struct wildcat_device {
 	u32 draw_reject_entry, draw_reject_tail, draw_reject_build;
 	u32 draw_reject_last_index, draw_reject_last_type, draw_reject_last_hdr;
 	int draw_reject_last_ret;
+	/* How often indirect execution rewrites the five live Tomcat primitive
+	 * slots.  Each update adds WC3D_EXEC_ADDRESS_WORDS to a DRAW prefix; a
+	 * function histogram distinguishes a real execution-path cost from ring
+	 * or presentation waits in controlled game A/B runs. */
+	u32 execute_table_updates;
+	u32 execute_table_function_updates[0x26];
 
 	/*
 	 * Asynchronous swap.
@@ -1076,7 +1082,8 @@ void wc_3d_trace_target_locked(struct wildcat_device *wc, struct drm_file *file,
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
 			      u32 capacity_words, const u32 *client_le,
 			      u32 client_words, u32 clear_probe,
-			      bool reset_depthvis, u32 execute_function,
+			      bool reset_depthvis, bool use_execute_table,
+			      u32 execute_function,
 			      u32 *out_words,
 			      bool *out_first_use,
 			      bool *out_execute_table);

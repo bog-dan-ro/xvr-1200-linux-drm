@@ -200,7 +200,7 @@ MODULE_PARM_DESC(copy_anchor, "debug: override the copy frame's float destinatio
 int param_copy_pos_scale;
 module_param_named(copy_pos_scale, param_copy_pos_scale, int, 0644);
 MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 4096)");
-int param_zs_readback_explicit;
+int param_zs_readback_explicit = 1;
 int param_target_trace;
 static int param_present_copy;
 module_param_named(present_copy, param_present_copy, int, 0644);
@@ -208,7 +208,7 @@ MODULE_PARM_DESC(present_copy, "Enable experimental master-only full-frame prese
 module_param_named(target_trace, param_target_trace, int, 0644);
 MODULE_PARM_DESC(target_trace, "log target ownership transitions and selection results (default 0)");
 module_param_named(zs_readback_explicit, param_zs_readback_explicit, int, 0644);
-MODULE_PARM_DESC(zs_readback_explicit, "experiment: 1 = let a depth/stencil readback run against an EXPLICIT offscreen target (0 = refuse, the default). The private target moves colour only -- the depth buffer is device-global and placed by the modeset -- so what the read addresses is the open question; tests/probe/glwcoffdepth.c is the verdict");
+MODULE_PARM_DESC(zs_readback_explicit, "Allow owner-bound explicit targets to read the device-global depth/stencil store (default 1; 0 is a diagnostic fail-closed fallback). Depth, stencil and target lifecycle are covered by the glwcoffdepth hardware gate");
 module_param_named(readback_engine, param_readback_engine, int, 0644);
 MODULE_PARM_DESC(readback_engine, "1=colour readback through the vendor engine chain, ordered behind the draws (default), 0=CPU aperture read");
 
@@ -5322,9 +5322,9 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 /*
  * ABI 1.11/1.22/1.36.  Copy a rectangle of the selected render target to host
  * memory.  The display target may use either the ordered colour engine path or
- * its CPU aperture; an ABI 1.36 explicit target is colour-only, file-owned and
- * necessarily uses the ordered engine path.  Depth/stencil remain display-only
- * until their explicit-base layouts have their own hardware gate.
+ * its CPU aperture; an ABI 1.36 explicit target is file-owned and necessarily
+ * uses the ordered engine path.  Depth/stencil use the device-global store and
+ * are permitted for the bound owner after the explicit-target hardware gate.
  */
 static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
@@ -5373,8 +5373,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * ABI 1.59.  A render node reads back only an explicit target it bound
 	 * itself: the shared target is the screen, and handing its contents to
 	 * an unauthenticated client is screen capture.  The owner check below
-	 * then covers every file. Explicit depth/stencil readback additionally
-	 * requires the experimental module parameter below.
+	 * then covers every file.  Explicit depth/stencil readback additionally
+	 * honours the fail-closed diagnostic parameter below.
 	 */
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
 	    wc->context3d.target_owner != file) {
@@ -5412,7 +5412,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	engine = !depth && !stencil && READ_ONCE(param_readback_engine) &&
 		 a->width <= WC_READBACK_MAX_WIDTH;
 	/* Only colour has a CPU-aperture fallback. ZS always uses the engine
-	 * read path and has already passed its separate experimental gate. */
+	 * read path and has already passed its owner/diagnostic gate. */
 	if (wc->context3d.target.explicit_base && !depth && !stencil && !engine) {
 		mutex_unlock(&wc->dma_mutex);
 		return -EOPNOTSUPP;
@@ -5987,6 +5987,23 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "ring_drain_idle   %u spins, %u sleeps, %u ran out, %llu ns waiting for rasterizer\n",
 		   wc->drain_idle_spins, wc->drain_idle_sleeps,
 		   wc->drain_idle_timeouts, wc->drain_idle_ns);
+	seq_printf(m,
+		   "execute_tables    %u updates (%llu words): 10=%u 12=%u 13=%u 18=%u 1a=%u 1b=%u 1d=%u 20=%u 21=%u 22=%u 24=%u 25=%u\n",
+		   wc->execute_table_updates,
+		   (unsigned long long)wc->execute_table_updates *
+			WC3D_EXEC_ADDRESS_WORDS,
+		   wc->execute_table_function_updates[0x10],
+		   wc->execute_table_function_updates[0x12],
+		   wc->execute_table_function_updates[0x13],
+		   wc->execute_table_function_updates[0x18],
+		   wc->execute_table_function_updates[0x1a],
+		   wc->execute_table_function_updates[0x1b],
+		   wc->execute_table_function_updates[0x1d],
+		   wc->execute_table_function_updates[0x20],
+		   wc->execute_table_function_updates[0x21],
+		   wc->execute_table_function_updates[0x22],
+		   wc->execute_table_function_updates[0x24],
+		   wc->execute_table_function_updates[0x25]);
 	seq_printf(m,
 		   "accum_ops        clear %u, load %u, accum %u, return %u, mult %u, add %u; failures %u\n",
 		   wc->accum_ops[DRM_WILDCAT_ACCUM_CLEAR],

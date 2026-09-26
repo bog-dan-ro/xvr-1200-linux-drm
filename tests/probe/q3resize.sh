@@ -11,7 +11,7 @@ if pgrep -x ioquake3 >/dev/null; then
 	exit 1
 fi
 export SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=1
-export WILDCAT_NATIVE=1 WILDCAT_OFFSCREEN_DEPTH=1 vblank_mode=0
+export WILDCAT_NATIVE=1 vblank_mode=0
 timeout 150 /root/wildcat/bench/mesa-run.sh /usr/lib/ioquake3/ioquake3 \
 	+set fs_basepath /usr/share/games/quake3 \
 	+set fs_homepath /root/wildcat/q3home \
