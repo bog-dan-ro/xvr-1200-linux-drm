@@ -1,3 +1,15 @@
+xvr-1200-linux-drm (1.66-1) unstable; urgency=medium
+
+  * ABI 1.64: guard cross-file frame copies and require a completed
+    render-node frame before a target copy is accepted.
+  * ABI 1.66: add DRM_IOCTL_WILDCAT_SNAPSHOT to create snapshot textures for
+    window-system buffers.
+  * Expose VRAM allocation statistics.
+  * Fix DRM builds on Linux 6.6 and 7.2.
+  * Add regression tests and gate for ABI 1.66 snapshots.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 27 Sep 2026 17:20:00 +0300
+
 xvr-1200-linux-drm (1.63-1) unstable; urgency=medium
 
   * ABI 1.61: opt-in master-only PRESENT_COPY with cross-image read selection.
