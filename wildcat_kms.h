@@ -23,6 +23,8 @@
 #ifndef _WILDCAT_KMS_H_
 #define _WILDCAT_KMS_H_
 
+#include "wildcat_compat.h"
+
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/module.h>
@@ -41,19 +43,25 @@
 #include <linux/iosys-map.h>
 #include <linux/log2.h>
 #include <linux/sizes.h>
+#if WC_KERNEL_AT_LEAST(6, 12, 0)
 #include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 #include <linux/workqueue.h>
 
 #include <linux/aperture.h>
-
-#include "wildcat_compat.h"
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
+#if WC_KERNEL_AT_LEAST(6, 12, 0)
 #include <drm/drm_fbdev_shmem.h>
+#else
+#include <drm/drm_fbdev_generic.h>
+#endif
 #ifdef DRM_FBDEV_SHMEM_DRIVER_OPS
 #include <drm/clients/drm_client_setup.h>
 #endif

@@ -7495,8 +7495,10 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 #ifdef DRM_FBDEV_SHMEM_DRIVER_OPS
 		/* preferred_depth (24) picks XRGB8888 */
 		drm_client_setup(dev, NULL);
-#else
+#elif WC_KERNEL_AT_LEAST(6, 12, 0)
 		drm_fbdev_shmem_setup(dev, 0);	/* preferred_depth (24) picks XRGB8888 */
+#else
+		drm_fbdev_generic_setup(dev, 0);	/* 6.6 has no shmem-specific helper */
 #endif
 	else
 		drm_info(dev, "nofbdev=1: no fbdev/fbcon (reload-safe, no /dev/fb0)\n");

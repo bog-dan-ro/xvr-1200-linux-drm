@@ -66,7 +66,7 @@ static void wc_cursor_move(struct wildcat_device *wc, int cx, int cy)
 }
 
 static int wildcat_cursor_check(struct drm_plane *plane,
-				struct drm_atomic_state *state)
+				WC_ATOMIC_STATE *state)
 {
 	struct drm_plane_state *new =
 		drm_atomic_get_new_plane_state(state, plane);
@@ -81,7 +81,7 @@ static int wildcat_cursor_check(struct drm_plane *plane,
 }
 
 static void wildcat_cursor_update(struct drm_plane *plane,
-				  struct drm_atomic_state *state)
+				  WC_ATOMIC_STATE *state)
 {
 	struct wildcat_device *wc = to_wildcat(plane->dev);
 	struct drm_plane_state *new =
@@ -112,7 +112,7 @@ static void wildcat_cursor_update(struct drm_plane *plane,
 }
 
 static void wildcat_cursor_disable(struct drm_plane *plane,
-				   struct drm_atomic_state *state)
+				   WC_ATOMIC_STATE *state)
 {
 	struct wildcat_device *wc = to_wildcat(plane->dev);
 	unsigned long flags;
@@ -129,7 +129,7 @@ static void wildcat_cursor_disable(struct drm_plane *plane,
  * differs) are rejected here so they take the regular sync path (which reloads
  * the shape RAM). */
 static int wildcat_cursor_async_check(struct drm_plane *plane,
-				      struct drm_atomic_state *state
+				      WC_ATOMIC_STATE *state
 				      WC_ASYNC_CHECK_FLIP_ARG)
 {
 	struct drm_plane_state *new =
@@ -155,7 +155,7 @@ static int wildcat_cursor_async_check(struct drm_plane *plane,
 }
 
 static void wildcat_cursor_async_update(struct drm_plane *plane,
-					struct drm_atomic_state *state)
+					WC_ATOMIC_STATE *state)
 {
 	struct wildcat_device *wc = to_wildcat(plane->dev);
 	struct drm_plane_state *new =

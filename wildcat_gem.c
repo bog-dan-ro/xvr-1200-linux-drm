@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
-#include <linux/dma-resv.h>
 
 #ifdef CONFIG_SPARC64
 #include <asm/spitfire.h>
@@ -10,6 +9,8 @@ struct wc_gem_object {
 	struct drm_gem_shmem_object shmem;
 	/* Read-only to the display code; owns one shmem page pin. */
 	void *scanout_read_map;
+	/* Serializes map creation while the public shmem pin takes the resv lock. */
+	struct mutex scanout_read_lock;
 	/*
 	 * ABI 1.60.  The render target this object NAMES, or zero.  The object's
 	 * own pages carry nothing in that case: the pixels stay in VRAM and a
@@ -40,6 +41,7 @@ static void wc_gem_free(struct drm_gem_object *obj)
 		vunmap(gem->scanout_read_map);
 		drm_gem_shmem_unpin(&gem->shmem);
 	}
+	mutex_destroy(&gem->scanout_read_lock);
 	drm_gem_shmem_free(&gem->shmem);
 }
 
@@ -63,6 +65,7 @@ struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size)
 	gem = kzalloc(sizeof(*gem), GFP_KERNEL);
 	if (!gem)
 		return ERR_PTR(-ENOMEM);
+	mutex_init(&gem->scanout_read_lock);
 	gem->shmem.base.funcs = &wc_gem_funcs;
 	return &gem->shmem.base;
 }
@@ -146,13 +149,11 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj)
 
 	if (tlb_type == hypervisor || obj->import_attach)
 		return NULL;
-	ret = dma_resv_lock(obj->resv, NULL);
-	if (ret)
-		return ERR_PTR(ret);
+	mutex_lock(&gem->scanout_read_lock);
 	map = gem->scanout_read_map;
 	if (map)
 		goto out;
-	ret = drm_gem_shmem_pin_locked(shmem);
+	ret = drm_gem_shmem_pin(shmem);
 	if (ret) {
 		map = ERR_PTR(ret);
 		goto out;
@@ -160,13 +161,13 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj)
 	prot = __pgprot(pgprot_val(PAGE_KERNEL) & ~_PAGE_CV_4U);
 	map = vmap(shmem->pages, obj->size >> PAGE_SHIFT, VM_MAP, prot);
 	if (!map) {
-		drm_gem_shmem_unpin_locked(shmem);
+		drm_gem_shmem_unpin(shmem);
 		map = ERR_PTR(-ENOMEM);
 		goto out;
 	}
 	gem->scanout_read_map = map;
 out:
-	dma_resv_unlock(obj->resv);
+	mutex_unlock(&gem->scanout_read_lock);
 	return map;
 #else
 	return NULL;

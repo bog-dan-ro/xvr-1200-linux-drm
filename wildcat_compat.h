@@ -2,7 +2,7 @@
 /*
  * The DRM API differences between the kernels this driver is built for.
  *
- * Compiled against 6.12.101 (the Gentoo blade) and 7.1.13 (Debian sparc64).
+ * Compiled against 6.6.157, 6.12.111, 6.18.54 and 7.2.8 on sparc64.
  * Most of what changed between them can be written once for both and so is
  * written once, in the driver itself:
  *
@@ -14,8 +14,8 @@
  *   - <drm/drm_print.h> is no longer reached by another header, so the driver
  *     includes it itself.
  *
- * Only a function's own prototype cannot be written twice, which is what is
- * left here.  The fbdev path is a feature test rather than a version test:
+ * Function prototypes and header locations differ across these releases,
+ * which is what is left here. The fbdev path is a feature test where possible:
  * DRM_FBDEV_SHMEM_DRIVER_OPS appears exactly when drm_fbdev_shmem_setup()
  * goes away.
  *
@@ -31,6 +31,13 @@
 
 #define WC_KERNEL_AT_LEAST(a, b, c) \
 	(LINUX_VERSION_CODE >= KERNEL_VERSION(a, b, c))
+
+/* DRM renamed the atomic callback argument in 7.2. */
+#if WC_KERNEL_AT_LEAST(7, 2, 0)
+#define WC_ATOMIC_STATE struct drm_atomic_commit
+#else
+#define WC_ATOMIC_STATE struct drm_atomic_state
+#endif
 
 #if WC_KERNEL_AT_LEAST(6, 13, 0)
 /* &drm_connector_helper_funcs.mode_valid takes the mode by const pointer. */
