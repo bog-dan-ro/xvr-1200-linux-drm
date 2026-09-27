@@ -6006,6 +6006,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_img[0], wc->swap_img[1]);
 	seq_printf(m, "swap_skipped      %u (nothing drawn -- kept the frame)\n",
 		   wc->swap_skipped_undrawn);
+	seq_printf(m, "swap_after_expl   %u (switched back from an explicit target)\n",
+		   wc->swap_after_explicit);
 	seq_printf(m,
 		   "swap_async        %u released by VRT, %u forced, %llu us avg hold (param %d)\n",
 		   wc->swap_async_vrt, wc->swap_async_forced,

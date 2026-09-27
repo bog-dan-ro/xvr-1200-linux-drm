@@ -5746,6 +5746,8 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	if (wc->context3d.explicit_programmed)
+		wc->swap_after_explicit++;
 	ret = wc_3d_select_shared_locked(wc);
 	if (ret)
 		goto out;
@@ -5918,10 +5920,11 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		ret = wc_ring_reserve_locked(wc, &slot);
 		if (ret)
 			goto out;
-		ret = wc_3d_build_swap((__le32 *)wc->slot_buf[slot],
-				       WC_RING_SLOT_BYTES / sizeof(__le32),
-				       completed_image, wc->width, wc->height,
-				       &swap_words);
+		ret = wc_3d_build_swap_for_target(
+			(__le32 *)wc->slot_buf[slot],
+			WC_RING_SLOT_BYTES / sizeof(__le32),
+			&wc->context3d.target, completed_image,
+			wc->width, wc->height, &swap_words);
 		if (ret)
 			goto out;
 		spin_lock_irqsave(&wc->irq_lock, flags);
@@ -5961,10 +5964,11 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		ret = wc_ring_reserve_locked(wc, &slot);
 		if (ret)
 			goto out;
-		ret = wc_3d_build_swap((__le32 *)wc->slot_buf[slot],
-				       WC_RING_SLOT_BYTES / sizeof(__le32),
-				       completed_image, wc->width, wc->height,
-				       &swap_words);
+		ret = wc_3d_build_swap_for_target(
+			(__le32 *)wc->slot_buf[slot],
+			WC_RING_SLOT_BYTES / sizeof(__le32),
+			&wc->context3d.target, completed_image,
+			wc->width, wc->height, &swap_words);
 		if (ret)
 			goto out;
 		spin_lock_irqsave(&wc->irq_lock, flags);
@@ -5993,10 +5997,10 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 				goto out;
 		}
 		t2 = ktime_get();
-		ret = wc_3d_build_swap(wc->dmabuf,
+		ret = wc_3d_build_swap_for_target(wc->dmabuf,
 				       WC_DMABUF_SIZE / sizeof(__le32),
-				       completed_image, wc->width, wc->height,
-				       &swap_words);
+				       &wc->context3d.target, completed_image,
+				       wc->width, wc->height, &swap_words);
 		if (ret)
 			goto out;
 		if (param_swap_vblank) {

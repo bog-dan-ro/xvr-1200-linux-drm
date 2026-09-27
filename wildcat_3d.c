@@ -665,6 +665,51 @@ int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
 }
 
 /*
+ * The display-select FILL, preceded by the dynamic preamble of the shared
+ * display target it presents.
+ *
+ * The 17 swap words program no colour mode of their own, so the FILL ran with
+ * whatever the engine executed last.  With a render-node client drawing into
+ * its explicit target, that is often the client's preamble -- colour mode
+ * with bit 7, the explicit pixel-buffer bases -- whenever its DRAW lands
+ * between the compositor's last DRAW and its SWAP.  Such a FILL does not
+ * produce the intended display selection: the scanout signature showed one
+ * constant wrong frame, once per such swap (40 of 1598 swaps in one run, the
+ * same rate as the frames the MISR caught).  Re-establishing the display
+ * target inside the same job makes the FILL independent of who drew last.
+ * `target` must be the shared display target (no explicit base).
+ */
+int wc_3d_build_swap_for_target(__le32 *dst, u32 capacity_words,
+				const struct wc3d_target *target, u32 buffer,
+				u32 width, u32 height, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (!target || target->explicit_base)
+		return -EINVAL;
+	if (capacity_words < WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS +
+			     WC3D_SWAP_WORDS)
+		return -E2BIG;
+	if (wc3d_build_preamble(&writer, target, false) ||
+	    wc3d_build_swap(&writer, buffer, width, height))
+		return -EINVAL;
+	if (emit.index != writer.count ||
+	    writer.count != WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS +
+			    WC3D_SWAP_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
+/*
  * Build the two command sides of the vendor rectangle readback.  The DMA
  * layer inserts the width*height*4-byte descriptor between them.
  * `render_command` is one of WC3D_READBACK_RENDER_{COLOR,DEPTH,STENCIL} --

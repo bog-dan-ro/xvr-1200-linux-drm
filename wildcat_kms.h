@@ -656,6 +656,9 @@ struct wildcat_device {
 	u32 swap_vblank_hits, swap_vblank_misses;
 	/* Swaps short-circuited because nothing was drawn into the back buffer. */
 	u32 swap_skipped_undrawn;
+	/* Swaps that found another file's explicit target programmed and had to
+	 * switch back to the shared display target before the display FILL. */
+	u32 swap_after_explicit;
 	u32 draw_img[2], swap_img[2], scanout_writes;
 	u32 scanout_writes_suppressed;	/* skipped under a double-buffered client */
 	u32 last_irq_status;		/* last InterruptStatus seen in the ISR */
@@ -1124,6 +1127,9 @@ int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
 int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
 		     u32 width, u32 height, u32 *out_words);
+int wc_3d_build_swap_for_target(__le32 *dst, u32 capacity_words,
+				const struct wc3d_target *target, u32 buffer,
+				u32 width, u32 height, u32 *out_words);
 int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
