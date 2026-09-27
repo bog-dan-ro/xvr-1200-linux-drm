@@ -4927,6 +4927,30 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	/*
+	 * Refuse a live copy with no FRAME token BEFORE selecting the producer's
+	 * target.  Selection is not free: switching the programmed destination
+	 * drains the ring and waits for the rasterizer, and a windowed compositor
+	 * asks for a copy on every frame while the producer usually wins the race
+	 * -- 2560 of 2635 attempts were refused in one Quake II run.  Each of those
+	 * used to cost two target switches (to the producer and back) for nothing.
+	 * These are exactly the conditions tested again below, where the lease
+	 * branches pick their source; the re-test there stays authoritative.
+	 */
+	if (!(lease->active && lease->producer == src_owner &&
+	      ((lease->state == WC_SCANOUT_FRAME_READY &&
+		lease->frame_obj == src_obj) ||
+	       lease->presented_obj == src_obj)) &&
+	    !(lease->retired_obj == src_obj &&
+	      lease->retired_producer == src_owner)) {
+		live_target = wc->bound_render_target;
+		if (!live_target || live_target->owner != src_owner ||
+		    !live_target->frame_ready ||
+		    live_target->attached_obj != src_obj) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
 	ret = wc_3d_select_target_locked(wc, src_owner);
 	if (ret)
 		goto out;
