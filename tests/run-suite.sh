@@ -141,6 +141,14 @@ group_drm() {
 	else
 		emit wcpresentcopy SKIP "no writable present_copy parameter"
 	fi
+	# ABI 1.60/1.64: a render-node target copied by the engine into another
+	# file's texture, only behind the producer's FRAME token.
+	reg wctexcopy    60 ./wctexcopy
+	# ABI 1.66 snapshots: sampling another file's texture by grant, the
+	# producer's COPY into its buffer's snapshot (a copy, not a view), and a
+	# lifetime that follows the buffer -- an exited producer's last frame
+	# stays sampleable, and the texture is freed, pool exact, with the buffer.
+	reg wc3dtexdraw_cross 120 ./probe/wc3dtexdraw "$NODE" cross
 	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
 	# and restoration of the framebuffer that was active before the test.
 	reg wcvblank     30  ./wcvblank

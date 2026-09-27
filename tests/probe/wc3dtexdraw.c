@@ -875,6 +875,407 @@ static int run_restore_gate(void)
 	return rgb_equal(centre, (struct rgb){ 0xff, 0xff, 0x00 }) ? 0 : 1;
 }
 
+/*
+ * ABI 1.66 cross-file sampling ("cross").  A render-node file owns and uploads
+ * the quadrant texture and attaches it to a GEM object as that buffer's
+ * snapshot; the object crosses to this (master) file by PRIME.  A DRAW here that
+ * samples the texture must be refused until the snapshot is BOUND, must sample
+ * every quadrant correctly once it is, and must be refused again once the owner
+ * has closed and its texture is gone.
+ */
+static int try_textured_draw(void)
+{
+	const struct wc3c_texture_state tex = {
+		.width = TEX_W,
+		.height = TEX_H,
+		.address = texture_address,
+		.enabled = 1,
+	};
+	struct drm_wildcat_submit submit = {
+		.size = sizeof(submit),
+		.op = DRM_WILDCAT_SUBMIT_DRAW,
+	};
+
+	if (clear_color(0x00000000) || wc3c_emit_state_block(&stream, W, H))
+		return -EIO;
+	wc3c_emit_texture_state(&stream, &tex, NULL);
+	texturing_was_enabled = 1;
+	emit_textured_quad(0, 0.0f, 0.0f);
+	wc3c_emit_flush_trailer(&stream);
+	if (stream.failed)
+		return -EIO;
+	submit.command_words = stream.count;
+	submit.num_entries = stream.entry_count;
+	submit.entries = (uintptr_t)entries;
+	submit.commands = (uintptr_t)pack_command_le();
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit))
+		return -errno;
+	if (wait_sequence(submit.out_sequence, 0) ||
+	    finish_render(submit.out_sequence))
+		return -EIO;
+	return 0;
+}
+
+/* Texture pool bytes in use: the sysfs view every monitor reads. */
+static long long vram_used(void)
+{
+	FILE *f = fopen("/sys/class/drm/card0/device/mem_info_vram_used", "r");
+	long long bytes = -1;
+
+	if (f) {
+		if (fscanf(f, "%lld", &bytes) != 1)
+			bytes = -1;
+		fclose(f);
+	}
+	return bytes;
+}
+
+static uint32_t last_grants;
+
+static int snapshot_op(int f, uint32_t op, uint32_t handle, uint32_t address)
+{
+	struct drm_wildcat_snapshot snap = {
+		.size = sizeof(snap),
+		.op = op,
+		.gem_handle = handle,
+		.tex_address = address,
+	};
+
+	if (drmIoctl(f, DRM_IOCTL_WILDCAT_SNAPSHOT, &snap))
+		return -errno;
+	last_grants = snap.grants;
+	return 0;
+}
+
+static int producer_clear(int pfd, uint32_t argb)
+{
+	struct drm_wildcat_clear clear = {
+		.size = sizeof(clear),
+		.buffers = DRM_WILDCAT_CLEAR_COLOR,
+		.color = argb,
+	};
+
+	return drmIoctl(pfd, DRM_IOCTL_WILDCAT_CLEAR, &clear) ? -errno : 0;
+}
+
+/* A snapshot of a cleared target is one colour: all four quadrant samples. */
+static int draw_is_uniform(struct rgb want)
+{
+	const unsigned xs[2] = { quad_coord(W, 0), quad_coord(W, 1) };
+	const unsigned ys[2] = { quad_coord(H, 0), quad_coord(H, 1) };
+	unsigned i, j, same = 0;
+	int ret = try_textured_draw();
+
+	if (ret) {
+		printf("  DRAW: %s\n", strerror(-ret));
+		return 0;
+	}
+	printf(" ");
+	for (j = 0; j < 2; j++)
+		for (i = 0; i < 2; i++) {
+			struct rgb c = read_rgb(xs[i], ys[j]);
+
+			printf(" (%u,%u)=%s", xs[i], ys[j], classify(c));
+			same += rgb_equal(c, want);
+		}
+	printf("\n");
+	return same == 4;
+}
+
+/* The owner reads the whole texture back: RGBA bytes. */
+static int readback_is_uniform(int pfd, uint32_t address, struct rgb want)
+{
+	struct drm_wildcat_texture tex;
+	uint8_t *texels = malloc((size_t)TEX_W * TEX_H * 4);
+	size_t i, wrong = 0;
+
+	if (!texels)
+		return 0;
+	memset(&tex, 0, sizeof(tex));
+	tex.size = sizeof(tex);
+	tex.op = DRM_WILDCAT_TEX_READBACK;
+	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.width = TEX_W;
+	tex.height = TEX_H;
+	tex.depth = 1;
+	tex.address = address;
+	tex.data = (uintptr_t)texels;
+	tex.data_size = (uint64_t)TEX_W * TEX_H * 4;
+	if (drmIoctl(pfd, DRM_IOCTL_WILDCAT_TEXTURE, &tex)) {
+		perror("TEX_READBACK");
+		free(texels);
+		return 0;
+	}
+	for (i = 0; i < (size_t)TEX_W * TEX_H; i++)
+		if (texels[i * 4] != want.r || texels[i * 4 + 1] != want.g ||
+		    texels[i * 4 + 2] != want.b)
+			wrong++;
+	printf("  readback: %zu of %d texels differ (first %02x%02x%02x)\n",
+	       wrong, TEX_W * TEX_H, texels[0], texels[1], texels[2]);
+	free(texels);
+	return !wrong;
+}
+
+/*
+ * ABI 1.66 COPY.  The producer clears its own bound target green and COPYs it
+ * into its buffer's snapshot: the owner's readback and the consumer's draw must
+ * both be green.  It then clears blue WITHOUT a COPY -- the snapshot is a copy,
+ * not a view, so the consumer must still see green -- and after the next COPY,
+ * blue.  Both clears are queued, so the COPY itself must wait for them.
+ */
+static int run_snapshot_copy_gate(int rfd, uint32_t handle, uint32_t foreign,
+				  uint32_t imported, uint32_t own_address)
+{
+	struct drm_wildcat_render_target rt;
+	uint32_t cookie;
+	int r, bad = 0;
+
+	r = snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_COPY, handle, 0);
+	printf("  producer COPY with no target bound: %s\n",
+	       r ? strerror(-r) : "accepted");
+	check(r == -EBUSY, "COPY is refused unless the caller's target is bound");
+	r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0);
+	printf("  BIND after the failed COPY: %s\n", r ? strerror(-r) : "accepted");
+	check(r == -ENODATA, "a failed COPY leaves the snapshot holding no frame");
+	r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_COPY, imported, 0);
+	printf("  consumer COPY: %s\n", r ? strerror(-r) : "accepted");
+	check(r == -EACCES, "a consumer's COPY is refused: the snapshot is not its own");
+
+	memset(&rt, 0, sizeof(rt));
+	rt.size = sizeof(rt);
+	rt.op = DRM_WILDCAT_RENDER_TARGET_CREATE;
+	rt.width = TEX_W;
+	rt.height = TEX_H;
+	if (drmIoctl(rfd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt)) {
+		perror("render node RENDER_TARGET CREATE");
+		check(0, "the producer creates a render target");
+		return 1;
+	}
+	cookie = rt.cookie;
+	memset(&rt, 0, sizeof(rt));
+	rt.size = sizeof(rt);
+	rt.op = DRM_WILDCAT_RENDER_TARGET_BIND;
+	rt.cookie = cookie;
+	if (drmIoctl(rfd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt)) {
+		perror("render node RENDER_TARGET BIND");
+		check(0, "the producer binds its render target");
+		return 1;
+	}
+
+	r = producer_clear(rfd, 0x0000ff00);
+	if (!r)
+		r = snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_COPY, handle, 0);
+	printf("  producer CLEAR green, COPY: %s, %u grant(s)\n",
+	       r ? strerror(-r) : "ok", last_grants);
+	check(!r, "the producer's COPY into its buffer's snapshot is accepted");
+	check(!r && last_grants == 1,
+	      "COPY reports the consumer's grant (the producer may stop staging)");
+	bad |= r;
+	check(!snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0),
+	      "the refilled snapshot BINDs again");
+	r = readback_is_uniform(rfd, foreign, tex_green);
+	check(r, "every snapshot texel is the producer's green");
+	bad |= !r;
+	r = draw_is_uniform(tex_green);
+	check(r, "the consumer samples the green frame");
+	bad |= !r;
+
+	r = producer_clear(rfd, 0x000000ff);
+	printf("  producer CLEAR blue, no COPY: %s\n", r ? strerror(-r) : "ok");
+	check(!r, "the producer clears its target blue");
+	r = draw_is_uniform(tex_green);
+	check(r, "without a COPY the snapshot still holds green");
+	bad |= !r;
+
+	r = snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_COPY, handle, 0);
+	printf("  producer COPY: %s\n", r ? strerror(-r) : "ok");
+	check(!r, "the second COPY is accepted");
+	bad |= r;
+	r = draw_is_uniform(tex_blue);
+	check(r, "after the COPY the consumer samples blue");
+	bad |= !r;
+
+	r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_INVALIDATE, imported, 0);
+	check(r == -EACCES, "only the owner may INVALIDATE");
+	check(!snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_INVALIDATE, handle, 0),
+	      "the producer INVALIDATEs its snapshot");
+	r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0);
+	printf("  BIND after INVALIDATE: %s\n", r ? strerror(-r) : "accepted");
+	check(r == -ENODATA, "an invalidated snapshot is not handed out");
+	check(!snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_COPY, handle, 0) &&
+	      !snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0),
+	      "the next COPY makes it a frame again");
+
+	/*
+	 * Any holder of the buffer may attach a texture of its own (the dma-buf
+	 * trust model).  The producer's COPY must then refuse, never write a
+	 * texture it does not own.  Put the producer's snapshot back and re-grant
+	 * it, so the owner-closed check below is about the texture going away,
+	 * not about a missing grant.
+	 */
+	r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_ATTACH, imported, own_address);
+	check(!r, "the consumer attaches a texture of its own to the buffer");
+	r = snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_COPY, handle, 0);
+	printf("  producer COPY into the consumer's texture: %s\n",
+	       r ? strerror(-r) : "accepted");
+	check(r == -EACCES,
+	      "the producer's COPY refuses a snapshot it does not own");
+	check(!snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_ATTACH, handle, foreign),
+	      "the producer re-attaches its snapshot");
+	r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0);
+	check(r == -ENODATA,
+	      "a snapshot re-attached to the buffer holds no frame until filled");
+	check(!snapshot_op(rfd, DRM_WILDCAT_SNAPSHOT_COPY, handle, 0) &&
+	      !snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0),
+	      "after a COPY the consumer re-binds it");
+	r = draw_is_uniform(tex_blue);
+	check(r, "the re-granted snapshot still holds blue");
+	bad |= !r;
+	return bad ? 1 : 0;
+}
+
+static int run_cross_gate(const uint8_t *texels)
+{
+	const char *render_node = getenv("WC_RENDER_NODE") ?
+				  getenv("WC_RENDER_NODE") : "/dev/dri/renderD128";
+	struct drm_wildcat_get_info info = { .size = sizeof(info) };
+	struct drm_wildcat_texture tex;
+	struct drm_wildcat_gem_create create = { 0 };
+	struct drm_wildcat_snapshot snap;
+	uint32_t own_address = texture_address, imported = 0, foreign;
+	long long used_before, used;
+	int rfd, dmafd = -1, ret, tries;
+
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_GET_INFO, &info) ||
+	    !(info.features & DRM_WILDCAT_FEATURE_SNAPSHOT)) {
+		printf("SKIP: no ABI 1.66 snapshot feature\n");
+		return 0;
+	}
+	used_before = vram_used();
+	rfd = open(render_node, O_RDWR | O_CLOEXEC);
+	if (rfd < 0) {
+		perror(render_node);
+		return 1;
+	}
+	memset(&tex, 0, sizeof(tex));
+	tex.size = sizeof(tex);
+	tex.op = DRM_WILDCAT_TEX_ALLOC;
+	tex.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.width = TEX_W;
+	tex.height = TEX_H;
+	tex.depth = 1;
+	if (drmIoctl(rfd, DRM_IOCTL_WILDCAT_TEXTURE, &tex)) {
+		perror("render node TEX_ALLOC");
+		close(rfd);
+		return 1;
+	}
+	foreign = tex.address;
+
+	create.size = 4096;
+	memset(&snap, 0, sizeof(snap));
+	snap.size = sizeof(snap);
+	snap.op = DRM_WILDCAT_SNAPSHOT_ATTACH;
+	check(!drmIoctl(rfd, DRM_IOCTL_WILDCAT_GEM_CREATE, &create) &&
+	      (snap.gem_handle = create.handle, snap.tex_address = foreign,
+	       !drmIoctl(rfd, DRM_IOCTL_WILDCAT_SNAPSHOT, &snap)),
+	      "the texture is attached to a buffer as its snapshot");
+	check(!drmPrimeHandleToFD(rfd, create.handle, DRM_CLOEXEC, &dmafd) &&
+	      !drmPrimeFDToHandle(fd, dmafd, &imported),
+	      "the buffer crosses to the drawing file");
+	{
+		int r = snapshot_op(fd, DRM_WILDCAT_SNAPSHOT_BIND, imported, 0);
+
+		printf("  BIND before the owner filled it: %s\n",
+		       r ? strerror(-r) : "accepted");
+		check(r == -ENODATA,
+		      "a snapshot that holds no frame yet is not handed out");
+	}
+
+	tex.op = DRM_WILDCAT_TEX_UPLOAD;
+	tex.data = (uintptr_t)texels;
+	tex.data_size = (size_t)TEX_W * TEX_H * 4;
+	check(!drmIoctl(rfd, DRM_IOCTL_WILDCAT_TEXTURE, &tex),
+	      "the render-node file owns and uploads the quadrant texture");
+
+	texture_address = foreign;
+	ret = try_textured_draw();
+	printf("  DRAW without a grant: %s\n", ret ? strerror(-ret) : "accepted");
+	check(ret == -EINVAL,
+	      "a DRAW sampling another file's texture is refused without a grant");
+
+	memset(&snap, 0, sizeof(snap));
+	snap.size = sizeof(snap);
+	snap.op = DRM_WILDCAT_SNAPSHOT_BIND;
+	snap.gem_handle = imported;
+	check(!drmIoctl(fd, DRM_IOCTL_WILDCAT_SNAPSHOT, &snap) &&
+	      snap.tex_address == foreign && snap.width == TEX_W &&
+	      snap.height == TEX_H,
+	      "BIND grants the snapshot and reports its address and extent");
+
+	printf("\n== textured quad sampling the granted texture ==\n");
+	ret = run_sampling_gate(0, 0.0f, 0.0f);
+
+	printf("\n== ABI 1.66 COPY: the producer's frame into its snapshot ==\n");
+	ret |= run_snapshot_copy_gate(rfd, create.handle, foreign, imported,
+				      own_address);
+
+	/*
+	 * Lifetime.  The producer exits while this file still holds the buffer:
+	 * the snapshot must stay, still showing the last frame, and still BIND.
+	 * Once this file lets the buffer go too, the texture must be freed --
+	 * asynchronously, by the reaper -- and the pool must return to where it
+	 * was before the producer allocated.
+	 */
+	printf("\n== ABI 1.66 lifetime: the snapshot follows the buffer ==\n");
+	close(rfd);
+	{
+		int r = draw_is_uniform(tex_blue);
+
+		check(r, "after the producer exits the consumer still samples its last frame");
+		ret |= !r;
+	}
+	memset(&snap, 0, sizeof(snap));
+	snap.size = sizeof(snap);
+	snap.op = DRM_WILDCAT_SNAPSHOT_BIND;
+	snap.gem_handle = imported;
+	check(!drmIoctl(fd, DRM_IOCTL_WILDCAT_SNAPSHOT, &snap) &&
+	      snap.tex_address == foreign,
+	      "the buffer of an exited producer still BINDs to its snapshot");
+	used = vram_used();
+	printf("  vram used: %lld before the producer, %lld now\n",
+	       used_before, used);
+	check(used_before >= 0 && used > used_before,
+	      "the orphaned snapshot is still accounted in the pool");
+
+	{
+		struct drm_gem_close gclose = { .handle = imported };
+
+		check(!drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gclose),
+		      "the consumer closes its handle to the buffer");
+	}
+	if (dmafd >= 0)
+		close(dmafd);
+	for (tries = 0; tries < 100 && (used = vram_used()) != used_before;
+	     tries++)
+		usleep(10000);
+	printf("  vram used after the buffer is gone: %lld (%d polls)\n", used,
+	       tries);
+	check(used == used_before,
+	      "the snapshot is freed with the buffer: the pool is back where it was");
+	{
+		int again = try_textured_draw();
+
+		printf("  DRAW after the buffer is gone: %s\n",
+		       again ? strerror(-again) : "accepted");
+		check(again == -EINVAL,
+		      "the texture is gone with the buffer: the DRAW is refused");
+	}
+	texture_address = own_address;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *node = argc > 1 ? argv[1] : "/dev/dri/card0";
@@ -964,6 +1365,10 @@ int main(int argc, char **argv)
 	if (which && !strcmp(which, "plaindepth")) {
 		printf("\n== control: plain triangle + fragment/depth block ==\n");
 		ret |= run_plain_gate(1);
+	}
+	if (which && !strcmp(which, "cross")) {
+		printf("\n== ABI 1.66: sampling another file's texture ==\n");
+		ret |= run_cross_gate(texels);
 	}
 	if (!which || !strcmp(which, "sample")) {
 		printf("\n== textured quad ==\n");
