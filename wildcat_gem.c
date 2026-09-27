@@ -18,6 +18,11 @@ struct wc_gem_object {
 	 * written under render_target_mutex.
 	 */
 	u32 rt_cookie;
+	/*
+	 * ABI 1.66.  The texture holding this buffer's pixels, or NULL.  Read and
+	 * written under wildcat_device::snapshot_lock; the texture points back.
+	 */
+	struct wc_tex_alloc *snapshot;
 };
 
 static struct wc_gem_object *to_wc_gem(struct drm_gem_object *obj)
@@ -28,6 +33,8 @@ static struct wc_gem_object *to_wc_gem(struct drm_gem_object *obj)
 static void wc_gem_free(struct drm_gem_object *obj)
 {
 	struct wc_gem_object *gem = to_wc_gem(obj);
+
+	wc_snapshot_gem_free(to_wildcat(obj->dev), obj);
 
 	if (gem->scanout_read_map) {
 		vunmap(gem->scanout_read_map);
@@ -180,4 +187,17 @@ void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie)
 {
 	if (obj)
 		to_wc_gem(obj)->rt_cookie = cookie;
+}
+
+/* The snapshot texture of a buffer (ABI 1.66).  Caller holds snapshot_lock. */
+struct wc_tex_alloc *wc_gem_snapshot(struct drm_gem_object *obj)
+{
+	return obj && obj->funcs == &wc_gem_funcs ? to_wc_gem(obj)->snapshot :
+						    NULL;
+}
+
+void wc_gem_set_snapshot(struct drm_gem_object *obj, struct wc_tex_alloc *al)
+{
+	if (obj && obj->funcs == &wc_gem_funcs)
+		to_wc_gem(obj)->snapshot = al;
 }

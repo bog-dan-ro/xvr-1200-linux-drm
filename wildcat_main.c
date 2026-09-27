@@ -636,7 +636,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_RENDER_TARGET |
 					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT |
 					  DRM_WILDCAT_FEATURE_RENDER_COEXIST |
-					  DRM_WILDCAT_FEATURE_TEXCOPY;
+					  DRM_WILDCAT_FEATURE_TEXCOPY |
+					  DRM_WILDCAT_FEATURE_SNAPSHOT;
 			if (READ_ONCE(param_present_copy))
 				info->features |= DRM_WILDCAT_FEATURE_PRESENT_COPY |
 						  DRM_WILDCAT_FEATURE_SCANOUT_LEASE;
@@ -1314,6 +1315,11 @@ static bool wc_positive_float_le(u32 bits, u32 maximum)
  * CMD_STATE_TEXTURE validator resolves a bind address through it. */
 static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 					struct drm_file *file, u32 address);
+static struct wc_tex_alloc *wc_tex_find_sampled(struct wildcat_device *wc,
+						struct drm_file *file,
+						u32 address);
+static void wc_snapshot_unlink(struct wildcat_device *wc,
+			       struct wc_tex_alloc *al);
 
 /* Validate one typed command-entry against the little-endian command stream.
  * Entries must tile the whole stream contiguously (cursor tracks coverage) so
@@ -1840,7 +1846,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			mutex_lock(&wc->dma_mutex);
 			for (i = 0; i < addr_words; i++) {
 				const struct wc_tex_alloc *al =
-					wc_tex_find(wc, file,
+					wc_tex_find_sampled(wc, file,
 						    wc_cmd_word(cmd, off + 24 + i));
 
 				if (!al || al->target != texture_target) {
@@ -1994,7 +2000,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				    wc_cmd_word(cmd, off + 33) != WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD))
 					return -EINVAL;
 				mutex_lock(&wc->dma_mutex);
-				al = wc_tex_find(wc, file,
+				al = wc_tex_find_sampled(wc, file,
 						 wc_cmd_word(cmd, off + 34));
 				w1 = al ? al->width : 0;
 				h1 = al ? al->height : 0;
@@ -4349,7 +4355,10 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
 	struct wc_tex_extent *e, *et;
 	struct wc_tex_alloc *al, *alt;
 
+	/* Against the snapshot reaper, which runs under dma_mutex. */
+	mutex_lock(&wc->dma_mutex);
 	list_for_each_entry_safe(al, alt, &wc->tex.allocs, link) {
+		wc_snapshot_unlink(wc, al);
 		list_del(&al->link);
 		kfree(al);
 	}
@@ -4362,6 +4371,10 @@ static void wc_tex_pool_fini(struct wildcat_device *wc)
 	wc->tex.total_blocks = 0;
 	wc->tex.free_blocks = 0;
 	wc->tex.num_allocs = 0;
+	wc->tex.orphans = 0;
+	mutex_unlock(&wc->dma_mutex);
+	/* No link is left, so nothing can schedule the reaper again. */
+	cancel_work_sync(&wc->snapshot_reap_work);
 }
 
 /*
@@ -4624,21 +4637,154 @@ static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 	return al;
 }
 
+/*
+ * A texture `file` may SAMPLE: its own, or a snapshot it was granted (ABI
+ * 1.66).  Only the DRAW validator asks this; every other operation -- upload,
+ * readback, free, a copy destination -- stays owner-only.  Caller holds
+ * dma_mutex.
+ */
+static struct wc_tex_alloc *wc_tex_find_sampled(struct wildcat_device *wc,
+						struct drm_file *file,
+						u32 address)
+{
+	struct wc_tex_alloc *al = wc_tex_find(wc, NULL, address);
+	unsigned int i;
+
+	if (!al || al->owner == file)
+		return al;
+	for (i = 0; i < ARRAY_SIZE(al->grants); i++)
+		if (al->grants[i] == file)
+			return al;
+	return NULL;
+}
+
+/*
+ * Cut a texture from the buffer it is the snapshot of, before it is freed or
+ * attached elsewhere.  Its grants go with the association.  Caller holds
+ * dma_mutex.
+ */
+static void wc_snapshot_unlink(struct wildcat_device *wc,
+			       struct wc_tex_alloc *al)
+{
+	spin_lock(&wc->snapshot_lock);
+	if (al->snapshot_obj && wc_gem_snapshot(al->snapshot_obj) == al)
+		wc_gem_set_snapshot(al->snapshot_obj, NULL);
+	al->snapshot_obj = NULL;
+	spin_unlock(&wc->snapshot_lock);
+	memset(al->grants, 0, sizeof(al->grants));
+}
+
+/* Return an allocation's blocks to the pool.  Caller holds dma_mutex and has
+ * cut it from any buffer. */
+static void wc_tex_alloc_destroy_locked(struct wildcat_device *wc,
+					struct wc_tex_alloc *al)
+{
+	list_del(&al->link);
+	wc->tex.pby_block[al->logical_address / WC_TEX_BLOCK_ADDRS] = NULL;
+	wc->tex.num_allocs--;
+	wc_tex_pool_give(wc, al->logical_address, al->blocks);
+	kfree(al);
+}
+
+/*
+ * The owner lets go of a texture (TEX_FREE or close).  A snapshot whose buffer
+ * is alive is orphaned instead of freed: another file may hold the buffer and
+ * sample it, and the owner's TEX_FREE must not pull a frame out from under a
+ * compositor that has not yet received the next one.  The link is tested under
+ * snapshot_lock, against the free hook: either the object is already gone and
+ * the texture is freed here, or the hook has not run and will schedule the
+ * reaper when it does.  Caller holds dma_mutex.
+ */
+static void wc_tex_release_locked(struct wildcat_device *wc,
+				  struct wc_tex_alloc *al)
+{
+	bool orphan;
+
+	spin_lock(&wc->snapshot_lock);
+	orphan = al->snapshot_obj != NULL;
+	if (orphan)
+		al->owner = NULL;
+	spin_unlock(&wc->snapshot_lock);
+	if (orphan) {
+		wc->tex.orphans++;
+		return;
+	}
+	memset(al->grants, 0, sizeof(al->grants));
+	wc_tex_alloc_destroy_locked(wc, al);
+}
+
+/* Free every orphan whose buffer is gone.  Caller holds dma_mutex. */
+static void wc_snapshot_reap_locked(struct wildcat_device *wc)
+{
+	struct wc_tex_alloc *al, *tmp;
+	bool dead;
+
+	list_for_each_entry_safe(al, tmp, &wc->tex.allocs, link) {
+		if (al->owner)
+			continue;
+		spin_lock(&wc->snapshot_lock);
+		dead = !al->snapshot_obj;
+		spin_unlock(&wc->snapshot_lock);
+		/* An orphan has no owner to ATTACH it again, so dead stays dead. */
+		if (!dead)
+			continue;
+		wc->tex.orphans--;
+		wc_tex_alloc_destroy_locked(wc, al);
+	}
+}
+
+void wc_snapshot_reap_worker(struct work_struct *work)
+{
+	struct wildcat_device *wc = container_of(work, struct wildcat_device,
+						 snapshot_reap_work);
+
+	mutex_lock(&wc->dma_mutex);
+	if (wc->tex.pby_block)
+		wc_snapshot_reap_locked(wc);
+	mutex_unlock(&wc->dma_mutex);
+}
+
+/*
+ * The GEM free hook's half.  It may run with dma_mutex held, so it takes only
+ * snapshot_lock and leaves the texture itself to its owner, or to the reaper
+ * when it has none.  The reaper is scheduled under the lock, so teardown, which
+ * cuts every link under it first, can cancel the last one that will ever be.
+ */
+void wc_snapshot_gem_free(struct wildcat_device *wc, struct drm_gem_object *obj)
+{
+	struct wc_tex_alloc *al;
+
+	spin_lock(&wc->snapshot_lock);
+	al = wc_gem_snapshot(obj);
+	if (al) {
+		al->snapshot_obj = NULL;
+		wc_gem_set_snapshot(obj, NULL);
+		schedule_work(&wc->snapshot_reap_work);
+	}
+	spin_unlock(&wc->snapshot_lock);
+}
+
+/* A closing file's sampling grants.  Caller holds dma_mutex. */
+static void wc_snapshot_release_grants(struct wildcat_device *wc,
+				       struct drm_file *file)
+{
+	struct wc_tex_alloc *al;
+	unsigned int i;
+
+	list_for_each_entry(al, &wc->tex.allocs, link)
+		for (i = 0; i < ARRAY_SIZE(al->grants); i++)
+			if (al->grants[i] == file)
+				al->grants[i] = NULL;
+}
+
 /* Release every allocation a closing file still owns. */
 static void wc_tex_release_file(struct wildcat_device *wc, struct drm_file *file)
 {
 	struct wc_tex_alloc *al, *tmp;
 
-	list_for_each_entry_safe(al, tmp, &wc->tex.allocs, link) {
-		if (al->owner != file)
-			continue;
-		list_del(&al->link);
-		wc->tex.pby_block[al->logical_address /
-				  WC_TEX_BLOCK_ADDRS] = NULL;
-		wc->tex.num_allocs--;
-		wc_tex_pool_give(wc, al->logical_address, al->blocks);
-		kfree(al);
-	}
+	list_for_each_entry_safe(al, tmp, &wc->tex.allocs, link)
+		if (al->owner == file)
+			wc_tex_release_locked(wc, al);
 }
 
 /*
@@ -4737,13 +4883,8 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			mutex_unlock(&wc->dma_mutex);
 			return -EINVAL;
 		}
-		list_del(&al->link);
-		wc->tex.pby_block[al->logical_address /
-				  WC_TEX_BLOCK_ADDRS] = NULL;
-		wc->tex.num_allocs--;
-		wc_tex_pool_give(wc, al->logical_address, al->blocks);
+		wc_tex_release_locked(wc, al);
 		mutex_unlock(&wc->dma_mutex);
-		kfree(al);
 		return 0;
 
 	case DRM_WILDCAT_TEX_UPLOAD:
@@ -4783,6 +4924,15 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			      a->address, buffer);
 	if (ret)
 		goto out;
+	/* ABI 1.66: the owner's upload is a frame for the buffer the texture is
+	 * the snapshot of, if any; an ATTACH to another buffer clears it again. */
+	if (a->op == DRM_WILDCAT_TEX_UPLOAD) {
+		mutex_lock(&wc->dma_mutex);
+		al = wc_tex_find(wc, file, a->address);
+		if (al)
+			al->snapshot_filled = true;
+		mutex_unlock(&wc->dma_mutex);
+	}
 	if (a->op == DRM_WILDCAT_TEX_READBACK &&
 	    copy_to_user(u64_to_user_ptr(a->data), buffer, expect))
 		ret = -EFAULT;
@@ -5114,6 +5264,130 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	}
 out_unlock:
 	mutex_unlock(&wc->render_target_mutex);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+/*
+ * ABI 1.66.  Attach a texture to a window-system buffer as its snapshot, or be
+ * granted sampling of a buffer's snapshot.  See struct drm_wildcat_snapshot.
+ */
+static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
+				  struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_snapshot *a = data;
+	struct drm_gem_object *obj;
+	struct wc_tex_alloc *al, *old;
+	unsigned int i, slot;
+	int ret = 0;
+
+	if (a->size != sizeof(*a) || a->flags || !a->gem_handle ||
+	    a->width || a->height || a->grants ||
+	    memchr_inv(a->reserved, 0, sizeof(a->reserved)))
+		return -EINVAL;
+	switch (a->op) {
+	case DRM_WILDCAT_SNAPSHOT_ATTACH:
+		break;
+	case DRM_WILDCAT_SNAPSHOT_BIND:
+	case DRM_WILDCAT_SNAPSHOT_COPY:
+	case DRM_WILDCAT_SNAPSHOT_INVALIDATE:
+		if (a->tex_address)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+	obj = drm_gem_object_lookup(file, a->gem_handle);
+	if (!obj)
+		return -ENOENT;
+
+	if (a->op == DRM_WILDCAT_SNAPSHOT_COPY) {
+		/* Lock order: render_target_mutex -> dma_mutex, as TEXCOPY. */
+		mutex_lock(&wc->render_target_mutex);
+		ret = wc_3d_snapshot_copy(wc, file, obj, &a->grants);
+		mutex_unlock(&wc->render_target_mutex);
+		drm_gem_object_put(obj);
+		return ret;
+	}
+
+	mutex_lock(&wc->dma_mutex);
+	if (a->op == DRM_WILDCAT_SNAPSHOT_ATTACH) {
+		al = wc_tex_find(wc, file, a->tex_address);
+		if (!al) {
+			ret = -EACCES;
+			goto out;
+		}
+		if (al->target != DRM_WILDCAT_TEX_TARGET_2D || al->depth != 1) {
+			ret = -EINVAL;
+			goto out;
+		}
+		spin_lock(&wc->snapshot_lock);
+		old = wc_gem_snapshot(obj);
+		if (old && old != al)
+			old->snapshot_obj = NULL;
+		if (al->snapshot_obj && al->snapshot_obj != obj)
+			wc_gem_set_snapshot(al->snapshot_obj, NULL);
+		spin_unlock(&wc->snapshot_lock);
+		/* A grant was to the buffer, not to the texture. */
+		if (old && old != al)
+			memset(old->grants, 0, sizeof(old->grants));
+		if (al->snapshot_obj != obj) {
+			memset(al->grants, 0, sizeof(al->grants));
+			al->snapshot_filled = false;
+		}
+		spin_lock(&wc->snapshot_lock);
+		al->snapshot_obj = obj;
+		wc_gem_set_snapshot(obj, al);
+		spin_unlock(&wc->snapshot_lock);
+		/* An orphan cut from its buffer has nobody left to free it. */
+		if (old && old != al && !old->owner) {
+			wc->tex.orphans--;
+			wc_tex_alloc_destroy_locked(wc, old);
+		}
+		goto out;
+	}
+
+	spin_lock(&wc->snapshot_lock);
+	al = wc_gem_snapshot(obj);
+	spin_unlock(&wc->snapshot_lock);
+	/* Frees take dma_mutex, which is held: `al` stays valid from here. */
+	if (!al) {
+		ret = -ENOENT;
+		goto out;
+	}
+	if (a->op == DRM_WILDCAT_SNAPSHOT_INVALIDATE) {
+		if (al->owner != file)
+			ret = -EACCES;
+		else
+			al->snapshot_filled = false;
+		goto out;
+	}
+	if (!al->snapshot_filled) {
+		ret = -ENODATA;
+		goto out;
+	}
+	if (al->owner != file) {
+		slot = ARRAY_SIZE(al->grants);
+		for (i = 0; i < ARRAY_SIZE(al->grants); i++) {
+			if (al->grants[i] == file)
+				break;
+			if (!al->grants[i] && slot == ARRAY_SIZE(al->grants))
+				slot = i;
+		}
+		if (i == ARRAY_SIZE(al->grants)) {
+			if (slot == ARRAY_SIZE(al->grants)) {
+				ret = -ENOSPC;
+				goto out;
+			}
+			al->grants[slot] = file;
+		}
+	}
+	a->tex_address = al->address;
+	a->width = al->width;
+	a->height = al->height;
+out:
+	mutex_unlock(&wc->dma_mutex);
 	drm_gem_object_put(obj);
 	return ret;
 }
@@ -5708,6 +5982,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXCOPY, wildcat_texcopy_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_SNAPSHOT, wildcat_snapshot_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_PRESENT_COPY, wildcat_present_copy_ioctl,
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_SCANOUT_LEASE, wildcat_scanout_lease_ioctl,
@@ -5779,6 +6055,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	bool release_hidden;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_snapshot_release_grants(wc, file);
 	wc_tex_release_file(wc, file);
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
 	release_hidden = wc_3d_hidden_draw_remove(wc, file);
@@ -6008,6 +6285,7 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_skipped_undrawn);
 	seq_printf(m, "swap_after_expl   %u (switched back from an explicit target)\n",
 		   wc->swap_after_explicit);
+	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
 	seq_printf(m,
 		   "swap_async        %u released by VRT, %u forced, %llu us avg hold (param %d)\n",
 		   wc->swap_async_vrt, wc->swap_async_forced,
@@ -6127,6 +6405,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->tex.total_blocks, wc->tex.free_blocks,
 		   wc->tex.num_allocs, wc->tex.peak_used_blocks,
 		   wc->tex_ring_uploads, wc->tex.bank_placed);
+	seq_printf(m, "tex_orphans       %u snapshots kept for a buffer their owner let go\n",
+		   wc->tex.orphans);
 	return 0;
 }
 

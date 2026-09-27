@@ -292,8 +292,26 @@ struct wc_tex_alloc {
 	u32 target;
 	u32 width, height, depth;
 	/* File that allocated it: postclose frees every one it owns, or a
-	 * crashed client would leak texture memory until module unload. */
+	 * crashed client would leak texture memory until module unload.  NULL
+	 * for an orphaned snapshot (below). */
 	struct drm_file *owner;
+	/*
+	 * ABI 1.66 snapshot: the GEM object this texture belongs to (no
+	 * reference -- the object's free hook clears it), under snapshot_lock;
+	 * and the files other than the owner that may sample it, under
+	 * dma_mutex, which is what the DRAW validator holds.
+	 *
+	 * A snapshot outlives its owner's interest: when the owner frees it or
+	 * closes while the object is alive, it is ORPHANED (owner NULL, link and
+	 * grants kept) so a compositor still holding the buffer goes on sampling
+	 * its last frame.  The reaper frees an orphan once the object is gone.
+	 */
+	struct drm_gem_object *snapshot_obj;
+	struct drm_file *grants[DRM_WILDCAT_SNAPSHOT_MAX_GRANTS];
+	/* Holds the attached buffer's frame: filled by the owner since the ATTACH
+	 * (COPY or TEX_UPLOAD), not since INVALIDATE or a failed COPY.  BIND
+	 * requires it.  Under dma_mutex. */
+	bool snapshot_filled;
 };
 
 /* A free extent of the pool.  Sorted by address so coalescing is O(1) against
@@ -310,6 +328,7 @@ struct wc_tex_pool {
 	u32 free_blocks;
 	u32 num_allocs;
 	u32 peak_used_blocks;	/* high-water, for the residency report */
+	u32 orphans;		/* ABI 1.66 snapshots kept for their buffer */
 	struct list_head allocs;	/* struct wc_tex_alloc */
 	struct list_head free;		/* struct wc_tex_extent, address order */
 	/*
@@ -592,6 +611,15 @@ struct wildcat_device {
 	 * deliberate re-arm, so recovery needs no new path. */
 	bool subsys_stormed;
 	spinlock_t irq_lock;		/* ISR vs. submit/reap register access */
+	/*
+	 * ABI 1.66: the texture <-> GEM snapshot link, both directions.  Innermost:
+	 * a GEM object can be freed with dma_mutex held (ATTACH_GEM drops the old
+	 * object under it), so its free hook cannot take dma_mutex.
+	 */
+	spinlock_t snapshot_lock;
+	u32 snapshot_copies;		/* successful SNAPSHOT COPY operations */
+	/* Frees orphaned snapshots whose buffer the free hook just released. */
+	struct work_struct snapshot_reap_work;
 	struct mutex dma_mutex;		/* single producer for both paths */
 	/* Lock order is render_target_mutex -> dma_mutex. */
 	struct mutex render_target_mutex;
@@ -1055,6 +1083,12 @@ const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
 						  struct drm_file *file);
 u32 wc_gem_render_target_cookie(struct drm_gem_object *obj);
 void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie);
+struct wc_tex_alloc *wc_gem_snapshot(struct drm_gem_object *obj);
+void wc_gem_set_snapshot(struct drm_gem_object *obj, struct wc_tex_alloc *al);
+void wc_snapshot_gem_free(struct wildcat_device *wc, struct drm_gem_object *obj);
+void wc_snapshot_reap_worker(struct work_struct *work);
+int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
+			struct drm_gem_object *obj, u32 *out_grants);
 int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		  struct drm_file *src_owner, struct drm_gem_object *src_obj,
 		  u32 address, u32 tex_w, u32 tex_h,

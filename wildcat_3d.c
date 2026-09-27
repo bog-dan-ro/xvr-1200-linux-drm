@@ -47,6 +47,8 @@ void wc_3d_context_init(struct wildcat_device *wc)
 		.saved_bdu_valid = false,
 	};
 	mutex_init(&wc->render_target_mutex);
+	spin_lock_init(&wc->snapshot_lock);
+	INIT_WORK(&wc->snapshot_reap_work, wc_snapshot_reap_worker);
 	INIT_LIST_HEAD(&wc->render_targets);
 	wc->bound_render_target = NULL;
 	wc->render_target_cookie_next = 0;

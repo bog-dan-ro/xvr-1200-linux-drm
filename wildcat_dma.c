@@ -5025,6 +5025,101 @@ out:
 	return ret;
 }
 
+/*
+ * ABI 1.66 snapshot COPY: the calling producer's own bound target into the
+ * snapshot texture of the buffer it is about to commit.  The same engine copy as
+ * wc_3d_texcopy(), but in the producer's own context: its target is the one
+ * selected, so no other file's destination is switched away and back.  Run
+ * synchronously behind a drain and a render finish -- the producer's FRAME takes
+ * that boundary anyway.  It neither takes nor consumes the FRAME token.
+ *
+ * A copy that fails after the snapshot was found leaves it holding no frame:
+ * whatever the engine did or did not write, it is not this buffer's.
+ *
+ * Caller holds render_target_mutex, which pins the bound render target; `obj`
+ * is referenced by the caller.
+ */
+int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
+			struct drm_gem_object *obj, u32 *out_grants)
+{
+	const struct wc3d_target *source;
+	struct wc_tex_alloc *al = NULL;
+	unsigned int i;
+	u32 w, h;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	/* Texture frees take dma_mutex, which is held: `al` stays valid. */
+	spin_lock(&wc->snapshot_lock);
+	al = wc_gem_snapshot(obj);
+	spin_unlock(&wc->snapshot_lock);
+	if (!al) {
+		ret = -ENOENT;
+		goto out;
+	}
+	if (al->owner != file) {
+		al = NULL;
+		ret = -EACCES;
+		goto out;
+	}
+	if (!wc->bound_render_target || wc->bound_render_target->owner != file ||
+	    wc->context3d.msaa_active || wc->context3d.target_owner != file) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = wc_3d_select_target_locked(wc, file);
+	if (ret)
+		goto out;
+	source = &wc->context3d.target;
+	if (!source->valid || !source->explicit_base) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	w = min(source->width, al->width);
+	h = min(source->height, al->height);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out;
+	/* The copy reads the colour planes; a fast-clear tag is not resolved by a
+	 * texture load. */
+	wc_3d_fastclear_retire_locked(wc);
+	ret = wc_tex_copy_locked(wc, source, al->address, al->width, al->height,
+				 0, 0, 0, 0, w, h);
+	if (!ret) {
+		wc->snapshot_copies++;
+		*out_grants = 0;
+		for (i = 0; i < ARRAY_SIZE(al->grants); i++)
+			*out_grants += al->grants[i] != NULL;
+	}
+out:
+	if (al)
+		al->snapshot_filled = !ret;
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 /* Caller holds render_target_mutex, pinning src_target and src_obj. */
 int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		       struct wc_render_target *src_target,

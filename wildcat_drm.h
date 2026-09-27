@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	64	/* ABI 1.64: a cross-file target copy is accepted
+#define DRM_WILDCAT_ABI_MINOR	66	/* ABI 1.66: a texture may be a window-system
+					 * buffer's snapshot (DRM_IOCTL_WILDCAT_SNAPSHOT),
+					 * which a file holding that buffer may sample.
+					 * (1.65 was a withdrawn experiment.)
+					 * ABI 1.64: a cross-file target copy is accepted
 					 * only from a completed render-node frame;
 					 * ATTACH_GEM.copies now means the producer
 					 * may omit its CPU-readable staging copy;
@@ -639,6 +643,8 @@
 #define DRM_WILDCAT_FEATURE_PRESENT_COPY		(1ULL << 47)
 /* ABI 1.62: master-granted direct rendering into the hidden display image. */
 #define DRM_WILDCAT_FEATURE_SCANOUT_LEASE		(1ULL << 48)
+/* ABI 1.66: DRM_IOCTL_WILDCAT_SNAPSHOT. */
+#define DRM_WILDCAT_FEATURE_SNAPSHOT			(1ULL << 49)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -931,6 +937,69 @@ struct drm_wildcat_scanout_lease {
 #define DRM_IOCTL_WILDCAT_SCANOUT_LEASE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SCANOUT_LEASE, \
 		 struct drm_wildcat_scanout_lease)
+
+/*
+ * ABI 1.66.  A texture that holds a window-system buffer's pixels.
+ *
+ * A file may sample only textures it allocated, so a compositor cannot use a
+ * client's.  A snapshot is the exception, granted the dma-buf way: whoever
+ * holds a handle to the buffer may sample the texture attached to it.
+ *
+ *   ATTACH  the caller's own 2D texture `tex_address` becomes the snapshot of
+ *           the caller's GEM object `gem_handle`, replacing any previous one.
+ *   BIND    `gem_handle` names an object in the caller's table; the caller is
+ *           granted sampling of its snapshot and receives `tex_address`,
+ *           `width` and `height`.  ENOENT when the object has no snapshot,
+ *           ENODATA while the snapshot holds no frame (below), ENOSPC when it
+ *           already has DRM_WILDCAT_SNAPSHOT_MAX_GRANTS files.  (Not EAGAIN:
+ *           libdrm's drmIoctl() retries that for ever.)
+ *   COPY    the caller's bound render target is copied, by the engine, into the
+ *           snapshot of the caller's `gem_handle`: rows and columns from the
+ *           origin up to the smaller of the two extents, in the orientation
+ *           TEXCOPY produces.  Synchronous: complete when the ioctl returns.
+ *           Returns in `grants` how many other files may sample the snapshot.
+ *           ENOENT without a snapshot, EACCES when the caller does not own it,
+ *           EBUSY when the caller's target is not the bound one.  Neither sets
+ *           nor consumes the FRAME token.
+ *   INVALIDATE  the owner declares that its snapshot of `gem_handle` does not
+ *           hold the buffer's current frame.
+ *
+ * A snapshot HOLDS A FRAME only after its owner filled it for this buffer: a
+ * successful COPY, or a TEX_UPLOAD after the ATTACH.  ATTACH to a new buffer,
+ * INVALIDATE and a failed COPY all clear that, and BIND refuses until it is
+ * true again -- so a consumer is never handed a texture whose content is not the
+ * buffer's.  Its fallback is whatever it did before snapshots.
+ *
+ * A grant ends with the granted file, or when the snapshot is freed or
+ * attached elsewhere.  The owner decides what the texture contains.
+ *
+ * A snapshot lives as long as its owner keeps it OR the buffer is alive.  When
+ * the owner frees it or closes while any file still holds the buffer, it stays:
+ * granted files go on sampling the last frame and BIND still finds it, but
+ * nobody can upload to, copy into or free it; it is freed with the buffer.
+ */
+#define DRM_WILDCAT_SNAPSHOT_ATTACH	1
+#define DRM_WILDCAT_SNAPSHOT_BIND	2
+#define DRM_WILDCAT_SNAPSHOT_COPY	3
+#define DRM_WILDCAT_SNAPSHOT_INVALIDATE	4
+#define DRM_WILDCAT_SNAPSHOT_MAX_GRANTS	4
+
+struct drm_wildcat_snapshot {
+	__u32 size;		/* = sizeof(struct drm_wildcat_snapshot) */
+	__u32 op;		/* DRM_WILDCAT_SNAPSHOT_* */
+	__u32 flags;		/* must be 0 */
+	__u32 gem_handle;	/* in: the buffer, in the caller's table */
+	__u32 tex_address;	/* ATTACH: in; BIND: out; COPY: 0 */
+	__u32 width;		/* BIND: out -- the texture's extent */
+	__u32 height;		/* BIND: out */
+	__u32 grants;		/* COPY: out (0 on entry) */
+	__u32 reserved[4];	/* must be 0 */
+};
+
+#define DRM_WILDCAT_SNAPSHOT	0x13
+#define DRM_IOCTL_WILDCAT_SNAPSHOT \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SNAPSHOT, \
+		 struct drm_wildcat_snapshot)
 
 /*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).
