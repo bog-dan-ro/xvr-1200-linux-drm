@@ -168,6 +168,9 @@ static int texture_churn(void)
 int main(int argc, char **argv)
 {
    int want_depth = 0, frames = 30, i;
+   /* -k: the same clear colour every frame, so the scanout signature of a
+    * correctly composed frame never changes (tests/probe misr-watch). */
+   int constant_color = 0;
    /* The transport cost per frame scales with area, and 256x256 hides it
     * entirely under a 60 Hz frame callback. */
    int win_w = 256, win_h = 256;
@@ -191,6 +194,8 @@ int main(int argc, char **argv)
    for (i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-d"))
          want_depth = 1;
+      else if (!strcmp(argv[i], "-k"))
+         constant_color = 1;
       else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
          if (sscanf(argv[++i], "%dx%d", &win_w, &win_h) != 2 ||
              win_w <= 0 || win_h <= 0) {
@@ -356,7 +361,8 @@ int main(int argc, char **argv)
       /* An asymmetric colour per frame, so a screenshot cannot be mistaken for
        * a still one, and a flat clear is enough to exercise the whole path. */
       glViewport(0, 0, win_w, win_h);
-      glClearColor((i % 16) / 15.0f, 0.25f, 0.75f, 1.0f);
+      glClearColor(constant_color ? 0.5f : (i % 16) / 15.0f, 0.25f, 0.75f,
+                   1.0f);
       glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
       glBegin(GL_TRIANGLES);
       glColor3f(1.0f, 0.0f, 0.0f); glVertex2f(-0.6f, -0.5f);
