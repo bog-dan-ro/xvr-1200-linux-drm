@@ -1116,6 +1116,9 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		     bool offscreen, u32 width, u32 height);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		    u32 width, u32 height, u32 depth, u32 address, void *buffer);
+int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
+		       u32 height, u32 depth, u32 address, u32 y, u32 rows,
+		       const void __user *texels, bool *handled);
 int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
 		      u32 region, u32 word_offset, u32 word_count,
 		      u32 *buffer);
@@ -1237,7 +1240,7 @@ void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 			       bool execute_table, u32 execute_function);
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
 			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
-			   u32 route_mask, u32 payload_words, u32 *out_words);
+			   u32 route_mask, u32 payload_words, u32 y, u32 rows, u32 *out_words);
 int wc_3d_build_tex_upload_continue(__le32 *dst, u32 capacity_words,
 				    u32 payload_words, u32 *out_words);
 int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 target,

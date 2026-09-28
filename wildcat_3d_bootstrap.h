@@ -2657,16 +2657,29 @@ static inline int wc3d_tex_target_valid(wc3d_u32 target, wc3d_u32 depth)
  * which for head 0 with 2 subsystem bits per head is also 3 -- that is the
  * mechanism by which one transfer writes both Cougars at the same address.
  */
+/*
+ * `rows` != 0 loads only the band of `rows` rows from row `y` of a 2D map
+ * (ABI 1.67): the height word becomes rows << 16 | y, the packing the vendor's
+ * sibling copy command 0x37 uses for its destination ((height << 16) | dst_y,
+ * ICDCopyTexels -- see wildcat_texcopy_probe.h).  The configuration word still
+ * describes the whole map.  Proven on the XVR-1200 by tests/wc3dtexsub.c:
+ * bands at rows 0, 5, 24 and 63 change exactly those rows.
+ */
 static inline int
 wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
 			  wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth,
 			  wc3d_u32 address,
 			  wc3d_u32 load_mask, wc3d_u32 route_mask,
-			  wc3d_u32 payload_words)
+			  wc3d_u32 payload_words, wc3d_u32 y, wc3d_u32 rows)
 {
 	wc3d_u32 start = writer->count;
-	wc3d_u64 payload64 = (wc3d_u64)width * height * depth;
+	wc3d_u64 payload64 = (wc3d_u64)width * (rows ? rows : height) * depth;
 
+	if (rows && (target != WC3D_TEX_TARGET_2D || y >= height ||
+		     rows > height - y))
+		return -1;
+	if (!rows && y)
+		return -1;
 	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
 	    width > 2048u || height > 2048u ||
 	    !wc3d_tex_target_valid(target, depth) ||
@@ -2693,7 +2706,7 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
 	    wc3d_put(writer, 0x5c000000u | load_mask) ||
 	    wc3d_put(writer, WC3D_TEX_RGBA8_UPLOAD_CMD) ||
 	    wc3d_put(writer, width << 16) ||
-	    wc3d_put(writer, height << 16) ||
+	    wc3d_put(writer, rows ? (rows << 16) | y : height << 16) ||
 	    wc3d_put(writer, depth << 16) ||
 	    writer->count - start != WC3D_TEX_UPLOAD_HDR_WORDS)
 		return -1;

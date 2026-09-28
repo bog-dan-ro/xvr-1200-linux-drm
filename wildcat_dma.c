@@ -4774,7 +4774,7 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 						     load_mask,
 						     wc_tex_cougar_mask(wc),
 						     chunk / sizeof(__le32),
-						     &cmd_words);
+						     0, 0, &cmd_words);
 		else
 			ret = wc_3d_build_tex_upload_continue(
 				wc->dmabuf, 1, chunk / sizeof(__le32),
@@ -5531,16 +5531,29 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
  * dma_mutex, so no other producer's words can land inside it; a chunk is
  * sized to its slot.  Readback keeps the drained synchronous form.
  */
+/*
+ * `texels` is kernel memory, or NULL with `user_texels` the caller's own: the
+ * texels are then copied straight into the ring slots, which saves the whole
+ * second copy through a kernel bounce (10% of a compositor's CPU for a window
+ * being resized).  It must be the user mapping and not the pages behind it:
+ * that is the address the client wrote through, so the sparc64 D-cache cannot
+ * alias it (see the ABI 1.28 note on the command stream).  A copy that faults
+ * cannot abandon the stream -- a segment left open corrupts the texture
+ * machine -- so the rest of the map goes out as zeros and the upload fails.
+ */
 static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 				     u32 width, u32 height, u32 depth,
-				     u32 address, const void *texels)
+				     u32 address, u32 y, u32 rows,
+				     const void *texels,
+				     const void __user *user_texels)
 {
 	const u32 hdr_max = (WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS +
 			     WC3D_TEX_CLOSE_WORDS) * sizeof(__le32);
 	const u32 cap = (WC_RING_SLOT_BYTES - hdr_max) & ~3u;
 	const u8 *src = texels;
-	u64 left = (u64)width * height * depth * 4;
-	bool first = true;
+	const u8 __user *user_src = user_texels;
+	u64 left = (u64)width * (rows ? rows : height) * depth * 4;
+	bool first = true, faulted = false;
 	unsigned long flags;
 	int ret;
 
@@ -5563,14 +5576,25 @@ static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 						     wc_tex_cougar_mask(wc),
 						     wc_tex_cougar_mask(wc),
 						     chunk / sizeof(__le32),
-						     &cmd_words);
+						     y, rows, &cmd_words);
 		else
 			ret = wc_3d_build_tex_upload_continue(
 				(__le32 *)dst, 1, chunk / sizeof(__le32),
 				&cmd_words);
 		if (ret)
 			goto broken;
-		memcpy(dst + cmd_words * sizeof(__le32), src, chunk);
+		if (user_src) {
+			if (!faulted &&
+			    copy_from_user(dst + cmd_words * sizeof(__le32),
+					   user_src, chunk))
+				faulted = true;
+			if (faulted)
+				memset(dst + cmd_words * sizeof(__le32), 0,
+				       chunk);
+			user_src += chunk;
+		} else {
+			memcpy(dst + cmd_words * sizeof(__le32), src, chunk);
+		}
 		if (chunk == left) {
 			ret = wc_3d_build_tex_close(
 				(__le32 *)(dst + cmd_words * sizeof(__le32) +
@@ -5583,12 +5607,13 @@ static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_TEXTURE, 0);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
-		src += chunk;
+		if (src)
+			src += chunk;
 		left -= chunk;
 		first = false;
 	}
 	wc->tex_ring_uploads++;
-	return 0;
+	return faulted ? -EFAULT : 0;
 broken:
 	/*
 	 * The builders fail only on capacity, which the chunk sizing rules out,
@@ -5640,7 +5665,8 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 	if (upload && wc->ring_ok && param_dma_ring) {
 		wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 		ret = wc_tex_upload_ring_locked(wc, target, width, height,
-						depth, address, buffer);
+						depth, address, 0, 0, buffer,
+						NULL);
 		goto out;
 	}
 	wc_ring_drain(wc);
@@ -5654,6 +5680,52 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 				     wc_tex_cougar_mask(wc), buffer) :
 		wc_tex_readback_locked(wc, target, width, height, depth, address, 0,
 				       buffer);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
+/*
+ * TEX_UPLOAD from the caller's memory without a kernel bounce, when the ring
+ * carries uploads.  *handled is false when it does not, and the caller then
+ * stages through wc_tex_transfer().  The caller has already faulted the
+ * range in, so a fault under dma_mutex is the exception rather than the rule;
+ * none of this driver's mmap or fault paths takes dma_mutex, so one is safe.
+ */
+int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
+		       u32 height, u32 depth, u32 address, u32 y, u32 rows,
+		       const void __user *texels, bool *handled)
+{
+	int ret;
+
+	*handled = false;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked)
+		return -EOPNOTSUPP;
+	if ((u64)width * height * depth * 4 > WC_TEX_MAX_TEXEL_BYTES)
+		return -E2BIG;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (!wc->ring_ok || !param_dma_ring) {
+		/* A row band exists only on the ring path. */
+		ret = rows ? -EOPNOTSUPP : 0;
+		goto out;
+	}
+	*handled = true;
+	wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
+	ret = wc_tex_upload_ring_locked(wc, target, width, height, depth,
+					address, y, rows, NULL, texels);
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;

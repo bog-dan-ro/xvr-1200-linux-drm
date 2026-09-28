@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	66	/* ABI 1.66: a texture may be a window-system
+#define DRM_WILDCAT_ABI_MINOR	67	/* ABI 1.67: TEX_UPLOAD may load a band of
+					 * rows of a 2D map (struct drm_wildcat_texture
+					 * y/rows).  1.66: a texture may be a window-system
 					 * buffer's snapshot (DRM_IOCTL_WILDCAT_SNAPSHOT),
 					 * which a file holding that buffer may sample.
 					 * (1.65 was a withdrawn experiment.)
@@ -645,6 +647,8 @@
 #define DRM_WILDCAT_FEATURE_SCANOUT_LEASE		(1ULL << 48)
 /* ABI 1.66: DRM_IOCTL_WILDCAT_SNAPSHOT. */
 #define DRM_WILDCAT_FEATURE_SNAPSHOT			(1ULL << 49)
+/* ABI 1.67: struct drm_wildcat_texture y/rows on TEX_UPLOAD. */
+#define DRM_WILDCAT_FEATURE_TEX_ROWS			(1ULL << 50)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1681,6 +1685,15 @@ struct drm_wildcat_texture {
 	__u64 data_size;	/* bytes at `data`; must be width*height*depth*4 */
 	__u32 target;		/* DRM_WILDCAT_TEX_TARGET_* */
 	__u32 depth;		/* power of two; 2D requires 1 */
+	/*
+	 * ABI 1.67, UPLOAD of a 2D map: rows != 0 loads only rows [y, y + rows)
+	 * and data_size is then width * rows * 4.  0 = the whole map.  A client
+	 * built before these fields declares the shorter size (up to `depth`)
+	 * and gets 0 for both.  The engine takes the band as the load command's
+	 * height word, rows << 16 | y (tests/wc3dtexsub.c).
+	 */
+	__u32 y;
+	__u32 rows;
 };
 
 #define DRM_WILDCAT_TEXTURE	0x05

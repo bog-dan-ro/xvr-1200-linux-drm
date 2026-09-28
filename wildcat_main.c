@@ -637,7 +637,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_RENDER_SUBMIT |
 					  DRM_WILDCAT_FEATURE_RENDER_COEXIST |
 					  DRM_WILDCAT_FEATURE_TEXCOPY |
-					  DRM_WILDCAT_FEATURE_SNAPSHOT;
+					  DRM_WILDCAT_FEATURE_SNAPSHOT |
+					  DRM_WILDCAT_FEATURE_TEX_ROWS;
 			if (READ_ONCE(param_present_copy))
 				info->features |= DRM_WILDCAT_FEATURE_PRESENT_COPY |
 						  DRM_WILDCAT_FEATURE_SCANOUT_LEASE;
@@ -4788,6 +4789,22 @@ static void wc_tex_release_file(struct wildcat_device *wc, struct drm_file *file
 }
 
 /*
+ * ABI 1.66: the owner's upload is a frame for the buffer the texture is the
+ * snapshot of, if any; an ATTACH to another buffer clears it again.
+ */
+static void wc_tex_mark_filled(struct wildcat_device *wc,
+			       struct drm_file *file, u32 address)
+{
+	struct wc_tex_alloc *al;
+
+	mutex_lock(&wc->dma_mutex);
+	al = wc_tex_find(wc, file, address);
+	if (al)
+		al->snapshot_filled = true;
+	mutex_unlock(&wc->dma_mutex);
+}
+
+/*
  * P3 texture memory: allocate / upload / read back / free.
  *
  * No sampling and no draw-state change here -- this owns addressing, the 0x62
@@ -4809,9 +4826,17 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 
 	/* ABI 1.54: ALLOC carries the mip level (its bank preference); every
 	 * other operation addresses a level by its own address, level 0. */
-	if (a->size != sizeof(*a) ||
+	/* Clients from before the row band pass the shorter struct; DRM zeroes
+	 * the rest, so their y and rows arrive as 0. */
+	if ((a->size != sizeof(*a) &&
+	     a->size != offsetofend(struct drm_wildcat_texture, depth)) ||
 	    (a->level && (a->op != DRM_WILDCAT_TEX_ALLOC || a->level > 12)) ||
 	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8)
+		return -EINVAL;
+	if ((a->rows || a->y) &&
+	    (a->op != DRM_WILDCAT_TEX_UPLOAD || !a->rows ||
+	     a->target != DRM_WILDCAT_TEX_TARGET_2D ||
+	     a->y >= a->height || a->rows > a->height - a->y))
 		return -EINVAL;
 	if (!wc3d_tex_is_pot(a->width) || !wc3d_tex_is_pot(a->height) ||
 	    a->width > 2048 || a->height > 2048)
@@ -4824,7 +4849,7 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	if (wc->raw_dma_blocked)
 		return -EOPNOTSUPP;
 
-	expect = (u64)a->width * a->height * a->depth * 4;
+	expect = (u64)a->width * (a->rows ? a->rows : a->height) * a->depth * 4;
 	blocks = wc3d_tex_rgba8_target_blocks(a->target, a->width, a->height,
 					       a->depth);
 
@@ -4911,6 +4936,24 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	}
 	mutex_unlock(&wc->dma_mutex);
 
+	/* Straight from the caller's memory into the ring when it can. */
+	if (a->op == DRM_WILDCAT_TEX_UPLOAD) {
+		const void __user *user = u64_to_user_ptr(a->data);
+		bool handled;
+
+		if (fault_in_readable(user, expect))
+			return -EFAULT;
+		ret = wc_tex_upload_user(wc, a->target, a->width, a->height,
+					 a->depth, a->address, a->y, a->rows,
+					 user, &handled);
+		if (ret)
+			return ret;
+		if (handled) {
+			wc_tex_mark_filled(wc, file, a->address);
+			return 0;
+		}
+	}
+
 	buffer = kvmalloc(expect, GFP_KERNEL);
 	if (!buffer)
 		return -ENOMEM;
@@ -4924,15 +4967,8 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 			      a->address, buffer);
 	if (ret)
 		goto out;
-	/* ABI 1.66: the owner's upload is a frame for the buffer the texture is
-	 * the snapshot of, if any; an ATTACH to another buffer clears it again. */
-	if (a->op == DRM_WILDCAT_TEX_UPLOAD) {
-		mutex_lock(&wc->dma_mutex);
-		al = wc_tex_find(wc, file, a->address);
-		if (al)
-			al->snapshot_filled = true;
-		mutex_unlock(&wc->dma_mutex);
-	}
+	if (a->op == DRM_WILDCAT_TEX_UPLOAD)
+		wc_tex_mark_filled(wc, file, a->address);
 	if (a->op == DRM_WILDCAT_TEX_READBACK &&
 	    copy_to_user(u64_to_user_ptr(a->data), buffer, expect))
 		ret = -EFAULT;
