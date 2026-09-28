@@ -164,7 +164,9 @@ sleep 2
 	fail "the kernel refused a windowed game's draw"
 ! grep -aq 'B.QS direct presentation for' "$BQS_LOG" ||
 	fail "a windowed game was presented directly instead of composited"
-if [ "${WILDCAT_SNAPSHOT:-1}" != 0 ]; then
+# A window wider than 1024 gets no snapshot (the stopgap behind
+# WC_ENGINE_COPY_MAX_WIDTH): it is staged every frame, by design.
+if [ "${WILDCAT_SNAPSHOT:-1}" != 0 ] && [ "$W" -le 1024 ]; then
 	q2u=$(unstaged "$OUT/q2.log")
 	q3u=$(unstaged "$OUT/q3.log")
 	[ "${q2u:-0}" -gt 0 ] ||

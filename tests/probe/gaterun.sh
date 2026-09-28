@@ -68,7 +68,7 @@ require_param() {
 	actual=$(cat "$path" 2>/dev/null || echo absent)
 	if [ "$actual" != "$expected" ]; then
 		echo "### GATE REFUSED: wildcat_kms $name=$actual, expected $expected"
-		echo "### reload with: indirect_exec=1 present_copy=1 zs_readback_explicit=1"
+		echo "### reload with: indirect_exec=1 present_copy=1 zs_readback_explicit=1 target_switch_queued=1"
 		exit 1
 	fi
 }
@@ -79,6 +79,11 @@ require_param() {
 # and makes the later symptom look like a rendering regression.
 require_param indirect_exec Y
 require_param zs_readback_explicit 1
+# The module default.  Gates once ran at 0 as a precaution after a panic; the
+# precaution never isolated anything (the NEXTCB == CURCB wedge predates the
+# option and recurred at 0), and a gate must measure what a normal boot runs.  Checked here so that a diagnostic
+# reload at 0 cannot pass as an accepted result.
+require_param target_switch_queued ${TARGET_SWITCH_QUEUED:-1}
 if [ "${BQS_GAMES:-1}" = "1" ]; then
 	require_param present_copy 1
 fi
@@ -127,6 +132,19 @@ x_down() {
 # trip; `fuser -v /run/lock/wildcat-bench.lock` names the culprit.
 x_up() {
 	pgrep -x Xorg >/dev/null && return 0
+	# A B.QS arm has just let the seat go.  seatd restores the console when its
+	# client leaves, and an X server that asks for its VT in that same moment
+	# gets a switch seatd cannot acknowledge ("Could not ack VT release:
+	# Invalid argument"): Xorg then waits in vt_waitactive for ever, which once
+	# hung a gate for 35 minutes.  Let the compositor go completely, then give
+	# seatd a moment.
+	n=0
+	while pgrep -x bqs >/dev/null; do
+		n=$((n + 1))
+		[ $n -gt 40 ] && { echo "a B.QS instance is still running"; return 1; }
+		sleep 0.5
+	done
+	sleep 3
 	# The DRI2 AIGLX provider is the config-only dril target backed by this
 	# build's EGL/GBM stack.  Starting X against the system libraries silently
 	# drops the native four-sample GLX configs before the pixel-gate half.
@@ -143,6 +161,19 @@ x_up() {
 	while ! pgrep -x Xorg >/dev/null; do
 		n=$((n + 1))
 		[ $n -gt 30 ] && { echo "X failed to start"; return 1; }
+		sleep 1
+	done
+	# The process existing is not the server being up: a stuck VT switch keeps
+	# it alive and silent, and the first client then blocks for ever.  Require
+	# a real connection.
+	n=0
+	while ! DISPLAY=:1 timeout 5 xset q >/dev/null 2>&1; do
+		n=$((n + 1))
+		if [ $n -gt 30 ]; then
+			echo "X started but never accepted a connection -- a stuck VT switch?"
+			journalctl -u seatd --no-pager -n 5 2>/dev/null || true
+			return 1
+		fi
 		sleep 1
 	done
 	sleep 4
@@ -291,7 +322,7 @@ if [ "${BQS_MISR:-1}" = "1" ]; then
 	fi
 fi
 
-x_up
+x_up || { echo "### GATE FAILED: X did not come up"; exit 1; }
 
 # ---------------------------------------------------------------------------
 # PIXEL GATES, X up.  These are pass/fail, not measurements, and they belong
