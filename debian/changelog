@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.68-1) unstable; urgency=medium
+
+  * ABI 1.67: direct ring TEX_UPLOAD and banded row uploads.
+  * ABI 1.68: hardware GL_ADD texture environment support.
+  * Refuse engine copies wider than 1024 and enforce single-bank texture layout.
+  * Add regression tests and gate for windowed B.QS games and row-band uploads.
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 28 Sep 2026 16:30:00 +0300
+
 xvr-1200-linux-drm (1.66-1) unstable; urgency=medium
 
   * ABI 1.64: guard cross-file frame copies and require a completed
