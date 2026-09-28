@@ -376,10 +376,10 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# The three UNREAD texture environments (GL_ADD, GL_DECAL,
-		# GL_COMBINE) must DIVERT -- the silent modulate fall-through is
-		# how they rendered wrong with zero counters -- while the
-		# recognized modes stay native in the same run.
+		# The UNREAD texture environments (GL_DECAL, GL_COMBINE) must
+		# DIVERT -- the silent modulate fall-through is how they rendered
+		# wrong with zero counters -- while the recognized modes stay
+		# native in the same run.  GL_ADD is read since ABI 1.68.
 		if [ "$probe" = glwctexenv ]; then
 			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
 			   ! grep -aqE 'diverted to softpipe:.*texture-program=[1-9]' "$log"; then
