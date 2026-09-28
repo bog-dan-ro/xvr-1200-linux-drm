@@ -233,7 +233,7 @@ mesa-stream-gate:
 # fails and XPASS -- which fails the gate -- if it starts passing again.  The
 # list is empty today.
 
-ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3ddepth \
+ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3dtexsub wc3ddepth \
 		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec \
 		   wcauth wcreadback \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch

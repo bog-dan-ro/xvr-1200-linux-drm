@@ -199,6 +199,10 @@ group_drm() {
 	# corrupts a neighbour, silently), and that the readback of the same map is
 	# still refused.  Content is piglit's streaming-texture-leak.
 	reg wc3dtex_chunk 180 ./wc3dtex "$NODE" 32x32 chunk
+	# ABI 1.67: a load of a band of rows changes exactly those rows -- the
+	# load command's height word is rows << 16 | y.  A driver uploads what a
+	# client damaged through this instead of the whole padded map.
+	reg wc3dtexsub   60 ./wc3dtexsub /dev/dri/renderD128 all
 	# The whole pool has to be USABLE, not just accounted for: fill it, and
 	# read every texture back high-address-first so an ignored address bit
 	# shows up as a mismatch instead of a plausible read.  On the XVR-1200's

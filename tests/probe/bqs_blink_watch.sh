@@ -18,8 +18,13 @@ cleanup() {
     wait 2>/dev/null || true
 }
 trap cleanup EXIT
-! pgrep -x bqs; ! pgrep -x Xorg; ! pgrep -x quake2; ! pgrep -x ioquake3
-! dmesg | grep -q "engine wedged"
+# Explicit tests, not `! cmd`: POSIX `set -e` ignores a negated command.
+for p in bqs Xorg quake2 ioquake3; do
+    if pgrep -x "$p" >/dev/null; then echo "FAIL: $p is running"; exit 1; fi
+done
+if dmesg | grep -q "engine wedged"; then
+    echo "FAIL: the engine is wedged -- power cycle first"; exit 1
+fi
 env | grep -E "^BQS_" > "$out/arm.env" || true
 cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.before"
 sync
@@ -92,5 +97,7 @@ done
 [ -z "$rec_pid" ] || { kill -INT "$rec_pid"; wait "$rec_pid" || true; }
 cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.after"
 dmesg | tail -20 > "$out/dmesg.tail"
-! grep -aEi "engine wedged|DRAW rejected|ring drain timeout|WARNING:|Cheetah|error trap" "$out/dmesg.tail"
+if grep -aEi "engine wedged|DRAW rejected|ring drain timeout|WARNING:|Cheetah|error trap" "$out/dmesg.tail"; then
+    echo "FAIL: the kernel logged a failure during the run"; exit 1
+fi
 echo "PASS: $loops windowed Quake II loops under B.QS"

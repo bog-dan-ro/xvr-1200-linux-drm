@@ -15,6 +15,10 @@
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
 #   4b X down  -> wcwaylandgl                  render-node pixel gate
 #   4c X down  -> B.QS at 1080p + Quake III/II fullscreen/mode-change gate
+#   4e X down  -> B.QS at 1080p + Quake II/III in 640x480 WINDOWS (composited,
+#                 ABI 1.66 snapshots), unless BQS_WINDOWED=0
+#   4f X down  -> B.QS blink detector: MISR through idle / CPU hogs / idle,
+#                 zero singletons, unless BQS_MISR=0
 #   4d X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
 #                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum,
 #                 glwcfcalpha                  hardware PIXEL gates
@@ -244,6 +248,47 @@ if [ "${BQS_GAMES:-1}" = "1" ]; then
 		exit 1
 	fi
 	tail -8 "$log"
+fi
+
+# The fullscreen arm proves the scanout lease; a desktop user mostly sees games
+# as ordinary windows, which is the ABI 1.66 snapshot path (with TEXCOPY and the
+# staged CPU copy as fallbacks).  The arm fails if a producer never skipped its
+# staging readback, so a silent fallback to the slow path cannot pass.  The fps
+# are printed for the trend, not gated.
+if [ "${BQS_WINDOWED:-1}" = "1" ]; then
+	echo
+	echo "### B.QS windowed Quake II/III (X down, composited)"
+	log=/tmp/gate_bqs_windowed_arm_$TAG.log
+	if ! /root/wildcat/probe/run_bqs_windowed.sh "$TAG" >"$log" 2>&1; then
+		echo "### GATE FAILED: B.QS windowed games -- see $log"
+		tail -30 "$log"
+		exit 1
+	fi
+	tail -4 "$log"
+fi
+
+# A frame scanned out mid-draw is a blink the eye catches and a pixel gate
+# does not: the display-select FILL once ran under another file's target state.
+# The scanout signature (MISR) of a static composited client is sampled through
+# idle, CPU-hog and idle phases; one sample unlike its two equal neighbours is a
+# blink.  Needs an untouched desktop: a moving cursor changes every frame too,
+# which is why only singletons, not distinct signatures, are counted.
+if [ "${BQS_MISR:-1}" = "1" ]; then
+	echo
+	echo "### B.QS blink detector (X down, MISR, idle / CPU hogs / idle)"
+	log=/tmp/gate_bqs_misr_arm_$TAG.log
+	summary=/root/wildcat/misr-gate-$TAG/summary.txt
+	if ! PHASE_S=${MISR_PHASE_S:-15} /root/wildcat/probe/bqs_misr_watch.sh \
+			"gate-$TAG" >"$log" 2>&1 || [ ! -s "$summary" ]; then
+		echo "### GATE FAILED: B.QS blink detector did not run -- see $log"
+		tail -20 "$log"
+		exit 1
+	fi
+	cat "$summary"
+	if awk '$7 != 0 || $9 != 0 { bad = 1 } END { exit !bad }' "$summary"; then
+		echo "### GATE FAILED: a frame was scanned out mid-draw (singletons above)"
+		exit 1
+	fi
 fi
 
 x_up

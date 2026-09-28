@@ -20,8 +20,15 @@ cleanup() {
     wait 2>/dev/null || true
 }
 trap cleanup EXIT
-! pgrep -x bqs; ! pgrep -x Xorg; ! pgrep -x quake2; ! pgrep -x ioquake3
-! dmesg | grep -q "engine wedged"
+# Explicit tests, not `! cmd`: POSIX `set -e` ignores a negated command, so
+# those lines never stopped the script -- and on 2026-09-27 it started B.QS on
+# an engine that had just wedged.
+for p in bqs Xorg quake2 ioquake3; do
+    if pgrep -x "$p" >/dev/null; then echo "FAIL: $p is running"; exit 1; fi
+done
+if dmesg | grep -q "engine wedged"; then
+    echo "FAIL: the engine is wedged -- power cycle first"; exit 1
+fi
 env | grep -E "^BQS_" > "$out/arm.env" || true
 cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.before"
 dmesg > "$out/dmesg.before"
@@ -57,7 +64,9 @@ sample idle2 "$phase_s"
 cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.after"
 dmesg > "$out/dmesg.after"
 tail -n +"$(( $(wc -l < "$out/dmesg.before") + 1 ))" "$out/dmesg.after" > "$out/dmesg.delta"
-! grep -aEi "engine wedged|DRAW rejected|ring drain timeout|WARNING:|Cheetah|error trap" "$out/dmesg.delta"
+if grep -aEi "engine wedged|DRAW rejected|ring drain timeout|WARNING:|Cheetah|error trap" "$out/dmesg.delta"; then
+    echo "FAIL: the kernel logged a failure during the run"; exit 1
+fi
 awk "
     { ph[NR] = \$1; sg[NR] = \$2; va[NR] = \$3; n = NR }
     END {
