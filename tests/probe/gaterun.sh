@@ -22,7 +22,7 @@
 #                 zero singletons, unless BQS_MISR=0
 #   4d X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
 #                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum,
-#                 glwcfcalpha                  hardware PIXEL gates
+#                 glwcfcalpha, glwcpushback    hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
@@ -356,7 +356,8 @@ x_up || { echo "### GATE FAILED: X did not come up"; exit 1; }
 # session that adds a feature remembers, the session that regresses it does not.
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
-	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow; do
+	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \
+	     glwcpushback; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -404,6 +405,18 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aqE 'diverted to softpipe:.*texture-program=[1-9]' "$log"; then
 				echo "### GATE FAILED: glwctexenv passed without the divert/native split -- see $log"
 				grep -aE 'wildcat: .*batches submitted|diverted to softpipe' "$log" || true
+				exit 1
+			fi
+		fi
+		# The ownership latch: the diverted GL_DECAL quad must be handed
+		# back (colour and depth, no failures), and the native quads after
+		# it must stay native -- identical pixels would come from softpipe
+		# too, so only the counters tell the push-back from the latch.
+		if [ "$probe" = glwcpushback ]; then
+			if ! grep -aqE 'diverted to softpipe:.*texture-program=[1-9].*sw-owned-color=0 sw-owned-depth=0' "$log" ||
+			   ! grep -aqE 'pushed back after a divert: colour [1-9][0-9]* \(0 failed\), depth [1-9][0-9]* \(0 failed\)' "$log"; then
+				echo "### GATE FAILED: glwcpushback passed without a clean push-back -- see $log"
+				grep -aE 'diverted to softpipe|pushed back' "$log" || true
 				exit 1
 			fi
 		fi

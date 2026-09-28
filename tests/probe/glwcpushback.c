@@ -38,7 +38,6 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <X11/Xlib.h>
@@ -100,14 +99,16 @@ int main(void)
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8,
 		None
 	};
-	static const struct probe probes[] = {
+	/* The last two are placed from the window size: the gate runs X at
+	 * 1024x768, a hand run usually at the monitor's native mode. */
+	struct probe probes[] = {
 		{ "A under C (C beats A's depth)",       200, 150, { 0 } },
 		{ "A and B under C (B's depth holds)",   400, 300, { 1 } },
 		{ "B alone (the decal texel)",           650, 380, { 1 } },
 		{ "B under C (B's depth holds)",         550, 500, { 1 } },
 		{ "D on B (native after the push)",      650, 500, { 2 } },
-		{ "background",                          900, 700, { 3 } },
-		{ "C over the background",               100, 800, { 4 } },
+		{ "background",                          0, 0, { 3 } },
+		{ "C over the background",               100, 0, { 4 } },
 	};
 	const unsigned char *want_of[5] = { GREEN, DECAL, YELLOW, BG, GREEN };
 	unsigned char texels[2 * 2 * 4];
@@ -153,8 +154,12 @@ int main(void)
 	       renderer ? renderer : "(null)", W, H);
 	check(renderer && strstr(renderer, "native draw submission"),
 	      "the native draw path is installed");
+	check(W >= 760 && H >= 600, "the window holds every quad");
 	if (failures)
 		return 1;
+	probes[5].x = (int)W - 40;
+	probes[5].y = (int)H - 40;
+	probes[6].y = (int)H - 20;
 
 	for (i = 0; i < 4; i++) {
 		texels[i * 4 + 0] = DECAL[0];

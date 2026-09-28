@@ -361,7 +361,8 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # with raw holders and compares IMAGE0 outside its window.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
-	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth
+	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
+	      glwcpushback
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
