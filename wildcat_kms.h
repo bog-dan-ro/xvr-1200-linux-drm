@@ -961,7 +961,7 @@ extern int param_lifecycle;
 /* The driver's own poison for buffers it expects the engine to overwrite. */
 #define WC_POISON_BYTE		0xa5
 #define WC_POISON_WORD		0xa5a5a5a5u
-/* A second, distinct poison: the W2.5 probe fills the two Cougar replicas with
+/* A second, distinct poison: the texcopy probe fills the two Cougar replicas with
  * different bytes to prove the readback's replica selector actually selects,
  * before believing "the replicas are identical". */
 #define WC_TEXCOPY_POISON2_BYTE	0x5c
@@ -1214,7 +1214,7 @@ int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			       u32 width, u32 height, u32 *out);
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			     u32 width, u32 height, u32 *out);
-/* W2.5 lab probe: run the engine-side framebuffer-to-texture copy and report
+/* The texcopy lab probe: run the engine-side framebuffer-to-texture copy and report
  * whether it moved the right pixels.  Behind texcopy_probe=1 and a named
  * debugfs read; caller holds dma_mutex and owns the texture allocation. */
 int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,

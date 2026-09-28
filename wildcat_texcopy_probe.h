@@ -5,7 +5,10 @@
 #include "wildcat_3d_bootstrap.h"
 
 /*
- * W2.5 lab packet, not a userspace ABI. Restricted to one mirrored RGBA8
+ * The engine's framebuffer-to-texture copy packet: TEXCOPY and SNAPSHOT COPY
+ * run it, and so does the texcopy_probe instrument.  Not a userspace ABI --
+ * userspace names only a source target and a destination texture
+ * (docs/11-textures.md section 11.14.6).  Restricted to one mirrored RGBA8
  * level, two Cougars, no pixel-transfer/imaging/interlace state.
  *
  * Canonical RHEL3 producers:

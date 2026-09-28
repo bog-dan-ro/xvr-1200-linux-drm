@@ -399,7 +399,7 @@ MODULE_PARM_DESC(unwedge,
 static int param_texcopy_probe;
 module_param_named(texcopy_probe, param_texcopy_probe, int, 0444);
 MODULE_PARM_DESC(texcopy_probe,
-	"1=allow the W2.5 framebuffer-to-texture copy probe at debugfs wildcat_texcopy_probe; 0=refuse (default). It writes only its own texture allocation, but it does submit an unproven command packet to the engine.");
+	"1=allow the framebuffer-to-texture copy probe at debugfs wildcat_texcopy_probe; 0=refuse (default). It writes only its own texture allocation, but it does submit an unproven command packet to the engine.");
 
 int param_msaa_probe;
 module_param_named(msaa_probe, param_msaa_probe, int, 0444);

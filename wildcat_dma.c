@@ -4815,19 +4815,18 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 	return 0;
 }
 
-/* ---- W2.5: does the engine copy the framebuffer into texture memory? --------
+/* ---- The engine's framebuffer-to-texture copy ---------------------------------
  *
- * The question this answers is in
- * findings/phase7_dri/w2_5_direct_import_feasibility_2026-09-19.md: a colour
- * target is SPLIT across the two Cougars while a sampled texture must be
- * MIRRORED in both, so no target can ever be sampled in place.  The vendor's
- * answer is an engine-side copy -- __TCCopyTexels / ICDCopyTexels, whose
- * decompilation says it "copies live hardware framebuffer contents directly
- * into texture memory and never reads a CPU color shadow" -- and its packet is
- * reconstructed in wildcat_texcopy_probe.h.  This runs it.
+ * A colour target is SPLIT across the two Cougars while a sampled texture must
+ * be MIRRORED in both, so no target can ever be sampled in place.  The vendor's
+ * answer is an engine-side copy -- __TCCopyTexels / ICDCopyTexels, which moves
+ * live framebuffer contents into texture memory and never reads a CPU colour
+ * shadow -- and its packet is reconstructed in wildcat_texcopy_probe.h
+ * (docs/11-textures.md section 11.14.6).
  *
- * A lab instrument, not production state: keep it behind texcopy_probe=1 and a
- * named debugfs read (docs/16-testing-and-instruments.md section 16.2.5).
+ * wc_tex_copy_locked() runs it for the TEXCOPY and SNAPSHOT COPY ioctls.  The
+ * debugfs probe further down runs the same packet as a lab instrument, behind
+ * texcopy_probe=1 (docs/16-testing-and-instruments.md section 16.2.5).
  */
 struct wc_texcopy_emit {
 	__le32 *dst;
@@ -5490,9 +5489,9 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 	close = (__le32 *)((u8 *)wc->dmabuf + close_offset);
 
 	/* Cougar 0 owns the allocation and is the one the ABI reads back
-	 * (findings p3_texture_word_level_spec section 3).  The parameter exists
-	 * so the W2.5 probe can read the OTHER replica and show the mirroring,
-	 * which is the half that packet's transform is inferred from. */
+	 * (docs/11-textures.md section 11.5.5).  The parameter exists so the
+	 * texcopy probe can read the OTHER replica and show the mirroring, which
+	 * is the half that packet's transform is inferred from. */
 	ret = wc_3d_build_tex_readback(cmd,
 				       WC_TEX_READ_DATA_OFFSET / sizeof(__le32),
 				       target, width, height, depth, address,
@@ -6973,8 +6972,8 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 }
 
 /*
- * W2.5: run the engine-side framebuffer-to-texture copy and say whether it
- * moved the right pixels.  Caller holds dma_mutex and has already taken the
+ * The texcopy probe: run the engine-side framebuffer-to-texture copy and say
+ * whether it moved the right pixels.  Caller holds dma_mutex and has already taken the
  * texture allocation, because the pool helpers live in wildcat_main.c.
  *
  * Deliberately an ODD, non-power-of-two rectangle at a NON-ZERO destination:
