@@ -1,3 +1,13 @@
+xvr-1200-linux-drm (1.69-1) unstable; urgency=medium
+
+  * ABI 1.69: DRM_IOCTL_WILDCAT_ZS_WRITE writes host depth words into the
+    depth plane through the vendor's depth DrawPixels and a runtime Tomcat
+    overlay swap, so a client can hand depth back after a software draw.
+  * Add the zswrite lab probe, the wczswrite ioctl probe and gate arm, and the
+    glwcpushback latch gate arm.
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 28 Sep 2026 22:00:00 +0300
+
 xvr-1200-linux-drm (1.68-1) unstable; urgency=medium
 
   * ABI 1.67: direct ring TEX_UPLOAD and banded row uploads.
