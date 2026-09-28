@@ -1204,6 +1204,15 @@ static inline uint32_t wc3c_tex_lod_clamp(float min_lod, float max_lod)
  * It is the first mode that reads `env_color`; the other two ignore it.
  */
 #define WC3C_TEXENV_BLEND		2u
+/*
+ * ABI 1.68.  GL_ADD -- env mode 0x104 in the same switch.  The combine
+ * equation is GL_MODULATE's for every base format; only the operand words
+ * differ: 0x8281, the ADD operation, where GL_MODULATE has 0x21 -- in the RGB
+ * word always, and in the alpha word over INTENSITY, the one base format whose
+ * alpha GL adds.  Over GL_ALPHA it is the GL_MODULATE triple unchanged
+ * (docs/11-textures.md section 11.10.2).
+ */
+#define WC3C_TEXENV_ADD			3u
 
 #define WC3C_TEX_BASE_RGBA		0u
 #define WC3C_TEX_BASE_ALPHA		1u
@@ -1233,8 +1242,39 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 			uint32_t *alpha_operand)
 {
 	if (!combine || !rgb_operand || !alpha_operand ||
-	    env_mode > WC3C_TEXENV_BLEND || unit > 1u)
+	    env_mode > WC3C_TEXENV_ADD || unit > 1u)
 		return 0;
+
+	/*
+	 * ABI 1.68, GL_ADD: GL_MODULATE's equation for the base format with the
+	 * ADD operand word.  GL_ADD over GL_ALPHA falls through to the shared
+	 * GL_MODULATE arm below, as the vendor writes it.
+	 */
+	if (env_mode == WC3C_TEXENV_ADD) {
+		switch (base_format) {
+		case WC3C_TEX_BASE_RGB:
+		case WC3C_TEX_BASE_LUMINANCE:
+			*combine = unit ? 0x80001200u : 0x80001000u;
+			*rgb_operand = 0x00008281u;
+			*alpha_operand = 0x00000081u;
+			return 1;
+		case WC3C_TEX_BASE_RGBA:
+		case WC3C_TEX_BASE_LUMINANCE_ALPHA:
+			*combine = unit ? 0x80025200u : 0x80021000u;
+			*rgb_operand = 0x00008281u;
+			*alpha_operand = 0x00000021u;
+			return 1;
+		case WC3C_TEX_BASE_INTENSITY:
+			*combine = unit ? 0x80025200u : 0x80021000u;
+			*rgb_operand = 0x00008281u;
+			*alpha_operand = 0x00008281u;
+			return 1;
+		case WC3C_TEX_BASE_ALPHA:
+			break;		/* identical to GL_MODULATE */
+		default:
+			return 0;
+		}
+	}
 
 	/*
 	 * ABI 1.35, GL_BLEND: __C3ValidateTexturing's `envMode == 0xbe2` arm.
@@ -1327,6 +1367,15 @@ wc3c_tex_env_words_valid_unit(uint32_t combine, uint32_t rgb_operand,
 	uint32_t blend_rgb = unit ? 0x80081200u : 0x80081000u;
 	uint32_t blend_rgba = unit ? 0x800a5200u : 0x800a1000u;
 	uint32_t blend_intensity = unit ? 0x810a5200u : 0x810a1000u;
+
+	/* ABI 1.68, the GL_ADD arms: GL_MODULATE's equations with the ADD
+	 * operand word 0x8281.  GL_ADD over GL_ALPHA is `alpha_only` with the
+	 * modulate operands, already covered. */
+	if (rgb_operand == 0x00008281u)
+		return (combine == rgb_only && alpha_operand == 0x00000081u) ||
+		       (combine == modulate &&
+			(alpha_operand == 0x00000021u ||
+			 alpha_operand == 0x00008281u));
 
 	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
@@ -3073,7 +3122,7 @@ wc3c_emit_texture_state_units(
 	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
-	    tex->env_mode > WC3C_TEXENV_BLEND ||
+	    tex->env_mode > WC3C_TEXENV_ADD ||
 	    tex->base_format > WC3C_TEX_BASE_INTENSITY) {
 		s->failed = 1;
 		return;
@@ -3153,7 +3202,7 @@ wc3c_emit_texture_state_units(
 		    tex1->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
-		    tex1->env_mode > WC3C_TEXENV_BLEND ||
+		    tex1->env_mode > WC3C_TEXENV_ADD ||
 		    tex1->base_format > WC3C_TEX_BASE_INTENSITY ||
 		    !wc3c_tex_extent_valid(tex1->width) ||
 		    !wc3c_tex_extent_valid(tex1->height) ||

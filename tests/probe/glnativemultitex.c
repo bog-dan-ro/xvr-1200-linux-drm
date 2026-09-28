@@ -50,6 +50,12 @@
  *      the emitter's per-unit geometry, and a re-enable that fails to restore
  *      it builds a configuration word of zeros -- a 1x1 declaration where every
  *      fragment samples texel (0,0).
+ *   5. The RGBA arm of the same GL_MODULATE.
+ *   6. ABI 1.68: unit 0 GL_MODULATE x unit 1 GL_ADD, the program Quake III
+ *      builds for a collapsed additive stage.  A sum, not a product, with one
+ *      channel whose clamp tells ADD from MODULATE (see check_add()).
+ *   7. The same with unit 0's texture RGB, which the compiler fuses into one
+ *      MAD -- a different program for the same two hardware units.
  *
  * `bench` MODE -- the timed half, and why it exists.
  *
@@ -160,6 +166,8 @@
 static int fd;
 static uint32_t fb_id, fb_handle;
 static int failures;
+/* ABI 1.68: the kernel takes the GL_ADD environment, so frame 6 is native. */
+static int texenv_add;
 
 static void check(int condition, const char *what)
 {
@@ -225,6 +233,7 @@ static int require_configuration(void)
 			"kernel lacks FEATURE_MULTITEX_COORDS (ABI 1.25)\n");
 		ok = 0;
 	}
+	texenv_add = !!(info.features & DRM_WILDCAT_FEATURE_TEXENV_ADD);
 	for (i = 0; i < sizeof(params) / sizeof(params[0]); i++) {
 		if (param_is(params[i].name, params[i].want))
 			continue;
@@ -466,15 +475,20 @@ static GLuint make_texture(const uint8_t *texels, GLint internal)
 	return tex;
 }
 
+static void bind_unit_env(unsigned unit, GLuint tex, GLint env)
+{
+	p_active_texture(unit ? GL_TEXTURE1 : GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, env);
+	glEnable(GL_TEXTURE_2D);
+	p_active_texture(GL_TEXTURE0);
+}
+
 /* Bind `tex` on unit `unit` with GL_MODULATE, the environment the recognized
  * two-unit fragment program corresponds to. */
 static void bind_unit(unsigned unit, GLuint tex)
 {
-	p_active_texture(unit ? GL_TEXTURE1 : GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, tex);
-	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-	glEnable(GL_TEXTURE_2D);
-	p_active_texture(GL_TEXTURE0);
+	bind_unit_env(unit, tex, GL_MODULATE);
 }
 
 static void disable_unit(unsigned unit)
@@ -632,6 +646,85 @@ static int check_quad(const char *label, const int expect_r[4],
 			printf("        every quarter is the DARK product: the "
 			       "coordinates never reached the vertex layout "
 			       "and both units sample texel (0,0)\n");
+		return 0;
+	}
+	return 1;
+}
+
+/*
+ * Frame 6, GL_MODULATE x GL_ADD.  Neither texture saturates anything, so the
+ * picture is a SUM, not a product:
+ *
+ *   unit 0 (RGBA, MODULATE):  R = ADD_DARK|ADD_BRIGHT along s0, G = ADD_G, B = 0
+ *   unit 1 (RGB, ADD):        B = ADD_DARK|ADD_BRIGHT along s1, G = ADD_G, R = 0
+ *   white vertex colour:      R and B carry one unit's ramp each, and
+ *                             G = ADD_G + ADD_G, clamped to 0xff
+ *
+ * G is the environment's witness: GL_ADD with the clamp gives 0xff, GL_MODULATE
+ * would give ADD_G * ADD_G / 255 and a unit that replaced would give ADD_G.
+ */
+#define ADD_DARK	0x30
+#define ADD_BRIGHT	0x90
+#define ADD_G		0xc0
+
+static void fill_add_ramp(uint8_t *t, unsigned channel)
+{
+	unsigned x, y;
+
+	for (y = 0; y < TEX_H; y++)
+		for (x = 0; x < TEX_W; x++) {
+			uint8_t *p = t + (y * TEX_W + x) * 4;
+
+			p[0] = channel == 0 ? (x ? ADD_BRIGHT : ADD_DARK) : 0;
+			p[1] = ADD_G;
+			p[2] = channel == 2 ? (x ? ADD_BRIGHT : ADD_DARK) : 0;
+			p[3] = 0xff;
+		}
+}
+
+static int add_level(uint8_t v)
+{
+	if (abs((int)v - ADD_BRIGHT) <= 4)
+		return 1;
+	if (abs((int)v - ADD_DARK) <= 4)
+		return 0;
+	return -1;
+}
+
+static int check_add(const char *label)
+{
+	struct sample s[5] = {
+		{ QX_LO, QY_LO, 0, 0, 0 }, { QX_HI, QY_LO, 0, 0, 0 },
+		{ QX_LO, QY_HI, 0, 0, 0 }, { QX_HI, QY_HI, 0, 0, 0 },
+		{ 32, H / 2, 0, 0, 0 },
+	};
+	/* TL, TR, BL, BR: R follows x (unit 0's s), B follows y (unit 1's). */
+	static const int r_across[4] = { 0, 1, 0, 1 };
+	static const int b_down[4] = { 0, 0, 1, 1 };
+	unsigned i;
+	int ok = 1, sum_ok = 1, outside_ok;
+
+	if (!read_samples(s, 5)) { failures++; return 0; }
+	for (i = 0; i < 4; i++) {
+		printf("  IMAGE0 (%4u,%4u) R=%02x G=%02x B=%02x\n", s[i].x,
+		       s[i].y, s[i].r, s[i].g, s[i].b);
+		if (add_level(s[i].r) != r_across[i] ||
+		    add_level(s[i].b) != b_down[i])
+			ok = 0;
+		if (s[i].g < 0xfc)
+			sum_ok = 0;
+	}
+	outside_ok = s[4].r == CLEAR8(CLEAR_R) && s[4].g == CLEAR8(CLEAR_G) &&
+		     s[4].b == CLEAR8(CLEAR_B);
+	printf("  [%s] %s: R ramps across and B down, one unit each\n",
+	       ok ? "PASS" : "FAIL", label);
+	printf("  [%s] %s: G is the clamped sum 0xff (MODULATE would be %02x, "
+	       "a replacing unit %02x)\n", sum_ok ? "PASS" : "FAIL", label,
+	       (ADD_G * ADD_G + 127) / 255, ADD_G);
+	printf("  [%s] %s: outside the quad is the clear colour\n",
+	       outside_ok ? "PASS" : "FAIL", label);
+	if (!ok || !sum_ok || !outside_ok) {
+		failures++;
 		return 0;
 	}
 	return 1;
@@ -1141,6 +1234,50 @@ int main(int argc, char **argv)
 	glFinish();
 	check(glGetError() == GL_NO_ERROR, "frame 5 raised no GL error");
 	check_quad("frame 5 (RGBA arm)", r_across, b_down);
+
+	/* == frame 6: GL_MODULATE x GL_ADD (ABI 1.68) ==
+	 * Quake III's collapsed additive stage: unit 0 MODULATE over an RGBA
+	 * texture, unit 1 ADD over an RGB one -- the exact program the driver
+	 * recognizes for it.  On a kernel without the feature the draw diverts
+	 * to the CPU, which this BAR0 verdict cannot see, so it is skipped. */
+	if (texenv_add) {
+		GLuint tex_add0, tex_add1;
+
+		printf("\n== frame 6: unit 0 MODULATE (RGBA) x unit 1 ADD (RGB) "
+		       "==\n");
+		fill_add_ramp(texels, 0);
+		tex_add0 = make_texture(texels, GL_RGBA);
+		fill_add_ramp(texels, 2);
+		tex_add1 = make_texture(texels, GL_RGB);
+		bind_unit_env(0, tex_add0, GL_MODULATE);
+		bind_unit_env(1, tex_add1, GL_ADD);
+		frame_begin();
+		draw_quad();
+		glFinish();
+		check(glGetError() == GL_NO_ERROR,
+		      "frame 6 raised no GL error");
+		check_add("frame 6 (MODULATE x ADD)");
+
+		/* == frame 7: unit 0 RGB ==
+		 * The vertex alpha now passes through both units, and the
+		 * state tracker fuses the product and the sum into one MAD:
+		 * the other program Quake III emits for the same stage. */
+		printf("\n== frame 7: unit 0 MODULATE (RGB) x unit 1 ADD (RGB), "
+		       "the fused program ==\n");
+		fill_add_ramp(texels, 0);
+		tex_add0 = make_texture(texels, GL_RGB);
+		bind_unit_env(0, tex_add0, GL_MODULATE);
+		bind_unit_env(1, tex_add1, GL_ADD);
+		frame_begin();
+		draw_quad();
+		glFinish();
+		check(glGetError() == GL_NO_ERROR,
+		      "frame 7 raised no GL error");
+		check_add("frame 7 (fused MODULATE x ADD)");
+	} else {
+		printf("\n== frames 6-7: SKIP, the kernel lacks "
+		       "FEATURE_TEXENV_ADD (ABI 1.68) ==\n");
+	}
 
 	printf("\n== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",
 	       failures);

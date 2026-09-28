@@ -812,6 +812,43 @@ int main(void)
 		}
 		check(ok, "each unit's sampler group is routed to its own Cougar");
 
+		/*
+		 * ABI 1.68: the whole two-unit state with GL_ADD on unit 1, as
+		 * Quake III builds it -- unit 0 MODULATE over RGBA, unit 1 ADD
+		 * over RGB.  Each stage record must carry its unit's triple.
+		 * The per-triple tables above cannot catch an emitter that
+		 * refuses the mode before it looks the words up.
+		 */
+		{
+			struct wc3c_texture_state add1 = tex1;
+			uint32_t save_count = stream.count;
+			uint32_t save_entries = stream.entry_count;
+			int unit0_ok = 0, unit1_ok = 0;
+
+			add1.env_mode = WC3C_TEXENV_ADD;
+			add1.base_format = WC3C_TEX_BASE_RGB;
+			stream.failed = 0;
+			wc3c_emit_texture_state_units(&stream, &tex0, &add1,
+						      NULL, NULL);
+			check(!stream.failed,
+			      "a two-unit MODULATE x ADD texture state builds");
+			for (i = save_count; i + 3 < stream.count; i++) {
+				if (words[i] == 0x6d00000f)
+					unit0_ok = words[i + 1] == 0x80021000 &&
+						   words[i + 2] == 0x21 &&
+						   words[i + 3] == 0x21;
+				if (words[i] == 0x6d01000f)
+					unit1_ok = words[i + 1] == 0x80001200 &&
+						   words[i + 2] == 0x8281 &&
+						   words[i + 3] == 0x81;
+			}
+			check(unit0_ok && unit1_ok,
+			      "the stage records carry MODULATE/RGBA and ADD/RGB");
+			stream.count = save_count;
+			stream.entry_count = save_entries;
+			stream.failed = 0;
+		}
+
 		/* CMD_STATE_TEXCOORD: unconditional once unit 1 is enabled. */
 		start = stream.entries[first + 1].offset_words;
 		check(stream.entries[first + 1].type == WC3C_CMD_STATE_TEXCOORD &&
@@ -1532,6 +1569,23 @@ int main(void)
 			  0x800a1000, 0x183221, 0x21 },
 			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_INTENSITY,
 			  0x810a1000, 0x183221, 0x183221 },
+			/*
+			 * ABI 1.68, the envMode 0x104 arm: GL_MODULATE's
+			 * equations with the ADD operand word.  GL_ADD over
+			 * GL_ALPHA is the GL_MODULATE ALPHA triple unchanged.
+			 */
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_ALPHA,
+			  0x80020000, 0x81, 0x21 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGB,
+			  0x80001000, 0x8281, 0x81 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_LUMINANCE,
+			  0x80001000, 0x8281, 0x81 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGBA,
+			  0x80021000, 0x8281, 0x21 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_LUMINANCE_ALPHA,
+			  0x80021000, 0x8281, 0x21 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_INTENSITY,
+			  0x80021000, 0x8281, 0x8281 },
 		};
 		/* Unit 1 is the same matrix with the two 4-bit source selectors
 		 * carrying 1: +0x200 in the RGB one and +0x4000 in the alpha
@@ -1550,6 +1604,10 @@ int main(void)
 			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGBA, 0x800a5200 },
 			{ WC3C_TEXENV_BLEND, WC3C_TEX_BASE_INTENSITY,
 			  0x810a5200 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_ALPHA, 0x80024000 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGB, 0x80001200 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGBA, 0x80025200 },
+			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_INTENSITY, 0x80025200 },
 		};
 		uint32_t combine, rgb, alpha;
 		uint32_t start;
@@ -1581,6 +1639,14 @@ int main(void)
 		check(!wc3c_tex_env_words_valid(0x800a1000, 0x21, 0x21) &&
 		      !wc3c_tex_env_words_valid(0x80021000, 0x183221, 0x21),
 		      "reject a GL_BLEND equation with GL_MODULATE operands");
+		/* The ADD operand word belongs to the GL_MODULATE equations
+		 * only, and its alpha partner is fixed by the base format. */
+		check(!wc3c_tex_env_words_valid(0x800a1000, 0x8281, 0x21) &&
+		      !wc3c_tex_env_words_valid(0x80020000, 0x8281, 0x21) &&
+		      !wc3c_tex_env_words_valid(0x80001000, 0x8281, 0x8281) &&
+		      !wc3c_tex_env_words_valid(0x80021000, 0x8281, 0x81) &&
+		      !wc3c_tex_env_words_valid_unit(0x80021000, 0x8281, 0x21, 1),
+		      "reject a GL_ADD operand word outside its arms");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "sampler-selector base builds");
@@ -1675,7 +1741,7 @@ int main(void)
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "out-of-range selector base builds");
-		tex.env_mode = WC3C_TEXENV_BLEND + 1;
+		tex.env_mode = WC3C_TEXENV_ADD + 1;	/* the first mode not transcribed */
 		wc3c_emit_texture_state(&stream, &tex, NULL);
 		check(stream.failed, "reject an unsupported texture environment");
 

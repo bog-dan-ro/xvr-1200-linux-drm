@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	67	/* ABI 1.67: TEX_UPLOAD may load a band of
+#define DRM_WILDCAT_ABI_MINOR	68	/* ABI 1.68: the GL_ADD texture environment.
+					 * 1.67: TEX_UPLOAD may load a band of
 					 * rows of a 2D map (struct drm_wildcat_texture
 					 * y/rows).  1.66: a texture may be a window-system
 					 * buffer's snapshot (DRM_IOCTL_WILDCAT_SNAPSHOT),
@@ -649,6 +650,13 @@
 #define DRM_WILDCAT_FEATURE_SNAPSHOT			(1ULL << 49)
 /* ABI 1.67: struct drm_wildcat_texture y/rows on TEX_UPLOAD. */
 #define DRM_WILDCAT_FEATURE_TEX_ROWS			(1ULL << 50)
+/*
+ * ABI 1.68: the texture validator accepts the GL_ADD environment triples on
+ * either unit -- the GL_MODULATE combine equation for each base format with
+ * the ADD operand word 0x00008281 (RGB always; alpha too over INTENSITY).  No
+ * new command or register.  See docs/11-textures.md section 11.10.2.
+ */
+#define DRM_WILDCAT_FEATURE_TEXENV_ADD			(1ULL << 51)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

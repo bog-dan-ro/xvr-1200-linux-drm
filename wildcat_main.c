@@ -614,6 +614,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LOGICOP |
 				  DRM_WILDCAT_FEATURE_STENCIL |
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR |
+				  DRM_WILDCAT_FEATURE_TEXENV_ADD |
 				  DRM_WILDCAT_FEATURE_TEXTURED_FOG |
 				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS |
 				  DRM_WILDCAT_FEATURE_USER_CLIP |
@@ -1278,6 +1279,19 @@ static bool wc_tex_env_words_valid_unit(u32 combine, u32 rgb_operand,
 	u32 blend_rgba = unit ? 0x800a5200u : 0x800a1000u;
 	u32 blend_intensity = unit ? 0x810a5200u : 0x810a1000u;
 
+	/*
+	 * ABI 1.68, the GL_ADD arms (envMode 0x104): the GL_MODULATE equation
+	 * for each base format with the ADD operand word 0x8281 -- in the RGB
+	 * word always, in the alpha word over INTENSITY.  GL_ADD over GL_ALPHA is
+	 * the GL_MODULATE ALPHA triple and is accepted below
+	 * (docs/11-textures.md section 11.10.2).
+	 */
+	if (rgb_operand == 0x00008281u)
+		return (combine == rgb_only && alpha_operand == 0x00000081u) ||
+		       (combine == modulate &&
+			(alpha_operand == 0x00000021u ||
+			 alpha_operand == 0x00008281u));
+
 	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
 		 alpha_operand == 0x00000082u)) ||
@@ -1892,11 +1906,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * and an unbound unit 1 whose combine equation the vendor
 			 * explicitly zeroes.
 			 *
-			 * Accept only the six exact triples produced by the
-			 * GL_MODULATE/GL_REPLACE arms for GL_ALPHA, GL_RGB/
-			 * GL_LUMINANCE, and GL_RGBA/GL_LUMINANCE_ALPHA/
-			 * GL_INTENSITY.  The three words are not independently
-			 * interchangeable.
+			 * Accept only the exact triples produced by the
+			 * GL_MODULATE, GL_REPLACE, GL_BLEND and GL_ADD arms for
+			 * the six legacy base formats.  The three words are not
+			 * independently interchangeable.
 			 */
 			combine = wc_cmd_word(cmd, off + 6);
 			rgb_operand = wc_cmd_word(cmd, off + 7);
