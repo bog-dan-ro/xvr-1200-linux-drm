@@ -16,7 +16,12 @@
  * is no WriteDepthImage, docs/08-command-stream.md section 8.4.2).  The
  * request word selects the image-conversion overlay, group-B segment 9, which
  * the CALLER must have made resident before this stream executes, and must
- * replace with the ordinary group-B segment afterwards.
+ * replace with the ordinary group-B segment afterwards
+ * (docs/10-fragment-pipeline.md section 10.5.4).
+ *
+ * Depth only.  The colour arm of the same path (__TCDrawPixelsColor, render
+ * 0x3100f380) wedges this board -- the Cougar raises a request error on the
+ * render word it is handed -- so colour goes back through the texture path.
  *
  * Canonical RHEL3 producers (DRI):
  *   __TCDrawPixels@001606e4       request 0xbf800000 (__TC2ConversionFunctionTable[0],
@@ -37,9 +42,9 @@
  * clear (the 0xfffffc00 = -0.5 * 2048 viewport origin every draw runs under),
  * so the clear arm is the one used.  x/y are the rectangle's TOP-ORIGIN
  * top-left corner, like the depth readback; the frame positions its GL
- * lower-left corner.  `depth` holds width * height words in top-origin rows,
- * the readback's own layout; the payload is sent bottom row first, which is
- * GL image order.
+ * lower-left corner.  `depth` holds height rows of width words, `stride`
+ * words apart, top row first: the readback's own layout.  The payload is sent
+ * bottom row first, which is GL image order.
  *
  * Payload bytes reach the engine in ascending host order (no swizzle in
  * __TCDrawPixelsTiles), so each depth word goes out through the writer's
@@ -73,14 +78,15 @@ static inline int
 wc3d_build_zs_write(struct wc3d_writer *writer,
 		    const struct wc3d_target *target,
 		    wc3d_u32 x, wc3d_u32 y, wc3d_u32 width, wc3d_u32 height,
-		    const wc3d_u32 *depth, wc3d_u32 color_write_mask,
-		    wc3d_u32 raster_color)
+		    const wc3d_u32 *depth, wc3d_u32 stride,
+		    wc3d_u32 color_write_mask, wc3d_u32 raster_color)
 {
 	wc3d_u32 start = writer->count;
 	wc3d_u32 gl_y, row, column;
 
 	if (!target->valid || target->num_cougars != 2 || !depth ||
 	    !width || !height || width > WC3D_ZS_WRITE_MAX_WIDTH ||
+	    stride < width ||
 	    height > 0x10000u ||
 	    x >= target->width || y >= target->height ||
 	    width > target->width - x || height > target->height - y)
@@ -151,7 +157,7 @@ wc3d_build_zs_write(struct wc3d_writer *writer,
 	    wc3d_put(writer, (height - 1u) << 16))
 		return -1;
 	for (row = 0; row < height; row++) {
-		const wc3d_u32 *src = depth + (height - 1u - row) * width;
+		const wc3d_u32 *src = depth + (height - 1u - row) * stride;
 
 		for (column = 0; column < width; column++)
 			if (wc3d_put(writer, src[column]))

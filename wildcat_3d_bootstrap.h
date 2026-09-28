@@ -2218,15 +2218,12 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 /*
  * ABI 1.45: the vendor's native in-framebuffer rectangle copy -- glCopyPixels'
  * fast arm.  RE: docs/12-buffers-and-presentation.md section 12.8 (the
- * 12-word ICDCopyPixels@0001deca frame and the direction bits), the B3 closure
- * (`dwTcGeometryMode & 2` proven set for
- * every real viewport, so the 4096 fixed-point scale and the 2048 anchor are
- * the only live pair).
+ * 12-word ICDCopyPixels@0001deca frame and the direction bits).
  *
  * The stream is the vendor's two halves, concatenated, since this kernel owns
  * both: __TCCopyPixelsColor@001505ea's client block for the default pixel
  * pipeline (transfer defaults 0x53/0x54, the raster position 0x61000006 as
- * `round((dest - 0.5) * 4096)` from __CGSetupPipeLine@000f7fa8, the geometry
+ * `round((dest - 0.5) * scale)` from __CGSetupPipeLine@000f7fa8, the geometry
  * control 0x2080 = 0x00201000 exactly as the READ frame sends it, and the
  * packed raster colour 0x2093 = 0 -- a copy consumes no foreground), then
  * ICDCopyPixels' 12-word frame: header 0x64080a00 = the READ frame's
@@ -2375,11 +2372,14 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	     * selects the scale the raster engine divides these by.  This
 	     * driver's whole 3D stack runs bit-1 CLEAR -- the Solaris-derived
 	     * viewport companion writes VPXOFF = 0xfffffc00 = -0.5 * 2048 under
-	     * GCR 0x80201000 -- and in that convention the divisor is 2048
-	     * (the RHEL3 4096 form belongs to its bit-1-SET context, which is
-	     * what B3 transcribed).  With the 4096 form here the copy landed at
-	     * exactly 2*dest-1; with this form the probe's single-pixel edge
-	     * columns land pixel-exact (glwccopy `edge`, 950/951).
+	     * GCR 0x80201000 -- and in that convention the divisor is 2048.
+	     * That is the vendor's own bit-clear arm: __CGSetupPipeLine picks
+	     * the scale from GCR bit 1 with an FCMOVE ladder over the constants
+	     * at 0x22c704..0x22c714 -- 2048 when clear, 1024 when set (an
+	     * earlier reading of 4096 for the set arm was wrong).  With a 4096
+	     * scale here the copy landed at exactly 2*dest-1; with 2048 the
+	     * probe's single-pixel edge columns land pixel-exact (glwccopy
+	     * `edge`, 950/951).
 	     */
 	    wc3d_put(writer, (wc3d_u32)((int)dst_x * 2048 - 1024)) ||
 	    wc3d_put(writer, (wc3d_u32)((int)dst_gl_y * 2048 - 1024)) ||

@@ -320,7 +320,7 @@ test: test-host test-deploy
 #
 #   make probe-deploy                    just the default list
 #   make probe-deploy PROBES="wcclear"    one probe
-PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold
+PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold wczswrite
 # Probes that are real GL clients, so they link EGL/GL and cannot share the
 # plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
 # two-unit path through the state tracker, its compiled fragment program and the

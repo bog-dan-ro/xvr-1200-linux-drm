@@ -60,7 +60,7 @@ int main(void)
 		for (c = 0; c < 16; c++)
 			depth[r * 16 + c] = (r + 1) << 24 | (c + 1) << 16 | 0xa500;
 	assert(!wc3d_plan_target(&target, 1920, 1080, 1920, 2, 128u << 20, 1));
-	assert(!wc3d_build_zs_write(&writer, &target, 40, 24, 16, 16, depth, 0,
+	assert(!wc3d_build_zs_write(&writer, &target, 40, 24, 16, 16, depth, 16, 0,
 				    0xff00ff00));
 	assert(count == writer.count);
 	assert(count == wc3d_zs_write_words(16, 16));
@@ -75,21 +75,35 @@ int main(void)
 	for (i = 0; i < n_tail; i++)
 		assert(words[n_head + 256 + i] == tail[i]);
 
+	/* A sub-rectangle of a wider buffer: rows `stride` words apart, still
+	 * sent bottom row first; a stride below the width is refused. */
+	writer.count = count = 0;
+	assert(!wc3d_build_zs_write(&writer, &target, 5, 7, 4, 2, depth + 3, 16,
+				    0, 0));
+	for (c = 0; c < 4; c++) {
+		assert(words[40 + c] == depth[16 + 3 + c]);
+		assert(words[44 + c] == depth[3 + c]);
+	}
+	assert(words[38] == (0xbf800000 | 4) && words[39] == 0x00010000);
+	writer.count = count = 0;
+	assert(wc3d_build_zs_write(&writer, &target, 5, 7, 4, 2, depth, 3, 0, 0));
+	assert(!count);
+
 	/* A 124-unit row is still one packet; 125 is refused, as are empty
 	 * and out-of-target rectangles. */
 	writer.count = count = 0;
-	assert(!wc3d_build_zs_write(&writer, &target, 0, 0, 124, 1, depth, 0, 0));
+	assert(!wc3d_build_zs_write(&writer, &target, 0, 0, 124, 1, depth, 124, 0, 0));
 	assert(words[30] == 0x109f4007);
 	assert(words[33] == 0x42f80000 && words[35] == 0x0001007c);
 	assert(words[37] == 0x3f800000);
 	assert(words[38] == (0xbf800000 | 124) && words[39] == 0);
 	writer.count = count = 0;
-	assert(wc3d_build_zs_write(&writer, &target, 0, 0, 125, 1, depth, 0, 0));
-	assert(wc3d_build_zs_write(&writer, &target, 0, 0, 0, 1, depth, 0, 0));
-	assert(wc3d_build_zs_write(&writer, &target, 1910, 0, 16, 1, depth, 0, 0));
-	assert(wc3d_build_zs_write(&writer, &target, 0, 1070, 16, 16, depth, 0, 0));
-	assert(wc3d_build_zs_write(&writer, &target, 0, 0, 16, 16, NULL, 0, 0));
+	assert(wc3d_build_zs_write(&writer, &target, 0, 0, 125, 1, depth, 125, 0, 0));
+	assert(wc3d_build_zs_write(&writer, &target, 0, 0, 0, 1, depth, 1, 0, 0));
+	assert(wc3d_build_zs_write(&writer, &target, 1910, 0, 16, 1, depth, 16, 0, 0));
+	assert(wc3d_build_zs_write(&writer, &target, 0, 1070, 16, 16, depth, 16, 0, 0));
+	assert(wc3d_build_zs_write(&writer, &target, 0, 0, 16, 16, NULL, 16, 0, 0));
 	assert(!count);
-	puts("PASS: depth DrawPixels framing, raster position, packets A/B, bottom-first payload, bounds");
+	puts("PASS: depth DrawPixels framing, raster position, packets A/B, bottom-first strided payload, bounds");
 	return 0;
 }

@@ -7328,6 +7328,141 @@ static int wc_ucode_swap_segment_locked(struct wildcat_device *wc, u32 id,
 }
 
 /*
+ * ABI 1.69 ZS_WRITE: host depth words into the selected target's depth plane
+ * through the vendor's depth DrawPixels (wildcat_zs_write.h,
+ * docs/10-fragment-pipeline.md section 10.5.4).  `depth` holds height rows of
+ * width samples, `stride` samples apart, top row first -- the readback's
+ * layout and encoding.
+ *
+ * The rectangle is walked in column strips of at most WC3D_ZS_WRITE_MAX_WIDTH
+ * samples and bands of at most WC_ZSW_BAND_ROWS rows, each its own complete
+ * DrawPixels, packed into submissions of up to WC_ZSW_CLIENT_WORDS.  Overlay
+ * segment 9 is resident for the whole walk, and the ordinary segment 12 goes
+ * back afterwards whatever happened, unless the engine wedged.  Complete when
+ * this returns.
+ *
+ * The band bound is ours, not the vendor's: __TCDrawPixelsDepth sends a whole
+ * image as one packet when its buffer holds it, and nothing states how many
+ * rows the microcode accepts, so the walk stays at a size far inside any buffer
+ * the vendor could have used.
+ *
+ * Caller holds dma_mutex, has retired any fast-clear tag and drained the ring.
+ */
+#define WC_ZSW_BAND_ROWS	256u
+#define WC_ZSW_CLIENT_WORDS	(128u * 1024u)
+
+static int wc_zs_write_submit_locked(struct wildcat_device *wc,
+				     const __le32 *client, u32 client_words)
+{
+	u32 words;
+	bool first_use, exec_table;
+	int ret;
+
+	ret = wc_3d_build_stream_locked(wc, wc->dmabuf,
+					WC_DMABUF_SIZE / sizeof(__le32),
+					(const u32 *)client, client_words, 0,
+					false, false, WC_TC_EXEC_TRI, &words,
+					&first_use, &exec_table);
+	if (ret)
+		return ret;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	wc->context3d.machine_3d = true;
+	wc_3d_state_queued_locked(wc, first_use, exec_table, WC_TC_EXEC_TRI);
+	return 0;
+}
+
+int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
+		       u32 height, const u32 *depth, u32 stride)
+{
+	const struct wc3d_target *t = &wc->context3d.target;
+	struct wc_texcopy_emit emit = { 0 };
+	struct wc3d_writer writer = { .emit_word = wc_texcopy_emit_le };
+	__le32 *client;
+	u32 spins[3], band, column, used = 0;
+	int ret, restore;
+
+	BUILD_BUG_ON(wc3d_zs_write_words(WC3D_ZS_WRITE_MAX_WIDTH,
+					 WC_ZSW_BAND_ROWS) >
+		     WC_ZSW_CLIENT_WORDS);
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY ||
+	    wc->ucode_resident[2] != 12 ||
+	    !wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units ||
+	    !t->valid || wc->context3d.msaa_active)
+		return -EOPNOTSUPP;
+	if (!depth || !width || !height || stride < width ||
+	    x >= t->width || y >= t->height ||
+	    width > t->width - x || height > t->height - y)
+		return -EINVAL;
+
+	client = kvmalloc_array(WC_ZSW_CLIENT_WORDS, sizeof(*client),
+				GFP_KERNEL);
+	if (!client)
+		return -ENOMEM;
+	ret = wc_ucode_swap_segment_locked(wc, WC3D_ZS_WRITE_OVERLAY, spins);
+	if (ret)
+		goto out;
+
+	for (band = 0; band < height && !ret; band += WC_ZSW_BAND_ROWS) {
+		u32 rows = min(height - band, WC_ZSW_BAND_ROWS);
+
+		for (column = 0; column < width && !ret;
+		     column += WC3D_ZS_WRITE_MAX_WIDTH) {
+			u32 cols = min(width - column,
+				       WC3D_ZS_WRITE_MAX_WIDTH);
+			u32 need = wc3d_zs_write_words(cols, rows);
+
+			if (used + need > WC_ZSW_CLIENT_WORDS) {
+				ret = wc_zs_write_submit_locked(wc, client,
+								used);
+				used = 0;
+				if (ret)
+					break;
+			}
+			emit.dst = client + used;
+			emit.index = 0;
+			writer.opaque = &emit;
+			writer.count = 0;
+			writer.capacity = need;
+			if (wc3d_build_zs_write(&writer, t, x + column,
+						y + band, cols, rows,
+						depth + (size_t)band * stride +
+						column, stride, 0, 0) ||
+			    writer.count != need || emit.index != need) {
+				ret = -EINVAL;
+				break;
+			}
+			used += need;
+		}
+	}
+	if (!ret && used)
+		ret = wc_zs_write_submit_locked(wc, client, used);
+	if (!ret)
+		ret = wc_3d_render_finish_locked(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	restore = wc_ucode_swap_segment_locked(wc, 12, spins);
+	if (restore)
+		drm_err(&wc->drm,
+			"ZS_WRITE: restoring Tomcat segment 12 failed (%d)\n",
+			restore);
+	if (!ret)
+		ret = restore;
+out:
+	kvfree(client);
+	return ret;
+}
+
+/*
  * The depth-write lab probe: the first hardware run of the depth DrawPixels
  * stream (wildcat_zs_write.h).  Clears depth to a known value, swaps overlay
  * segment 9 in, writes a 16x16 ramp, swaps the ordinary group-B segment back
@@ -7351,6 +7486,15 @@ static int wc_ucode_swap_segment_locked(struct wildcat_device *wc, u32 id,
 static u32 wc_zsw_ramp(u32 row, u32 column)
 {
 	return ((row + 1) << 24) | ((column + 1) << 16) | (WC_ZSW_MARK << 8);
+}
+
+/* A distinct 24-bit depth word per sample, low byte 0: any misplaced,
+ * dropped or repeated sample differs from its neighbours. */
+static u32 wc_zsw_hash(size_t s)
+{
+	u32 v = (u32)s * 2654435761u;
+
+	return (v ^ (v >> 13)) << 8;
 }
 
 static int wc_zsw_clear_depth_locked(struct wildcat_device *wc, u32 depth)
@@ -7394,6 +7538,7 @@ int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	bool first_use, exec_table;
 	ktime_t t0;
 	s64 write_us;
+	u32 *pattern = NULL, full_bad = 0, rect_bad = 0;
 	int ret;
 
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
@@ -7438,7 +7583,7 @@ int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	emit.dst = client;
 	writer.opaque = &emit;
 	writer.capacity = wc3d_zs_write_words(w, h);
-	if (wc3d_build_zs_write(&writer, t, x, y, w, h, ramp, 0,
+	if (wc3d_build_zs_write(&writer, t, x, y, w, h, ramp, w, 0,
 				raster_color) ||
 	    writer.count != emit.index) {
 		seq_puts(m, "stream builder refused the rectangle\n");
@@ -7620,8 +7765,74 @@ restore:
 		seq_puts(m, "FAIL (orientation): the ramp landed exactly but row-flipped\n");
 	else
 		seq_puts(m, "FAIL: see the counts above\n");
+
+	/*
+	 * 7. The ZS_WRITE walk: the whole target in strips and bands (1920 is
+	 * not a multiple of the 124-sample strip, 1080 not of the band), then
+	 * an odd rectangle over it that must change itself and nothing else.
+	 */
+	pattern = kvmalloc_array(samples, sizeof(u32), GFP_KERNEL);
+	if (!pattern) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (s = 0; s < samples; s++)
+		pattern[s] = wc_zsw_hash(s);
+	t0 = ktime_get();
+	ret = wc_zs_write_locked(wc, 0, 0, t->width, t->height, pattern,
+				 t->width);
+	write_us = ktime_us_delta(ktime_get(), t0);
+	if (!ret)
+		ret = wc_depth_readback_locked(wc, 0, 0, t->width, t->height,
+					       zb);
+	if (ret) {
+		seq_printf(m, "full-target write/readback failed (%d)\n", ret);
+		goto out;
+	}
+	for (s = 0; s < samples; s++)
+		if (zb[s] != pattern[s] && full_bad++ < 3)
+			seq_printf(m, "  full: (%zu,%zu) %08x, wrote %08x\n",
+				   s % t->width, s / t->width, zb[s],
+				   pattern[s]);
+	seq_printf(m, "full: %ux%u written in %lld us, %u of %zu samples differ\n",
+		   t->width, t->height, write_us, full_bad, samples);
+	/* The odd rectangle's words, read from a shifted place in the pattern
+	 * buffer (stride = the target width) so they differ from what lies
+	 * there now. */
+	t0 = ktime_get();
+	ret = wc_zs_write_locked(wc, 37, 51, 301, 263,
+				 pattern + 7 * t->width + 3, t->width);
+	write_us = ktime_us_delta(ktime_get(), t0);
+	if (!ret)
+		ret = wc_depth_readback_locked(wc, 0, 0, t->width, t->height,
+					       zb);
+	if (ret) {
+		seq_printf(m, "rectangle write/readback failed (%d)\n", ret);
+		goto out;
+	}
+	for (i = 0; i < t->height; i++) {
+		for (j = 0; j < t->width; j++) {
+			bool in = j >= 37 && j < 37 + 301 &&
+				  i >= 51 && i < 51 + 263;
+			u32 want = in ?
+				pattern[(size_t)(i - 51 + 7) * t->width +
+					j - 37 + 3] :
+				pattern[(size_t)i * t->width + j];
+
+			if (zb[(size_t)i * t->width + j] != want &&
+			    rect_bad++ < 3)
+				seq_printf(m, "  rect: (%u,%u) %08x, want %08x (%s)\n",
+					   j, i, zb[(size_t)i * t->width + j],
+					   want, in ? "inside" : "outside");
+		}
+	}
+	seq_printf(m, "rect: 301x263 at (37,51) written in %lld us, %u of %zu samples wrong\n",
+		   write_us, rect_bad, samples);
+	seq_printf(m, "%s: the ZS_WRITE walk, full target and odd rectangle\n",
+		   !full_bad && !rect_bad ? "WALK PASS" : "WALK FAIL");
 	ret = 0;
 out:
+	kvfree(pattern);
 	kvfree(client);
 	kvfree(ca);
 	kvfree(cb);

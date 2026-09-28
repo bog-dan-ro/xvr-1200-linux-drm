@@ -401,6 +401,16 @@ module_param_named(texcopy_probe, param_texcopy_probe, int, 0444);
 MODULE_PARM_DESC(texcopy_probe,
 	"1=allow the framebuffer-to-texture copy probe at debugfs wildcat_texcopy_probe; 0=refuse (default). It writes only its own texture allocation, but it does submit an unproven command packet to the engine.");
 
+/*
+ * ABI 1.69 ZS_WRITE.  On by default; 0 withdraws the ioctl and its feature
+ * bit, so a client keeps its old latch behaviour (the software copy stays
+ * authoritative) without a rebuild.
+ */
+static bool param_zs_write = true;
+module_param_named(zs_write, param_zs_write, bool, 0644);
+MODULE_PARM_DESC(zs_write,
+	"1=serve DRM_IOCTL_WILDCAT_ZS_WRITE, the host depth write (default); 0=refuse it and withdraw DRM_WILDCAT_FEATURE_ZS_WRITE");
+
 static int param_zswrite_probe;
 module_param_named(zswrite_probe, param_zswrite_probe, int, 0444);
 MODULE_PARM_DESC(zswrite_probe,
@@ -654,6 +664,9 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		if (wc->truecolor && wc->fb && wc->context3d.target.valid)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK |
 					  DRM_WILDCAT_FEATURE_COPYPIXELS;
+		if (READ_ONCE(param_zs_write) && wc->ucode_resident[2] == 12 &&
+		    wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units)
+			info->features |= DRM_WILDCAT_FEATURE_ZS_WRITE;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
 		info->tex_pool_bytes = (u64)wc->tex.total_blocks <<
@@ -6090,6 +6103,90 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	return ret;
 }
 
+/*
+ * ABI 1.69.  Write host depth words into the selected target's depth plane:
+ * READBACK_DEPTH's inverse, in its encoding and coordinates, and gated like
+ * the other writes into a target (COPY): the caller must be allowed to draw
+ * into the target it selects, and a render node only into its own.
+ */
+static int wildcat_zs_write_ioctl(struct drm_device *dev, void *data,
+				  struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_zs_write *a = data;
+	u32 stride, row_bytes, y;
+	u32 *depth;
+	int ret;
+
+	if (a->size != sizeof(*a) || a->flags != DRM_WILDCAT_ZS_WRITE_DEPTH ||
+	    a->pad0)
+		return -EINVAL;
+	if (!a->width || !a->height || a->width > 0x10000 ||
+	    a->height > 0x10000)
+		return -EINVAL;
+	if (!READ_ONCE(param_zs_write))
+		return -EOPNOTSUPP;
+	stride = a->stride ? a->stride : a->width * 4;
+	row_bytes = a->width * 4;
+	if (stride < row_bytes || !a->data ||
+	    a->data_size < (u64)stride * (a->height - 1) + row_bytes)
+		return -EINVAL;
+
+	depth = kvmalloc_array(a->height, row_bytes, GFP_KERNEL);
+	if (!depth)
+		return -ENOMEM;
+	for (y = 0; y < a->height; y++) {
+		if (copy_from_user(depth + (size_t)y * a->width,
+				   u64_to_user_ptr(a->data + (u64)y * stride),
+				   row_bytes)) {
+			kvfree(depth);
+			return -EFAULT;
+		}
+	}
+
+	mutex_lock(&wc->dma_mutex);
+	if (!wc_3d_display_write_allowed_locked(wc, file)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (wc->scanout_lease.active &&
+	    wc->scanout_lease.producer == file &&
+	    wc->scanout_lease.state == WC_SCANOUT_FRAME_READY) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = wc_3d_select_target_locked(wc, file);
+	if (ret)
+		goto out;
+	if (!wc->context3d.target.valid ||
+	    (wc->context3d.target.explicit_base &&
+	     wc->context3d.target_owner != file)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (a->x >= wc->context3d.target.width ||
+	    a->y >= wc->context3d.target.height ||
+	    a->width > wc->context3d.target.width - a->x ||
+	    a->height > wc->context3d.target.height - a->y) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* An armed depth tag would expand over the written samples later. */
+	wc_3d_fastclear_retire_locked(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_zs_write_locked(wc, a->x, a->y, a->width, a->height, depth,
+				 a->width);
+out:
+	mutex_unlock(&wc->dma_mutex);
+	kvfree(depth);
+	return ret;
+}
+
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
@@ -6121,6 +6218,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_COPY, wildcat_copy_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT_ZS_WRITE, wildcat_zs_write_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_FB_TRANSFER, wildcat_fb_transfer_ioctl,
 			  DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TARGET, wildcat_target_ioctl, DRM_AUTH),

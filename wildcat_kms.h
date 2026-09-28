@@ -1224,6 +1224,11 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
  * swapped in and out, checked against a full depth readback.  Behind
  * zswrite_probe=1 and a named debugfs read; caller holds dma_mutex. */
 int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc);
+/* ABI 1.69: host depth words into the selected target's depth plane, in the
+ * depth readback's layout and encoding.  Caller holds dma_mutex, has retired
+ * any fast-clear tag and drained the ring; complete when it returns. */
+int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
+		       u32 height, const u32 *depth, u32 stride);
 /* ABI 1.45: one in-framebuffer rectangle copy through the ordered engine
  * FIFO (the ICDCopyPixels frame); coordinates are top-origin device rows.
  * Caller holds dma_mutex, has retired any fast-clear tag and drained the

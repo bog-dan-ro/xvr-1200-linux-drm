@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	68	/* ABI 1.68: the GL_ADD texture environment.
+#define DRM_WILDCAT_ABI_MINOR	69	/* ABI 1.69: host depth words back into the
+					 * depth plane (DRM_IOCTL_WILDCAT_ZS_WRITE).
+					 * 1.68: the GL_ADD texture environment.
 					 * 1.67: TEX_UPLOAD may load a band of
 					 * rows of a 2D map (struct drm_wildcat_texture
 					 * y/rows).  1.66: a texture may be a window-system
@@ -657,6 +659,12 @@
  * new command or register.  See docs/11-textures.md section 11.10.2.
  */
 #define DRM_WILDCAT_FEATURE_TEXENV_ADD			(1ULL << 51)
+/*
+ * ABI 1.69: DRM_IOCTL_WILDCAT_ZS_WRITE.  Advertised only while the kernel can
+ * make the image-conversion microcode resident (docs/10-fragment-pipeline.md
+ * section 10.5.4).
+ */
+#define DRM_WILDCAT_FEATURE_ZS_WRITE			(1ULL << 52)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1811,6 +1819,46 @@ struct drm_wildcat_readback {
 #define DRM_IOCTL_WILDCAT_READBACK \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_READBACK, \
 		 struct drm_wildcat_readback)
+
+/*
+ * Write host depth words into the selected render target's depth plane
+ * (ABI 1.69, DRM_WILDCAT_FEATURE_ZS_WRITE): the inverse of
+ * DRM_IOCTL_WILDCAT_READBACK with DRM_WILDCAT_READBACK_DEPTH, in the same
+ * encoding, so a readback handed straight back writes the plane unchanged.
+ *
+ * This is how a client hands depth back to the engine after drawing in
+ * software: nothing else writes host depth.  The kernel builds every word --
+ * the vendor's glDrawPixels(GL_DEPTH_COMPONENT, GL_UNSIGNED_INT) at unit zoom,
+ * depth test ALWAYS with writes on, colour planes masked -- and swaps the
+ * image-conversion microcode in and back out around it.
+ *
+ * `data` holds height rows of width native-endian __u32 samples, packed at
+ * `stride` bytes per row (0 = width*4), top row first; each sample is the raw
+ * 24-significant-bit depth word (the maximum is 0xffffff00; the low byte is
+ * ignored by the plane).  x/y is the rectangle's top-left corner in the same
+ * top-origin coordinates READBACK takes.  Ordered strictly behind every queued
+ * draw, and complete when the ioctl returns.  Stencil is not written, and
+ * flags must be DRM_WILDCAT_ZS_WRITE_DEPTH.
+ */
+#define DRM_WILDCAT_ZS_WRITE_DEPTH	(1u << 0)
+
+struct drm_wildcat_zs_write {
+	__u32 size;		/* = sizeof(struct drm_wildcat_zs_write) */
+	__u32 flags;		/* DRM_WILDCAT_ZS_WRITE_DEPTH */
+	__u32 x;		/* destination rectangle, in pixels */
+	__u32 y;
+	__u32 width;
+	__u32 height;
+	__u32 stride;		/* source bytes per row; 0 = width*4 */
+	__u32 pad0;		/* must be 0 */
+	__u64 data;		/* in: height*stride bytes */
+	__u64 data_size;	/* bytes available at `data` */
+};
+
+#define DRM_WILDCAT_ZS_WRITE	0x14
+#define DRM_IOCTL_WILDCAT_ZS_WRITE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_ZS_WRITE, \
+		struct drm_wildcat_zs_write)
 
 /*
  * Copy a rectangle of the bound 3D colour target onto itself through the

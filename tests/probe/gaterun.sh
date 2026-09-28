@@ -13,6 +13,7 @@
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
+#   4a X down  -> wczswrite                    ABI 1.69 depth write, unless ZSWRITE=0
 #   4b X down  -> wcwaylandgl                  render-node pixel gate
 #   4c X down  -> B.QS at 1080p + Quake III/II fullscreen/mode-change gate
 #   4e X down  -> B.QS at 1080p + Quake II/III in 640x480 WINDOWS (composited,
@@ -247,6 +248,24 @@ if [ "${SCENE:-1}" = "1" ]; then
 	/root/wildcat/wc3dscene $SCENE_ARGS > /tmp/gate_scene_$TAG.log 2>&1 || true
 	grep -aE "^  MEDIAN|^  rep " /tmp/gate_scene_$TAG.log ||
 		echo "### wc3dscene produced no result line -- see /tmp/gate_scene_$TAG.log"
+fi
+
+# ABI 1.69 ZS_WRITE, also X down (it needs DRM master): the host depth write
+# checked against the depth readback on the display target and on an offscreen
+# one, the readback -> write -> readback identity the Mesa push-back relies on,
+# and its refusals.
+if [ "${ZSWRITE:-1}" = "1" ]; then
+	x_down
+	echo
+	echo "### wczswrite (X down, direct ioctl)"
+	log=/tmp/gate_wczswrite_$TAG.log
+	if ! /root/wildcat/probe/wczswrite >"$log" 2>&1 ||
+	   ! grep -q "^PASS: 0 failure(s)" "$log"; then
+		echo "### GATE FAILED: wczswrite -- see $log"
+		grep -a "^FAIL" "$log" | head -8
+		exit 1
+	fi
+	tail -1 "$log"
 fi
 
 # The accelerated Wayland client, also X down: the compositor takes KMS.  This
