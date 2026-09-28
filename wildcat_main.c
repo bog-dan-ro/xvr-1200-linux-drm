@@ -4278,6 +4278,11 @@ module_param_named(tex_alloc_high, param_tex_alloc_high, int, 0644);
 /* ABI 1.54 bank alternation for mip levels; 0 = pack low as before (A/B). */
 int param_tex_level_bank = 1;
 module_param_named(tex_level_bank, param_tex_level_bank, int, 0644);
+/* 0 = a map never crosses the texture bank boundary (default); 1 = the old
+ * boundary-blind best fit, for an A/B (docs/11-textures.md section 11.3.3). */
+int param_tex_allow_straddle;
+module_param_named(tex_allow_straddle, param_tex_allow_straddle, int, 0644);
+MODULE_PARM_DESC(tex_allow_straddle, "0=never place a texture across the bank boundary (default), 1=the old boundary-blind fit (A/B only)");
 MODULE_PARM_DESC(tex_level_bank, "1=consecutive mip levels alternate texture banks (default, ABI 1.54), 0=pack low");
 MODULE_PARM_DESC(tex_alloc_high, "1=carve allocations from the top of texture memory (diagnostic: forces bank-1 addresses), 0=pack low (default)");
 
@@ -4452,10 +4457,91 @@ static void wc_mem_info_unregister(struct pci_dev *pdev,
  * allocation is carved off its TOP.  It remains useful for forcing bank-1 test
  * coverage; ordinary allocation packs bank 0 before bank 1.
  */
+/*
+ * Carve `blocks` from the part of the free list that lies in texture bank
+ * `bank`, best fit, never crossing the bank boundary.  The two banks are
+ * separately addressed -- bank 1 is bit 31 plus an offset that restarts at 0
+ * (wc_tex_encode_address) -- so a map that starts in bank 0 and runs past its
+ * end has no valid encoding for its tail.
+ */
+static int wc_tex_pool_take_in_bank(struct wildcat_device *wc, u32 blocks,
+				    int bank, u32 *out_addr)
+{
+	const u32 need = blocks * WC_TEX_BLOCK_ADDRS;
+	struct wc_tex_extent *e, *best = NULL, *right = NULL;
+	u32 best_len = 0, best_start = 0, lo, hi, start, end;
+
+	list_for_each_entry(e, &wc->tex.free, link) {
+		u32 elo = e->address;
+		u32 ehi = e->address + e->blocks * WC_TEX_BLOCK_ADDRS;
+		u32 wlo = bank ? max(elo, wc->tex_wrap_bit) : elo;
+		u32 whi = bank ? ehi : min(ehi, wc->tex_wrap_bit);
+
+		if (whi <= wlo || whi - wlo < need)
+			continue;
+		if (!best || whi - wlo < best_len) {
+			best = e;
+			best_len = whi - wlo;
+			best_start = wlo;
+		}
+	}
+	if (!best)
+		return -ENOSPC;
+
+	lo = best->address;
+	hi = lo + best->blocks * WC_TEX_BLOCK_ADDRS;
+	start = best_start;
+	end = start + need;
+	if (start != lo && end != hi) {
+		right = kzalloc(sizeof(*right), GFP_KERNEL);
+		if (!right)
+			return -ENOMEM;
+		right->address = end;
+		right->blocks = (hi - end) / WC_TEX_BLOCK_ADDRS;
+	}
+	if (start == lo && end == hi) {
+		list_del(&best->link);
+		kfree(best);
+	} else if (start == lo) {
+		best->address = end;
+		best->blocks -= blocks;
+	} else if (end == hi) {
+		best->blocks -= blocks;
+	} else {
+		best->blocks = (start - lo) / WC_TEX_BLOCK_ADDRS;
+		list_add(&right->link, &best->link);
+	}
+	*out_addr = start;
+	return 0;
+}
+
+/* The block the plain best fit below would pick, or NULL: read-only. */
+static struct wc_tex_extent *wc_tex_pool_plain_fit(struct wildcat_device *wc,
+						   u32 blocks)
+{
+	struct wc_tex_extent *e, *best = NULL;
+
+	list_for_each_entry(e, &wc->tex.free, link)
+		if (e->blocks >= blocks &&
+		    (!best || (param_tex_alloc_high ? e->blocks <= best->blocks
+						    : e->blocks < best->blocks)))
+			best = e;
+	return best;
+}
+
+static void wc_tex_pool_note_used(struct wildcat_device *wc, u32 blocks)
+{
+	wc->tex.free_blocks -= blocks;
+	if (wc->tex.total_blocks - wc->tex.free_blocks > wc->tex.peak_used_blocks)
+		wc->tex.peak_used_blocks =
+			wc->tex.total_blocks - wc->tex.free_blocks;
+}
+
 static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks,
 			    int prefer_bank, u32 *out_addr)
 {
-	struct wc_tex_extent *e, *best = NULL;
+	struct wc_tex_extent *best;
+	int ret;
 
 	if (!blocks || blocks > wc->tex.free_blocks)
 		return -ENOSPC;
@@ -4465,73 +4551,55 @@ static int wc_tex_pool_take(struct wildcat_device *wc, u32 blocks,
 	 * from two banks -- the vendor's own placement rule
 	 * (C3TexAllocateBlock@00027094 prefers a block whose masked address
 	 * differs from the previous level's).  Best fit within the preferred
-	 * bank's part of each free extent, carving from the bank boundary when
-	 * the extent straddles it (the list stays address-ordered: the
-	 * right-hand remainder goes in after the left).  No room in that bank:
-	 * fall through to the plain packed-low fit below.
+	 * bank; then within the other one.
+	 *
+	 * Never the plain fit below with two banks.  It ignores the boundary,
+	 * so once bank 0 is full of level-0 maps it can hand a large map -- an
+	 * 8 MiB 2048x1024 snapshot -- an extent running from the end of bank 0
+	 * into bank 1: a map whose tail has no address (docs/11-textures.md
+	 * section 11.2.4).  tex_allow_straddle=1 restores the old fit for an A/B.
 	 */
-	if (prefer_bank >= 0 && wc->tex_wrap_bit && !param_tex_alloc_high) {
-		const u32 need = blocks * WC_TEX_BLOCK_ADDRS;
-		u32 best_len = 0, best_start = 0;
+	if (wc->tex_wrap_bit && !param_tex_alloc_high &&
+	    !READ_ONCE(param_tex_allow_straddle)) {
+		int first = prefer_bank >= 0 ? prefer_bank : 0;
 
-		list_for_each_entry(e, &wc->tex.free, link) {
-			u32 lo = e->address;
-			u32 hi = e->address + e->blocks * WC_TEX_BLOCK_ADDRS;
-			u32 wlo = prefer_bank ? max(lo, wc->tex_wrap_bit) : lo;
-			u32 whi = prefer_bank ? hi : min(hi, wc->tex_wrap_bit);
-
-			if (whi <= wlo || whi - wlo < need)
-				continue;
-			if (!best || whi - wlo < best_len) {
-				best = e;
-				best_len = whi - wlo;
-				best_start = wlo;
-			}
-		}
-		if (best) {
-			u32 lo = best->address;
-			u32 hi = lo + best->blocks * WC_TEX_BLOCK_ADDRS;
-			u32 start = best_start, end = start + need;
-			struct wc_tex_extent *right = NULL;
-
-			if (start != lo && end != hi) {
-				right = kzalloc(sizeof(*right), GFP_KERNEL);
-				if (!right)
-					goto plain;
-				right->address = end;
-				right->blocks = (hi - end) / WC_TEX_BLOCK_ADDRS;
-			}
-			if (start == lo && end == hi) {
-				list_del(&best->link);
-				kfree(best);
-			} else if (start == lo) {
-				best->address = end;
-				best->blocks -= blocks;
-			} else if (end == hi) {
-				best->blocks -= blocks;
-			} else {
-				best->blocks = (start - lo) / WC_TEX_BLOCK_ADDRS;
-				list_add(&right->link, &best->link);
-			}
-			*out_addr = start;
-			wc->tex.free_blocks -= blocks;
-			wc->tex.bank_placed++;
-			if (wc->tex.total_blocks - wc->tex.free_blocks >
-			    wc->tex.peak_used_blocks)
-				wc->tex.peak_used_blocks =
-					wc->tex.total_blocks - wc->tex.free_blocks;
+		ret = wc_tex_pool_take_in_bank(wc, blocks, first, out_addr);
+		if (!ret) {
+			if (prefer_bank >= 0)
+				wc->tex.bank_placed++;
+			wc_tex_pool_note_used(wc, blocks);
 			return 0;
 		}
+		if (ret != -ENOSPC)
+			return ret;
+		best = wc_tex_pool_plain_fit(wc, blocks);
+		if (best && best->address < wc->tex_wrap_bit &&
+		    best->address + blocks * WC_TEX_BLOCK_ADDRS > wc->tex_wrap_bit) {
+			/* Ordinary placement, not a fault: a full pool does it
+			 * (Piglit's texsubimage fills both banks).  Counted in
+			 * wildcat_state; a log line would read as a warning. */
+			wc->tex.straddles_avoided++;
+			pr_debug("wildcat_kms: a %u-block texture would have straddled the bank boundary at %#x (extent %#x+%u blocks); placing it in bank %d\n",
+				 blocks, wc->tex_wrap_bit, best->address,
+				 best->blocks, !first);
+		}
+		ret = wc_tex_pool_take_in_bank(wc, blocks, !first, out_addr);
+		if (!ret) {
+			wc_tex_pool_note_used(wc, blocks);
+			return 0;
+		}
+		return ret;
 	}
-plain:
-	best = NULL;
-	list_for_each_entry(e, &wc->tex.free, link)
-		if (e->blocks >= blocks &&
-		    (!best || (param_tex_alloc_high ? e->blocks <= best->blocks
-						    : e->blocks < best->blocks)))
-			best = e;
+
+	best = wc_tex_pool_plain_fit(wc, blocks);
 	if (!best)
 		return -ENOSPC;
+	if (wc->tex_wrap_bit && best->address < wc->tex_wrap_bit &&
+	    best->address + blocks * WC_TEX_BLOCK_ADDRS > wc->tex_wrap_bit) {
+		wc->tex.straddles_allowed++;
+		pr_err_ratelimited("wildcat_kms: tex_allow_straddle: a %u-block texture STRADDLES the bank boundary at %#x (extent %#x+%u blocks)\n",
+				   blocks, wc->tex_wrap_bit, best->address, best->blocks);
+	}
 
 	if (param_tex_alloc_high) {
 		*out_addr = best->address +
@@ -4551,10 +4619,7 @@ plain:
 			best->blocks -= blocks;
 		}
 	}
-	wc->tex.free_blocks -= blocks;
-	if (wc->tex.total_blocks - wc->tex.free_blocks > wc->tex.peak_used_blocks)
-		wc->tex.peak_used_blocks =
-			wc->tex.total_blocks - wc->tex.free_blocks;
+	wc_tex_pool_note_used(wc, blocks);
 	return 0;
 }
 
@@ -6363,7 +6428,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   "thermal_irq       %s, OS leaf %s, irqs %u, spurious %u, re-arms %u, pending %s\n",
 		   wc->thermal_irq_stormed ? "GIVEN UP (group held by another leaf)" :
 		   wc->thermal_irq_armed ? "armed" : "off",
+		   /* Never an MMIO read on a wedged card: on sparc64 it can be a
+		    * panic, and this file is read by scripts that outlive a wedge. */
 		   wc->thermal_sensor_present && wc->regs &&
+		   !wc_engine_is_wedged(wc) &&
 		   (readl(wc->regs + WC_I2C_SENSOR) & WC_I2C_SENSOR_OS) ?
 			"ASSERTED" : "clear",
 		   wc->thermal_irqs, wc->thermal_irq_spurious,
@@ -6443,6 +6511,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->tex_ring_uploads, wc->tex.bank_placed);
 	seq_printf(m, "tex_orphans       %u snapshots kept for a buffer their owner let go\n",
 		   wc->tex.orphans);
+	seq_printf(m, "tex_straddles     %u avoided, %u allowed (tex_allow_straddle)\n",
+		   wc->tex.straddles_avoided, wc->tex.straddles_allowed);
 	return 0;
 }
 

@@ -337,6 +337,11 @@ struct wc_tex_pool {
 	u32 num_allocs;
 	u32 peak_used_blocks;	/* high-water, for the residency report */
 	u32 orphans;		/* ABI 1.66 snapshots kept for their buffer */
+	/* Maps the boundary-blind fit would have placed across the texture bank
+	 * boundary: refused and placed in the other bank, or allowed under
+	 * tex_allow_straddle=1. */
+	u32 straddles_avoided;
+	u32 straddles_allowed;
 	struct list_head allocs;	/* struct wc_tex_alloc */
 	struct list_head free;		/* struct wc_tex_extent, address order */
 	/*
@@ -1095,6 +1100,19 @@ struct wc_tex_alloc *wc_gem_snapshot(struct drm_gem_object *obj);
 void wc_gem_set_snapshot(struct drm_gem_object *obj, struct wc_tex_alloc *al);
 void wc_snapshot_gem_free(struct wildcat_device *wc, struct drm_gem_object *obj);
 void wc_snapshot_reap_worker(struct work_struct *work);
+/*
+ * The widest texture an engine copy (TEXCOPY, SNAPSHOT COPY) may write.  A
+ * stopgap with its cause open: copying a game's frames from a composited
+ * window wider than 1024 into the 2048-wide texture it needs wedged the engine
+ * or panicked the host within seconds, reproducibly, while the same game
+ * through the CPU path, and a plain client through the same copies, ran clean.
+ * The vendor's copy has no width limit (docs/11-textures.md section 11.14.6).
+ * A wider copy is -E2BIG, returned once the source is known to be a render
+ * target, so a compositor knows the staged buffer is a target's and orients
+ * it as one.
+ */
+#define WC_ENGINE_COPY_MAX_WIDTH	1024u
+
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			struct drm_gem_object *obj, u32 *out_grants);
 int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,

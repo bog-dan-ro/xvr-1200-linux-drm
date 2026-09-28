@@ -842,6 +842,11 @@ struct drm_wildcat_render_target {
  * scanout-lease frame (including the retained first fallback image) is already
  * independently persistent and remains copyable through its lease object.
  *
+ * A texture wider than 1024 texels is E2BIG, a stopgap: copying a game's
+ * frames into one wedged the engine (docs/11-textures.md section 11.14.6).
+ * It is returned only once the source is known to be a render target, so the
+ * consumer treats it like EBUSY: the staged buffer is the frame.
+ *
  * `src_gem_handle` is a handle in the CALLER's table, naming a GEM object the
  * producer attached its target to; possession of it is the grant, exactly as
  * for a dma-buf.  `dst_address` must be a texture this file allocated -- a file
@@ -963,8 +968,9 @@ struct drm_wildcat_scanout_lease {
  *           TEXCOPY produces.  Synchronous: complete when the ioctl returns.
  *           Returns in `grants` how many other files may sample the snapshot.
  *           ENOENT without a snapshot, EACCES when the caller does not own it,
- *           EBUSY when the caller's target is not the bound one.  Neither sets
- *           nor consumes the FRAME token.
+ *           EBUSY when the caller's target is not the bound one, E2BIG when
+ *           the snapshot is wider than 1024 texels (the TEXCOPY stopgap
+ *           above).  Neither sets nor consumes the FRAME token.
  *   INVALIDATE  the owner declares that its snapshot of `gem_handle` does not
  *           hold the buffer's current frame.
  *

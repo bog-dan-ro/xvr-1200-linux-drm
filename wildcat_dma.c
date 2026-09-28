@@ -4911,6 +4911,8 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		return -EINVAL;
 	if (dst_x + w > tex_w || dst_y + h > tex_h)
 		return -EINVAL;
+	if (tex_w > WC_ENGINE_COPY_MAX_WIDTH)
+		return -E2BIG;
 
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->dma_stopping)) {
@@ -5076,6 +5078,10 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 	if (al->owner != file) {
 		al = NULL;
 		ret = -EACCES;
+		goto out;
+	}
+	if (al->width > WC_ENGINE_COPY_MAX_WIDTH) {
+		ret = -E2BIG;
 		goto out;
 	}
 	if (!wc->bound_render_target || wc->bound_render_target->owner != file ||
