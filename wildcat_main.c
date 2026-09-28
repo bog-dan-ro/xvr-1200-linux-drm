@@ -401,6 +401,11 @@ module_param_named(texcopy_probe, param_texcopy_probe, int, 0444);
 MODULE_PARM_DESC(texcopy_probe,
 	"1=allow the framebuffer-to-texture copy probe at debugfs wildcat_texcopy_probe; 0=refuse (default). It writes only its own texture allocation, but it does submit an unproven command packet to the engine.");
 
+static int param_zswrite_probe;
+module_param_named(zswrite_probe, param_zswrite_probe, int, 0444);
+MODULE_PARM_DESC(zswrite_probe,
+	"1=allow the depth-write probe at debugfs wildcat_zswrite_probe; 0=refuse (default). It clears the display target's depth plane and swaps Tomcat overlay microcode at run time, which no other path does yet.");
+
 int param_msaa_probe;
 module_param_named(msaa_probe, param_msaa_probe, int, 0444);
 MODULE_PARM_DESC(msaa_probe,
@@ -6964,6 +6969,20 @@ static int wildcat_debugfs_texcopy_probe(struct seq_file *m, void *unused)
 	return ret;
 }
 
+static int wildcat_debugfs_zswrite_probe(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	int ret;
+
+	if (!READ_ONCE(param_zswrite_probe))
+		return -EPERM;
+	mutex_lock(&wc->dma_mutex);
+	ret = wc_zswrite_probe_run(m, wc);
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
+}
+
 static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
@@ -7267,6 +7286,7 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
 	{ "wildcat_msaa_probe", wildcat_debugfs_msaa_probe, 0 },
 	{ "wildcat_texcopy_probe", wildcat_debugfs_texcopy_probe, 0 },
+	{ "wildcat_zswrite_probe", wildcat_debugfs_zswrite_probe, 0 },
 	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
 	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
 	{ "wildcat_recover", wildcat_debugfs_recover, 0 },

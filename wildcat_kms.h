@@ -87,6 +87,7 @@
 #include "wildcat_drm.h"
 #include "wildcat_3d_bootstrap.h"
 #include "wildcat_texcopy_probe.h"
+#include "wildcat_zs_write.h"
 #include "wildcat_scanout.h"
 
 struct drm_gem_object *wc_gem_create_object(struct drm_device *dev, size_t size);
@@ -1219,6 +1220,10 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
  * debugfs read; caller holds dma_mutex and owns the texture allocation. */
 int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 			 u32 address, u32 tex_w, u32 tex_h);
+/* The depth-write lab probe: the depth DrawPixels stream with its overlay
+ * swapped in and out, checked against a full depth readback.  Behind
+ * zswrite_probe=1 and a named debugfs read; caller holds dma_mutex. */
+int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc);
 /* ABI 1.45: one in-framebuffer rectangle copy through the ordered engine
  * FIFO (the ICDCopyPixels frame); coordinates are top-origin device rows.
  * Caller holds dma_mutex, has retired any fast-clear tag and drained the

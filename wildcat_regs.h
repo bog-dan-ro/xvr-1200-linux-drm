@@ -413,6 +413,9 @@
 #define WC_PY_GRFSTAT		0x3014
 #define WC_GRFSTAT_IN_MASK	0x3ffu
 #define WC_GRFSTAT_IN_EMPTY	0x100u
+/* The ladder's third rung, polled set on the same register before a runtime
+ * overlay load (TCProcessRequestBuffer@00033f2f).  No name in either binary. */
+#define WC_GRFSTAT_LADDER	0x8000u
 /*
  * The vendor drain ladder's LAST rung, reg[0x1004] in the RHEL3 kernel's
  * index space = BAR offset 0x4010: bit 2 set = idle.  Probe-read twice on

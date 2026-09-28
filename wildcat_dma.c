@@ -7256,6 +7256,380 @@ out:
 	return ret;
 }
 
+/*
+ * Replace the overlay resident in a Tomcat code slot at run time, as
+ * TCProcessRequestBuffer@00033f2f does for a request's segment list: every
+ * DMA complete, then the drain ladder -- the input FIFO at its empty
+ * baseline, GRFSTAT bit 15, the TC_STAT idle bit -- and only then the code,
+ * behind the processor-select words and one load frame.  Unlike the cold load
+ * (wc_ucode_send_segment) no init commands and no JFB tail follow: the vendor
+ * sends none at run time.  `spins` receives the polls each rung took.
+ *
+ * Caller holds dma_mutex and has drained the ring.
+ */
+#define WC_UCODE_SWAP_POLLS	100000u		/* 1 us each: 100 ms per rung */
+
+static int wc_ucode_swap_segment_locked(struct wildcat_device *wc, u32 id,
+					u32 spins[3])
+{
+	const struct wc_ucode_segment *s;
+	__le32 *b = wc->dmabuf;
+	u32 bytes, i;
+	int ret;
+
+	spins[0] = spins[1] = spins[2] = 0;
+	if (wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY ||
+	    id >= WC_UCODE_SEGMENT_COUNT)
+		return -EINVAL;
+	s = &wc->ucode_segments[id];
+	if (!s->code || !s->units || s->units > 0xfff ||
+	    (s->type != 1 && s->type != 2))
+		return -EINVAL;
+	if (wc->ucode_resident[s->type] == id)
+		return 0;
+	bytes = 3 * sizeof(*b) + s->units * 32;
+	if (bytes > WC_DMABUF_SIZE)
+		return -E2BIG;
+
+	for (i = 0; i < WC_UCODE_SWAP_POLLS; i++) {
+		if ((readl(wc->regs + WC_PY_GRFSTAT) & WC_GRFSTAT_IN_MASK) ==
+		    WC_GRFSTAT_IN_EMPTY)
+			break;
+		udelay(1);
+	}
+	spins[0] = i;
+	if (i == WC_UCODE_SWAP_POLLS)
+		return -ETIMEDOUT;
+	for (i = 0; i < WC_UCODE_SWAP_POLLS; i++) {
+		if (readl(wc->regs + WC_PY_GRFSTAT) & WC_GRFSTAT_LADDER)
+			break;
+		udelay(1);
+	}
+	spins[1] = i;
+	if (i == WC_UCODE_SWAP_POLLS)
+		return -ETIMEDOUT;
+	for (i = 0; i < WC_UCODE_SWAP_POLLS; i++) {
+		if (readl(wc->regs + WC_TC_STAT) & WC_TC_STAT_IDLE)
+			break;
+		udelay(1);
+	}
+	spins[2] = i;
+	if (i == WC_UCODE_SWAP_POLLS)
+		return -ETIMEDOUT;
+
+	b[0] = cpu_to_le32(WC_TC_LOAD_WCS_SYNC);
+	b[1] = 0;
+	b[2] = cpu_to_le32(0xa0000000u | s->units | (s->addr << 12));
+	memcpy(&b[3], s->code, s->units * 32);	/* LE file bytes, raw */
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, bytes, WC_TBUS_FIFO, 0);
+	if (!ret)
+		wc->ucode_resident[s->type] = id;
+	return ret;
+}
+
+/*
+ * The depth-write lab probe: the first hardware run of the depth DrawPixels
+ * stream (wildcat_zs_write.h).  Clears depth to a known value, swaps overlay
+ * segment 9 in, writes a 16x16 ramp, swaps the ordinary group-B segment back
+ * and reads the WHOLE depth plane back, so a write that landed anywhere --
+ * shifted, scaled, flipped -- is found, and one that also touched other
+ * samples is caught.  Colour is read around the rectangle before and after:
+ * the stream masks the colour planes, and the raster colour it carries is a
+ * loud green so an unmasked write shows.  Finally an ordinary clear proves the
+ * engine still runs after the swap back.
+ *
+ * Each ramp word carries its own position -- row + 1 in bits 31:24, column + 1
+ * in bits 23:16, 0xa5 in bits 15:8, low byte 0 for a 24-bit plane -- so every
+ * written sample says where it came from, in either orientation.
+ *
+ * Behind zswrite_probe=1 and a named debugfs read, like the texcopy probe
+ * (docs/16-testing-and-instruments.md section 16.2.5).  Caller holds
+ * dma_mutex.
+ */
+#define WC_ZSW_MARK	0xa5u
+
+static u32 wc_zsw_ramp(u32 row, u32 column)
+{
+	return ((row + 1) << 24) | ((column + 1) << 16) | (WC_ZSW_MARK << 8);
+}
+
+static int wc_zsw_clear_depth_locked(struct wildcat_device *wc, u32 depth)
+{
+	u32 words;
+	bool first_use;
+	int ret;
+
+	ret = wc_3d_build_clear_locked(wc, wc->dmabuf,
+				       WC_DMABUF_SIZE / sizeof(__le32),
+				       WC3D_CLEAR_DEPTH, 0, depth, 0, false, 0,
+				       &words, &first_use);
+	if (ret)
+		return ret;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	wc->context3d.machine_3d = true;
+	wc_3d_state_queued_locked(wc, first_use, false, 0);
+	return wc_3d_render_finish_locked(wc);
+}
+
+int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc)
+{
+	const u32 x = 40, y = 24, w = 16, h = 16, margin = 8;
+	const u32 d0 = 0x33333300u, d1 = 0x77777700u;
+	const u32 raster_color = 0xff00ff00u;
+	const struct wc3d_target *t = &wc->context3d.target;
+	const u32 cx = x - margin, cy = y - margin;
+	const u32 cw = w + 2 * margin, ch = h + 2 * margin;
+	struct wc_texcopy_emit emit = { 0 };
+	struct wc3d_writer writer = { .emit_word = wc_texcopy_emit_le };
+	u32 *ramp = NULL, *zb = NULL, *cb = NULL, *ca = NULL;
+	__le32 *client = NULL;
+	size_t samples, s;
+	u32 words, spins[3], client_words, i, j;
+	u32 not_d0 = 0, changed = 0, hits = 0, exact = 0, flipped = 0;
+	u32 other = 0, inside_ok = 0, colour_diff = 0, post_bad = 0;
+	u32 min_i = U32_MAX, min_j = U32_MAX, max_i = 0, max_j = 0;
+	bool first_use, exec_table;
+	ktime_t t0;
+	s64 write_us;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc)) {
+		seq_puts(m, "engine wedged: refusing\n");
+		return -EIO;
+	}
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY) {
+		seq_puts(m, "no resident geometry microcode\n");
+		return -EOPNOTSUPP;
+	}
+	if (wc->ucode_resident[2] != 12 ||
+	    !wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units) {
+		seq_printf(m,
+			   "group-B slot holds segment %u, not 12 (overlays=0?): the restore target is undefined\n",
+			   wc->ucode_resident[2]);
+		return -EOPNOTSUPP;
+	}
+	if (!t->valid || t->explicit_base || x + w + margin > t->width ||
+	    y + h + margin > t->height) {
+		seq_puts(m, "needs the display 3D target, at least 64x48\n");
+		return -ENODEV;
+	}
+
+	samples = (size_t)t->width * t->height;
+	ramp = kvmalloc_array(w * h, sizeof(u32), GFP_KERNEL);
+	zb = kvmalloc_array(samples, sizeof(u32), GFP_KERNEL);
+	cb = kvmalloc_array(cw * ch, sizeof(u32), GFP_KERNEL);
+	ca = kvmalloc_array(cw * ch, sizeof(u32), GFP_KERNEL);
+	client = kvmalloc_array(wc3d_zs_write_words(w, h), sizeof(__le32),
+				GFP_KERNEL);
+	if (!ramp || !zb || !cb || !ca || !client) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < h; i++)
+		for (j = 0; j < w; j++)
+			ramp[i * w + j] = wc_zsw_ramp(i, j);
+
+	emit.dst = client;
+	writer.opaque = &emit;
+	writer.capacity = wc3d_zs_write_words(w, h);
+	if (wc3d_build_zs_write(&writer, t, x, y, w, h, ramp, 0,
+				raster_color) ||
+	    writer.count != emit.index) {
+		seq_puts(m, "stream builder refused the rectangle\n");
+		ret = -EINVAL;
+		goto out;
+	}
+	client_words = writer.count;
+	seq_printf(m, "target %ux%u, colour mode %08x; rect %ux%u at (%u,%u) top-origin, GL lower-left y %u\n",
+		   t->width, t->height, t->color_mode, w, h, x, y,
+		   t->height - y - h);
+	seq_printf(m, "stream: %u words (%u payload); overlay %u is %u units at %03x\n",
+		   client_words, w * h, WC3D_ZS_WRITE_OVERLAY,
+		   wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units,
+		   wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].addr);
+
+	ret = wc_3d_fastclear_retire_locked(wc);
+	if (ret) {
+		seq_printf(m, "fast-clear retire failed (%d)\n", ret);
+		goto out;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+
+	/* 1. The baseline, and the control that the readback sees it. */
+	ret = wc_zsw_clear_depth_locked(wc, d0);
+	if (ret) {
+		seq_printf(m, "baseline depth clear failed (%d)\n", ret);
+		goto out;
+	}
+	ret = wc_depth_readback_locked(wc, 0, 0, t->width, t->height, zb);
+	if (ret) {
+		seq_printf(m, "baseline depth readback failed (%d)\n", ret);
+		goto out;
+	}
+	for (s = 0; s < samples; s++)
+		if (zb[s] != d0)
+			not_d0++;
+	seq_printf(m, "control: after a clear to %08x, %u of %zu samples differ%s\n",
+		   d0, not_d0, samples,
+		   not_d0 ? " -- THE BASELINE IS NOT CLEAN" : "");
+	ret = wc_color_readback_locked(wc, cx, cy, cw, ch, cb);
+	if (ret) {
+		seq_printf(m, "colour readback (before) failed (%d)\n", ret);
+		goto out;
+	}
+
+	/* 2. The overlay in. */
+	ret = wc_ucode_swap_segment_locked(wc, WC3D_ZS_WRITE_OVERLAY, spins);
+	seq_printf(m, "swap 12 -> %u: %d (ladder polls %u/%u/%u)\n",
+		   WC3D_ZS_WRITE_OVERLAY, ret, spins[0], spins[1], spins[2]);
+	if (ret)
+		goto out;
+
+	/* 3. The write. */
+	ret = wc_3d_build_stream_locked(wc, wc->dmabuf,
+					WC_DMABUF_SIZE / sizeof(__le32),
+					(const u32 *)client, client_words, 0,
+					false, false, WC_TC_EXEC_TRI, &words,
+					&first_use, &exec_table);
+	if (ret) {
+		seq_printf(m, "stream wrap failed (%d)\n", ret);
+		goto restore;
+	}
+	t0 = ktime_get();
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (!ret) {
+		wc->context3d.machine_3d = true;
+		wc_3d_state_queued_locked(wc, first_use, exec_table,
+					  WC_TC_EXEC_TRI);
+		ret = wc_3d_render_finish_locked(wc);
+	}
+	write_us = ktime_us_delta(ktime_get(), t0);
+	seq_printf(m, "depth write: %d after %lld us\n", ret, write_us);
+	if (ret) {
+		if (wc_engine_is_wedged(wc)) {
+			seq_puts(m, "ENGINE WEDGED by the depth write: no restore attempted -- sync and reboot\n");
+			goto out;
+		}
+	}
+
+restore:
+	/* 4. The ordinary group-B segment back, whatever happened above. */
+	{
+		int restore_ret = wc_ucode_swap_segment_locked(wc, 12, spins);
+
+		seq_printf(m, "swap %u -> 12: %d (ladder polls %u/%u/%u)\n",
+			   WC3D_ZS_WRITE_OVERLAY, restore_ret, spins[0],
+			   spins[1], spins[2]);
+		if (!ret)
+			ret = restore_ret;
+	}
+	if (ret)
+		goto out;
+
+	/* 5. Where did it land? */
+	ret = wc_depth_readback_locked(wc, 0, 0, t->width, t->height, zb);
+	if (ret) {
+		seq_printf(m, "depth readback (after) failed (%d)\n", ret);
+		goto out;
+	}
+	for (i = 0; i < t->height; i++) {
+		for (j = 0; j < t->width; j++) {
+			u32 v = zb[(size_t)i * t->width + j];
+			u32 r1 = v >> 24, c1 = (v >> 16) & 0xff;
+
+			if (v == d0)
+				continue;
+			changed++;
+			min_i = min(min_i, i);
+			max_i = max(max_i, i);
+			min_j = min(min_j, j);
+			max_j = max(max_j, j);
+			if (((v >> 8) & 0xff) == WC_ZSW_MARK && !(v & 0xff) &&
+			    r1 >= 1 && r1 <= h && c1 >= 1 && c1 <= w) {
+				hits++;
+				if (j == x + c1 - 1 && i == y + r1 - 1)
+					exact++;
+				if (j == x + c1 - 1 && i == y + h - r1)
+					flipped++;
+			} else if (other++ < 6) {
+				seq_printf(m, "  unexpected %08x at (%u,%u)\n",
+					   v, j, i);
+			}
+		}
+	}
+	for (i = 0; i < h; i++)
+		for (j = 0; j < w; j++)
+			if (zb[(size_t)(y + i) * t->width + x + j] ==
+			    ramp[i * w + j])
+				inside_ok++;
+	seq_printf(m, "after: %u samples changed", changed);
+	if (changed)
+		seq_printf(m, ", bounding box (%u,%u)-(%u,%u) [the rect is (%u,%u)-(%u,%u)]",
+			   min_j, min_i, max_j, max_i, x, y, x + w - 1,
+			   y + h - 1);
+	seq_printf(m, "\n  %u carry a ramp word: %u at their own position, %u row-flipped; %u others\n",
+		   hits, exact, flipped, other);
+	seq_printf(m, "  rect corners: TL %08x TR %08x BL %08x BR %08x\n",
+		   zb[(size_t)y * t->width + x],
+		   zb[(size_t)y * t->width + x + w - 1],
+		   zb[(size_t)(y + h - 1) * t->width + x],
+		   zb[(size_t)(y + h - 1) * t->width + x + w - 1]);
+
+	ret = wc_color_readback_locked(wc, cx, cy, cw, ch, ca);
+	if (ret) {
+		seq_printf(m, "colour readback (after) failed (%d)\n", ret);
+		goto out;
+	}
+	for (s = 0; s < (size_t)cw * ch; s++)
+		if (ca[s] != cb[s] && colour_diff++ < 3)
+			seq_printf(m, "  colour changed at (%zu,%zu): %08x -> %08x\n",
+				   cx + s % cw, cy + s / cw, cb[s], ca[s]);
+	seq_printf(m, "colour: %u of %u samples around the rect changed\n",
+		   colour_diff, cw * ch);
+
+	/* 6. The engine after the swap back: an ordinary clear, read back. */
+	ret = wc_zsw_clear_depth_locked(wc, d1);
+	if (!ret)
+		ret = wc_depth_readback_locked(wc, cx, cy, cw, ch, ca);
+	if (ret) {
+		seq_printf(m, "post-swap clear/readback failed (%d)\n", ret);
+		goto out;
+	}
+	for (s = 0; s < (size_t)cw * ch; s++)
+		if (ca[s] != d1)
+			post_bad++;
+	seq_printf(m, "post: a clear to %08x after the swap back, %u of %u samples differ\n",
+		   d1, post_bad, cw * ch);
+
+	if (!not_d0 && inside_ok == w * h && changed == w * h && !colour_diff &&
+	    !post_bad)
+		seq_puts(m, "PASS: the ramp is exact, in place, top-origin, nothing else changed, colour untouched, the engine runs after the swap back\n");
+	else if (!not_d0 && flipped == w * h && changed == w * h)
+		seq_puts(m, "FAIL (orientation): the ramp landed exactly but row-flipped\n");
+	else
+		seq_puts(m, "FAIL: see the counts above\n");
+	ret = 0;
+out:
+	kvfree(client);
+	kvfree(ca);
+	kvfree(cb);
+	kvfree(zb);
+	kvfree(ramp);
+	return ret;
+}
+
 
 /*
  * ABI 1.45: one in-framebuffer rectangle copy -- the vendor's ICDCopyPixels
