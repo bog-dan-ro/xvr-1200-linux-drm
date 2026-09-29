@@ -4911,7 +4911,7 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		return -EINVAL;
 	if (dst_x + w > tex_w || dst_y + h > tex_h)
 		return -EINVAL;
-	if (tex_w > WC_ENGINE_COPY_MAX_WIDTH)
+	if (tex_w > wc_engine_copy_max_width())
 		return -E2BIG;
 
 	mutex_lock(&wc->dma_mutex);
@@ -5080,7 +5080,7 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EACCES;
 		goto out;
 	}
-	if (al->width > WC_ENGINE_COPY_MAX_WIDTH) {
+	if (al->width > wc_engine_copy_max_width()) {
 		ret = -E2BIG;
 		goto out;
 	}
@@ -7306,6 +7306,21 @@ out:
  * Caller holds dma_mutex and has drained the ring.
  */
 #define WC_UCODE_SWAP_POLLS	100000u		/* 1 us each: 100 ms per rung */
+
+/*
+ * LAB ONLY: the widest texture an engine copy may target (WC_ENGINE_COPY_MAX_WIDTH
+ * unless raised).  Raising it re-opens the wedge the stopgap closes -- run it
+ * only under nofbdev=1, with someone at the machine for a power cycle.
+ */
+static unsigned int param_engine_copy_max_width = WC_ENGINE_COPY_MAX_WIDTH;
+module_param_named(engine_copy_max_width, param_engine_copy_max_width, uint, 0644);
+MODULE_PARM_DESC(engine_copy_max_width,
+	"LAB: widest texture an engine copy may target (default 1024, the stopgap; wider can wedge or panic)");
+
+unsigned int wc_engine_copy_max_width(void)
+{
+	return READ_ONCE(param_engine_copy_max_width);
+}
 
 /*
  * Whether a depth write leaves segment 12 behind it.  Nothing this driver

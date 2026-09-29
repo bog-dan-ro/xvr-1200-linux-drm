@@ -1112,6 +1112,9 @@ void wc_snapshot_reap_worker(struct work_struct *work);
  * it as one.
  */
 #define WC_ENGINE_COPY_MAX_WIDTH	1024u
+/* The limit in force: WC_ENGINE_COPY_MAX_WIDTH unless the lab parameter
+ * engine_copy_max_width raised it. */
+unsigned int wc_engine_copy_max_width(void);
 
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			struct drm_gem_object *obj, u32 *out_grants);
