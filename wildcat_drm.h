@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	69	/* ABI 1.69: host depth words back into the
+#define DRM_WILDCAT_ABI_MINOR	70	/* ABI 1.70: TEX_UPLOAD of a rectangle of
+					 * a 2D map, read with a row stride
+					 * (FEATURE_TEX_RECT).
+					 * 1.69: host depth words back into the
 					 * depth plane (DRM_IOCTL_WILDCAT_ZS_WRITE).
 					 * 1.68: the GL_ADD texture environment.
 					 * 1.67: TEX_UPLOAD may load a band of
@@ -665,6 +668,8 @@
  * section 10.5.4).
  */
 #define DRM_WILDCAT_FEATURE_ZS_WRITE			(1ULL << 52)
+/* ABI 1.70: struct drm_wildcat_texture x/cols/stride on TEX_UPLOAD. */
+#define DRM_WILDCAT_FEATURE_TEX_RECT			(1ULL << 53)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1716,6 +1721,19 @@ struct drm_wildcat_texture {
 	 */
 	__u32 y;
 	__u32 rows;
+	/*
+	 * ABI 1.70 (FEATURE_TEX_RECT), UPLOAD of a 2D map: cols != 0 narrows the
+	 * band to columns [x, x + cols), so rows must be set too; and stride is
+	 * the byte distance between rows at `data` (0 = packed), for a band or a
+	 * rectangle.  data_size must then be exactly (rows - 1) * stride + one
+	 * row's bytes.  The engine takes the columns as the load command's width
+	 * word, cols << 16 | x.  A client built before these fields declares the
+	 * shorter size and gets 0 for all three.
+	 */
+	__u32 x;
+	__u32 cols;
+	__u32 stride;
+	__u32 pad0;		/* must be 0 */
 };
 
 #define DRM_WILDCAT_TEXTURE	0x05

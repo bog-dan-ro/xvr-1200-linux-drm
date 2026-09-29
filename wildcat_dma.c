@@ -4774,7 +4774,7 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 						     load_mask,
 						     wc_tex_cougar_mask(wc),
 						     chunk / sizeof(__le32),
-						     0, 0, &cmd_words);
+						     0, 0, 0, 0, &cmd_words);
 		else
 			ret = wc_3d_build_tex_upload_continue(
 				wc->dmabuf, 1, chunk / sizeof(__le32),
@@ -5546,18 +5546,54 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
  * cannot abandon the stream -- a segment left open corrupts the texture
  * machine -- so the rest of the map goes out as zeros and the upload fails.
  */
+/*
+ * A user rectangle read row by row: `row_bytes` of texels per row, rows
+ * `stride` bytes apart.  A packed source is one long row, so it keeps the
+ * single copy per ring slot it always had.
+ */
+struct wc_user_rows {
+	const u8 __user *row;
+	u64 offset, row_bytes, stride;
+};
+
+static bool wc_copy_user_rows(u8 *dst, struct wc_user_rows *c, u32 n)
+{
+	while (n) {
+		u32 take = (u32)min_t(u64, n, c->row_bytes - c->offset);
+
+		if (copy_from_user(dst, c->row + c->offset, take))
+			return false;
+		dst += take;
+		n -= take;
+		c->offset += take;
+		if (c->offset == c->row_bytes) {
+			c->row += c->stride;
+			c->offset = 0;
+		}
+	}
+	return true;
+}
+
 static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 				     u32 width, u32 height, u32 depth,
-				     u32 address, u32 y, u32 rows,
+				     u32 address,
+				     const struct wc_tex_region *region,
 				     const void *texels,
 				     const void __user *user_texels)
 {
+	static const struct wc_tex_region whole;
+	const struct wc_tex_region *r = region ? region : &whole;
 	const u32 hdr_max = (WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS +
 			     WC3D_TEX_CLOSE_WORDS) * sizeof(__le32);
 	const u32 cap = (WC_RING_SLOT_BYTES - hdr_max) & ~3u;
 	const u8 *src = texels;
-	const u8 __user *user_src = user_texels;
-	u64 left = (u64)width * (rows ? rows : height) * depth * 4;
+	const u64 row_bytes = (u64)(r->cols ? r->cols : width) * 4;
+	u64 left = row_bytes * (r->rows ? r->rows : height) * depth;
+	struct wc_user_rows user_src = {
+		.row = user_texels,
+		.row_bytes = r->stride ? row_bytes : left,
+		.stride = r->stride ? r->stride : left,
+	};
 	bool first = true, faulted = false;
 	unsigned long flags;
 	int ret;
@@ -5581,22 +5617,22 @@ static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 						     wc_tex_cougar_mask(wc),
 						     wc_tex_cougar_mask(wc),
 						     chunk / sizeof(__le32),
-						     y, rows, &cmd_words);
+						     r->y, r->rows, r->x, r->cols,
+						     &cmd_words);
 		else
 			ret = wc_3d_build_tex_upload_continue(
 				(__le32 *)dst, 1, chunk / sizeof(__le32),
 				&cmd_words);
 		if (ret)
 			goto broken;
-		if (user_src) {
+		if (user_texels) {
 			if (!faulted &&
-			    copy_from_user(dst + cmd_words * sizeof(__le32),
-					   user_src, chunk))
+			    !wc_copy_user_rows(dst + cmd_words * sizeof(__le32),
+					       &user_src, chunk))
 				faulted = true;
 			if (faulted)
 				memset(dst + cmd_words * sizeof(__le32), 0,
 				       chunk);
-			user_src += chunk;
 		} else {
 			memcpy(dst + cmd_words * sizeof(__le32), src, chunk);
 		}
@@ -5670,7 +5706,7 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 	if (upload && wc->ring_ok && param_dma_ring) {
 		wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 		ret = wc_tex_upload_ring_locked(wc, target, width, height,
-						depth, address, 0, 0, buffer,
+						depth, address, NULL, buffer,
 						NULL);
 		goto out;
 	}
@@ -5698,7 +5734,8 @@ out:
  * none of this driver's mmap or fault paths takes dma_mutex, so one is safe.
  */
 int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
-		       u32 height, u32 depth, u32 address, u32 y, u32 rows,
+		       u32 height, u32 depth, u32 address,
+		       const struct wc_tex_region *region,
 		       const void __user *texels, bool *handled)
 {
 	int ret;
@@ -5723,14 +5760,14 @@ int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
 		goto out;
 	}
 	if (!wc->ring_ok || !param_dma_ring) {
-		/* A row band exists only on the ring path. */
-		ret = rows ? -EOPNOTSUPP : 0;
+		/* A band or a rectangle exists only on the ring path. */
+		ret = region->rows ? -EOPNOTSUPP : 0;
 		goto out;
 	}
 	*handled = true;
 	wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 	ret = wc_tex_upload_ring_locked(wc, target, width, height, depth,
-					address, y, rows, NULL, texels);
+					address, region, NULL, texels);
 out:
 	mutex_unlock(&wc->dma_mutex);
 	return ret;

@@ -411,6 +411,17 @@ module_param_named(zs_write, param_zs_write, bool, 0644);
 MODULE_PARM_DESC(zs_write,
 	"1=serve DRM_IOCTL_WILDCAT_ZS_WRITE, the host depth write (default); 0=refuse it and withdraw DRM_WILDCAT_FEATURE_ZS_WRITE");
 
+/*
+ * ABI 1.70 TEX_UPLOAD rectangles: the load command's width word as
+ * cols << 16 | x, proven on the XVR-1200 by tests/wc3dtexsub.c `rect` (odd
+ * offsets, the last column, strided sources).  0 withdraws the fields and
+ * FEATURE_TEX_RECT, so a client falls back to full-width row bands.
+ */
+static bool param_tex_rect = true;
+module_param_named(tex_rect, param_tex_rect, bool, 0644);
+MODULE_PARM_DESC(tex_rect,
+	"1=accept TEX_UPLOAD column windows and row strides (ABI 1.70) and advertise FEATURE_TEX_RECT (default); 0=refuse them");
+
 static int param_zswrite_probe;
 module_param_named(zswrite_probe, param_zswrite_probe, int, 0444);
 MODULE_PARM_DESC(zswrite_probe,
@@ -655,6 +666,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_TEXCOPY |
 					  DRM_WILDCAT_FEATURE_SNAPSHOT |
 					  DRM_WILDCAT_FEATURE_TEX_ROWS;
+			if (READ_ONCE(param_tex_rect))
+				info->features |= DRM_WILDCAT_FEATURE_TEX_RECT;
 			if (READ_ONCE(param_present_copy))
 				info->features |= DRM_WILDCAT_FEATURE_PRESENT_COPY |
 						  DRM_WILDCAT_FEATURE_SCANOUT_LEASE;
@@ -4922,18 +4935,31 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 
 	/* ABI 1.54: ALLOC carries the mip level (its bank preference); every
 	 * other operation addresses a level by its own address, level 0. */
-	/* Clients from before the row band pass the shorter struct; DRM zeroes
-	 * the rest, so their y and rows arrive as 0. */
+	/* Clients from before the row band, and from before the rectangle,
+	 * pass a shorter struct; DRM zeroes the rest, so those fields arrive
+	 * as 0. */
 	if ((a->size != sizeof(*a) &&
+	     a->size != offsetofend(struct drm_wildcat_texture, rows) &&
 	     a->size != offsetofend(struct drm_wildcat_texture, depth)) ||
 	    (a->level && (a->op != DRM_WILDCAT_TEX_ALLOC || a->level > 12)) ||
-	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8)
+	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 || a->pad0)
 		return -EINVAL;
 	if ((a->rows || a->y) &&
 	    (a->op != DRM_WILDCAT_TEX_UPLOAD || !a->rows ||
 	     a->target != DRM_WILDCAT_TEX_TARGET_2D ||
 	     a->y >= a->height || a->rows > a->height - a->y))
 		return -EINVAL;
+	if (a->cols || a->x || a->stride) {
+		if (!READ_ONCE(param_tex_rect))
+			return -EOPNOTSUPP;
+		if (!a->rows ||
+		    (a->cols && (a->x >= a->width ||
+				 a->cols > a->width - a->x)) ||
+		    (!a->cols && a->x) ||
+		    (a->stride && (a->stride & 3u ||
+				   a->stride < (a->cols ? a->cols : a->width) * 4u)))
+			return -EINVAL;
+	}
 	if (!wc3d_tex_is_pot(a->width) || !wc3d_tex_is_pot(a->height) ||
 	    a->width > 2048 || a->height > 2048)
 		return -EINVAL;
@@ -4945,7 +4971,12 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	if (wc->raw_dma_blocked)
 		return -EOPNOTSUPP;
 
-	expect = (u64)a->width * (a->rows ? a->rows : a->height) * a->depth * 4;
+	expect = (u64)(a->cols ? a->cols : a->width) *
+		 (a->rows ? a->rows : a->height) * a->depth * 4;
+	/* A strided band spans the gaps between its rows too. */
+	if (a->stride)
+		expect = (u64)a->stride * (a->rows - 1) +
+			 (u64)(a->cols ? a->cols : a->width) * 4;
 	blocks = wc3d_tex_rgba8_target_blocks(a->target, a->width, a->height,
 					       a->depth);
 
@@ -5039,15 +5070,23 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 
 		if (fault_in_readable(user, expect))
 			return -EFAULT;
+		const struct wc_tex_region region = {
+			.x = a->x, .y = a->y, .cols = a->cols, .rows = a->rows,
+			.stride = a->stride,
+		};
+
 		ret = wc_tex_upload_user(wc, a->target, a->width, a->height,
-					 a->depth, a->address, a->y, a->rows,
-					 user, &handled);
+					 a->depth, a->address, &region, user,
+					 &handled);
 		if (ret)
 			return ret;
 		if (handled) {
 			wc_tex_mark_filled(wc, file, a->address);
 			return 0;
 		}
+		/* The staged path below loads whole packed maps only. */
+		if (a->rows || a->stride)
+			return -EOPNOTSUPP;
 	}
 
 	buffer = kvmalloc(expect, GFP_KERNEL);
