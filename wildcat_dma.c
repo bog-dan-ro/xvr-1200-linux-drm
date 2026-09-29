@@ -7307,6 +7307,27 @@ out:
  */
 #define WC_UCODE_SWAP_POLLS	100000u		/* 1 us each: 100 ms per rung */
 
+/*
+ * Whether a depth write leaves segment 12 behind it.  Nothing this driver
+ * sends executes segment 12: no vendor selector table ever requests it
+ * (docs/07-tomcat-microcode.md section 7.4.3), RHEL3 never loads it, and the
+ * whole gate -- games included -- runs with it absent (overlays=0).  So the
+ * overlay a depth write swaps in stays resident, and the next write finds it
+ * there and swaps nothing.  1 puts segment 12 back after every write, the
+ * pre-ABI-1.71 behaviour, for A/B.
+ */
+static bool param_zs_write_restore;
+module_param_named(zs_write_restore, param_zs_write_restore, bool, 0644);
+MODULE_PARM_DESC(zs_write_restore,
+	"1=reload Tomcat segment 12 after each ZS_WRITE; 0=leave the depth-write overlay resident (default)");
+
+bool wc_zs_write_available(const struct wildcat_device *wc)
+{
+	return !wc->raw_dma_blocked &&
+	       wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY &&
+	       wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units;
+}
+
 static int wc_ucode_swap_segment_locked(struct wildcat_device *wc, u32 id,
 					u32 spins[3])
 {
@@ -7429,11 +7450,8 @@ int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 		return -ENODEV;
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
-	if (wc->raw_dma_blocked ||
-	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY ||
-	    wc->ucode_resident[2] != 12 ||
-	    !wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units ||
-	    !t->valid || wc->context3d.msaa_active)
+	if (!wc_zs_write_available(wc) || !t->valid ||
+	    wc->context3d.msaa_active)
 		return -EOPNOTSUPP;
 	if (!depth || !width || !height || stride < width ||
 	    x >= t->width || y >= t->height ||
@@ -7488,13 +7506,15 @@ int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 		ret = -EIO;
 		goto out;
 	}
-	restore = wc_ucode_swap_segment_locked(wc, 12, spins);
-	if (restore)
-		drm_err(&wc->drm,
-			"ZS_WRITE: restoring Tomcat segment 12 failed (%d)\n",
-			restore);
-	if (!ret)
-		ret = restore;
+	if (READ_ONCE(param_zs_write_restore) && wc->ucode_segments[12].units) {
+		restore = wc_ucode_swap_segment_locked(wc, 12, spins);
+		if (restore)
+			drm_err(&wc->drm,
+				"ZS_WRITE: restoring Tomcat segment 12 failed (%d)\n",
+				restore);
+		if (!ret)
+			ret = restore;
+	}
 out:
 	kvfree(client);
 	return ret;
@@ -7590,11 +7610,8 @@ int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc)
 		seq_puts(m, "no resident geometry microcode\n");
 		return -EOPNOTSUPP;
 	}
-	if (wc->ucode_resident[2] != 12 ||
-	    !wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units) {
-		seq_printf(m,
-			   "group-B slot holds segment %u, not 12 (overlays=0?): the restore target is undefined\n",
-			   wc->ucode_resident[2]);
+	if (!wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units) {
+		seq_puts(m, "the container has no depth-write overlay\n");
 		return -EOPNOTSUPP;
 	}
 	if (!t->valid || t->explicit_base || x + w + margin > t->width ||
@@ -7708,8 +7725,10 @@ int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	}
 
 restore:
-	/* 4. The ordinary group-B segment back, whatever happened above. */
-	{
+	/* 4. Segment 12 back only when asked for (zs_write_restore); by default
+	 * the overlay stays resident, and step 7 then shows ordinary rendering
+	 * working with it in the group-B slot. */
+	if (READ_ONCE(param_zs_write_restore) && wc->ucode_segments[12].units) {
 		int restore_ret = wc_ucode_swap_segment_locked(wc, 12, spins);
 
 		seq_printf(m, "swap %u -> 12: %d (ladder polls %u/%u/%u)\n",
@@ -7717,6 +7736,9 @@ restore:
 			   spins[1], spins[2]);
 		if (!ret)
 			ret = restore_ret;
+	} else {
+		seq_printf(m, "segment %u stays resident in the group-B slot\n",
+			   wc->ucode_resident[2]);
 	}
 	if (ret)
 		goto out;

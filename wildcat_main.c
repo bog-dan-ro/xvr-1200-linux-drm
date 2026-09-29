@@ -678,8 +678,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		if (wc->truecolor && wc->fb && wc->context3d.target.valid)
 			info->features |= DRM_WILDCAT_FEATURE_READBACK |
 					  DRM_WILDCAT_FEATURE_COPYPIXELS;
-		if (READ_ONCE(param_zs_write) && wc->ucode_resident[2] == 12 &&
-		    wc->ucode_segments[WC3D_ZS_WRITE_OVERLAY].units)
+		if (READ_ONCE(param_zs_write) && wc_zs_write_available(wc))
 			info->features |= DRM_WILDCAT_FEATURE_ZS_WRITE;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
