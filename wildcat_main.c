@@ -641,6 +641,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_STENCIL |
 				  DRM_WILDCAT_FEATURE_TEXENV_COLOR |
 				  DRM_WILDCAT_FEATURE_TEXENV_ADD |
+				  DRM_WILDCAT_FEATURE_TEXENV_DECAL |
 				  DRM_WILDCAT_FEATURE_TEXTURED_FOG |
 				  DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS |
 				  DRM_WILDCAT_FEATURE_USER_CLIP |
@@ -1323,6 +1324,17 @@ static bool wc_tex_env_words_valid_unit(u32 combine, u32 rgb_operand,
 			(alpha_operand == 0x00000021u ||
 			 alpha_operand == 0x00008281u));
 
+	/*
+	 * ABI 1.71, the GL_DECAL RGBA arm (envMode 0x2101): the texture's two
+	 * source selectors `(unit | 8) << 9` and `(unit | 8) << 18`, the
+	 * interpolate-by-texel-alpha term 0x400000, and RGB operand 0x183231.
+	 * GL_DECAL over RGB is the GL_REPLACE RGB triple and is accepted below
+	 * (docs/11-textures.md section 11.10.2).
+	 */
+	if (rgb_operand == 0x00183231u)
+		return combine == (unit ? 0x80641200u : 0x80601000u) &&
+		       alpha_operand == 0x00000081u;
+
 	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
 		 alpha_operand == 0x00000082u)) ||
@@ -1938,8 +1950,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * explicitly zeroes.
 			 *
 			 * Accept only the exact triples produced by the
-			 * GL_MODULATE, GL_REPLACE, GL_BLEND and GL_ADD arms for
-			 * the six legacy base formats.  The three words are not
+			 * GL_MODULATE, GL_REPLACE, GL_BLEND, GL_ADD and GL_DECAL
+			 * arms for the legacy base formats.  The three words are not
 			 * independently interchangeable.
 			 */
 			combine = wc_cmd_word(cmd, off + 6);

@@ -112,14 +112,14 @@ static const struct mode modes[] = {
 	{ GL_MODULATE,	"GL_MODULATE",	1 },
 	{ GL_REPLACE,	"GL_REPLACE",	1 },
 	{ GL_BLEND,	"GL_BLEND",	0 },
-	/* The three UNREAD environments.  Their programs are not among
-	 * the recognized shapes, so the driver must DIVERT them -- correct
-	 * and slow -- rather than render them as GL_MODULATE, which is
-	 * exactly what it silently did until (gl-1.3-texture-env's
+	/* GL_ADD (ABI 1.68) and GL_DECAL (ABI 1.71) are read and native.
+	 * GL_COMBINE is still UNREAD: its programs are not among the
+	 * recognized shapes, so the driver must DIVERT them -- correct and
+	 * slow -- rather than render them as GL_MODULATE, which is exactly
+	 * what it silently did for all three once (gl-1.3-texture-env's
 	 * ADD/DECAL rows, all of texture-env-combine).  gaterun.sh requires
-	 * this probe's run to show `texture-program=` diverts, so a future
-	 * native GL_ADD/GL_DECAL must come with its shapes read and this
-	 * comment retired, not by the fall-through growing back. */
+	 * this probe's run to show `texture-program=` diverts, which the
+	 * GL_COMBINE row now provides alone. */
 	{ GL_ADD,	"GL_ADD",	0 },
 	{ GL_DECAL,	"GL_DECAL",	0 },
 	{ GL_COMBINE,	"GL_COMBINE",	0 },

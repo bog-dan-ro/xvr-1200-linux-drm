@@ -1213,6 +1213,13 @@ static inline uint32_t wc3c_tex_lod_clamp(float min_lod, float max_lod)
  * (docs/11-textures.md section 11.10.2).
  */
 #define WC3C_TEXENV_ADD			3u
+/*
+ * ABI 1.71.  GL_DECAL -- env mode 0x2101.  The vendor has arms for RGB and
+ * RGBA only, the two base formats GL defines it for: over RGB it is the
+ * GL_REPLACE RGB triple, over RGBA an equation of its own that interpolates
+ * between the fragment and texel colours by the texel's alpha.
+ */
+#define WC3C_TEXENV_DECAL		4u
 
 #define WC3C_TEX_BASE_RGBA		0u
 #define WC3C_TEX_BASE_ALPHA		1u
@@ -1242,8 +1249,29 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 			uint32_t *alpha_operand)
 {
 	if (!combine || !rgb_operand || !alpha_operand ||
-	    env_mode > WC3C_TEXENV_ADD || unit > 1u)
+	    env_mode > WC3C_TEXENV_DECAL || unit > 1u)
 		return 0;
+
+	/*
+	 * ABI 1.71, GL_DECAL: __C3ValidateTexturing's `envMode == 0x2101` arm.
+	 * Over RGB it writes the GL_REPLACE RGB triple, which the shared arm
+	 * below produces; over RGBA its own equation.  No other base format has
+	 * an arm (GL leaves GL_DECAL undefined for them).
+	 */
+	if (env_mode == WC3C_TEXENV_DECAL) {
+		switch (base_format) {
+		case WC3C_TEX_BASE_RGB:
+			env_mode = WC3C_TEXENV_REPLACE;
+			break;
+		case WC3C_TEX_BASE_RGBA:
+			*combine = unit ? 0x80641200u : 0x80601000u;
+			*rgb_operand = 0x00183231u;
+			*alpha_operand = 0x00000081u;
+			return 1;
+		default:
+			return 0;
+		}
+	}
 
 	/*
 	 * ABI 1.68, GL_ADD: GL_MODULATE's equation for the base format with the
@@ -1376,6 +1404,11 @@ wc3c_tex_env_words_valid_unit(uint32_t combine, uint32_t rgb_operand,
 		       (combine == modulate &&
 			(alpha_operand == 0x00000021u ||
 			 alpha_operand == 0x00008281u));
+
+	/* ABI 1.71, the GL_DECAL RGBA arm; over RGB it is GL_REPLACE's. */
+	if (rgb_operand == 0x00183231u)
+		return combine == (unit ? 0x80641200u : 0x80601000u) &&
+		       alpha_operand == 0x00000081u;
 
 	return (combine == alpha_only && rgb_operand == 0x00000081u &&
 		(alpha_operand == 0x00000021u ||
@@ -3122,7 +3155,7 @@ wc3c_emit_texture_state_units(
 	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
-	    tex->env_mode > WC3C_TEXENV_ADD ||
+	    tex->env_mode > WC3C_TEXENV_DECAL ||
 	    tex->base_format > WC3C_TEX_BASE_INTENSITY) {
 		s->failed = 1;
 		return;
@@ -3202,7 +3235,7 @@ wc3c_emit_texture_state_units(
 		    tex1->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
-		    tex1->env_mode > WC3C_TEXENV_ADD ||
+		    tex1->env_mode > WC3C_TEXENV_DECAL ||
 		    tex1->base_format > WC3C_TEX_BASE_INTENSITY ||
 		    !wc3c_tex_extent_valid(tex1->width) ||
 		    !wc3c_tex_extent_valid(tex1->height) ||

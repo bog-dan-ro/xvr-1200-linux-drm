@@ -1586,6 +1586,14 @@ int main(void)
 			  0x80021000, 0x8281, 0x21 },
 			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_INTENSITY,
 			  0x80021000, 0x8281, 0x8281 },
+			/*
+			 * ABI 1.71, the envMode 0x2101 arm: over RGB the
+			 * GL_REPLACE RGB triple, over RGBA its own.
+			 */
+			{ WC3C_TEXENV_DECAL, WC3C_TEX_BASE_RGB,
+			  0x80001000, 0x82, 0x81 },
+			{ WC3C_TEXENV_DECAL, WC3C_TEX_BASE_RGBA,
+			  0x80601000, 0x183231, 0x81 },
 		};
 		/* Unit 1 is the same matrix with the two 4-bit source selectors
 		 * carrying 1: +0x200 in the RGB one and +0x4000 in the alpha
@@ -1608,6 +1616,8 @@ int main(void)
 			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGB, 0x80001200 },
 			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGBA, 0x80025200 },
 			{ WC3C_TEXENV_ADD, WC3C_TEX_BASE_INTENSITY, 0x80025200 },
+			{ WC3C_TEXENV_DECAL, WC3C_TEX_BASE_RGB, 0x80001200 },
+			{ WC3C_TEXENV_DECAL, WC3C_TEX_BASE_RGBA, 0x80641200 },
 		};
 		uint32_t combine, rgb, alpha;
 		uint32_t start;
@@ -1647,6 +1657,23 @@ int main(void)
 		      !wc3c_tex_env_words_valid(0x80021000, 0x8281, 0x81) &&
 		      !wc3c_tex_env_words_valid_unit(0x80021000, 0x8281, 0x21, 1),
 		      "reject a GL_ADD operand word outside its arms");
+		/* GL_DECAL has arms for RGB and RGBA only, and its RGBA
+		 * equation belongs to its own operand word and unit. */
+		check(!wc3c_tex_env_words(WC3C_TEXENV_DECAL, WC3C_TEX_BASE_ALPHA,
+					  &combine, &rgb, &alpha) &&
+		      !wc3c_tex_env_words(WC3C_TEXENV_DECAL,
+					  WC3C_TEX_BASE_LUMINANCE, &combine,
+					  &rgb, &alpha) &&
+		      !wc3c_tex_env_words(WC3C_TEXENV_DECAL,
+					  WC3C_TEX_BASE_INTENSITY, &combine,
+					  &rgb, &alpha),
+		      "GL_DECAL has no arm for the undefined base formats");
+		check(!wc3c_tex_env_words_valid(0x80601000, 0x183221, 0x81) &&
+		      !wc3c_tex_env_words_valid(0x80021000, 0x183231, 0x81) &&
+		      !wc3c_tex_env_words_valid(0x80601000, 0x183231, 0x21) &&
+		      !wc3c_tex_env_words_valid_unit(0x80601000, 0x183231, 0x81, 1) &&
+		      !wc3c_tex_env_words_valid_unit(0x80641200, 0x183231, 0x81, 0),
+		      "reject a GL_DECAL word outside its arm");
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "sampler-selector base builds");
@@ -1741,7 +1768,7 @@ int main(void)
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "out-of-range selector base builds");
-		tex.env_mode = WC3C_TEXENV_ADD + 1;	/* the first mode not transcribed */
+		tex.env_mode = WC3C_TEXENV_DECAL + 1;	/* the first mode not transcribed */
 		wc3c_emit_texture_state(&stream, &tex, NULL);
 		check(stream.failed, "reject an unsupported texture environment");
 

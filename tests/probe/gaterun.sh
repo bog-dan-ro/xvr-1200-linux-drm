@@ -411,7 +411,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# The ownership latch: the diverted GL_DECAL quad must be handed
+		# The ownership latch: the diverted GL_COMBINE quad must be handed
 		# back (colour and depth, no failures), and the native quads after
 		# it must stay native -- identical pixels would come from softpipe
 		# too, so only the counters tell the push-back from the latch.

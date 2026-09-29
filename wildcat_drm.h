@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	70	/* ABI 1.70: TEX_UPLOAD of a rectangle of
+#define DRM_WILDCAT_ABI_MINOR	71	/* ABI 1.71: the GL_DECAL texture environment.
+					 * 1.70: TEX_UPLOAD of a rectangle of
 					 * a 2D map, read with a row stride
 					 * (FEATURE_TEX_RECT).
 					 * 1.69: host depth words back into the
@@ -670,6 +671,14 @@
 #define DRM_WILDCAT_FEATURE_ZS_WRITE			(1ULL << 52)
 /* ABI 1.70: struct drm_wildcat_texture x/cols/stride on TEX_UPLOAD. */
 #define DRM_WILDCAT_FEATURE_TEX_RECT			(1ULL << 53)
+/*
+ * ABI 1.71: the texture validator accepts the GL_DECAL environment's RGBA
+ * triple on either unit -- combine 0x80601000 (unit 1: 0x80641200), RGB
+ * operand 0x00183231, alpha operand 0x00000081.  GL_DECAL over RGB is the
+ * GL_REPLACE RGB triple, accepted since the start.  No new command or
+ * register.  See docs/11-textures.md section 11.10.2.
+ */
+#define DRM_WILDCAT_FEATURE_TEXENV_DECAL		(1ULL << 54)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

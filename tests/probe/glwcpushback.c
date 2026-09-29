@@ -13,12 +13,12 @@
  *
  * Each frame, with depth test LESS and writes on (window z in brackets):
  *   A  native, red,   x 100..500, y 100..400   (0.5)
- *   B  GL_DECAL,      x 300..700, y 250..550   (0.3)  <- diverted
+ *   B  GL_COMBINE,    x 300..700, y 250..550   (0.3)  <- diverted
  *   C  native, green, x   0..600, whole height (0.4)
  *   D  native, yellow x 620..680, y 480..520   (0.1)
  * C must lose to B's depth and win over A's: a depth push that is wrong or
  * missing shows up as green where B's colour belongs.  B's colour must be the
- * decal texel exactly where C loses: a colour push that is wrong shows there.
+ * texel exactly where C loses: a colour push that is wrong shows there.
  * D lands on top of B: the engine keeps drawing after the push.
  *
  * Frame 1 clears colour and depth.  Frames 2 and 3 clear DEPTH only, the way
@@ -37,6 +37,19 @@
  */
 #include <GL/gl.h>
 #include <GL/glx.h>
+#ifndef GL_COMBINE
+#define GL_COMBINE		0x8570
+#define GL_COMBINE_RGB		0x8571
+#define GL_COMBINE_ALPHA	0x8572
+#define GL_SOURCE0_RGB		0x8580
+#define GL_SOURCE1_RGB		0x8581
+#define GL_SOURCE0_ALPHA	0x8588
+#define GL_OPERAND0_RGB		0x8590
+#define GL_OPERAND1_RGB		0x8591
+#define GL_OPERAND0_ALPHA	0x8598
+#define GL_CONSTANT		0x8576
+#define GL_PRIMARY_COLOR	0x8577
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
@@ -84,7 +97,7 @@ struct probe {
 
 static const unsigned char BG[3] = { 0x33, 0x1a, 0x66 };
 static const unsigned char GREEN[3] = { 0x00, 0xff, 0x00 };
-static const unsigned char DECAL[3] = { 0x33, 0x99, 0xe6 };
+static const unsigned char TEXEL[3] = { 0x33, 0x99, 0xe6 };
 static const unsigned char YELLOW[3] = { 0xff, 0xff, 0x00 };
 
 static int near8(unsigned a, unsigned b)
@@ -110,7 +123,7 @@ int main(void)
 		{ "background",                          0, 0, { 3 } },
 		{ "C over the background",               100, 0, { 4 } },
 	};
-	const unsigned char *want_of[5] = { GREEN, DECAL, YELLOW, BG, GREEN };
+	const unsigned char *want_of[5] = { GREEN, TEXEL, YELLOW, BG, GREEN };
 	unsigned char texels[2 * 2 * 4];
 	Display *dpy;
 	XVisualInfo *vi;
@@ -162,9 +175,9 @@ int main(void)
 	probes[6].y = (int)H - 20;
 
 	for (i = 0; i < 4; i++) {
-		texels[i * 4 + 0] = DECAL[0];
-		texels[i * 4 + 1] = DECAL[1];
-		texels[i * 4 + 2] = DECAL[2];
+		texels[i * 4 + 0] = TEXEL[0];
+		texels[i * 4 + 1] = TEXEL[1];
+		texels[i * 4 + 2] = TEXEL[2];
 		texels[i * 4 + 3] = 0xff;
 	}
 	glGenTextures(1, &tex);
@@ -173,9 +186,27 @@ int main(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
 		     GL_UNSIGNED_BYTE, texels);
-	/* DECAL over an opaque RGBA texel is the texel: the divert's colour is
-	 * known exactly, and the program is one the hardware path refuses. */
-	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+	/*
+	 * A GL_COMBINE the hardware path refuses -- RGB is the texel times the
+	 * environment colour, alpha the primary colour's, which names two
+	 * different colours -- with the environment colour white, so the
+	 * divert's colour is the texel exactly.  (This was GL_DECAL until ABI
+	 * 1.71 made GL_DECAL native.)
+	 */
+	{
+		static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_CONSTANT);
+		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PRIMARY_COLOR);
+		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
+		glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, white);
+	}
 
 	glViewport(0, 0, (GLsizei)W, (GLsizei)H);
 	glMatrixMode(GL_PROJECTION);
