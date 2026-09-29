@@ -183,8 +183,11 @@ x_up() {
 	# and a blanked CRTC does not fail loudly: the driver prints `scanout 0x0`
 	# and `no CRTC is scanning out` while GL_RENDERER keeps saying "native draw
 	# submission", so a pixel gate can report PASS while measuring softpipe.
-	# That happened.  Turn it off every time X comes up.
-	DISPLAY=:1 xset s off s noblank >/dev/null 2>&1 || true
+	# That happened.  Turn it off every time X comes up -- and DPMS with it:
+	# its 600 s standby blanks the CRTC the same way (seen 2026-09-28, the
+	# driver logging `no CRTC is scanning out` under a PASSING probe), and
+	# only input or an SDL game resets its timer, never rendering.
+	DISPLAY=:1 xset s off s noblank -dpms >/dev/null 2>&1 || true
 }
 
 # SDL3's exclusive-fullscreen transition is an EWMH request.  On bare Xorg it
