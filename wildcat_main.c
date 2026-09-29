@@ -310,7 +310,7 @@ MODULE_PARM_DESC(fastclear, "2=hardware tag fast clear only while it pays, i.e. 
  */
 /*
  * Defaults to rendering straight into the live display buffer.  That is the
- * render-target model this driver settled on ("option A", findings
+ * render-target model this driver settled on ("option A",
  * docs/12-buffers-and-presentation.md section 12.2): copying a finished
  * frame out of a private pbuffer costs 3343 ms through the ioctl and 675 ms as
  * a raw userspace copy, because the uncached aperture gives 11.7 MB/s.  The
@@ -1749,7 +1749,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/*
 		 * 20 words is the enabled->disabled teardown: both 0x6d records
 		 * re-sent zeroed, which is what actually stops the unit sampling
-		 * (findings p3_sampler_state_and_mesa section 4b).
+		 * (docs/11-textures.md section 11.10.6).
 		 */
 		/*
 		 * The header's low bits are the entry's own word count minus
@@ -2245,7 +2245,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * ABI 1.12 adds the optional scissor triple -- 0x63000018 plus
 		 * bank-0x63 registers 3 and 4 -- in its historical ABI position,
 		 * after the blend pair and before the geometry mode
-		 * (__CGValidateFragmentRegisters@00100fb3; findings
+		 * (__CGValidateFragmentRegisters@00100fb3;
 		 * docs/10-fragment-pipeline.md section 10.11).  The payload
 		 * count is 8 + 2*blend + 3*scissor, so the four legacy frame
 		 * sizes are distinguishable by n alone.
@@ -2590,8 +2590,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_STATE_POLYOFFSET:
 		/*
 		 * ABI 1.10.  The Cougar polygon-offset registers from
-		 * __C3ValidateRasterizationRegisters (findings
-		 * docs/10-fragment-pipeline.md section 10.13), PassThrough-
+		 * __C3ValidateRasterizationRegisters
+		 * (docs/10-fragment-pipeline.md section 10.13), PassThrough-
 		 * bracketed with routing exactly like STATE_FRAGMENT --
 		 * a naked Cougar load under geometry microcode stalls the
 		 * FIFO.  Register 7's raster-mode word is restricted to the
@@ -4267,7 +4267,7 @@ static bool wc_tex_pool_ready(const struct wildcat_device *wc)
  * property of the allocation mode rather than a limitation we chose: in
  * allocMode 0 the layout is MIRRORED -- one allocation is tracked on Cougar 0
  * and the texels are broadcast to both Cougars at the SAME address
- * (allocMask 1 / loadMask 3, findings p3_texture_word_level_spec section 3), and
+ * (allocMask 1 / loadMask 3, docs/11-textures.md section 11.2.2), and
  * both Cougars rasterise. Using the two halves as one 256 MB space is the
  * vendor's local/split mode, which C3SwitchTextureAllocMode@00026424 reaches and
  * this driver deliberately does not (docs/11-textures.md section 11.3).

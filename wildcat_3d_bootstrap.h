@@ -1368,8 +1368,9 @@ wc3d_build_fastclear_fill(struct wc3d_writer *writer,
  * the screen record, then 0x64004000 with the now-zero flags).  The untag's
  * FORM is proved by __CGControlPlanesFillRequestHeaders, and data-0 fills are
  * attested at three vendor sites (ddx ifbClearScreen 0x130F0000 / 0x13100000,
- * jfb 0x130E0000) -- but this exact value is not a literal in any binary.  See
- * the open risks in the findings before trusting it on hardware.
+ * jfb 0x130E0000) -- but this exact value is not a literal in any binary.  It
+ * has run at every teardown since fast clear shipped on by default; the three
+ * frames are docs/10-fragment-pipeline.md section 10.17.3.
  */
 static inline int
 wc3d_build_fastclear_quiesce(struct wc3d_writer *writer,

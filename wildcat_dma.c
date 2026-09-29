@@ -987,7 +987,8 @@ static int wc_3d_render_finish_locked(struct wildcat_device *wc);
 
 /*
  * The worker half of swap_queue=3; see the ring_held_flushed comment in
- * wildcat_kms.h and campaign findings section 10.  Phase 1 polls WITHOUT
+ * wildcat_kms.h and docs/12-buffers-and-presentation.md section 12.4.4.
+ * Phase 1 polls WITHOUT
  * dma_mutex -- producers must stay free to append (they park behind the
  * boundary) -- until the engine retires the frame and quiesces on its own:
  * ring at the boundary, DMA parked, WC_STATUS_DONE, GRFSTAT input FIFO
@@ -4561,8 +4562,8 @@ static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
  *
  * Every DRAW already ends in the validator-enforced seven-word
  * `0x63800000, 0` trailer, which both vendors emit at their GL flush/finish and
- * DDX idle boundaries (proved producer semantics, findings
- * kernel_3d_completion_semantics 2.2/6).  That trailer alone is a host-invisible
+ * DDX idle boundaries (proved producer semantics,
+ * docs/08-command-stream.md section 8.8.19).  That trailer alone is a host-invisible
  * command; retiring its DMA proves only that the source slot is reusable.
  *
  * This adds the second half of the vendor's strongest finish shape, Solaris
@@ -4730,7 +4731,7 @@ static_assert(WC_TEX_CHUNK_TEXEL_BYTES ==
  * per-Cougar route word and the load mask coincide: C3TexSetMasks yields
  * loadMask 3 for numCougars 2 / DualDisplay 1 / allocMode 0, and
  * WCDrmInit's dwSubsystemMask for head 0 with SubsystemBitsPerHead 2 is also 3
- * (findings p3_texture_word_level_spec sections 3 and 5b).  One transfer then
+ * (docs/11-textures.md section 11.2.2).  One transfer then
  * writes both Cougars at the same texture address -- the mirrored layout. */
 static u32 wc_tex_cougar_mask(struct wildcat_device *wc)
 {

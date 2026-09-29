@@ -94,7 +94,8 @@ static void wc_flush_rect32(struct wildcat_device *wc,
  *
  * The RAMDAC picks buffer 0/1 per tile, so both must hold identical pixels or
  * the screen checkerboards (buffer-alias FB8_ADDR1:=FB8_ADDR0 was tested and
- * FAILED — see findings). Two ways to satisfy that:
+ * FAILED, docs/04-display-and-modeset.md section 4.4.3). Two ways to satisfy
+ * that:
  *  - heal=1: write the rows to buffer 0 (one PIO pass), then broadcast into
  *    buffer 1 with a single JFB engine screen->screen copy of the same rows.
  *    The engine writes BOTH WID buffers from one source read (hardware-proven).

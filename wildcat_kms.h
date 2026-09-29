@@ -251,8 +251,7 @@ struct wc_job {
  * Texture memory is a SEPARATE address space with no base: the RHEL3 kernel
  * seeds each Cougar's free list with one block {address 0, size >> 11} and
  * never adds a VRAM or aperture offset anywhere in the path
- * (findings p3_texture_word_level_spec section 4, re-verified in
- * docs/11-textures.md section 11.3).  So a bad address here
+ * (docs/11-textures.md section 11.3).  So a bad address here
  * cannot reach the framebuffer.
  *
  * One allocator block is 2048 bytes and the `address` field counts 4-byte
@@ -266,8 +265,8 @@ struct wc_job {
  * exists to keep a texture's LODs in one quarter of the pool, and a
  * level-0-only driver always hits its "no previous LOD" arm) and the 64-region
  * kernel-side LRU eviction search -- eviction lives in Mesa, which knows the
- * GL-level access order, and ALLOC simply returns -ENOSPC here.  Section 6 of
- * the findings file states both differences.
+ * GL-level access order, and ALLOC simply returns -ENOSPC here
+ * (docs/11-textures.md section 11.3.2).
  */
 #define WC_TEX_BLOCK_BYTES_LOG2	11
 #define WC_TEX_BLOCK_ADDRS	0x200u	/* 2048 bytes / 4-byte address unit */
@@ -800,8 +799,8 @@ struct wildcat_device {
 	u32 swap_async_notready;	/* edges skipped: work before the FILL */
 	/*
 	 * swap_queue=3, the WORKER TRIPLET.  The flush/DB-read pair may only
-	 * run against a quiesced engine (the triplet law, campaign findings
-	 * section 10), and the queued swap's whole point is that no CLIENT
+	 * run against a quiesced engine (the triplet law,
+	 * docs/12-buffers-and-presentation.md section 12.4.4), and the queued swap's whole point is that no CLIENT
 	 * waits for that quiesce.  So the swap ioctl hold-appends the FILL
 	 * unflushed and queues this worker, which polls (mutex-free) for the
 	 * ring to retire to the boundary and the register ladder to read
