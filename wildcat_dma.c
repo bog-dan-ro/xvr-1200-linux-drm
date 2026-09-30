@@ -141,9 +141,10 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 	return true;
 }
 
-static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
+static void wc_engine_wedge_finish(struct wildcat_device *wc,
+				   const char *where, bool newly_wedged)
 {
-	if (atomic_cmpxchg(&wc->engine_wedged, 0, 1) == 0) {
+	if (newly_wedged) {
 		unsigned long flags;
 		u32 pos;
 
@@ -177,6 +178,13 @@ static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 	/* WAIT and ring-space sleepers must observe the terminal error now. */
 	wake_up_all(&wc->ring_wq);
 	wake_up_all(&wc->submit_wq);
+}
+
+static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
+{
+	bool newly_wedged = atomic_cmpxchg(&wc->engine_wedged, 0, 1) == 0;
+
+	wc_engine_wedge_finish(wc, where, newly_wedged);
 }
 
 /* ---- DMA ring reaper ------------------------------------------------------
@@ -354,13 +362,17 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	 * keeps firing for the OTHER device -- the panic trace is
 	 * exactly this read (`wc_irq+0x9c`) taking the Cheetah deferred error
 	 * from the idle CPU.  This closes the post-detection window; the
-	 * detection-to-flag gap (a drain timeout is what usually detects the
-	 * wedge) cannot be closed on sparc64, only shrunk.
+	 * detection-to-flag gap is closed for the guarded Cougar leaf read below.
+	 * Other MMIO accesses still need care if the engine stops answering.
 	 */
 	if (atomic_read(&wc->engine_wedged))
 		return IRQ_NONE;
 
 	spin_lock(&wc->irq_lock);
+	if (atomic_read(&wc->engine_wedged)) {
+		spin_unlock(&wc->irq_lock);
+		return IRQ_NONE;
+	}
 	status = readl(wc->regs + WC_INTR_STATUS);
 	wc->last_irq_status = status;
 	/* "Ours" = any real status bit pending (16..23) or the summary bit 0x80.
@@ -378,8 +390,33 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	 * otherwise it can immediately reassert. Bit 24 is VRT; bit 28 is the
 	 * unrelated paused-DMA indication found in the RHEL3 ISR. */
 	if (status & WC_INTR_SUBSYS) {
-		u32 csr = readl(wc->regs + WC_STATUS);
-		u32 ack = csr & WC_STATUS_KEEP;
+		u32 csr;
+		u32 ack;
+
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+		/* A wide engine copy can leave the Cougar unable to answer its
+		 * VRT leaf before a drain timeout sets engine_wedged.  A plain
+		 * readl here then takes an irrecoverable sparc64 bus-error trap.
+		 * See docs/11-textures.md section 11.14.6 and
+		 * findings/PCI_recovery.md section 6.2.
+		 * The guarded read is only needed for this routed leaf; keep the
+		 * common shared-IRQ status read on the ordinary path. */
+		if (sparc64_readl_guarded(wc->regs + WC_STATUS, &csr)) {
+			bool newly_wedged;
+
+			/* Publish under irq_lock so another IRQ cannot read a dead
+			 * Cougar between this failure and the terminal latch. */
+			newly_wedged = atomic_cmpxchg(&wc->engine_wedged,
+						       0, 1) == 0;
+			spin_unlock(&wc->irq_lock);
+			wc_engine_wedge_finish(wc, "guarded Cougar IRQ status read",
+					       newly_wedged);
+			return IRQ_HANDLED;
+		}
+#else
+		csr = readl(wc->regs + WC_STATUS);
+#endif
+		ack = csr & WC_STATUS_KEEP;
 
 		if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
 			ack |= WC_STATUS_VRT_EN;
