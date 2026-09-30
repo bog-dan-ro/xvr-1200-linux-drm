@@ -15,11 +15,16 @@
  * buffer so the same binary can show whether depth is what excludes a drawable
  * from the native path.
  *
- *   usage: wcwaylandgl [-d] [-s WxH] [-f frames] [-r WxH]
+ *   usage: wcwaylandgl [-d|-z] [-s WxH] [-f frames] [-r WxH]
+ * -z asks for 24-bit depth and 8-bit stencil, like windowed Quake III.
  * -r resizes to a second size for the middle third, then returns. A size
  * larger than the CRTC exercises failed target replacement and recovery.
  * WCWL_TEXTURE_CHURN=1 also checks that deleted native textures are reclaimed
  * before context exit (requires readable debugfs wildcat_state).
+ * WCWL_COMPLEX_DRAW=1 opts into a textured, blended, depth-tested draw on
+ * every frame.  With -d -s 1280x720 this is the game-free wide-copy probe.
+ * WCWL_FRAME_PAUSE_US pauses after each swap so the compositor can copy the
+ * just-committed frame before this client begins drawing the next one.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -165,9 +170,88 @@ static int texture_churn(void)
    return 0;
 }
 
+static int complex_draw_setup(GLuint textures[4])
+{
+   unsigned char pixels[64 * 64 * 4];
+
+   glGenTextures(4, textures);
+   for (int t = 0; t < 4; t++) {
+      for (int y = 0; y < 64; y++) {
+         for (int x = 0; x < 64; x++) {
+            unsigned char *p = &pixels[(y * 64 + x) * 4];
+            int checker = ((x / 8) ^ (y / 8)) & 1;
+
+            p[0] = (unsigned char)(32 + 52 * t + 64 * checker);
+            p[1] = (unsigned char)(180 - 36 * t + 24 * checker);
+            p[2] = (unsigned char)(48 + 40 * t + 32 * checker);
+            p[3] = (unsigned char)(checker ? 192 : 128);
+         }
+      }
+      glBindTexture(GL_TEXTURE_2D, textures[t]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+   }
+   return glGetError() == GL_NO_ERROR ? 0 : -1;
+}
+
+static void complex_draw_frame(const GLuint textures[4], int frame,
+                               int use_texture, int use_blend, int use_depth,
+                               int quads)
+{
+   if (use_depth) {
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_LEQUAL);
+   }
+   if (use_blend) {
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   }
+   if (use_texture)
+      glEnable(GL_TEXTURE_2D);
+   glColor4ub(255, 255, 255, use_texture ? 255 : 192);
+   for (int n = 0; n < quads; n++) {
+      int gx = n & 15, gy = n / 16;
+      float x = -1.0f + gx * 0.125f + ((frame + n) & 3) * 0.004f;
+      float y = -1.0f + gy * 0.1666667f;
+      float z = -0.8f + (float)((n * 7 + frame) & 31) * 0.05f;
+
+      if (use_texture)
+         glBindTexture(GL_TEXTURE_2D, textures[(n + frame / 8) & 3]);
+      glBegin(GL_QUADS);
+      glTexCoord2f(0, 0); glVertex3f(x, y, z);
+      glTexCoord2f(1, 0); glVertex3f(x + 0.17f, y, z);
+      glTexCoord2f(1, 1); glVertex3f(x + 0.17f, y + 0.21f, z);
+      glTexCoord2f(0, 1); glVertex3f(x, y + 0.21f, z);
+      glEnd();
+   }
+   if (use_texture)
+      glDisable(GL_TEXTURE_2D);
+   if (use_blend)
+      glDisable(GL_BLEND);
+   if (use_depth)
+      glDisable(GL_DEPTH_TEST);
+}
+
 int main(int argc, char **argv)
 {
-   int want_depth = 0, frames = 30, i;
+   int want_depth = 0, want_stencil = 0, frames = 30, i;
+   const char *stress_env = getenv("WCWL_COMPLEX_DRAW");
+   int complex_draw = stress_env && strcmp(stress_env, "0");
+   const char *pause_env = getenv("WCWL_FRAME_PAUSE_US");
+   unsigned frame_pause_us = pause_env ? (unsigned)strtoul(pause_env, NULL, 10) : 0;
+   const char *quads_env = getenv("WCWL_COMPLEX_QUADS");
+   int complex_quads = quads_env ? atoi(quads_env) : 192;
+   int complex_texture = !getenv("WCWL_COMPLEX_TEXTURE") ||
+                         strcmp(getenv("WCWL_COMPLEX_TEXTURE"), "0");
+   int complex_blend = !getenv("WCWL_COMPLEX_BLEND") ||
+                       strcmp(getenv("WCWL_COMPLEX_BLEND"), "0");
+   int complex_depth = !getenv("WCWL_COMPLEX_DEPTH") ||
+                       strcmp(getenv("WCWL_COMPLEX_DEPTH"), "0");
+   GLuint stress_textures[4] = {0};
    /* -k: the same clear colour every frame, so the scanout signature of a
     * correctly composed frame never changes (tests/probe misr-watch). */
    int constant_color = 0;
@@ -187,6 +271,7 @@ int main(int argc, char **argv)
       EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
       EGL_DEPTH_SIZE, 0,
+      EGL_STENCIL_SIZE, 0,
       EGL_NONE
    };
    const EGLint ctx_attrs[] = { EGL_NONE };
@@ -194,6 +279,8 @@ int main(int argc, char **argv)
    for (i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-d"))
          want_depth = 1;
+      else if (!strcmp(argv[i], "-z"))
+         want_depth = want_stencil = 1;
       else if (!strcmp(argv[i], "-k"))
          constant_color = 1;
       else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
@@ -217,10 +304,20 @@ int main(int argc, char **argv)
       fprintf(stderr, "FAIL: too few frames\n");
       return 1;
    }
+   if (complex_draw && !want_depth) {
+      fprintf(stderr, "FAIL: WCWL_COMPLEX_DRAW needs -d\n");
+      return 1;
+   }
+   if (complex_draw && (complex_quads < 1 || complex_quads > 1024)) {
+      fprintf(stderr, "FAIL: WCWL_COMPLEX_QUADS wants 1..1024\n");
+      return 1;
+   }
    original_w = win_w;
    original_h = win_h;
    if (want_depth)
-      attrs[11] = 16;			/* EGL_DEPTH_SIZE's value */
+      attrs[11] = want_stencil ? 24 : 16;	/* EGL_DEPTH_SIZE's value */
+   if (want_stencil)
+      attrs[13] = 8;			/* EGL_STENCIL_SIZE's value */
 
    display = wl_display_connect(NULL);
    if (!display) {
@@ -284,14 +381,16 @@ int main(int argc, char **argv)
           */
          if (r != 8 || g != 8 || b != 8)
             continue;
-         if (want_depth ? (d > 0) : (d == 0 && s == 0)) {
+         if (want_stencil ? (d >= 24 && s >= 8) :
+             want_depth ? (d > 0 && s == 0) : (d == 0 && s == 0)) {
             found = j;
             break;
          }
       }
       if (found < 0) {
-         fprintf(stderr, "FAIL: no 8-bit config with depth %s among %d\n",
-                 want_depth ? "> 0" : "== 0 and stencil == 0", count);
+         fprintf(stderr, "FAIL: no 8-bit config with depth/stencil %s among %d\n",
+                 want_stencil ? ">= 24/8" :
+                 want_depth ? "> 0/0" : "0/0", count);
          return 1;
       }
       config = all[found];
@@ -348,6 +447,14 @@ int main(int argc, char **argv)
    printf("GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
    printf("GL_VERSION:  %s\n", (const char *)glGetString(GL_VERSION));
    printf("depth requested: %d\n", want_depth ? 16 : 0);
+   if (complex_draw) {
+      if (complex_texture && complex_draw_setup(stress_textures)) {
+         fprintf(stderr, "FAIL: complex draw texture setup\n");
+         return 1;
+      }
+      printf("complex draw: %d quads/frame texture=%d blend=%d depth=%d\n",
+             complex_quads, complex_texture, complex_blend, complex_depth);
+   }
 
    struct timespec t0, t1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -364,18 +471,26 @@ int main(int argc, char **argv)
       glClearColor(constant_color ? 0.5f : (i % 16) / 15.0f, 0.25f, 0.75f,
                    1.0f);
       glClear(GL_COLOR_BUFFER_BIT | (want_depth ? GL_DEPTH_BUFFER_BIT : 0));
-      glBegin(GL_TRIANGLES);
-      glColor3f(1.0f, 0.0f, 0.0f); glVertex2f(-0.6f, -0.5f);
-      glColor3f(0.0f, 1.0f, 0.0f); glVertex2f(0.6f, -0.5f);
-      glColor3f(0.0f, 0.0f, 1.0f); glVertex2f(0.0f, 0.6f);
-      glEnd();
+      if (complex_draw) {
+         complex_draw_frame(stress_textures, i, complex_texture,
+                            complex_blend, complex_depth, complex_quads);
+      } else {
+         glBegin(GL_TRIANGLES);
+         glColor3f(1.0f, 0.0f, 0.0f); glVertex2f(-0.6f, -0.5f);
+         glColor3f(0.0f, 1.0f, 0.0f); glVertex2f(0.6f, -0.5f);
+         glEnd();
+      }
       if (!eglSwapBuffers(edpy, esurf)) {
          fprintf(stderr, "FAIL: eglSwapBuffers at frame %d, eglGetError %#x\n",
                  i, eglGetError());
          return 1;
       }
       wl_display_dispatch_pending(display);
+      if (frame_pause_us)
+         usleep(frame_pause_us);
    }
+   if (complex_draw && complex_texture)
+      glDeleteTextures(4, stress_textures);
    clock_gettime(CLOCK_MONOTONIC, &t1);
    {
       const double secs = (t1.tv_sec - t0.tv_sec) +
