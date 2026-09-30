@@ -4871,6 +4871,18 @@ struct wc_texcopy_emit {
 	u32 index;
 };
 
+/* LAB: __CGSetupPipeLine leaves GCR at zero for a default RGBA8 copy.
+ * Preserve the accepted 0x10 stream unless explicitly testing that
+ * single word under nofbdev=1; see docs/11-textures.md section 11.14.6. */
+static unsigned int param_texcopy_gcr = 0x10;
+module_param_named(texcopy_gcr, param_texcopy_gcr, uint, 0644);
+MODULE_PARM_DESC(texcopy_gcr,
+	"LAB: framebuffer-to-texture load GCR (0 or accepted default 0x10)");
+static unsigned int param_texcopy_matrix = 1;
+module_param_named(texcopy_matrix, param_texcopy_matrix, uint, 0644);
+MODULE_PARM_DESC(texcopy_matrix,
+	"LAB: emit the identity/bias matrix before a framebuffer-to-texture copy (default 1)");
+
 static int wc_texcopy_emit_le(void *opaque, wc3d_u32 word)
 {
 	struct wc_texcopy_emit *state = opaque;
@@ -4895,7 +4907,8 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 
 	if (wc3d_build_texcopy_probe(&writer, source, address,
 				     tex_w, tex_h, src_x, src_y, dst_x, dst_y,
-				     w, h))
+				     w, h, READ_ONCE(param_texcopy_gcr),
+				     READ_ONCE(param_texcopy_matrix)))
 		return -EINVAL;
 	if (writer.count != emit.index)
 		return -EIO;

@@ -24,7 +24,8 @@ wc3d_build_texcopy_probe(struct wc3d_writer *writer,
 			wc3d_u32 address, wc3d_u32 tex_width,
 			wc3d_u32 tex_height, wc3d_u32 src_x, wc3d_u32 src_y,
 			wc3d_u32 dst_x, wc3d_u32 dst_y,
-			wc3d_u32 width, wc3d_u32 height)
+			wc3d_u32 width, wc3d_u32 height, wc3d_u32 gcr,
+			wc3d_u32 emit_matrix)
 {
 	wc3d_u32 route, base, i;
 	wc3d_u32 words[] = {
@@ -51,7 +52,8 @@ wc3d_build_texcopy_probe(struct wc3d_writer *writer,
 		0x00400002, 0x5a000001, 0x5b000001,
 	};
 
-	if (!target->valid || target->num_cougars != 2 ||
+	if ((gcr != 0 && gcr != 0x10) || emit_matrix > 1 ||
+	    !target->valid || target->num_cougars != 2 ||
 	    !wc3d_tex_is_pot(tex_width) || !wc3d_tex_is_pot(tex_height) ||
 	    tex_width > 2048 || tex_height > 2048 || !width || !height ||
 	    src_x >= target->width || src_y >= target->height ||
@@ -62,15 +64,21 @@ wc3d_build_texcopy_probe(struct wc3d_writer *writer,
 	route = target->route | (target->explicit_base ? 0x0000ff00u : 0);
 	base = target->explicit_base ? target->pixel_pitch_base : 0;
 	words[32] = wc3d_tex_configuration(tex_width, tex_height, 1);
+	words[46] = gcr;
 	words[55] = route;
 	words[58] = target->color_mode;
 	words[59] = base;
 	words[61] = (width << 16) | dst_x;
 	words[62] = (height << 16) | dst_y;
 	words[64] = src_x | ((src_y + height - 1u) << 16);
-	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+		/* Words 5..26 form a complete optional 0x66 packet.  The
+		 * vendor default RGBA8 copy emits no matrix load. */
+		if (!emit_matrix && i >= 5 && i < 27)
+			continue;
 		if (wc3d_put(writer, words[i]))
 			return -1;
+	}
 	return 0;
 }
 
