@@ -7479,8 +7479,8 @@ MODULE_PARM_DESC(nofbdev,
  * never touches it.  The vendor driver writes the same byte itself
  * (ifb_pm_hw_init: pci_config_put32(0x3c, 0x109) => Interrupt Line 9), which is
  * what proves the device implements it read/write.  A power cycle clears it via
- * PCI RST#, and a power cycle is exactly the recovery action, so the lifetime is
- * right.  See wildcat_kms.h for why config space is the only safe aperture here.
+ * PCI RST#; one warm reboot also cleared it after the 2026-09-30 wide-copy
+ * wedge.  See wildcat_kms.h for why config space is the only safe aperture here.
  */
 static int param_ignore_wedge;
 module_param_named(ignore_wedge, param_ignore_wedge, int, 0444);
@@ -7607,7 +7607,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * here on, a failure that leaves the aperture poisoned is indistinguish-
 	 * able from a wedge, so the mark stays ACTIVE and the next load refuses
 	 * rather than panicking.  Cleared only by a clean remove/shutdown or by
-	 * a power cycle.  Fail-safe by construction: the risky direction is to
+	 * a board reset.  Fail-safe by construction: the risky direction is to
 	 * forget to set it, not to forget to clear it.
 	 */
 	wc_mark_write(pdev, WC_MARK_ACTIVE);
@@ -7839,9 +7839,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
  *           -> wildcat_pipe_enable's first MMIO took a Cheetah deferred error
  *           -> "Bus error response from system bus", unrecoverable panic
  *
- * Leaving the mark set after a warm reboot is deliberate too: a reboot does not
- * assert PCI RST#, so the board is still poisoned and the next boot must still
- * refuse.  The preflight message says how to override it.
+ * Driver teardown must leave the mark set.  A warm reboot cleared it and
+ * restored an idle engine after the 2026-09-30 guarded-read wedge; other
+ * failures may differ, so preflight still refuses whenever the mark remains.
  */
 static void wc_mark_teardown(struct pci_dev *pdev, struct wildcat_device *wc)
 {

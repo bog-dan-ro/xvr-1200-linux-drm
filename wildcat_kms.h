@@ -968,7 +968,7 @@ extern int param_lifecycle;
 
 #define WC_MARK_CLEAR	0x00	/* clean shutdown; board believed sane */
 #define WC_MARK_ACTIVE	0x5a	/* driving the engine right now */
-#define WC_MARK_WEDGED	0x5b	/* engine wedged; only a power cycle recovers */
+#define WC_MARK_WEDGED	0x5b	/* engine wedged; refuse re-probe until reset */
 void wc_mark_write(struct pci_dev *pdev, u8 mark);
 extern int param_dma_scanout, param_dma_drain, param_dma_irq, param_dma_ring;
 extern int param_dmabench, param_ucode, param_occlusion_probe;

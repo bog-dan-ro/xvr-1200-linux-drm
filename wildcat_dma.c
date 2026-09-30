@@ -151,8 +151,8 @@ static void wc_engine_wedge_finish(struct wildcat_device *wc,
 		/* Persist the wedge in the device's own PCI config space so a
 		 * later insmod refuses instead of walking into the poisoned
 		 * aperture and panicking.  Config writes are pci_poke-guarded
-		 * and cannot panic even now.  Cleared by a power cycle (PCI
-		 * RST#), which is the only real recovery. */
+		 * and cannot panic even now.  A board reset clears this mark;
+		 * the 2026-09-30 warm reboot did so for a wide-copy wedge. */
 		wc_mark_write(to_pci_dev(wc->drm.dev), WC_MARK_WEDGED);
 
 		spin_lock_irqsave(&wc->irq_lock, flags);
@@ -1527,8 +1527,8 @@ void wc_ring_drain(struct wildcat_device *wc)
 	 *
 	 * Do NOT wedge when it runs out.  wc_rop_wait() returned a failure its
 	 * callers ignored, its real budget was ~1e6 * (udelay(1) + an MMIO
-	 * read), and a wedge on this board is recovered only by a power cycle
-	 * (docs/06-dma-and-memory.md section 6.7.6).  Keep that tolerant
+		 * read), and a wedge on this board requires a board reset
+		 * (docs/06-dma-and-memory.md section 6.7.6).  Keep that tolerant
 	 * boundary; just say so, loudly enough that the gate refuses to quote a
 	 * timing measured across one.
 	 */
@@ -7347,7 +7347,8 @@ out:
 /*
  * LAB ONLY: the widest texture an engine copy may target (WC_ENGINE_COPY_MAX_WIDTH
  * unless raised).  Raising it re-opens the wedge the stopgap closes -- run it
- * only under nofbdev=1, with someone at the machine for a power cycle.
+ * only under nofbdev=1, with someone at the machine in case a power cycle
+ * is needed.  A warm reboot cleared the guarded-read wedge on 2026-09-30.
  */
 static unsigned int param_engine_copy_max_width = WC_ENGINE_COPY_MAX_WIDTH;
 module_param_named(engine_copy_max_width, param_engine_copy_max_width, uint, 0644);
