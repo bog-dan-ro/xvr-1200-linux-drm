@@ -11,6 +11,7 @@ set -eu
 
 TAG=${1:-run}
 RUNS=${2:-6}
+Q3_TIMEOUT=${Q3_TIMEOUT:-180}
 W=${WINDOW_W:-640}
 H=${WINDOW_H:-480}
 SOCK=bqs-q3win-$$
@@ -67,7 +68,7 @@ while [ $i -lt "$RUNS" ]; do
 	i=$((i + 1))
 	if wedged; then echo "run $i: engine wedged -- stopping" | tee -a "$OUT/summary.txt"; exit 1; fi
 	sync
-	timeout -k 5 180 "$MESA_RUN" env WILDCAT_NATIVE=1 vblank_mode=0 \
+	timeout -k 5 "$Q3_TIMEOUT" "$MESA_RUN" env WILDCAT_NATIVE=1 vblank_mode=0 \
 		SDL_VIDEODRIVER=wayland SDL_VIDEO_WAYLAND_MODE_EMULATION=0 \
 		/usr/lib/ioquake3/ioquake3 +set fs_basepath /usr/share/games/quake3 \
 		+set fs_homepath "$OUT/q3home" +set cl_renderer opengl1 \
