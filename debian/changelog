@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.71.1-1) unstable; urgency=medium
+
+  * Fix wide texture copy IRQ handling: defer Cougar IRQ status reads through
+    texture copy and finish (texcopy_quiet_irq=true).
+  * Raise default engine_copy_max_width to 2048.
+  * tests: instrument wcswapmisr signature timings.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 01 Oct 2026 10:50:00 +0300
+
 xvr-1200-linux-drm (1.71-1) unstable; urgency=medium
 
   * ABI 1.70: TEX_UPLOAD of a rectangle, read with a row stride.
