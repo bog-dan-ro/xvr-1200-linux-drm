@@ -83,17 +83,56 @@ static int clear_swap(uint32_t colour)
  */
 #define MAX_SIGS 32
 static uint32_t sigs[MAX_SIGS];
+static uint64_t sig_first_ns[MAX_SIGS];
+static unsigned long sig_first_swaps[MAX_SIGS];
 static int nsigs;
+static uint32_t baseline_sigs[4];
+static int nbaseline;
+static unsigned int baseline_skipped;
+static int collecting_baseline;
+static int first_test_read;
+static volatile unsigned long swaps_done;
+static uint64_t trace_start_ns;
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
 
 static void note_sig(uint32_t v)
 {
 	int i;
 
+	if (collecting_baseline) {
+		for (i = 0; i < nbaseline; i++)
+			if (baseline_sigs[i] == v)
+				return;
+		if (nbaseline < 4)
+			baseline_sigs[nbaseline++] = v;
+		return;
+	}
+	/* The first debugfs read returns four latched frames.  It can include
+	 * a frame scanned out before the first red/blue swap, even though the
+	 * read completes after two swaps.  Count it only if it appears again
+	 * after this first read; that remains evidence of a real bad frame. */
+	if (first_test_read)
+		for (i = 0; i < nbaseline; i++)
+			if (baseline_sigs[i] == v) {
+				baseline_skipped++;
+				return;
+			}
 	for (i = 0; i < nsigs; i++)
 		if (sigs[i] == v)
 			return;
-	if (nsigs < MAX_SIGS)
-		sigs[nsigs++] = v;
+	if (nsigs < MAX_SIGS) {
+		sigs[nsigs] = v;
+		sig_first_ns[nsigs] = monotonic_ns() - trace_start_ns;
+		sig_first_swaps[nsigs] = swaps_done;
+		nsigs++;
+	}
 }
 
 /*
@@ -147,7 +186,6 @@ static int sample_misr(const char *path)
 
 /* Set once, before the swap thread starts; read-only thereafter. */
 static volatile time_t deadline;
-static volatile unsigned long swaps_done;
 
 static void *swap_thread(void *arg)
 {
@@ -191,6 +229,11 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	drmSetMaster(fd);
+	/* Establish the old scanout's signatures before the first test swap.
+	 * A mixed frame during the test cannot have existed in this baseline. */
+	collecting_baseline = 1;
+	sample_misr(misr);
+	collecting_baseline = 0;
 
 	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &db)) {
 		perror("SUBMIT/DOUBLE_BUFFER enable");
@@ -215,12 +258,16 @@ int main(int argc, char **argv)
 	 * be genuinely independent.
 	 */
 	deadline = time(NULL) + seconds;
+	trace_start_ns = monotonic_ns();
 	if (pthread_create(&swapper, NULL, swap_thread, &interval_ms)) {
 		perror("pthread_create");
 		return 1;
 	}
-	while (time(NULL) < deadline)
+	first_test_read = 1;
+	while (time(NULL) < deadline) {
 		sample_misr(misr);
+		first_test_read = 0;
+	}
 	pthread_join(swapper, NULL);
 	n = swaps_done;
 
@@ -235,6 +282,19 @@ int main(int argc, char **argv)
 	for (i = 0; i < nsigs; i++)
 		printf(" %08x", sigs[i]);
 	printf("\n");
+	if (getenv("WCSWAPMISR_TRACE")) {
+		printf("pre-swap signature(s):");
+		for (i = 0; i < nbaseline; i++)
+			printf(" %08x", baseline_sigs[i]);
+		printf("; ignored %u matching slot(s) on the first read\n",
+		       baseline_skipped);
+	}
+	if (getenv("WCSWAPMISR_TRACE"))
+		for (i = 0; i < nsigs; i++)
+			printf("signature %08x first read at +%llu us after %lu completed swaps\n",
+			       sigs[i],
+			       (unsigned long long)(sig_first_ns[i] / 1000),
+			       sig_first_swaps[i]);
 
 	if (nsigs == 0) {
 		printf("SKIP: no signature could be read from %s\n", misr);
