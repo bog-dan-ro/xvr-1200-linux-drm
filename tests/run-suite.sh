@@ -97,10 +97,6 @@ _run() {
 	# A kernel fault can require a hard reset of this development target.
 	# Start every hardware test with no unrelated filesystem writes pending.
 	sync
-	if [ "$name" = wcswapmisr ] && [ "${WCSWAPMISR_TRACE:-0}" = 1 ]; then
-		echo 'MISR before wcswapmisr:'
-		cat /sys/kernel/debug/dri/0/wildcat_misr
-	fi
 	out=$(cd "$DIR" && timeout "$tmo" "$@" 2>&1); rc=$?
 	if [ "$name" = wcswapmisr ] && [ "${WCSWAPMISR_TRACE:-0}" = 1 ]; then
 		printf '%s\n' "$out"
