@@ -1,3 +1,9 @@
+xvr-1200-linux-drm (1.71.2-1) unstable; urgency=medium
+
+  * tests: keep MISR pre-read inside swap test.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 01 Oct 2026 18:40:00 +0300
+
 xvr-1200-linux-drm (1.71.1-1) unstable; urgency=medium
 
   * Fix wide texture copy IRQ handling: defer Cougar IRQ status reads through
