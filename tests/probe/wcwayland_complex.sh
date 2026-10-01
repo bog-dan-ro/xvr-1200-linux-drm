@@ -1,11 +1,12 @@
 #!/bin/sh
 # Render-node, game-free wide-copy reproducer.  Start with X down and a
-# healthy engine.  Keep engine_copy_max_width at 1024 for the safe control;
-# raise it to 2048 only with nofbdev=1 and serial capture.
+# healthy engine.  WCWL_SNAPSHOT_WIDE=1 exercises producer SNAPSHOT_COPY;
+# WCWL_SNAPSHOT_WIDE=0 tests B.QS's consumer TEXCOPY at the driver's limit.
 set -eu
 
 TAG=${1:-run}
 FRAMES=${WCWL_FRAMES:-500}
+SIZE=${WCWL_SIZE:-1280x720}
 WCWL_TIMEOUT_S=${WCWL_TIMEOUT_S:-300}
 SOCK=wcwl-complex-$$
 OUT=/root/wildcat/wcwayland-complex-$TAG
@@ -18,6 +19,11 @@ BQS_PID=
 
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/0}
 export WAYLAND_DISPLAY=$SOCK
+if [ "${WCWL_SNAPSHOT_WIDE+x}" ]; then
+	export WILDCAT_SNAPSHOT_WIDE=$WCWL_SNAPSHOT_WIDE
+else
+	unset WILDCAT_SNAPSHOT_WIDE
+fi
 
 cleanup() {
 	[ -n "$BQS_PID" ] && kill "$BQS_PID" 2>/dev/null || true
@@ -48,7 +54,7 @@ printf 'module %s; width limit %s; frames %s\n' \
 	"$FRAMES" | tee "$OUT/summary.txt"
 sync
 
-QT_QPA_PLATFORM=offscreen BQS_DIRECT_PRESENT=1 BQS_PRESENT_TIMING=1 \
+QT_QPA_PLATFORM=offscreen BQS_DIRECT_PRESENT=${WCWL_DIRECT_PRESENT:-1} BQS_PRESENT_TIMING=1 \
 	WILDCAT_TRACE=${BQS_TRACE:-0} \
 	setsid "$MESA_RUN" "$BQS_BINARY" --kms --size 1920x1080 \
 	--wayland-socket-name "$SOCK" >"$OUT/bqs.log" 2>&1 </dev/null &
@@ -64,13 +70,12 @@ sleep 3
 set +e
 timeout -k 5 "$WCWL_TIMEOUT_S" "$MESA_RUN" env WILDCAT_NATIVE=1 \
 	WILDCAT_TRACE=${WCWL_TRACE:-0} \
-	WILDCAT_SNAPSHOT_WIDE=${WCWL_SNAPSHOT_WIDE:-0} \
 	WCWL_FRAME_PAUSE_US=${WCWL_PAUSE_US:-0} \
 	WCWL_COMPLEX_TEXTURE=${WCWL_TEX:-1} \
 	WCWL_COMPLEX_BLEND=${WCWL_BLEND:-1} \
 	WCWL_COMPLEX_DEPTH=${WCWL_DEPTH:-1} \
 	WCWL_COMPLEX_QUADS=${WCWL_QUADS:-192} \
-	WCWL_COMPLEX_DRAW=1 "$CLIENT" "$DEPTH_OPT" -s 1280x720 -f "$FRAMES" \
+	WCWL_COMPLEX_DRAW=1 "$CLIENT" "$DEPTH_OPT" -s "$SIZE" -f "$FRAMES" \
 	>"$OUT/client.log" 2>&1
 RC=$?
 set -e

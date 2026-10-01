@@ -613,6 +613,8 @@ struct wildcat_device {
 	bool dma_stopping;		/* detach: reject new submissions */
 	bool irq_requested;		/* devm IRQ exists; synchronize on detach */
 	bool vblank_irq_enabled;	/* DRM has demand for VRT */
+	bool texcopy_irq_masked;	/* defer Cougar leaf during copy */
+	bool texcopy_vblank_update;	/* apply demand changed during copy */
 	bool vblank_polling;		/* precise poll temporarily owns bit 24 */
 	bool swap_vrt_armed;		/* an async swap is waiting for VRT */
 	/* Set when the routed subsystem source asserted WC_SUBSYS_NOLEAF_MAX
@@ -1101,19 +1103,14 @@ void wc_gem_set_snapshot(struct drm_gem_object *obj, struct wc_tex_alloc *al);
 void wc_snapshot_gem_free(struct wildcat_device *wc, struct drm_gem_object *obj);
 void wc_snapshot_reap_worker(struct work_struct *work);
 /*
- * The widest texture an engine copy (TEXCOPY, SNAPSHOT COPY) may write.  A
- * stopgap with its cause open: copying a game's frames from a composited
- * window wider than 1024 into the 2048-wide texture it needs wedged the engine
- * or panicked the host within seconds, reproducibly, while the same game
- * through the CPU path, and a plain client through the same copies, ran clean.
- * The vendor's copy has no width limit (docs/11-textures.md section 11.14.6).
- * A wider copy is -E2BIG, returned once the source is known to be a render
- * target, so a compositor knows the staged buffer is a target's and orients
- * it as one.
+ * The widest texture an engine copy (TEXCOPY, SNAPSHOT COPY) may write.
+ * 2048 is the tested maximum supported by the packet builder and texture
+ * allocator.  The former 1024 stopgap avoided an IRQ status read that could
+ * fault while a wide copy was finishing; the copy now defers that leaf IRQ.
+ * See findings/phase7_dri/wide_copy_completion_2026-09-30.md.
  */
-#define WC_ENGINE_COPY_MAX_WIDTH	1024u
-/* The limit in force: WC_ENGINE_COPY_MAX_WIDTH unless the lab parameter
- * engine_copy_max_width raised it. */
+#define WC_ENGINE_COPY_MAX_WIDTH	2048u
+/* The limit in force, overridable for the 1024-width regression control. */
 unsigned int wc_engine_copy_max_width(void);
 
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,

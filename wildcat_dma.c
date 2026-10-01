@@ -33,7 +33,8 @@ u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 	 * gsr_main is installed, the ISR cannot ack every armed leaf and the
 	 * top-level source is a level -- so it must not be exposed at all. */
 	if ((wc->vblank_irq_enabled || wc->swap_vrt_armed) &&
-	    !wc->vblank_polling && !wc->gsr_park_depth && !wc->subsys_stormed)
+	    !wc->vblank_polling && !wc->gsr_park_depth && !wc->subsys_stormed &&
+	    !wc->texcopy_irq_masked)
 		sources |= WC_INTR_SUBSYS;
 	/* WC_INTR_TOMCAT is armed only while the thermal guard owns it and no
 	 * masked event is still owed to the worker.  Dropping it while pending
@@ -389,7 +390,7 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	 * its leaf flags before acknowledging the top-level source, as jfb does,
 	 * otherwise it can immediately reassert. Bit 24 is VRT; bit 28 is the
 	 * unrelated paused-DMA indication found in the RHEL3 ISR. */
-	if (status & WC_INTR_SUBSYS) {
+	if ((status & WC_INTR_SUBSYS) && !wc->texcopy_irq_masked) {
 		u32 csr;
 		u32 ack;
 
@@ -570,11 +571,12 @@ int wc_enable_vblank(struct drm_simple_display_pipe *pipe)
 	/* A precise internal poll may already own the same leaf bit. In that
 	 * case record DRM's demand but do not clear the edge out from under it;
 	 * poll close will preserve bit 16 and expose the top-level source. */
-	if (!wc->vblank_polling) {
+	if (!wc->vblank_polling && !wc->texcopy_irq_masked) {
 		csr = readl(wc->regs + WC_STATUS);
 		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
 		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
-	}
+	} else if (wc->texcopy_irq_masked)
+		wc->texcopy_vblank_update = true;
 	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
 	readl(wc->regs + WC_INTR_STATUS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
@@ -594,12 +596,14 @@ void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
 	wc->vblank_irq_enabled = false;
 	/* Leave a precise internal poll, or an asynchronous swap's own arming,
 	 * armed until its paired release. */
-	if (!wc->vblank_polling && !wc->swap_vrt_armed) {
+	if (!wc->vblank_polling && !wc->swap_vrt_armed &&
+	    !wc->texcopy_irq_masked) {
 		csr = readl(wc->regs + WC_STATUS);
 		/* Clear pending and drop bit 16, leaving the DMA IRQ armed. */
 		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
 		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
-	}
+	} else if (wc->texcopy_irq_masked)
+		wc->texcopy_vblank_update = true;
 	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
 	readl(wc->regs + WC_INTR_STATUS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
@@ -646,10 +650,11 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 
 	wmb();		/* complete chain visible before the engine fetches it */
 
-	reinit_completion(&wc->dma_done);
-	WRITE_ONCE(wc->dma_irq_seen, false);
-
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		return -EIO;
+	}
 	v = readl(wc->regs + WC_DMA_CTRL);
 	if (v & WC_DMA_BUSY) {
 		/* engine still busy from a prior transfer — caller drops this
@@ -658,6 +663,15 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		return -EBUSY;
 	}
+	/* A drained ring can still have its terminal IRQ pending.  Clear that
+	 * event before arming this wait, under the ISR's lock: otherwise the
+	 * previous transfer can complete this one and permit premature reuse of
+	 * the shared command buffer.  Preserve all non-DMA pending sources. */
+	writel(WC_INTR_DMA_GROUP | wc_intr_enable_mask(wc),
+	       wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	reinit_completion(&wc->dma_done);
+	WRITE_ONCE(wc->dma_irq_seen, false);
 	writel(0, wc->regs + WC_DMA_CURCB);
 	writel(0, wc->regs + WC_DMA_STATUS1);
 	writel((u32)head_bus, wc->regs + WC_DMA_NEXTCB);
@@ -675,7 +689,11 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 	 * missed interrupt can never hang. */
 	if (param_dma_irq &&
 	    wait_for_completion_timeout(&wc->dma_done, msecs_to_jiffies(100)))
-		return 0;		/* completed via interrupt */
+		return wc_engine_is_wedged(wc) ? -EIO : 0;
+	/* A guarded IRQ read can latch a wedge while this wait sleeps.  Never
+	 * turn the subsequent register-poll fallback into a successful finish. */
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
 	if (param_dma_irq) {
 		wc->poll_fallbacks++;
 		drm_dbg(&wc->drm, "DMA IRQ miss #%u, polling (status %08x)\n",
@@ -686,12 +704,26 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 	 * "parked" state reached on mere dequeue); NEXTCB==0 rules out the window
 	 * right after GO before BUSY asserts. */
 	for (i = 3000000; i; i--) {
-		if (!(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
-		    !readl(wc->regs + WC_DMA_NEXTCB))
+		bool done;
+
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (wc_engine_is_wedged(wc)) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			return -EIO;
+		}
+		done = !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
+		       !readl(wc->regs + WC_DMA_NEXTCB);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (done)
 			break;
 		udelay(1);
 	}
 	if (!i) {
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (wc_engine_is_wedged(wc)) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			return -EIO;
+		}
 		drm_err_ratelimited(&wc->drm,
 			"DMA timeout in %s: intr %08x ctrl %08x cur %08x next %08x (head %08x)\n",
 			where,
@@ -699,6 +731,7 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 			readl(wc->regs + WC_DMA_CTRL),
 			readl(wc->regs + WC_DMA_CURCB),
 			readl(wc->regs + WC_DMA_NEXTCB), (u32)head_bus);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		ret = -ETIMEDOUT;
 		wc_engine_wedge(wc, where);
 	}
@@ -1350,14 +1383,15 @@ void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns)
 	wc->vrt_last = 0;
 	wc->swap_vrt_armed = true;
 	wc->subsys_stormed = false;	/* a deliberate re-arm clears the latch */
-	if (!wc->vblank_polling) {
+	if (!wc->vblank_polling && !wc->texcopy_irq_masked) {
 		csr = readl(wc->regs + WC_STATUS);
 		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
 		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
 		readl(wc->regs + WC_STATUS);
 		writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
 		readl(wc->regs + WC_INTR_STATUS);
-	}
+	} else if (wc->texcopy_irq_masked)
+		wc->texcopy_vblank_update = true;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 
@@ -1371,7 +1405,8 @@ void wc_vrt_disarm(struct wildcat_device *wc)
 	wc->swap_vrt_armed = false;
 	wc->vrt_period_ns = 0;
 	wc->vrt_last = 0;
-	if (!wc->vblank_polling && !wc->vblank_irq_enabled &&
+	if (!wc->vblank_polling && !wc->texcopy_irq_masked &&
+	    !wc->vblank_irq_enabled &&
 	    READ_ONCE(wc->irq_requested)) {
 		csr = readl(wc->regs + WC_STATUS);
 		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
@@ -1379,7 +1414,8 @@ void wc_vrt_disarm(struct wildcat_device *wc)
 		readl(wc->regs + WC_STATUS);
 		writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
 		readl(wc->regs + WC_INTR_STATUS);
-	}
+	} else if (wc->texcopy_irq_masked)
+		wc->texcopy_vblank_update = true;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 
@@ -4882,6 +4918,14 @@ static unsigned int param_texcopy_matrix = 1;
 module_param_named(texcopy_matrix, param_texcopy_matrix, uint, 0644);
 MODULE_PARM_DESC(texcopy_matrix,
 	"LAB: emit the identity/bias matrix before a framebuffer-to-texture copy (default 1)");
+static bool param_texcopy_trace;
+module_param_named(texcopy_trace, param_texcopy_trace, bool, 0644);
+MODULE_PARM_DESC(texcopy_trace,
+	"LAB: log framebuffer-to-texture DMA and finish boundaries (default off)");
+static bool param_texcopy_quiet_irq = true;
+module_param_named(texcopy_quiet_irq, param_texcopy_quiet_irq, bool, 0644);
+MODULE_PARM_DESC(texcopy_quiet_irq,
+	"defer Cougar IRQ status reads through texture copy and finish (default on)");
 
 static int wc_texcopy_emit_le(void *opaque, wc3d_u32 word)
 {
@@ -4903,6 +4947,8 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 		.opaque = &emit,
 		.capacity = WC_DMABUF_SIZE / sizeof(__le32),
 	};
+	bool quiet_irq = READ_ONCE(param_texcopy_quiet_irq);
+	unsigned long flags;
 	int ret;
 
 	if (wc3d_build_texcopy_probe(&writer, source, address,
@@ -4912,11 +4958,71 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 		return -EINVAL;
 	if (writer.count != emit.index)
 		return -EIO;
+	if (quiet_irq) {
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (wc_engine_is_wedged(wc)) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			return -EIO;
+		}
+		wc->texcopy_irq_masked = true;
+		wc_intr_rearm(wc);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	}
+	if (READ_ONCE(param_texcopy_trace))
+		drm_info(&wc->drm,
+			 "texcopy begin: seq %llu source %ux%u route %08x mode %08x base %08x dst %08x %ux%u rect %u,%u -> %u,%u %ux%u\n",
+			 (unsigned long long)wc->submit_seq_next,
+			 source->width, source->height, source->route,
+			 source->color_mode, source->pixel_pitch_base,
+			 address, tex_w, tex_h, src_x, src_y, dst_x, dst_y, w, h);
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
 				  writer.count * sizeof(__le32), WC_TBUS_FIFO, 0);
+	if (READ_ONCE(param_texcopy_trace))
+		drm_info(&wc->drm, "texcopy DMA: %d\n", ret);
 	if (ret)
-		return ret;
-	return wc_3d_render_finish_locked(wc);
+		goto out;
+	ret = wc_3d_render_finish_locked(wc);
+	if (READ_ONCE(param_texcopy_trace))
+		drm_info(&wc->drm, "texcopy finish: %d\n", ret);
+out:
+	if (quiet_irq) {
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc->texcopy_irq_masked = false;
+		if (!wc_engine_is_wedged(wc)) {
+			if (wc->texcopy_vblank_update && !wc->vblank_polling) {
+				u32 csr;
+
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+				if (sparc64_readl_guarded(wc->regs + WC_STATUS,
+							 &csr)) {
+					bool newly_wedged =
+						atomic_cmpxchg(&wc->engine_wedged,
+							       0, 1) == 0;
+
+					wc->texcopy_vblank_update = false;
+					spin_unlock_irqrestore(&wc->irq_lock,
+							flags);
+					wc_engine_wedge_finish(wc,
+						"deferred Cougar vblank update",
+						newly_wedged);
+					return -EIO;
+				}
+#else
+				csr = readl(wc->regs + WC_STATUS);
+#endif
+
+				csr &= WC_STATUS_KEEP & ~WC_STATUS_VRT_EN;
+				if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
+					csr |= WC_STATUS_VRT_EN;
+				writel(csr | WC_STATUS_VRT_PEND,
+				       wc->regs + WC_STATUS);
+			}
+			wc_intr_rearm(wc);
+		}
+		wc->texcopy_vblank_update = false;
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	}
+	return ret;
 }
 
 /*
@@ -7357,16 +7463,11 @@ out:
  */
 #define WC_UCODE_SWAP_POLLS	100000u		/* 1 us each: 100 ms per rung */
 
-/*
- * LAB ONLY: the widest texture an engine copy may target (WC_ENGINE_COPY_MAX_WIDTH
- * unless raised).  Raising it re-opens the wedge the stopgap closes -- run it
- * only under nofbdev=1, with someone at the machine in case a power cycle
- * is needed.  A warm reboot cleared the guarded-read wedge on 2026-09-30.
- */
+/* Keep the 1024-width A/B control available for regression testing. */
 static unsigned int param_engine_copy_max_width = WC_ENGINE_COPY_MAX_WIDTH;
 module_param_named(engine_copy_max_width, param_engine_copy_max_width, uint, 0644);
 MODULE_PARM_DESC(engine_copy_max_width,
-	"LAB: widest texture an engine copy may target (default 1024, the stopgap; wider can wedge or panic)");
+	"widest texture an engine copy may target (default 2048; 1024 is the regression control)");
 
 unsigned int wc_engine_copy_max_width(void)
 {
