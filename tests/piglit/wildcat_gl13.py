@@ -10,7 +10,7 @@ docs/16-testing-and-instruments.md section 16.11, workstream E:
 
 The advertised cap is **OpenGL 1.3** -- the directly audited RHEL3 vendor
 driver reports 1.3, and Mesa now computes 1.3 for this driver because
-`caps->texture_shadow_map` is cleared (`wildcat_screen.cpp`).  So this profile
+`caps->texture_shadow_map` is cleared (`wildcat_screen.c`).  So this profile
 is the conformance criterion for the version we actually claim, and nothing
 above it.
 
