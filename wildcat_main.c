@@ -378,6 +378,16 @@ MODULE_PARM_DESC(zs_write,
 	"1=serve DRM_IOCTL_WILDCAT_ZS_WRITE, the host depth write (default); 0=refuse it and withdraw DRM_WILDCAT_FEATURE_ZS_WRITE");
 
 /*
+ * ABI 1.72 packed vertices.  On by default; 0 refuses the four packed layouts
+ * and withdraws DRM_WILDCAT_FEATURE_PACKED_VERTEX, so a client falls back to
+ * the float layouts without a rebuild.
+ */
+static bool param_packed_vertex = true;
+module_param_named(packed_vertex, param_packed_vertex, bool, 0644);
+MODULE_PARM_DESC(packed_vertex,
+	"1=accept the packed-colour vertex layouts (default); 0=refuse them and withdraw DRM_WILDCAT_FEATURE_PACKED_VERTEX");
+
+/*
  * ABI 1.70 TEX_UPLOAD rectangles: the load command's width word as
  * cols << 16 | x, proven on the XVR-1200 by tests/wc3dtexsub.c `rect` (odd
  * offsets, the last column, strided sources).  0 withdraws the fields and
@@ -646,6 +656,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					  DRM_WILDCAT_FEATURE_COPYPIXELS;
 		if (READ_ONCE(param_zs_write) && wc_zs_write_available(wc))
 			info->features |= DRM_WILDCAT_FEATURE_ZS_WRITE;
+		if (READ_ONCE(param_packed_vertex))
+			info->features |= DRM_WILDCAT_FEATURE_PACKED_VERTEX;
 		info->max_command_bytes = WC_SUBMIT_MAX_WORDS * 4;
 		info->max_texture_bytes = WC_TEX_MAX_TEXEL_BYTES;
 		info->tex_pool_bytes = (u64)wc->tex.total_blocks <<
@@ -1408,6 +1420,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool needs_blend_color = false, blend_color_present = false;
 	bool fog = false, fog_ramp = false;
 	bool has_normal = false, lit = false;	/* ABI 1.44 */
+	bool packed = false;			/* ABI 1.72 */
 	bool stencil = false, logicop_present = false;
 	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
@@ -2866,9 +2879,51 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			texcoords = 3;
 			has_normal = true;
 			break;
+		/*
+		 * ABI 1.72: packed vertices -- the colour as one RGBA8 word,
+		 * the position as xy or xyz (wildcat_cougar_regs.h,
+		 * WC_TC_IVA_COLOR_PACKED).  Checked against the vertex mode
+		 * below by the colour they stand for, not by their words.
+		 */
+		case WC_TC_IVA_C_XY:
+			stride = 3;	/* RGBA8 + XY2 */
+			texcoords = 0;
+			packed = true;
+			break;
+		case WC_TC_IVA_C_XYZ:
+			stride = 4;	/* RGBA8 + XYZ3 */
+			texcoords = 0;
+			packed = true;
+			break;
+		case WC_TC_IVA_ST_C_XY:
+			stride = 5;	/* ST2 + RGBA8 + XY2 */
+			texcoords = 2;
+			packed = true;
+			break;
+		case WC_TC_IVA_ST_C_XYZ:
+			stride = 6;	/* ST2 + RGBA8 + XYZ3 */
+			texcoords = 2;
+			packed = true;
+			break;
 		default:
 			return -EINVAL;
 		}
+		/*
+		 * The vendor emits these from its GL_UNSIGNED_BYTE array paths
+		 * for plain triangle lists; accept them in that envelope only:
+		 * the ordinary triangle routines (no lighting, user clip,
+		 * n-gon, 3D/cube or per-face class), at most one unit, no
+		 * multisampling, and only while the module serves them.  The
+		 * user-clip routine in particular clips the raw vertex.
+		 */
+		if (packed &&
+		    (!READ_ONCE(param_packed_vertex) ||
+		     e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+		     (exec_fn != WC_TC_EXEC_TRI && exec_fn != WC_TC_EXEC_CULL &&
+		      exec_fn != WC_TC_EXEC_CULL_TEX) ||
+		     validation->texture_units == 2 ||
+		     (validation->msaa_visual && validation->multisample_enabled)))
+			return -EINVAL;
 		lit = validation->light_function_seen &&
 		      (validation->light_function == 0x81u ||
 		       validation->light_function == 0x83u ||
@@ -3323,7 +3378,17 @@ ngon_count:
 		     validation->texture_vertex_mode != 0x00060000u))
 			return -EINVAL;
 
-		if (n != 3 + count * stride ||
+		/*
+		 * ABI 1.72: a packed colour stands for the three or four floats
+		 * the vertex mode outputs, and an xy position for xyz.
+		 */
+		if (packed && n == 3 + count * stride &&
+		    validation->vertex_stride ==
+		    texcoords + 6u + ((validation->vertex_mode &
+				       WC_TC_VERTEX_MODE_ALPHA_OUTPUT) ? 1u : 0u))
+			break;
+		if (packed ||
+		    n != 3 + count * stride ||
 		    (stride != validation->vertex_stride +
 			       (has_normal ? 3u : 0u) &&
 		     /* ABI 1.48: the complex layout carries the texcoord

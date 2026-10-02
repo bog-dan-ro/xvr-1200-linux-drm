@@ -359,10 +359,13 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # colours -- reads must be this frame's, not one window-system copy behind.
 # glwchidden is the C1 delivery/ownership probe.  run_glwchidden.sh pairs it
 # with raw holders and compares IMAGE0 outside its window.
+# glwcpacked is the ABI 1.72 packed-vertex gate: GL_UNSIGNED_BYTE colours with
+# 2D/3D positions, untextured, textured, BGRA and blended; WILDCAT_PACKED_VERTEX=0
+# is its float-layout control.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
-	      glwcpushback
+	      glwcpushback glwcpacked
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

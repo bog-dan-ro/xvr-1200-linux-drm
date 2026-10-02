@@ -616,19 +616,48 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
  * The Vertex packet's format word -- the emitter's "IVA" word -- one per
  * vertex layout this tree packs.  Proved words: each row of the emitter's
  * format table pairs the layout's float count with its word, and the kernel
- * validator derives the stride from the same word.  The word's fields are NOT
- * decoded here: bit 16 tracks a 2f texcoord and bit 17 a second unit, but the
- * nibble at [15:12] moves 3 -> 4 (b -> c) when a colour is added, which is a
- * field, not a flag -- so these stay proved words.
+ * validator derives the stride from the same word.  The fields are decoded
+ * below (ABI 1.72); these words stay as the proved whole words they were.
  */
-#define WC_TC_IVA_XYZ			0x70003400u	/* [x,y,z] */
+#define WC_TC_IVA_XYZ			0x70003400u	/* [r,g,b, x,y,z] */
 #define WC_TC_IVA_RGBA_XYZ		0x70004400u	/* [r,g,b,a, x,y,z] */
-#define WC_TC_IVA_ST_XYZ		0x70013400u	/* [s,t, x,y,z] */
+#define WC_TC_IVA_ST_XYZ		0x70013400u	/* [s,t, r,g,b, x,y,z] */
 #define WC_TC_IVA_ST_RGBA_XYZ		0x70014400u	/* [s,t, r,g,b,a, x,y,z] */
-#define WC_TC_IVA_STR_XYZ		0x7001b400u	/* [s,t,r, x,y,z] (3D/cube) */
+#define WC_TC_IVA_STR_XYZ		0x7001b400u	/* [s,t,r, r,g,b, x,y,z] (3D/cube) */
 #define WC_TC_IVA_STR_RGBA_XYZ		0x7001c400u
-#define WC_TC_IVA_ST2_XYZ		0x70023400u	/* two units: [s0,t0,s1,t1, x,y,z] */
+#define WC_TC_IVA_ST2_XYZ		0x70023400u	/* two units: [s0,t0,s1,t1, r,g,b, x,y,z] */
 #define WC_TC_IVA_ST2_RGBA_XYZ		0x70024400u
+
+/*
+ * ABI 1.72: the format word's fields, decoded from the vendor's own builder,
+ * __TCCheckForIVAModeTransition@001b71ac (its inverse, the unreferenced
+ * __TCDetermineIVAStateFromTomcatHeader@001b70b2, reads the same fields back).
+ * A packed vertex is laid out texcoord, colour, normal, position, and its
+ * stride is the sum of the component counts, one word each:
+ *
+ *   texcoord 0  [17:15]  0x8000 one, 0x10000 two, 0x18000 three, 0x20000 four
+ *   colour      [14:12]  0x3000 RGB, 0x4000 RGBA, 0x7000 ONE word (RGBA8)
+ *   normal      [11]     0x800 three
+ *   position    [10:9]   0x200 xy, 0x400 xyz, 0x600 xyzw
+ *
+ * The one-word colour is four GL_UNSIGNED_BYTE components in memory order,
+ * R G B A, copied as they are: __TCColor4ub_RGB@00133b70 stores
+ * a<<24 | b<<16 | g<<8 | r into the vertex, and the stream is little-endian.
+ */
+#define WC_TC_IVA_COLOR_PACKED		0x00007000u
+#define WC_TC_IVA_POSITION_XY		0x00000200u
+#define WC_TC_IVA_POSITION_XYZ		0x00000400u
+
+/* Packed-colour layouts the vendor's array paths emit as literals. */
+#define WC_TC_IVA_C_XY			0x70007200u	/* [rgba8, x,y]: __TCDrawArraysV2fC4ub@00172090 */
+#define WC_TC_IVA_C_XYZ			0x70007400u	/* [rgba8, x,y,z]: __TCDrawArraysV3fC4ub@001738b8 */
+#define WC_TC_IVA_ST_C_XYZ		0x70017400u	/* [s,t, rgba8, x,y,z]: __TCDrawArraysV3fC4ubT2f@001807d0 */
+/*
+ * [s,t, rgba8, x,y].  No vendor array path emits this one (there is no V2f
+ * array path with texture coordinates), but its builder composes it from the
+ * same fields for glTexCoord2f + glColor4ub + glVertex2f in immediate mode.
+ */
+#define WC_TC_IVA_ST_C_XY		0x70017200u
 
 /*
  * The geometry BEGIN word of each primitive class (vertex mode + exec fn as

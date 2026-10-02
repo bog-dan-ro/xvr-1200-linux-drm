@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	71	/* ABI 1.71: the GL_DECAL texture environment.
+#define DRM_WILDCAT_ABI_MINOR	72	/* ABI 1.72: packed vertices -- a one-word
+					 * RGBA8 colour and an xy position
+					 * (FEATURE_PACKED_VERTEX).
+					 * 1.71: the GL_DECAL texture environment.
 					 * 1.70: TEX_UPLOAD of a rectangle of
 					 * a 2D map, read with a row stride
 					 * (FEATURE_TEX_RECT).
@@ -679,6 +682,16 @@
  * register.  See docs/11-textures.md section 11.10.2.
  */
 #define DRM_WILDCAT_FEATURE_TEXENV_DECAL		(1ULL << 54)
+/*
+ * ABI 1.72: a triangle list may carry packed vertices -- the colour as ONE
+ * word, four GL_UNSIGNED_BYTE components in memory order, and the position as
+ * xy or xyz -- in the four layouts of wildcat_cougar_regs.h WC_TC_IVA_C_XY,
+ * WC_TC_IVA_C_XYZ, WC_TC_IVA_ST_C_XYZ and WC_TC_IVA_ST_C_XY.  Unlit, untextured
+ * or one 2D unit.  The vertex-mode state is unchanged: the geometry engine
+ * expands the packed colour to what VMODES says the rasterizer gets.  See
+ * docs/09-geometry-engine.md section 9.4.6.
+ */
+#define DRM_WILDCAT_FEATURE_PACKED_VERTEX		(1ULL << 55)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
