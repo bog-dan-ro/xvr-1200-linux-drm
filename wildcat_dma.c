@@ -49,6 +49,8 @@ u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 void wc_intr_rearm(struct wildcat_device *wc)
 {
 	lockdep_assert_held(&wc->irq_lock);
+	if (wc_engine_is_wedged(wc))
+		return;
 	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
 	readl(wc->regs + WC_INTR_STATUS);	/* posted-write flush */
 }
@@ -142,8 +144,8 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 	return true;
 }
 
-static void wc_engine_wedge_finish(struct wildcat_device *wc,
-				   const char *where, bool newly_wedged)
+void wc_engine_wedge_finish(struct wildcat_device *wc,
+			    const char *where, bool newly_wedged)
 {
 	if (newly_wedged) {
 		unsigned long flags;
@@ -157,6 +159,20 @@ static void wc_engine_wedge_finish(struct wildcat_device *wc,
 		wc_mark_write(to_pci_dev(wc->drm.dev), WC_MARK_WEDGED);
 
 		spin_lock_irqsave(&wc->irq_lock, flags);
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+		/* The Cougar leaf may fail while Python still answers. Mask the
+		 * board's sources before returning IRQ_NONE repeatedly: otherwise
+		 * Linux disables this shared line before a deferred reset can run.
+		 * A failed guarded access leaves the wedge latched. */
+		if (READ_ONCE(wc->irq_requested)) {
+			u32 flush;
+
+			if (!sparc64_writel_guarded(wc->regs + WC_INTR_STATUS,
+						   0x00ffffff))
+				sparc64_readl_guarded(wc->regs + WC_INTR_STATUS,
+						       &flush);
+		}
+#endif
 		/* Never leave a held chain parked: its waiters would sleep out
 		 * their full timeouts before seeing the wedge. */
 		wc->ring_held = false;
@@ -179,9 +195,11 @@ static void wc_engine_wedge_finish(struct wildcat_device *wc,
 	/* WAIT and ring-space sleepers must observe the terminal error now. */
 	wake_up_all(&wc->ring_wq);
 	wake_up_all(&wc->submit_wq);
+	if (newly_wedged)
+		wc_recovery_queue(wc);
 }
 
-static void wc_engine_wedge(struct wildcat_device *wc, const char *where)
+void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 {
 	bool newly_wedged = atomic_cmpxchg(&wc->engine_wedged, 0, 1) == 0;
 
@@ -276,10 +294,12 @@ void wc_ring_poll(struct wildcat_device *wc)
 {
 	unsigned long flags;
 
-	if (!READ_ONCE(wc->ring_ok) || READ_ONCE(wc->dma_stopping))
+	if (!READ_ONCE(wc->ring_ok) || READ_ONCE(wc->dma_stopping) ||
+	    wc_engine_is_wedged(wc))
 		return;
 	spin_lock_irqsave(&wc->irq_lock, flags);
-	wc_ring_reap(wc);
+	if (!wc_engine_is_wedged(wc))
+		wc_ring_reap(wc);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
 
@@ -556,31 +576,72 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
+/* Vblank control is also reached during DRM teardown after a Cougar fault.
+ * These infrequent accesses must catch a fault before the IRQ latches it. */
+static int wc_vblank_read(struct wildcat_device *wc, u32 reg, u32 *value)
+{
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	return sparc64_readl_guarded(wc->regs + reg, value);
+#else
+	*value = readl(wc->regs + reg);
+	return 0;
+#endif
+}
+
+static int wc_vblank_write(struct wildcat_device *wc, u32 reg, u32 value)
+{
+	u32 flush;
+
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	int ret = sparc64_writel_guarded(wc->regs + reg, value);
+
+	if (ret)
+		return ret;
+#else
+	writel(value, wc->regs + reg);
+#endif
+	return wc_vblank_read(wc, reg, &flush);
+}
+
 int wc_enable_vblank(struct drm_simple_display_pipe *pipe)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
 	unsigned long flags;
 	u32 csr;
+	int ret = -EIO;
 
 	if (!READ_ONCE(wc->irq_requested) || READ_ONCE(wc->dma_stopping))
 		return -EINVAL;
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc))
+		goto unlock;
 	wc->vblank_irq_enabled = true;
 	wc->subsys_stormed = false;	/* a deliberate re-arm clears the latch */
 	/* A precise internal poll may already own the same leaf bit. In that
 	 * case record DRM's demand but do not clear the edge out from under it;
 	 * poll close will preserve bit 16 and expose the top-level source. */
 	if (!wc->vblank_polling && !wc->texcopy_irq_masked) {
-		csr = readl(wc->regs + WC_STATUS);
-		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
-		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+		ret = wc_vblank_read(wc, WC_STATUS, &csr);
+		if (ret)
+			goto fault;
+		ret = wc_vblank_write(wc, WC_STATUS,
+			(csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
+			WC_STATUS_VRT_PEND);
+		if (ret)
+			goto fault;
 	} else if (wc->texcopy_irq_masked)
 		wc->texcopy_vblank_update = true;
-	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
-	readl(wc->regs + WC_INTR_STATUS);
+	ret = wc_vblank_write(wc, WC_INTR_STATUS, wc_intr_enable_mask(wc));
+	if (ret)
+		goto fault;
+unlock:
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
-	return 0;
+	return ret;
+fault:
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_engine_wedge(wc, "guarded vblank enable");
+	return ret;
 }
 
 void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
@@ -594,19 +655,29 @@ void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc->vblank_irq_enabled = false;
+	if (wc_engine_is_wedged(wc))
+		goto unlock;
 	/* Leave a precise internal poll, or an asynchronous swap's own arming,
 	 * armed until its paired release. */
 	if (!wc->vblank_polling && !wc->swap_vrt_armed &&
 	    !wc->texcopy_irq_masked) {
-		csr = readl(wc->regs + WC_STATUS);
+		if (wc_vblank_read(wc, WC_STATUS, &csr))
+			goto fault;
 		/* Clear pending and drop bit 16, leaving the DMA IRQ armed. */
-		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
-		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+		if (wc_vblank_write(wc, WC_STATUS,
+			(csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
+			WC_STATUS_VRT_PEND))
+			goto fault;
 	} else if (wc->texcopy_irq_masked)
 		wc->texcopy_vblank_update = true;
-	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
-	readl(wc->regs + WC_INTR_STATUS);
+	if (wc_vblank_write(wc, WC_INTR_STATUS, wc_intr_enable_mask(wc)))
+		goto fault;
+unlock:
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	return;
+fault:
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_engine_wedge(wc, "guarded vblank disable");
 }
 
 /* CB and payload words are LITTLE-ENDIAN in host memory — PROVEN on hardware
@@ -1379,20 +1450,27 @@ void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns)
 	if (!READ_ONCE(wc->irq_requested))
 		return;
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc))
+		goto unlock;
 	wc->vrt_period_ns = period_ns;
 	wc->vrt_last = 0;
 	wc->swap_vrt_armed = true;
 	wc->subsys_stormed = false;	/* a deliberate re-arm clears the latch */
 	if (!wc->vblank_polling && !wc->texcopy_irq_masked) {
-		csr = readl(wc->regs + WC_STATUS);
-		writel((csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
-		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
-		readl(wc->regs + WC_STATUS);
-		writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
-		readl(wc->regs + WC_INTR_STATUS);
+		if (wc_vblank_read(wc, WC_STATUS, &csr) ||
+		    wc_vblank_write(wc, WC_STATUS,
+			(csr & WC_STATUS_KEEP) | WC_STATUS_VRT_EN |
+			WC_STATUS_VRT_PEND) ||
+		    wc_vblank_write(wc, WC_INTR_STATUS, wc_intr_enable_mask(wc)))
+			goto fault;
 	} else if (wc->texcopy_irq_masked)
 		wc->texcopy_vblank_update = true;
+unlock:
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	return;
+fault:
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_engine_wedge(wc, "guarded VRT arm");
 }
 
 void wc_vrt_disarm(struct wildcat_device *wc)
@@ -1405,18 +1483,25 @@ void wc_vrt_disarm(struct wildcat_device *wc)
 	wc->swap_vrt_armed = false;
 	wc->vrt_period_ns = 0;
 	wc->vrt_last = 0;
+	if (wc_engine_is_wedged(wc))
+		goto unlock;
 	if (!wc->vblank_polling && !wc->texcopy_irq_masked &&
 	    !wc->vblank_irq_enabled &&
 	    READ_ONCE(wc->irq_requested)) {
-		csr = readl(wc->regs + WC_STATUS);
-		writel((csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
-		       WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
-		readl(wc->regs + WC_STATUS);
-		writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
-		readl(wc->regs + WC_INTR_STATUS);
+		if (wc_vblank_read(wc, WC_STATUS, &csr) ||
+		    wc_vblank_write(wc, WC_STATUS,
+			(csr & (WC_STATUS_KEEP & ~WC_STATUS_VRT_EN)) |
+			WC_STATUS_VRT_PEND) ||
+		    wc_vblank_write(wc, WC_INTR_STATUS, wc_intr_enable_mask(wc)))
+			goto fault;
 	} else if (wc->texcopy_irq_masked)
 		wc->texcopy_vblank_update = true;
+unlock:
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	return;
+fault:
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_engine_wedge(wc, "guarded VRT disarm");
 }
 
 void wc_ring_drain(struct wildcat_device *wc)
@@ -4692,6 +4777,40 @@ static int wc_3d_render_finish_locked(struct wildcat_device *wc)
 	}
 	dma_rmb();
 	return 0;
+}
+
+/* Restore first-use geometry state without drawing or publishing a fence.
+ * The ordered flush/read is required before returning to the 2D machine. */
+int wc_dma_recovery_prime(struct wildcat_device *wc)
+{
+	u32 words, empty = 0;
+	bool first, exec;
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_build_stream_locked(wc, wc->dmabuf,
+			WC_DMABUF_SIZE / sizeof(__le32), &empty, 0, 0,
+			false, false, WC_TC_EXEC_TRI, &words, &first, &exec);
+	if (!ret)
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					 words * sizeof(__le32), WC_TBUS_FIFO, 0);
+	if (!ret) {
+		wc->context3d.machine_3d = true;
+		wc_3d_state_queued_locked(wc, first, exec, WC_TC_EXEC_TRI);
+		ret = wc_3d_render_finish_locked(wc);
+	}
+	if (!ret)
+		ret = wc_restore_2d_machine_locked(wc);
+	if (!ret)
+		wc->recovery_needs_prime = false;
+out:
+	mutex_unlock(&wc->dma_mutex);
+	return ret;
 }
 
 /*

@@ -146,3 +146,14 @@ under `/lib/firmware/wildcat/`:
 - `jfb.ucode`    — full geometry container (`ucode=2`).
 
 Both soft-fail if absent — the 2D console still works without them.
+
+## Opt-in recovery after a DMA wedge
+
+On the measured single-pipe XVR-1200, `auto_recover=1` enables a full Solaris
+board reinitialization after a responsive-aperture DMA timeout. It requires a
+kernel exporting `SPARC64_HAVE_GUARDED_MMIO`. Recovery reloads firmware, restores
+KMS and the hardware cursor, discards failed DMA work, and invalidates pre-reset
+fences. It waits for GPU resource owners to release or close before resetting.
+The operation that encountered the wedge returns an error; applications must
+recreate their work. Default is off, and poisoned-aperture wedges still require
+reboot recovery. See [recovery experiments](tests/recovery/README.md).

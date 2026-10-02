@@ -226,18 +226,49 @@ static bool wildcat_get_scanout_position(struct drm_crtc *crtc,
 {
 	struct wildcat_device *wc = to_wildcat(crtc->dev);
 	struct wc_scanout_position position;
+	unsigned long flags;
 	u32 raw;
 
 	(void)in_vblank_irq;
-	if (!crtc->state || !crtc->state->active || !mode->crtc_vtotal ||
+	if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping) ||
+	    !crtc->state || !crtc->state->active || !mode->crtc_vtotal ||
 	    !mode->crtc_htotal)
 		return false;
 
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	/* Texture copies already defer routed Cougar IRQ accesses until their
+	 * ordered finish. Timestamp queries from cursor/atomic commits need the
+	 * same exclusion. Hold irq_lock across the check and read so a copy
+	 * cannot start in between. DRM falls back to its software timestamp. */
+	if (wc_engine_is_wedged(wc) || wc->texcopy_irq_masked) {
+		if (wc->texcopy_irq_masked)
+			atomic_inc(&wc->scanout_deferred);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		return false;
+	}
 	if (stime)
 		*stime = ktime_get();
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	/* Timestamp queries also arrive from atomic commits after an IRQ has
+	 * detected a poisoned Cougar. Guard the read as well as the latch check
+	 * so a fault preceding IRQ detection cannot panic the host here. */
+	if (sparc64_readl_guarded(wc->regs + WC_CG_FRAME_LINE, &raw)) {
+		bool newly_wedged =
+			atomic_cmpxchg(&wc->engine_wedged, 0, 1) == 0;
+
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc_engine_wedge_finish(wc, "guarded scanout position read",
+				       newly_wedged);
+		return false;
+	}
+#else
 	raw = readl(wc->regs + WC_CG_FRAME_LINE);
+#endif
 	if (etime)
 		*etime = ktime_get();
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc))
+		return false;
 
 	if (wc_decode_scanout_position(raw, mode->crtc_vdisplay,
 				       mode->crtc_vtotal, mode->crtc_htotal,
@@ -265,6 +296,7 @@ void wc_install_scanout_position(struct wildcat_device *wc)
 	struct drm_crtc *crtc = &wc->pipe.crtc;
 
 	atomic_set(&wc->scanout_queries, 0);
+	atomic_set(&wc->scanout_deferred, 0);
 	wc->crtc_funcs = *crtc->funcs;
 	wc->crtc_funcs.get_vblank_timestamp =
 		drm_crtc_vblank_helper_get_vblank_timestamp;
@@ -276,7 +308,7 @@ void wc_install_scanout_position(struct wildcat_device *wc)
 	drm_crtc_helper_add(crtc, &wc->crtc_helper_funcs);
 }
 
-static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
+static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 				struct drm_crtc_state *crtc_state,
 				struct drm_plane_state *plane_state)
 {
@@ -286,22 +318,24 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 	if (wc_engine_is_wedged(wc)) {
 		drm_err_ratelimited(&wc->drm,
 			"refusing modeset on wedged graphics engine\n");
-		return;
+		return -EIO;
 	}
 	if (READ_ONCE(wc->context3d.msaa_active) &&
 	    wc_3d_force_msaa_off(wc)) {
 		drm_err(&wc->drm,
 			"cannot tear down native MSAA before modeset\n");
-		return;
+		return -EIO;
 	}
 	wc_ring_drain(wc);	/* finish any DMA to the old surface first */
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
 	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
 	wc_vrt_forget_period(wc);
 	if (wc_modeset(wc, &crtc_state->adjusted_mode)) {
 		drm_err(&wc->drm, "modeset %ux%u failed\n",
 			crtc_state->adjusted_mode.hdisplay,
 			crtc_state->adjusted_mode.vdisplay);
-		return;
+		return -EIO;
 	}
 	/*
 	 * Arm VRT and tell the asynchronous swap what a refresh period is on this
@@ -367,28 +401,59 @@ static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
 	} else {
 		wc_load_332_clut(wc->regs);
 	}
+	if (READ_ONCE(wc->recovery_needs_prime) &&
+	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY &&
+	    wc_dma_recovery_prime(wc))
+		return -EIO;
 	drm_rect_init(&full, 0, 0, wc->width, wc->height);
 	wildcat_flush_rect(wc, plane_state, &full);
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_on(&pipe->crtc);
+	return 0;
+}
+
+static void wildcat_pipe_enable(struct drm_simple_display_pipe *pipe,
+				struct drm_crtc_state *crtc_state,
+				struct drm_plane_state *plane_state)
+{
+	wc_pipe_enable_state(pipe, crtc_state, plane_state);
+}
+
+/* Caller holds all modeset locks; restore the committed KMS state in place. */
+int wc_display_recover(struct wildcat_device *wc)
+{
+	int ret = 0;
+
+	if (wc->pipe.crtc.state && wc->pipe.crtc.state->active)
+		ret = wc_pipe_enable_state(&wc->pipe, wc->pipe.crtc.state,
+					  wc->pipe.plane.state);
+	if (!ret)
+		wc_cursor_recover(wc);
+	return ret;
 }
 
 static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
 
+	/* DRM still needs its software vblank state shut down after a wedge.
+	 * The disable callback skips MMIO once the engine is unavailable. */
+	if (drm_dev_has_vblank(&wc->drm))
+		drm_crtc_vblank_off(&pipe->crtc);
+	if (wc_engine_is_wedged(wc))
+		return;
+
 	if (READ_ONCE(wc->context3d.msaa_active) &&
 	    wc_3d_force_msaa_off(wc))
 		drm_err(&wc->drm,
 			"native MSAA teardown failed before pipe disable\n");
 
-	if (drm_dev_has_vblank(&wc->drm))
-		drm_crtc_vblank_off(&pipe->crtc);
-
 	/* Nothing may still be waiting for a blanking edge that is about to stop
 	 * happening; this releases any held chain before it disarms VRT. */
 	wc_vrt_disarm(wc);
 	wc_ring_drain(wc);	/* let in-flight scanout DMAs finish before blank */
+	if (wc_engine_is_wedged(wc))
+		return;
 
 	/* DPMS off (0, per the e3d/WC_DPMS_STATE decode); re-enable runs the
 	 * full modeset, so blanking here is safe now that modeset is real. */
@@ -435,7 +500,8 @@ event:
 	if (event) {
 		crtc->state->event = NULL;
 		spin_lock_irq(&crtc->dev->event_lock);
-		if (crtc->state->active && drm_crtc_vblank_get(crtc) == 0)
+		if (!wc_engine_is_wedged(wc) && crtc->state->active &&
+		    drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, event);
 		else
 			drm_crtc_send_vblank_event(crtc, event);

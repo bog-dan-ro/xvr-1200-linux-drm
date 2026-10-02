@@ -1,3 +1,23 @@
+xvr-1200-linux-drm (1.71.3-1) unstable; urgency=medium
+
+  * Add opt-in Solaris board reinitialization after a responsive DMA wedge.
+    Reload firmware, restore KMS/cursor and first-use machine state, discard
+    the failed DMA chain and reject fences from before the reset.
+  * Defer recovery while clients own GPU resources, retrying after release.
+    Keep poisoned apertures latched and require guarded MMIO kernel support.
+  * Guard scanout timestamps and vblank control against bus errors. Suppress
+    ring polls, cursor writes and thermal access after a detected wedge;
+    shut down DRM vblank accounting even when the hardware is unavailable.
+  * Defer scanout register reads during texture copies, under the IRQ lock.
+    Mask board interrupt sources after a wedge to prevent a spurious IRQ storm.
+  * Add guarded recovery lab probes and a texture-owner lifetime check.
+  * Keep optional per-test acceptance logs on persistent storage and honor the
+    selected B.QS binary in the MISR gate.
+  * Restore the Wayland gate's third triangle vertex: a two-vertex primitive
+    cannot exercise its required hardware T&L path.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 02 Oct 2026 13:45:00 +0300
+
 xvr-1200-linux-drm (1.71.2-1) unstable; urgency=medium
 
   * tests: keep MISR pre-read inside swap test.

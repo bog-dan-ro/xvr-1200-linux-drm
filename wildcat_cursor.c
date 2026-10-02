@@ -93,12 +93,20 @@ static void wildcat_cursor_update(struct drm_plane *plane,
 
 	if (!new->fb || !new->visible) {
 		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (wc_engine_is_wedged(wc)) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			return;
+		}
 		writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		return;
 	}
 	shadow = to_drm_shadow_plane_state(new);
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		return;
+	}
 	/* New image (fb identity changed) -> rebuild + reload the sprite RAM;
 	 * a pure move keeps the shape and only rewrites CTRL/POSITION. */
 	if (!old || old->fb != new->fb) {
@@ -118,6 +126,10 @@ static void wildcat_cursor_disable(struct drm_plane *plane,
 	unsigned long flags;
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		return;
+	}
 	writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }
@@ -180,6 +192,10 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 	swap(plane->state->fb, new->fb);
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		return;
+	}
 	/* async_check only guarantees visibility is UNCHANGED, so a move between
 	 * two off-screen positions arrives here with new->visible==false. Match
 	 * the sync path (wildcat_cursor_update) and hide, rather than let
@@ -246,4 +262,24 @@ void wildcat_cursor_init(struct wildcat_device *wc)
 	dev->mode_config.cursor_height = WC_CURSOR_SIZE;
 	drm_info(dev, "hardware cursor plane (%ux%u)\n",
 		 WC_CURSOR_SIZE, WC_CURSOR_SIZE);
+}
+
+/* Caller holds all modeset locks; shape is cached independently of the FB. */
+void wc_cursor_recover(struct wildcat_device *wc)
+{
+	struct drm_plane_state *state = wc->cursor.state;
+	unsigned long flags;
+
+	if (!state)
+		return;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (!wc_engine_is_wedged(wc)) {
+		if (state->fb && state->visible) {
+			wc_cursor_load(wc, wc->cursor_shape, 0x00ffffff, 0);
+			wc_cursor_move(wc, state->crtc_x, state->crtc_y);
+		} else {
+			writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
+		}
+	}
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
 }

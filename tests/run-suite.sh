@@ -97,7 +97,17 @@ _run() {
 	# A kernel fault can require a hard reset of this development target.
 	# Start every hardware test with no unrelated filesystem writes pending.
 	sync
-	out=$(cd "$DIR" && timeout "$tmo" "$@" 2>&1); rc=$?
+	if [ -n "${WILDCAT_TEST_LOGDIR:-}" ]; then
+		# A serial-only kernel panic loses command-substitution output. Keep
+		# per-test stdout on persistent storage for recovery acceptance.
+		mkdir -p "$WILDCAT_TEST_LOGDIR" || exit 1
+		log=$WILDCAT_TEST_LOGDIR/$name.log
+		(cd "$DIR" && timeout "$tmo" stdbuf -oL -eL "$@") >"$log" 2>&1
+		rc=$?
+		out=$(cat "$log")
+	else
+		out=$(cd "$DIR" && timeout "$tmo" "$@" 2>&1); rc=$?
+	fi
 	if [ "$name" = wcswapmisr ] && [ "${WCSWAPMISR_TRACE:-0}" = 1 ]; then
 		printf '%s\n' "$out"
 	fi

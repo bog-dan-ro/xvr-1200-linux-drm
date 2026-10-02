@@ -11,6 +11,7 @@ out=/root/wildcat/misr-$tag
 mkdir -p "$out"
 export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=bqs-misr-watch
 mesa=/root/wildcat/bench/mesa-run.sh
+BQS_BINARY=${BQS_BINARY:-/root/src/B.QS/build/bqs}
 misr=/sys/kernel/debug/dri/0/wildcat_misr
 bqs_pid=; client_pid=; hog_pids=
 cleanup() {
@@ -33,7 +34,7 @@ env | grep -E "^BQS_" > "$out/arm.env" || true
 cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.before"
 dmesg > "$out/dmesg.before"
 sync
-env ${BQS_MESA_ENV:-} QT_QPA_PLATFORM=offscreen BQS_PRESENT_TIMING=1 "$mesa" /root/src/B.QS/build/bqs --kms \
+env ${BQS_MESA_ENV:-} QT_QPA_PLATFORM=offscreen BQS_PRESENT_TIMING=1 "$mesa" "$BQS_BINARY" --kms \
     --size 1920x1080 --wayland-socket-name "$WAYLAND_DISPLAY" > "$out/bqs.log" 2>&1 &
 bqs_pid=$!
 n=0

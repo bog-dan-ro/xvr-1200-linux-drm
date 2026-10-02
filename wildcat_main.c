@@ -339,44 +339,10 @@ MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visibl
  * resolve and hidden-tag cleanup have both been witnessed.
  */
 /*
- * unwedge: a LAB TOOL for the wedge-recovery question, default off.
- *
- * Reading /sys/kernel/debug/dri/0/wildcat_recover with this set attempts, in
- * place, to bring a wedged engine back without a module reload.  It exists
- * because measurement proved the two obvious answers are both wrong:
- *
- *   - rmmod + insmod does NOT recover.  It PANICS.  engine_wedged is cleared in
- *     wc_dma_init(), so a fresh probe has no memory of the wedge and reaches
- *     wildcat_pipe_enable through fbcon_init, writing the FIFO on the way.  A
- *     stalled engine never drains it, the writes collect PCI "Excessive
- *     Retries" at BAR1+0x6000, and the NEXT access -- CG_GSR at BAR1+0x8040 --
- *     takes an irrecoverable Cheetah bus error.  A bus error here is a kernel
- *     panic, not an error return.
- *   - the engine_wedged latch itself is correct and load-bearing: while it held
- *     the machine stayed up and 2D returned a clean -EIO.
- *
- * ⚠ THIS TOOL MUST ONLY BE USED WITH nofbdev=1.  I originally built it on the
- * premise that "a wedge does not poison the aperture, so a failed attempt
- * leaves a wedged card rather than a dead machine".  THAT PREMISE IS FALSE and
- * testing it cost a power cycle:
- *
- *   - the poisoning is immediate once geometry microcode is resident (without
- *     it the same naked 0x61 does nothing at all -- proven by negative control);
- *   - and fbcon's deferred-io damage worker keeps drawing from a workqueue, so
- *     it walks into the poisoned aperture on its own, with no user action:
- *       wc_restore_2d_machine_locked <- wc_flush_rect32_dma <- wildcat_pipe_update
- *       <- ... <- wildcat_fb_dirty <- drm_fb_helper_damage_work
- *     and takes an irrecoverable bus error.  The engine_wedged latch cannot help:
- *     the fault arrives as a register bus error, not a DMA timeout, so the latch
- *     never even sets.
- *
- * nofbdev=1 removes fbcon, the damage worker and the console, which is the only
- * configuration in which there is a window to attempt anything.  Even then,
- * treat "the attempt is survivable" as a HYPOTHESIS, not a guarantee -- that is
- * exactly the error that produced this warning.  Nothing on this path writes
- * WC_JFB_ENGINE.
- *
- * docs/02-register-map.md section 2.16.
+ * unwedge=1 lets a debugfs read request the same vendor recovery worker used
+ * by auto_recover=1. It never clears the wedge latch without resetting.
+ * Recovery is restricted to responsive apertures and released GPU resources.
+ * Poisoned apertures remain a reboot/power-cycle case; see PCI_recovery.md.
  */
 /*
  * lifecycle=1 : run the lifecycle state capture on a read of
@@ -394,7 +360,7 @@ MODULE_PARM_DESC(lifecycle,
 int param_unwedge;
 module_param_named(unwedge, param_unwedge, int, 0644);
 MODULE_PARM_DESC(unwedge,
-	"lab only, default 0: 1=wildcat_recover clears the wedge latch and re-tests (does the silicon actually recover?), 0=report only");
+	"lab only, default 0: 1=wildcat_recover queues the opt-in vendor recovery worker; 0=report only");
 
 static int param_texcopy_probe;
 module_param_named(texcopy_probe, param_texcopy_probe, int, 0444);
@@ -618,7 +584,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	 * dispatcher, two-Cougar topology and kernel-owned tiled target are ready. */
 	if (wc->ring_ok && wc->truecolor && !wc->raw_dma_blocked &&
 	    !READ_ONCE(wc->dma_stopping) &&
-	    !atomic_read(&wc->engine_wedged) &&
+	    !wc_engine_is_wedged(wc) &&
 	    wc->num_cougars == 2 && wc->context3d.target.valid &&
 	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY) {
 		info->features |= DRM_WILDCAT_FEATURE_SUBMIT |
@@ -4032,7 +3998,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		mutex_lock(&wc->dma_mutex);
 		if (READ_ONCE(wc->dma_stopping))
 			ret = -ENODEV;
-		else if (atomic_read(&wc->engine_wedged))
+		else if (wc_engine_is_wedged(wc))
 			ret = -EIO;
 		else {
 			seq = wc->submit_seq_next;
@@ -4863,6 +4829,7 @@ void wc_snapshot_reap_worker(struct work_struct *work)
 	if (wc->tex.pby_block)
 		wc_snapshot_reap_locked(wc);
 	mutex_unlock(&wc->dma_mutex);
+	wc_recovery_queue(wc);
 }
 
 /*
@@ -4999,6 +4966,11 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		if (!al)
 			return -ENOMEM;
 		mutex_lock(&wc->dma_mutex);
+		if (wc_engine_is_wedged(wc)) {
+			mutex_unlock(&wc->dma_mutex);
+			kfree(al);
+			return -EIO;
+		}
 		if (!wc_tex_pool_ready(wc)) {
 			mutex_unlock(&wc->dma_mutex);
 			kfree(al);
@@ -5048,6 +5020,7 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		}
 		wc_tex_release_locked(wc, al);
 		mutex_unlock(&wc->dma_mutex);
+		wc_recovery_queue(wc);
 		return 0;
 
 	case DRM_WILDCAT_TEX_UPLOAD:
@@ -5805,13 +5778,23 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 	for (;;) {
 		unsigned long now;
 		long slice;
+		unsigned long flags;
+		u64 completed, failed;
 
 		wc_ring_poll(wc);
-		if (READ_ONCE(*fence) >= a->sequence) {
+		/* Snapshot completion and reset invalidation together. A reset
+		 * between two unlocked reads must not validate an old fence. */
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		completed = *fence;
+		failed = wc->submit_seq_failed;
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (a->sequence && a->sequence <= failed)
+			return -EIO;
+		if (completed >= a->sequence) {
 			wc->wait_ns += ktime_to_ns(ktime_sub(ktime_get(), enter));
 			return 0;
 		}
-		if (atomic_read(&wc->engine_wedged))
+		if (wc_engine_is_wedged(wc))
 			return -EIO;
 		if (READ_ONCE(wc->dma_stopping))
 			return -ENODEV;
@@ -5828,7 +5811,7 @@ static int wildcat_wait_ioctl(struct drm_device *dev, void *data,
 		wait_event_timeout(wc->submit_wq,
 				READ_ONCE(*fence) >= a->sequence ||
 				READ_ONCE(wc->dma_stopping) ||
-				atomic_read(&wc->engine_wedged), slice);
+				wc_engine_is_wedged(wc), slice);
 	}
 }
 
@@ -6401,6 +6384,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 		wc_3d_settle_buffering(wc);
 	if (release_double_buffer)
 		wildcat_restore_scanout(wc);
+	wc_recovery_queue(wc);
 }
 
 void wc_scanout_lease_drop_file(struct wildcat_device *wc,
@@ -6920,27 +6904,8 @@ static void wc_lifecycle_save_tier2(struct wildcat_device *wc,
 		 (unsigned int)ARRAY_SIZE(tier2));
 }
 
-/*
- * In-place wedge recovery experiment.  READ-ONLY unless wildcat_kms.unwedge=1.
- *
- * Step 1 is free and always runs: report what a wedge actually looks like from
- * the registers, because the existing wildcat_engine instrument CANNOT SEE this
- * class of fault -- during a real DMA wedge it read "cg_csr 0x00010005 idle, no
- * request error, reqfifo empty, last_valid_header PassToken", i.e. indis-
- * tinguishable from health.  That instrument was built for a FIFO wedge; a DMA
- * wedge shows up as cur == next == head in the DMA control block instead.
- *
- * Step 2 runs only with unwedge=1: clear the latch and let the caller re-test.
- * This answers a question nobody has asked the hardware yet -- after a DMA
- * timeout, is the ENGINE actually dead, or did we only stop trusting it?  The
- * latch is one-way today (wc_dma_init clears it, nothing else), so the two
- * cases have never been distinguished.
- *
- * Deliberately NOT here yet: any hardware reset step.  GE_RST (PY_CSR bit 2) is
- * vendor-named but no binary asserts it, and whether config space can stop a
- * runaway master is still being closed in the RE.  Writing a reset we cannot
- * cite would be exactly the guessing this project forbids.
- */
+/* Recovery status and optional healthy-card lifecycle capture.
+ * unwedge=1 requests the vendor worker; it never clears a latch by itself. */
 static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
@@ -6948,8 +6913,18 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 	u32 csr, intr, ctrl, cur, next;
 	u16 cmd = 0;
 
-	/* Safe reads only.  A wedge does not poison the aperture; FIFO writes
-	 * do, and there are none here. */
+	seq_printf(m, "vendor_recovery    %u attempted, %u succeeded, result %d, active %u, ready %u\n",
+		   wc->recovery_attempts, wc->recovery_successes,
+		   wc->recovery_result, READ_ONCE(wc->recovery_active),
+		   READ_ONCE(wc->recovery_ready));
+	if (READ_ONCE(param_unwedge))
+		wc_recovery_queue(wc);
+	if (wc_engine_is_wedged(wc)) {
+		seq_puts(m, "wedged/recovering: register reads suppressed\n");
+		return 0;
+	}
+
+	/* The report below is available only while the engine is healthy. */
 	csr  = readl(wc->regs + WC_STATUS);
 	intr = readl(wc->regs + WC_INTR_STATUS);
 	ctrl = readl(wc->regs + WC_DMA_CTRL);
@@ -7062,28 +7037,6 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 				: "  -- every captured row is restorable state");
 	}
 
-	if (!param_unwedge) {
-		seq_puts(m, "\nreport only.  wildcat_kms.unwedge=1 clears the latch and re-tests.\n");
-		return 0;
-	}
-	if (!wc_engine_is_wedged(wc)) {
-		seq_puts(m, "\nnot wedged; nothing to clear.\n");
-		return 0;
-	}
-
-	/*
-	 * Clear the latch ONLY.  No register write, no reset, no FIFO access.
-	 * If the next 2D/3D op succeeds, the engine was never dead and the latch
-	 * was the whole outage; if it times out again, the silicon really is
-	 * stuck and a hardware reset step is required.  Either answer is worth
-	 * having and neither can hurt more than the wedge already has.
-	 */
-	atomic_set(&wc->engine_wedged, 0);
-	seq_puts(m, "\nlatch cleared, no hardware touched.  Re-run a 2D op now:\n"
-		    "  success  -> the engine was alive; the latch was the outage\n"
-		    "  timeout  -> the silicon is genuinely stuck; a reset step is needed\n"
-		    "  panic    -> the aperture was already poisoned; see nofbdev=1 below\n"
-		    "Do NOT rmmod/insmod while wedged -- that is a guaranteed panic.\n");
 	return 0;
 }
 
@@ -7344,8 +7297,9 @@ static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
 		   (frame_line & 1) ? ".5" : "",
 		   (frame_line & WC_FRMLN_FRAME_MASK) >> WC_FRMLN_FRAME_SHIFT,
 		   !!(frame_line & WC_FRMLN_UNKNOWN21));
-	seq_printf(m, "scanout_timestamp %d queries, last raw 0x%08x vpos %d hpos %d\n",
+	seq_printf(m, "scanout_timestamp %d queries, %d deferred during texture copy, last raw 0x%08x vpos %d hpos %d\n",
 		   atomic_read(&wc->scanout_queries),
+		   atomic_read(&wc->scanout_deferred),
 		   READ_ONCE(wc->scanout_last_raw),
 		   READ_ONCE(wc->scanout_last_vpos),
 		   READ_ONCE(wc->scanout_last_hpos));
@@ -7541,10 +7495,9 @@ static int wc_pci_preflight(struct pci_dev *pdev)
 
 	dev_err(&pdev->dev,
 		"preflight: previous run %s (breadcrumb %02x).\n"
-		"  A wedged engine poisons the whole BAR1 aperture, and the first MMIO\n"
-		"  access panics this machine (sparc64 deferred error trap -- there is no\n"
-		"  fixup for MMIO and the pci_poke hatch is unexported).  Only a PHYSICAL\n"
-		"  POWER CYCLE recovers.  Refusing to load.\n"
+		"  Refusing MMIO until the board has been reset or verified healthy.\n"
+		"  Some wedges recovered after a warm reboot; automatic recovery of\n"
+		"  a poisoned aperture is not established. Refusing to load.\n"
 		"  If you are certain the board is sane:  setpci -s %s INTERRUPT_LINE=00\n"
 		"  or load with wildcat_kms.ignore_wedge=1.\n",
 		mark == WC_MARK_WEDGED ? "wedged the graphics engine"
@@ -7705,6 +7658,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wc_dma_init(wc, pdev);
 	wc_3d_context_init(wc);
 	wc_tex_pool_init(wc, wc_texmem_usable(wc));
+	wc_recovery_init(wc);
 	dev_info(&pdev->dev,
 		 "texture memory: %u MB per cougar x %u = %u MB fitted (mirrored), %u MB usable in %u blocks\n",
 		 wc->tex_mem_bytes >> 20, wc->num_cougars,
@@ -7823,6 +7777,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 		drm_info(dev,
 			 "raw DMA 2D tests skipped for current Tomcat firmware state\n");
 	wc_thermal_monitor_start(wc);
+	wc_recovery_start(wc);
 	return 0;
 }
 /*
@@ -7857,7 +7812,8 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 
 	wc_mem_info_unregister(pdev, wc);
 	WRITE_ONCE(wc->dma_stopping, true);
-	wc_thermal_monitor_stop(wc);
+	wc_recovery_stop(wc);
+	wc_thermal_monitor_stop(wc, !wc_engine_is_wedged(wc));
 	wc_mark_teardown(pdev, wc);
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
@@ -7871,7 +7827,8 @@ static void wildcat_pci_shutdown(struct pci_dev *pdev)
 	struct wildcat_device *wc = to_wildcat(dev);
 
 	WRITE_ONCE(wc->dma_stopping, true);
-	wc_thermal_monitor_stop(wc);
+	wc_recovery_stop(wc);
+	wc_thermal_monitor_stop(wc, !wc_engine_is_wedged(wc));
 	wc_mark_teardown(pdev, wc);
 	drm_atomic_helper_shutdown(dev);
 	wc_dma_shutdown(wc, pdev);

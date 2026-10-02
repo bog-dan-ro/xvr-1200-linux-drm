@@ -49,6 +49,7 @@
 #include <asm/unaligned.h>
 #endif
 #include <linux/workqueue.h>
+#include <linux/sched.h>
 
 #include <linux/aperture.h>
 
@@ -588,6 +589,7 @@ struct wildcat_device {
 	struct drm_crtc_funcs crtc_funcs;
 	struct drm_crtc_helper_funcs crtc_helper_funcs;
 	atomic_t scanout_queries;
+	atomic_t scanout_deferred;
 	u32 scanout_last_raw;
 	s32 scanout_last_vpos;
 	s32 scanout_last_hpos;
@@ -708,6 +710,12 @@ struct wildcat_device {
 	u32 subsys_noleaf;		/* ISR passes: SUBSYS set, leaf showed nothing */
 	u32 subsys_noleaf_run;		/* consecutive such passes */
 	atomic_t engine_wedged;		/* terminal runtime fault; reject new work */
+	struct wc_reinit_state *reinit;	/* healthy vendor reset snapshot */
+	struct work_struct recovery_work;
+	struct task_struct *recovery_task;
+	bool recovery_ready, recovery_active, recovery_needs_prime;
+	u32 recovery_attempts, recovery_successes;
+	int recovery_result;
 
 	/* Chained DMA ring for scanout and geometry jobs. The
 	 * process-context producer appends CBs to a hardware chain the engine
@@ -869,6 +877,7 @@ struct wildcat_device {
 	u64 submit_seq_next;		/* last assigned submit sequence (0 = none) */
 	u64 submit_seq_dma_done;	/* last source-buffer-reusable sequence */
 	u64 submit_seq_render_done;	/* last fragment-drained sequence (FINISH) */
+	u64 submit_seq_failed;		/* pre-reset fences invalidated by reset */
 	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
 	struct list_head render_targets;
@@ -885,8 +894,18 @@ struct wildcat_device {
 
 static inline bool wc_engine_is_wedged(struct wildcat_device *wc)
 {
-	return atomic_read(&wc->engine_wedged) != 0;
+	return atomic_read(&wc->engine_wedged) != 0 ||
+		(READ_ONCE(wc->recovery_active) &&
+		 (in_interrupt() || READ_ONCE(wc->recovery_task) != current));
 }
+
+void wc_recovery_init(struct wildcat_device *wc);
+void wc_recovery_start(struct wildcat_device *wc);
+void wc_recovery_queue(struct wildcat_device *wc);
+void wc_recovery_stop(struct wildcat_device *wc);
+int wc_display_recover(struct wildcat_device *wc);
+void wc_cursor_recover(struct wildcat_device *wc);
+int wc_dma_recovery_prime(struct wildcat_device *wc);
 
 static inline u32 wc_xrgb_to_rlow(u32 v)
 {
@@ -1016,7 +1035,7 @@ int wc_i2c_register(struct device *parent, struct wc_i2c_bus *bus,
 		    bool scl_sense);
 int wc_lm75_read16(struct wc_i2c_bus *bus, u8 reg, s32 *mdeg);
 void wc_thermal_monitor_start(struct wildcat_device *wc);
-void wc_thermal_monitor_stop(struct wildcat_device *wc);
+void wc_thermal_monitor_stop(struct wildcat_device *wc, bool hardware_ok);
 int wc_thermal_guard(struct wildcat_device *wc);
 /* Called from the hardirq with irq_lock held, after WC_INTR_TOMCAT was seen.
  * Returns true if the source was masked and work was queued. */
@@ -1039,6 +1058,9 @@ void wc_vblank_window_close(struct wildcat_device *wc);
 int wc_modeset(struct wildcat_device *wc, const struct drm_display_mode *mode);
 
 /* ---- wildcat_dma.c ------------------------------------------------------ */
+void wc_engine_wedge(struct wildcat_device *wc, const char *where);
+void wc_engine_wedge_finish(struct wildcat_device *wc, const char *where,
+			    bool newly_wedged);
 int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 		       u32 len, u32 tbus, u32 ctrl_extra);
 void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev);

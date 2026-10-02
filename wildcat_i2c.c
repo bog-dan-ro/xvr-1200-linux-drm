@@ -226,7 +226,8 @@ static void wc_thermal_monitor_work(struct work_struct *work)
 	s32 mdeg;
 	int ret;
 
-	if (!READ_ONCE(wc->thermal_monitor_active))
+	if (!READ_ONCE(wc->thermal_monitor_active) ||
+	    READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
 		return;
 
 	ret = wc_lm75_read16(&wc->i2c_sensor, 0, &mdeg);
@@ -341,7 +342,7 @@ static void wc_thermal_irq_worker(struct work_struct *work)
 	int ret;
 
 	if (!READ_ONCE(wc->thermal_monitor_active) ||
-	    READ_ONCE(wc->dma_stopping))
+	    READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
 		return;
 
 	/* In LM75 interrupt mode this read is also what releases the latched
@@ -468,7 +469,7 @@ static int wc_thermal_irq_arm(struct wildcat_device *wc)
 
 /* Vendor teardown order (ddi_remove_intr then clear bit 5), with the enable
  * dropped first because our IRQ may be shared and still live. */
-static void wc_thermal_irq_disarm(struct wildcat_device *wc)
+static void wc_thermal_irq_disarm(struct wildcat_device *wc, bool hardware_ok)
 {
 	struct wc_i2c_bus *bus = &wc->i2c_sensor;
 	unsigned long flags;
@@ -479,7 +480,7 @@ static void wc_thermal_irq_disarm(struct wildcat_device *wc)
 	spin_lock_irqsave(&wc->irq_lock, flags);
 	wc->thermal_irq_armed = false;
 	wc->thermal_irq_pending = false;
-	if (!READ_ONCE(wc->dma_stopping))
+	if (hardware_ok && !READ_ONCE(wc->dma_stopping))
 		wc_intr_rearm(wc);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 
@@ -487,10 +488,11 @@ static void wc_thermal_irq_disarm(struct wildcat_device *wc)
 
 	i2c_lock_bus(&bus->adap, I2C_LOCK_ROOT_ADAPTER);
 	bus->sticky &= ~WC_I2C_SENSOR_INT_EN;
-	writel((bus->out << bus->shift) | bus->sticky, bus->ctl);
+	if (hardware_ok)
+		writel((bus->out << bus->shift) | bus->sticky, bus->ctl);
 	i2c_unlock_bus(&bus->adap, I2C_LOCK_ROOT_ADAPTER);
 
-	if (wc->thermal_regs_saved) {
+	if (hardware_ok && wc->thermal_regs_saved) {
 		wc_lm75_write16(bus, WC_LM75_REG_THYST, wc->thermal_saved_thyst);
 		wc_lm75_write16(bus, WC_LM75_REG_TOS, wc->thermal_saved_tos);
 		wc_lm75_write8(bus, WC_LM75_REG_CONF, wc->thermal_saved_conf);
@@ -523,16 +525,17 @@ void wc_thermal_monitor_start(struct wildcat_device *wc)
 			 WC_THERMAL_HYST_MDEG / 1000);
 }
 
-void wc_thermal_monitor_stop(struct wildcat_device *wc)
+void wc_thermal_monitor_stop(struct wildcat_device *wc, bool hardware_ok)
 {
 	if (!READ_ONCE(wc->thermal_monitor_active))
 		return;
 
-	/* Disarm before clearing the active flag: the worker bails out on
-	 * !thermal_monitor_active, and we still want the LM75 restored. */
-	wc_thermal_irq_disarm(wc);
+	/* Quiesce telemetry before disarming. Recovery passes hardware_ok only
+	 * after guarded preflight; teardown of a poisoned aperture must cancel
+	 * software work without attempting to restore sensor registers. */
 	WRITE_ONCE(wc->thermal_monitor_active, false);
 	cancel_delayed_work_sync(&wc->thermal_work);
+	wc_thermal_irq_disarm(wc, hardware_ok);
 	cancel_work_sync(&wc->thermal_irq_work);
 }
 

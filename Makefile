@@ -17,7 +17,7 @@ ccflags-y += -g
 obj-m := wildcat_kms.o
 wildcat_kms-y := wildcat_main.o wildcat_i2c.o wildcat_modeset.o \
 		 wildcat_display.o wildcat_dma.o wildcat_ucode.o \
-		 wildcat_cursor.o wildcat_3d.o wildcat_gem.o
+		 wildcat_cursor.o wildcat_3d.o wildcat_gem.o wildcat_recovery.o
 else
 
 # Cross-build for the blade by default.  ARCH/CROSS_COMPILE are set ONLY when
