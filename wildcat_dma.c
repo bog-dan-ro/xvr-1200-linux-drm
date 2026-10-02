@@ -1633,18 +1633,30 @@ static void wc_texcopy_witness_locked(struct wildcat_device *wc)
 /*
  * The bound on the deferral when no producer drains soon.  Waits mutex-free
  * first, reading only DMA registers, so producers keep appending while the copy
- * runs; then drains under dma_mutex, which witnesses.  If the ring never goes
- * idle on its own, the drain below simply waits for it.
+ * runs; then drains under dma_mutex, which witnesses.
+ *
+ * An idle ring means nobody else is coming: witness at once, so a compositor
+ * waiting for a vblank event is not left waiting.  A ring that stays busy
+ * means producers are active, and the next drain among them -- a compositor
+ * swaps every frame -- witnesses for free; taking dma_mutex early then only
+ * queues this worker behind that drain and every producer behind this one.
+ * So a busy ring is given texcopy_witness_us first.
  */
+static unsigned int param_texcopy_witness_us = 20000;
+module_param_named(texcopy_witness_us, param_texcopy_witness_us, uint, 0644);
+MODULE_PARM_DESC(texcopy_witness_us,
+	"how long the copy witness worker leaves a busy ring to its producers before draining it itself (default 20000)");
+
 static void wc_texcopy_witness_worker(struct work_struct *work)
 {
 	struct wildcat_device *wc =
 		container_of(work, struct wildcat_device, texcopy_witness_work);
+	ktime_t deadline = ktime_add_us(ktime_get(),
+					READ_ONCE(param_texcopy_witness_us));
 	unsigned long flags;
-	unsigned int i;
 	bool idle;
 
-	for (i = 0; i < 40; i++) {
+	for (;;) {
 		if (!READ_ONCE(wc->texcopy_ring_queued) ||
 		    wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
 			return;
@@ -1654,9 +1666,9 @@ static void wc_texcopy_witness_worker(struct work_struct *work)
 		       !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
 		       !readl(wc->regs + WC_DMA_NEXTCB);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
-		if (idle)
+		if (idle || ktime_after(ktime_get(), deadline))
 			break;
-		usleep_range(100, 200);
+		usleep_range(200, 400);
 	}
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->texcopy_ring_queued) && !wc_engine_is_wedged(wc) &&
