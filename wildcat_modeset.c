@@ -141,8 +141,20 @@ static void wc_pll_load(struct wildcat_device *wc, u32 word)
  * changed, strobe DOG_TRACK_TIMING x10 (read + write back). */
 void wc_write_gsr(struct wildcat_device *wc, u32 val)
 {
-	u32 old = readl(wc->regs + WC_CG_GSR);
+	u32 old;
 	int i;
+
+	/*
+	 * A ring texture copy may be executing, and no Cougar-side register may
+	 * be read until it is witnessed (docs/11-textures.md section 11.14.6).
+	 * A producer beside the live ring only ever re-asserts the routing that
+	 * is already installed, so skip that rather than read 0x8040 to learn
+	 * it.  Any other routing still takes the full sequence below.
+	 */
+	if (READ_ONCE(wc->texcopy_irq_masked) && !wc->gsr_park_depth &&
+	    wc->gsr_shadow && val == wc->gsr_shadow)
+		return;
+	old = readl(wc->regs + WC_CG_GSR);
 
 	/* The routed subsystem source (PY_CSR INT_SUBSYS 0x00080000) is LEVEL-
 	 * driven by the OR of the cougar leaves (CG_CSR 0x8044), but a leaf ack
@@ -170,6 +182,7 @@ void wc_write_gsr(struct wildcat_device *wc, u32 val)
 			      val, (wc->gsr_main & 0xffu) & ~(val & 0xffu));
 
 	writel(val, wc->regs + WC_CG_GSR);
+	wc->gsr_shadow = val;
 	if ((old ^ val) & 0xff00)
 		for (i = 0; i < 10; i++)
 			writel(readl(wc->regs + WC_CG_DOG_TRACK),

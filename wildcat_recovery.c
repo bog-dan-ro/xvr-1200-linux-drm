@@ -32,6 +32,7 @@ static void wc_recovery_worker(struct work_struct *work)
 	WRITE_ONCE(wc->recovery_task, current);
 	WRITE_ONCE(wc->recovery_active, true);
 	wc_swap_flush_work_cancel(wc);
+	wc_texcopy_witness_cancel(wc);
 	drm_modeset_lock_all(&wc->drm);
 	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
@@ -86,6 +87,8 @@ static void wc_recovery_worker(struct work_struct *work)
 	wc->gsr_park_depth = 0;
 	wc->vblank_polling = false;
 	wc->texcopy_irq_masked = false;
+	wc->texcopy_ring_queued = 0;
+	wc->gsr_shadow = 0;	/* the reinitialization rewrote it */
 	wc->dma_irq_seen = false;
 	/* Reloading firmware must not retain the old first-use or saved BDU. */
 	wc->context3d = (struct wc_3d_context) { 0 };

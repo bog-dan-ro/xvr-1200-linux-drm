@@ -66,6 +66,25 @@ void wc_intr_rearm(struct wildcat_device *wc)
 static void wc_swap_wait_release(struct wildcat_device *wc,
 				 unsigned int budget_us);
 
+/*
+ * The engine may now reach a ring texture copy: defer the routed Cougar IRQ,
+ * exactly as the synchronous copy does for its own duration, until a render
+ * finish has witnessed the copy (wc_texcopy_witness_locked()).  The worker is
+ * what bounds the deferral when no producer drains soon -- a compositor that
+ * waits for a vblank EVENT would otherwise wait for its own watchdog.
+ * Caller holds irq_lock.
+ */
+static void wc_texcopy_irq_mask_locked(struct wildcat_device *wc)
+{
+	if (wc->texcopy_irq_masked)
+		return;
+	wc->texcopy_irq_masked = true;
+	wc->texcopy_masked_at = ktime_get();
+	wc_intr_rearm(wc);
+	if (!READ_ONCE(wc->dma_stopping))
+		queue_work(system_unbound_wq, &wc->texcopy_witness_work);
+}
+
 static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 {
 	u32 cb_bus = wc->ring_held_cb;
@@ -106,6 +125,16 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 		readl(wc->regs + WC_DMA_CTRL);
 	}
+
+	/*
+	 * A queued texture copy is linked behind the FILL and the engine is now
+	 * walking towards it.  At least the FILL itself (tens of us) precedes
+	 * it, so the interrupt handler's own leaf acknowledgement, a few
+	 * microseconds after this GO, still lands before the copy starts.  Every
+	 * Cougar read after that waits for the witness.
+	 */
+	if (wc->texcopy_ring_queued)
+		wc_texcopy_irq_mask_locked(wc);
 
 	/*
 	 * The swap's sequence publishes when the FILL is actually issued -- the
@@ -180,6 +209,7 @@ void wc_engine_wedge_finish(struct wildcat_device *wc,
 		wc->ring_held_seq = 0;
 		wc->ring_held_flushed = false;
 		wc->swap_vrt_armed = false;
+		wc->texcopy_ring_queued = 0;
 		for (pos = wc->ring_tail; pos != wc->ring_head; pos++) {
 			struct wc_job *job = &wc->ring_job[pos & WC_RING_MASK];
 
@@ -1504,6 +1534,158 @@ fault:
 	wc_engine_wedge(wc, "guarded VRT disarm");
 }
 
+/*
+ * Lift the copy-time deferral of the routed Cougar IRQ and apply the VRT demand
+ * that changed meanwhile.  Caller holds irq_lock and knows no copy can still be
+ * executing.  Returns -EIO if the guarded Cougar read failed: the wedge is then
+ * latched (*newly_wedged says whether by this call), and the caller must drop
+ * irq_lock and call wc_engine_wedge_finish().
+ */
+static int wc_texcopy_irq_unmask_locked(struct wildcat_device *wc,
+					bool *newly_wedged)
+{
+	*newly_wedged = false;
+	if (wc->texcopy_irq_masked)
+		wc->texcopy_masked_ns += ktime_to_ns(ktime_sub(ktime_get(),
+						     wc->texcopy_masked_at));
+	wc->texcopy_irq_masked = false;
+	if (!wc_engine_is_wedged(wc)) {
+		if (wc->texcopy_vblank_update && !wc->vblank_polling) {
+			u32 csr;
+
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+			if (sparc64_readl_guarded(wc->regs + WC_STATUS, &csr)) {
+				*newly_wedged = atomic_cmpxchg(&wc->engine_wedged,
+							       0, 1) == 0;
+				wc->texcopy_vblank_update = false;
+				return -EIO;
+			}
+#else
+			csr = readl(wc->regs + WC_STATUS);
+#endif
+			csr &= WC_STATUS_KEEP & ~WC_STATUS_VRT_EN;
+			if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
+				csr |= WC_STATUS_VRT_EN;
+			writel(csr | WC_STATUS_VRT_PEND, wc->regs + WC_STATUS);
+		}
+		wc_intr_rearm(wc);
+	}
+	wc->texcopy_vblank_update = false;
+	return 0;
+}
+
+/*
+ * Retire every queued ring texture copy with the one completion primitive that
+ * is proved to drain through the broadcast pipe: the ordered flush/read render
+ * finish (docs/12-buffers-and-presentation.md section 12.4.4).  It runs against
+ * the drained ring -- DMA idle, the Cougars possibly still copying -- which is
+ * the context the synchronous copy has always run it in.  No Cougar register
+ * may be read before it returns, so this is where the routed IRQ comes back.
+ *
+ * Everything submitted before it is render-finished, so it publishes that too;
+ * that is what lets a FRAME behind a queued copy return without draining.
+ *
+ * Caller holds dma_mutex and has drained the ring.
+ */
+static void wc_texcopy_witness_locked(struct wildcat_device *wc)
+{
+	unsigned long flags;
+	bool newly_wedged;
+	u64 seq;
+	int ret;
+
+	lockdep_assert_held(&wc->dma_mutex);
+	if (!READ_ONCE(wc->texcopy_ring_queued))
+		return;
+	seq = wc->submit_seq_next;
+	ret = -EIO;
+	if (!wc_engine_is_wedged(wc)) {
+		wc_write_gsr(wc, wc->gsr_main);
+		ret = wc_3d_render_finish_locked(wc);
+	}
+	if (ret == -EBUSY) {
+		/* The DMA engine was not idle after all, so nothing ran and the
+		 * copy may still be executing: stay deferred and try again. */
+		if (!READ_ONCE(wc->dma_stopping))
+			queue_work(system_unbound_wq,
+				   &wc->texcopy_witness_work);
+		return;
+	}
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	wc->texcopy_ring_queued = 0;
+	wc->texcopy_ring_witnessed++;
+	if (!ret) {
+		if (seq > wc->submit_seq_render_done)
+			WRITE_ONCE(wc->submit_seq_render_done, seq);
+		if (seq > READ_ONCE(wc->submit_seq_dma_done))
+			WRITE_ONCE(wc->submit_seq_dma_done, seq);
+	}
+	if (wc_texcopy_irq_unmask_locked(wc, &newly_wedged)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc_engine_wedge_finish(wc, "deferred Cougar vblank update",
+				       newly_wedged);
+		return;
+	}
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wake_up_all(&wc->submit_wq);
+}
+
+/*
+ * The bound on the deferral when no producer drains soon.  Waits mutex-free
+ * first, reading only DMA registers, so producers keep appending while the copy
+ * runs; then drains under dma_mutex, which witnesses.  If the ring never goes
+ * idle on its own, the drain below simply waits for it.
+ */
+static void wc_texcopy_witness_worker(struct work_struct *work)
+{
+	struct wildcat_device *wc =
+		container_of(work, struct wildcat_device, texcopy_witness_work);
+	unsigned long flags;
+	unsigned int i;
+	bool idle;
+
+	for (i = 0; i < 40; i++) {
+		if (!READ_ONCE(wc->texcopy_ring_queued) ||
+		    wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
+			return;
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_ring_reap(wc);
+		idle = wc->ring_head == wc->ring_tail &&
+		       !(readl(wc->regs + WC_DMA_CTRL) & WC_DMA_BUSY) &&
+		       !readl(wc->regs + WC_DMA_NEXTCB);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (idle)
+			break;
+		usleep_range(100, 200);
+	}
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->texcopy_ring_queued) && !wc_engine_is_wedged(wc) &&
+	    !READ_ONCE(wc->dma_stopping)) {
+		wc->texcopy_ring_by_worker++;
+		wc_ring_drain(wc);
+	}
+	mutex_unlock(&wc->dma_mutex);
+}
+
+void wc_texcopy_witness_init(struct wildcat_device *wc)
+{
+	INIT_WORK(&wc->texcopy_witness_work, wc_texcopy_witness_worker);
+}
+
+void wc_texcopy_witness_cancel(struct wildcat_device *wc)
+{
+	cancel_work_sync(&wc->texcopy_witness_work);
+}
+
+/* A drain for callers that do not hold dma_mutex (the display pipe): the
+ * witness a queued copy may need takes the dedicated finish CBs. */
+void wc_ring_drain_unlocked(struct wildcat_device *wc)
+{
+	mutex_lock(&wc->dma_mutex);
+	wc_ring_drain(wc);
+	mutex_unlock(&wc->dma_mutex);
+}
+
 void wc_ring_drain(struct wildcat_device *wc)
 {
 	unsigned long flags;
@@ -1633,6 +1815,16 @@ void wc_ring_drain(struct wildcat_device *wc)
 		if (!READ_ONCE(wc->dma_stopping))
 			wc_engine_wedge(wc, "ring drain timeout");
 		return;
+	}
+	/*
+	 * A ring texture copy may still be executing, and the poll below reads
+	 * the Cougar.  Witness it first; if the witness could not run, return
+	 * without reading -- its retry is queued.
+	 */
+	if (READ_ONCE(wc->texcopy_ring_queued)) {
+		wc_texcopy_witness_locked(wc);
+		if (READ_ONCE(wc->texcopy_ring_queued) || wc_engine_is_wedged(wc))
+			return;
 	}
 	/*
 	 * Stage two: a drained ring is not a finished frame.  Source DMA retires
@@ -3797,8 +3989,10 @@ static void wc_scanout_lease_deactivate_locked(struct wildcat_device *wc,
 	struct wc_scanout_lease *lease = &wc->scanout_lease;
 
 	lockdep_assert_held(&wc->dma_mutex);
-	if (lease->target)
+	if (lease->target) {
 		lease->target->frame_ready = false;
+		lease->target->snapshot_seq = 0;
+	}
 	lease->active = false;
 	lease->master = NULL;
 	lease->producer = NULL;
@@ -3874,8 +4068,10 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 	 * consumer wins the mutex it copies the complete frame first; if this write
 	 * wins, the later copy is refused and consumes the staged GEM backing.
 	 */
-	if (target && target->owner == file)
+	if (target && target->owner == file) {
 		target->frame_ready = false;
+		target->snapshot_seq = 0;
+	}
 
 	if (lease->active && lease->producer == file) {
 		if (lease->state == WC_SCANOUT_FRAME_IDLE) {
@@ -4847,6 +5043,26 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 		ret = 0;
 		goto out;
 	}
+	/*
+	 * A FRAME right behind this producer's own queued SNAPSHOT COPY needs no
+	 * drain: the copy follows every draw of the frame (any later write clears
+	 * snapshot_seq), and the render finish that witnesses it publishes its
+	 * sequence.  frame_ready keeps its meaning -- the target holds a complete
+	 * frame -- because every reader of the live target drains first.  A
+	 * scanout lease takes the full boundary: PRESENT reads its state.
+	 */
+	if (frame_boundary && wc->bound_render_target &&
+	    wc->bound_render_target->owner == file &&
+	    wc->bound_render_target->snapshot_seq &&
+	    !(wc->scanout_lease.active && wc->scanout_lease.producer == file)) {
+		*out_seq = wc->bound_render_target->snapshot_seq;
+		wc->bound_render_target->snapshot_seq = 0;
+		if (wc->bound_render_target->attached_obj)
+			wc->bound_render_target->frame_ready = true;
+		wc->texcopy_frame_unblocked++;
+		ret = 0;
+		goto out;
+	}
 	wc_ring_drain(wc);		/* prior source DMA retired first */
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -5045,6 +5261,10 @@ static bool param_texcopy_quiet_irq = true;
 module_param_named(texcopy_quiet_irq, param_texcopy_quiet_irq, bool, 0644);
 MODULE_PARM_DESC(texcopy_quiet_irq,
 	"defer Cougar IRQ status reads through texture copy and finish (default on)");
+static bool param_texcopy_ring = true;
+module_param_named(texcopy_ring, param_texcopy_ring, bool, 0644);
+MODULE_PARM_DESC(texcopy_ring,
+	"queue SNAPSHOT COPY on the ring instead of draining for it (default on; 0 = synchronous copy)");
 
 static int wc_texcopy_emit_le(void *opaque, wc3d_u32 word)
 {
@@ -5054,21 +5274,18 @@ static int wc_texcopy_emit_le(void *opaque, wc3d_u32 word)
 	return 0;
 }
 
-/* Build and run the copy packet.  Caller holds dma_mutex and has drained. */
-static int wc_tex_copy_locked(struct wildcat_device *wc,
-			      const struct wc3d_target *source, u32 address,
-			      u32 tex_w, u32 tex_h, u32 src_x, u32 src_y,
-			      u32 dst_x, u32 dst_y, u32 w, u32 h)
+/* Build the copy packet into `dst`; returns its length in words, or <0. */
+static int wc_tex_copy_build(__le32 *dst, u32 dst_words,
+			     const struct wc3d_target *source, u32 address,
+			     u32 tex_w, u32 tex_h, u32 src_x, u32 src_y,
+			     u32 dst_x, u32 dst_y, u32 w, u32 h)
 {
-	struct wc_texcopy_emit emit = { .dst = wc->dmabuf };
+	struct wc_texcopy_emit emit = { .dst = dst };
 	struct wc3d_writer writer = {
 		.emit_word = wc_texcopy_emit_le,
 		.opaque = &emit,
-		.capacity = WC_DMABUF_SIZE / sizeof(__le32),
+		.capacity = dst_words,
 	};
-	bool quiet_irq = READ_ONCE(param_texcopy_quiet_irq);
-	unsigned long flags;
-	int ret;
 
 	if (wc3d_build_texcopy_probe(&writer, source, address,
 				     tex_w, tex_h, src_x, src_y, dst_x, dst_y,
@@ -5077,6 +5294,25 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 		return -EINVAL;
 	if (writer.count != emit.index)
 		return -EIO;
+	return emit.index;
+}
+
+/* Build and run the copy packet.  Caller holds dma_mutex and has drained. */
+static int wc_tex_copy_locked(struct wildcat_device *wc,
+			      const struct wc3d_target *source, u32 address,
+			      u32 tex_w, u32 tex_h, u32 src_x, u32 src_y,
+			      u32 dst_x, u32 dst_y, u32 w, u32 h)
+{
+	bool quiet_irq = READ_ONCE(param_texcopy_quiet_irq);
+	unsigned long flags;
+	bool newly_wedged;
+	int words, ret;
+
+	words = wc_tex_copy_build(wc->dmabuf, WC_DMABUF_SIZE / sizeof(__le32),
+				  source, address, tex_w, tex_h, src_x, src_y,
+				  dst_x, dst_y, w, h);
+	if (words < 0)
+		return words;
 	if (quiet_irq) {
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		if (wc_engine_is_wedged(wc)) {
@@ -5084,6 +5320,7 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 			return -EIO;
 		}
 		wc->texcopy_irq_masked = true;
+		wc->texcopy_masked_at = ktime_get();
 		wc_intr_rearm(wc);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 	}
@@ -5095,7 +5332,7 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 			 source->color_mode, source->pixel_pitch_base,
 			 address, tex_w, tex_h, src_x, src_y, dst_x, dst_y, w, h);
 	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
-				  writer.count * sizeof(__le32), WC_TBUS_FIFO, 0);
+				  words * sizeof(__le32), WC_TBUS_FIFO, 0);
 	if (READ_ONCE(param_texcopy_trace))
 		drm_info(&wc->drm, "texcopy DMA: %d\n", ret);
 	if (ret)
@@ -5106,42 +5343,69 @@ static int wc_tex_copy_locked(struct wildcat_device *wc,
 out:
 	if (quiet_irq) {
 		spin_lock_irqsave(&wc->irq_lock, flags);
-		wc->texcopy_irq_masked = false;
-		if (!wc_engine_is_wedged(wc)) {
-			if (wc->texcopy_vblank_update && !wc->vblank_polling) {
-				u32 csr;
-
-#ifdef SPARC64_HAVE_GUARDED_MMIO
-				if (sparc64_readl_guarded(wc->regs + WC_STATUS,
-							 &csr)) {
-					bool newly_wedged =
-						atomic_cmpxchg(&wc->engine_wedged,
-							       0, 1) == 0;
-
-					wc->texcopy_vblank_update = false;
-					spin_unlock_irqrestore(&wc->irq_lock,
-							flags);
-					wc_engine_wedge_finish(wc,
-						"deferred Cougar vblank update",
-						newly_wedged);
-					return -EIO;
-				}
-#else
-				csr = readl(wc->regs + WC_STATUS);
-#endif
-
-				csr &= WC_STATUS_KEEP & ~WC_STATUS_VRT_EN;
-				if (wc->vblank_irq_enabled || wc->swap_vrt_armed)
-					csr |= WC_STATUS_VRT_EN;
-				writel(csr | WC_STATUS_VRT_PEND,
-				       wc->regs + WC_STATUS);
-			}
-			wc_intr_rearm(wc);
+		if (wc_texcopy_irq_unmask_locked(wc, &newly_wedged)) {
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			wc_engine_wedge_finish(wc,
+					       "deferred Cougar vblank update",
+					       newly_wedged);
+			return -EIO;
 		}
-		wc->texcopy_vblank_update = false;
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 	}
 	return ret;
+}
+
+/*
+ * The copy as a RING job, chained behind the producer's draws exactly as CLEAR
+ * and DRAW are -- and so behind an asynchronous swap's held FILL, without
+ * waiting for it.  The vendor orders it the same way: ICDCopyTexels submits the
+ * client's request buffer and then the copy, with no render finish between
+ * (only the open's 0x53000000 wait barrier, in the packet itself).
+ *
+ * What the engine copy needs that a draw does not is the deferral of every
+ * Cougar read while it executes.  The routed IRQ is masked before the append
+ * can start the engine on it, or at the release of the hold it is parked
+ * behind; wc_texcopy_witness_locked() lifts it.  Caller holds dma_mutex.
+ */
+static int wc_tex_copy_ring_locked(struct wildcat_device *wc,
+				   const struct wc3d_target *source,
+				   u32 address, u32 tex_w, u32 tex_h,
+				   u32 w, u32 h, u64 *out_seq)
+{
+	unsigned long flags;
+	unsigned int slot;
+	int words, ret;
+	u64 seq;
+
+	ret = wc_ring_reserve_locked(wc, &slot);
+	if (ret)
+		return ret;
+	words = wc_tex_copy_build((__le32 *)wc->slot_buf[slot],
+				  WC_RING_SLOT_BYTES / sizeof(__le32),
+				  source, address, tex_w, tex_h, 0, 0, 0, 0,
+				  w, h);
+	if (words < 0)
+		return words;
+	if (READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	wc_write_gsr(wc, wc->gsr_main);
+	seq = ++wc->submit_seq_next;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		return -EIO;
+	}
+	/* Behind a hold the engine cannot reach the copy until the release,
+	 * which masks; otherwise it may start it inside the append. */
+	if (!wc->ring_held)
+		wc_texcopy_irq_mask_locked(wc);
+	wc->texcopy_ring_queued++;
+	wc_ring_append_locked(wc, words * sizeof(__le32), WC_TBUS_FIFO,
+			      WC_JOB_GEOMETRY, seq);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc->texcopy_ring_jobs++;
+	*out_seq = seq;
+	return 0;
 }
 
 /*
@@ -5374,6 +5638,31 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 	}
 	w = min(source->width, al->width);
 	h = min(source->height, al->height);
+	/*
+	 * texcopy_ring=1: queue the copy behind the frame instead of waiting for
+	 * it.  The drain below sat in an asynchronous swap's held FILL until the
+	 * next retrace on every frame a compositor had just presented -- 9.3 ms
+	 * of an 18.6 ms snapshot ioctl, measured (docs/11-textures.md section
+	 * 11.14.6).  The queued swap arms keep the synchronous copy: their hold
+	 * may be unflushed, and nothing here may mask the IRQ that releases it.
+	 */
+	if (READ_ONCE(param_texcopy_ring) && wc->ring_ok &&
+	    READ_ONCE(param_texcopy_quiet_irq) && !READ_ONCE(param_swap_queue)) {
+		u64 seq;
+
+		/* A tag is not resolved by a texture load; this retire is
+		 * synchronous, and a context that draws arms no tags. */
+		wc_3d_fastclear_retire_locked(wc);
+		if (wc_engine_is_wedged(wc)) {
+			ret = -EIO;
+			goto out;
+		}
+		ret = wc_tex_copy_ring_locked(wc, source, al->address,
+					      al->width, al->height, w, h, &seq);
+		if (!ret)
+			wc->bound_render_target->snapshot_seq = seq;
+		goto copied;
+	}
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -5388,6 +5677,7 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 	wc_3d_fastclear_retire_locked(wc);
 	ret = wc_tex_copy_locked(wc, source, al->address, al->width, al->height,
 				 0, 0, 0, 0, w, h);
+copied:
 	if (!ret) {
 		wc->snapshot_copies++;
 		*out_grants = 0;
@@ -5624,6 +5914,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 	lease->producer = target->owner;
 	lease->target = target;
 	target->frame_ready = false;
+	target->snapshot_seq = 0;
 	lease->state = WC_SCANOUT_FRAME_IDLE;
 	lease->presented_image = wc->context3d.display_image;
 	wc_scanout_obj_replace(&lease->presented_obj, obj);
@@ -5687,8 +5978,10 @@ int wc_scanout_lease_present(struct wildcat_device *wc,
 	lease->presented_image = image;
 	wc_scanout_obj_replace(&lease->frame_obj, NULL);
 	lease->state = WC_SCANOUT_FRAME_IDLE;
-	if (lease->target)
+	if (lease->target) {
 		lease->target->frame_ready = false;
+		lease->target->snapshot_seq = 0;
+	}
 	lease->presented++;
 	wake_up_all(&wc->scanout_lease_wq);
 	ret = 0;
@@ -8997,6 +9290,7 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 	init_completion(&wc->dma_done);
 	init_waitqueue_head(&wc->ring_wq);
 	wc_swap_flush_work_init(wc);
+	wc_texcopy_witness_init(wc);
 	init_waitqueue_head(&wc->submit_wq);	/* native 3D DMA-consumed fence */
 	atomic_set(&wc->engine_wedged, 0);
 
@@ -9094,6 +9388,7 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	/* The swap flush worker checks dma_stopping and bails; wait it out
 	 * before the ring and the dedicated CBs it touches are torn down. */
 	wc_swap_flush_work_cancel(wc);
+	wc_texcopy_witness_cancel(wc);
 
 	/* Report the wait time actually spent, not a jiffy-based estimate: past
 	 * the short spin, drains sleep on completion IRQs with an hrtimer
@@ -9204,6 +9499,8 @@ clear_master:
 		synchronize_irq(pdev->irq);
 		wc->irq_requested = false;
 	}
+	/* Nothing can release a hold or queue a copy now; drop a late witness. */
+	wc_texcopy_witness_cancel(wc);
 	wc_ucode_clear_geometry(wc);
 	dev_info(&pdev->dev, "DMA shutdown complete; PCI bus master disabled\n");
 }

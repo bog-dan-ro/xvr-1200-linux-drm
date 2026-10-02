@@ -372,6 +372,13 @@ struct wc_render_target {
 	 * Protected by dma_mutex; target lifetime also by render_target_mutex.
 	 */
 	bool frame_ready;
+	/*
+	 * The sequence of a SNAPSHOT COPY queued on the ring since this target was
+	 * last written, else 0.  The copy follows every draw of the frame, so the
+	 * frame's FRAME may return it without draining; the render finish that
+	 * witnesses the copy publishes it.  Protected by dma_mutex.
+	 */
+	u64 snapshot_seq;
 	/* Latest GEM object naming this target.  The target owns this reference;
 	 * updates take render_target_mutex -> dma_mutex so a scanout lease can
 	 * snapshot a frame object while holding dma_mutex alone. */
@@ -580,6 +587,10 @@ struct wildcat_device {
 	 * Written under irq_lock. */
 	u32 gsr_park_depth;
 	u32 gsr_park_saved;		/* routing to restore at depth 0 */
+	/* The routing wc_write_gsr() last installed; 0 = unknown.  Lets a
+	 * producer skip re-asserting it while a ring copy may be executing
+	 * (texcopy_irq_masked), when no Cougar-side register may be read. */
+	u32 gsr_shadow;
 
 	/* drm_simple_display_pipe's initialized vtables, extended only with the
 	 * read-only CG_FRMLN scanout callback and DRM's standard precise-vblank
@@ -635,6 +646,23 @@ struct wildcat_device {
 	 */
 	spinlock_t snapshot_lock;
 	u32 snapshot_copies;		/* successful SNAPSHOT COPY operations */
+	/*
+	 * SNAPSHOT COPY as a RING job (texcopy_ring=1).  While a copy may be
+	 * executing, no Cougar register may be read (docs/11-textures.md
+	 * section 11.14.6), so texcopy_irq_masked is set from the moment the
+	 * engine can reach a queued copy -- its append, or the release of the
+	 * hold it sits behind -- until a render finish run against the drained
+	 * ring has witnessed it.  texcopy_ring_queued counts copies appended
+	 * and not yet witnessed, under irq_lock.
+	 */
+	u32 texcopy_ring_queued;
+	struct work_struct texcopy_witness_work;
+	u32 texcopy_ring_jobs;		/* copies queued on the ring */
+	u32 texcopy_ring_witnessed;	/* render finishes that retired them */
+	u32 texcopy_ring_by_worker;	/* ... of which the witness worker ran */
+	u32 texcopy_frame_unblocked;	/* FRAMEs that needed no drain */
+	u64 texcopy_masked_ns;		/* time the routed IRQ spent deferred */
+	ktime_t texcopy_masked_at;
 	/* Frees orphaned snapshots whose buffer the free hook just released. */
 	struct work_struct snapshot_reap_work;
 	struct mutex dma_mutex;		/* single producer for both paths */
@@ -1067,6 +1095,8 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev);
 void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev);
 void wc_swap_flush_work_init(struct wildcat_device *wc);
 void wc_swap_flush_work_cancel(struct wildcat_device *wc);
+void wc_texcopy_witness_init(struct wildcat_device *wc);
+void wc_texcopy_witness_cancel(struct wildcat_device *wc);
 int wc_enable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_disable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_dma_fence_test(struct wildcat_device *wc);
@@ -1076,6 +1106,7 @@ void wc_dma_image_test(struct wildcat_device *wc);
 void wc_dma_wide_test(struct wildcat_device *wc);
 void wc_dma_bench(struct wildcat_device *wc);
 void wc_ring_drain(struct wildcat_device *wc);
+void wc_ring_drain_unlocked(struct wildcat_device *wc);
 void wc_swap_release_hold(struct wildcat_device *wc);
 void wc_vrt_forget_period(struct wildcat_device *wc);
 void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns);

@@ -326,7 +326,7 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			"cannot tear down native MSAA before modeset\n");
 		return -EIO;
 	}
-	wc_ring_drain(wc);	/* finish any DMA to the old surface first */
+	wc_ring_drain_unlocked(wc);	/* finish any DMA to the old surface first */
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
@@ -451,7 +451,7 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	/* Nothing may still be waiting for a blanking edge that is about to stop
 	 * happening; this releases any held chain before it disarms VRT. */
 	wc_vrt_disarm(wc);
-	wc_ring_drain(wc);	/* let in-flight scanout DMAs finish before blank */
+	wc_ring_drain_unlocked(wc);	/* let in-flight scanout DMAs finish before blank */
 	if (wc_engine_is_wedged(wc))
 		return;
 

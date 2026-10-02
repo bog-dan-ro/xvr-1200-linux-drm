@@ -5314,6 +5314,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			break;
 		}
 		iter->frame_ready = false;
+		iter->snapshot_seq = 0;
 		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_target(wc, file, true,
 				       iter->width, iter->height);
@@ -5339,6 +5340,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		    wc->scanout_lease.target == iter)
 			wc_scanout_lease_drop_locked(wc);
 		iter->frame_ready = false;
+		iter->snapshot_seq = 0;
 		mutex_unlock(&wc->dma_mutex);
 		ret = wc_3d_set_target(wc, file, false, 0, 0);
 		if (!ret)
@@ -5376,6 +5378,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			/* A rotating winsys buffer names the next logical frame.  The
 			 * previous FRAME token cannot authorize a copy through this object. */
 			iter->frame_ready = false;
+			iter->snapshot_seq = 0;
 			drm_gem_object_get(obj);
 			iter->attached_obj = obj;
 			if (old)
@@ -6604,6 +6607,13 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_after_explicit);
 	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
 	seq_printf(m,
+		   "texcopy_ring      %u queued, %u witnessed (%u by the worker), %u pending, %u FRAMEs without a drain, %llu us IRQ deferred%s\n",
+		   wc->texcopy_ring_jobs, wc->texcopy_ring_witnessed,
+		   wc->texcopy_ring_by_worker, READ_ONCE(wc->texcopy_ring_queued),
+		   wc->texcopy_frame_unblocked,
+		   div_u64(wc->texcopy_masked_ns, 1000),
+		   READ_ONCE(wc->texcopy_irq_masked) ? " (deferred now)" : "");
+	seq_printf(m,
 		   "swap_async        %u released by VRT, %u forced, %llu us avg hold (param %d)\n",
 		   wc->swap_async_vrt, wc->swap_async_forced,
 		   (wc->swap_async_vrt + wc->swap_async_forced) ?
@@ -6989,7 +6999,12 @@ static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
 		return 0;
 	}
 
-	/* The report below is available only while the engine is healthy. */
+	/* The report below is available only while the engine is healthy, and
+	 * the Cougar must not be read while a texture copy may be executing. */
+	if (READ_ONCE(wc->texcopy_irq_masked)) {
+		seq_puts(m, "texture copy in flight: register reads deferred, read again\n");
+		return 0;
+	}
 	csr  = readl(wc->regs + WC_STATUS);
 	intr = readl(wc->regs + WC_INTR_STATUS);
 	ctrl = readl(wc->regs + WC_DMA_CTRL);
@@ -7397,9 +7412,15 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
 	struct wildcat_device *wc = to_wildcat(ent->dev);
-	u32 gsr = readl(wc->regs + WC_CG_GSR);
 	unsigned int i;
+	u32 gsr;
 
+	/* No Cougar read while a texture copy may be executing. */
+	if (READ_ONCE(wc->texcopy_irq_masked)) {
+		seq_puts(m, "texture copy in flight: register reads deferred, read again\n");
+		return 0;
+	}
+	gsr = readl(wc->regs + WC_CG_GSR);
 	seq_printf(m, "gsr               0x%08x  cougar mask 0x%02x, [15:8] 0x%02x (%u cougar(s))\n",
 		   gsr, gsr & 0xff, (gsr >> 8) & 0xff, wc->num_cougars);
 	if (wc->num_cougars > 1 && !param_cougar_probe)

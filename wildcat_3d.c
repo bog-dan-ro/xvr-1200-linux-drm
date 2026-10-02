@@ -113,8 +113,10 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
 	bound = wc->bound_render_target;
-	if (bound)
+	if (bound) {
 		bound->frame_ready = false;
+		bound->snapshot_seq = 0;
+	}
 	wc_3d_trace_target_locked(wc, NULL, "modeset-drop", 0);
 	/* Every address and both physical image roles are about to be replanned. */
 	wc_scanout_lease_drop_locked(wc);
