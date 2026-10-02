@@ -6607,10 +6607,11 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_after_explicit);
 	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
 	seq_printf(m,
-		   "texcopy_ring      %u queued, %u witnessed (%u by the worker), %u pending, %u FRAMEs without a drain, %llu us IRQ deferred%s\n",
+		   "texcopy_ring      %u queued, %u witnessed (%u by the worker), %u pending, %u FRAMEs without a drain (%u paced, %llu us), %llu us IRQ deferred%s\n",
 		   wc->texcopy_ring_jobs, wc->texcopy_ring_witnessed,
 		   wc->texcopy_ring_by_worker, READ_ONCE(wc->texcopy_ring_queued),
-		   wc->texcopy_frame_unblocked,
+		   wc->texcopy_frame_unblocked, wc->texcopy_frame_throttled,
+		   div_u64(wc->texcopy_frame_throttle_ns, 1000),
 		   div_u64(wc->texcopy_masked_ns, 1000),
 		   READ_ONCE(wc->texcopy_irq_masked) ? " (deferred now)" : "");
 	seq_printf(m,

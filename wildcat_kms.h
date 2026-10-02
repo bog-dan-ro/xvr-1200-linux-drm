@@ -379,6 +379,11 @@ struct wc_render_target {
 	 * witnesses the copy publishes it.  Protected by dma_mutex.
 	 */
 	u64 snapshot_seq;
+	/* The copy sequence the previous drain-free FRAME returned.  The next one
+	 * waits until it is DMA-consumed, so a producer that does not wait for
+	 * frame callbacks keeps one frame in flight instead of filling the ring
+	 * ahead of the compositor.  Protected by dma_mutex. */
+	u64 frame_throttle_seq;
 	/* Latest GEM object naming this target.  The target owns this reference;
 	 * updates take render_target_mutex -> dma_mutex so a scanout lease can
 	 * snapshot a frame object while holding dma_mutex alone. */
@@ -661,6 +666,8 @@ struct wildcat_device {
 	u32 texcopy_ring_witnessed;	/* render finishes that retired them */
 	u32 texcopy_ring_by_worker;	/* ... of which the witness worker ran */
 	u32 texcopy_frame_unblocked;	/* FRAMEs that needed no drain */
+	u32 texcopy_frame_throttled;	/* ... that waited for the previous one */
+	u64 texcopy_frame_throttle_ns;
 	u64 texcopy_masked_ns;		/* time the routed IRQ spent deferred */
 	ktime_t texcopy_masked_at;
 	/* Frees orphaned snapshots whose buffer the free hook just released. */

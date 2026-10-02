@@ -5013,12 +5013,38 @@ out:
  * Drain the fragment pipeline and publish the render-finished sequence for all
  * work submitted so far.  Serialized against every other engine producer.
  */
+/*
+ * Pacing for the drain-free FRAME: a producer that does not wait for frame
+ * callbacks would otherwise queue frame after frame of draws and copies, and the
+ * compositor's next target switch drains every one of them -- measured at 25 ms
+ * of B.QS's own frame, under Dear ImGui with vsync off.  Wait, outside every
+ * lock, until the producer's previous frame's copy has been consumed: one frame
+ * in flight, as a second swap waits out the previous hold.  Bounded, and never
+ * an error -- this is pacing, not ordering.
+ */
+static void wc_frame_throttle(struct wildcat_device *wc, u64 seq)
+{
+	ktime_t t0;
+
+	if (READ_ONCE(wc->submit_seq_dma_done) >= seq)
+		return;
+	t0 = ktime_get();
+	wc_ring_poll(wc);
+	wait_event_timeout(wc->submit_wq,
+		READ_ONCE(wc->submit_seq_dma_done) >= seq ||
+		READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc),
+		msecs_to_jiffies(100));
+	wc->texcopy_frame_throttled++;
+	wc->texcopy_frame_throttle_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
+}
+
 static int wc_3d_render_finish_common(struct wildcat_device *wc,
 				      struct drm_file *file, u64 *out_seq,
 				      bool frame_boundary)
 {
+	struct wc_render_target *target;
 	unsigned long flags;
-	u64 seq;
+	u64 seq, throttle = 0;
 	int ret;
 
 	*out_seq = 0;
@@ -5051,18 +5077,24 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 	 * frame -- because every reader of the live target drains first.  A
 	 * scanout lease takes the full boundary: PRESENT reads its state.
 	 */
-	if (frame_boundary && wc->bound_render_target &&
-	    wc->bound_render_target->owner == file &&
-	    wc->bound_render_target->snapshot_seq &&
+	target = wc->bound_render_target;
+	if (target && target->owner != file)
+		target = NULL;
+	if (frame_boundary && target && target->snapshot_seq &&
 	    !(wc->scanout_lease.active && wc->scanout_lease.producer == file)) {
-		*out_seq = wc->bound_render_target->snapshot_seq;
-		wc->bound_render_target->snapshot_seq = 0;
-		if (wc->bound_render_target->attached_obj)
-			wc->bound_render_target->frame_ready = true;
+		*out_seq = target->snapshot_seq;
+		throttle = target->frame_throttle_seq;
+		target->frame_throttle_seq = target->snapshot_seq;
+		target->snapshot_seq = 0;
+		if (target->attached_obj)
+			target->frame_ready = true;
 		wc->texcopy_frame_unblocked++;
 		ret = 0;
 		goto out;
 	}
+	/* The drain below retires everything: nothing left to pace against. */
+	if (frame_boundary && target)
+		target->frame_throttle_seq = 0;
 	wc_ring_drain(wc);		/* prior source DMA retired first */
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -5093,6 +5125,8 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 	wake_up_all(&wc->submit_wq);
 out:
 	mutex_unlock(&wc->dma_mutex);
+	if (throttle)
+		wc_frame_throttle(wc, throttle);
 	return ret;
 }
 
