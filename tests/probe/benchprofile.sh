@@ -105,7 +105,7 @@ planet)
 scene)
 	env -C /root/mesa meson devenv -C b-wildcat \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 $WCENV \
-		/root/wildcat/glwcscene -n -t 4000 -s 0.05 -r 1 -T $((WARM + DUR + 4)) \
+		/root/wildcat/probe/glwcscene -n -t 4000 -s 0.05 -r 1 -T $((WARM + DUR + 4)) \
 		>"$LOG" 2>&1 </dev/null &
 	;;
 q3)

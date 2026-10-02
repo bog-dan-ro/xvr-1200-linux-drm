@@ -46,9 +46,9 @@ for f in /root/wildcat/wildcat_kms.ko /root/work/wildcat_kms-wayland-xr24.ko \
 	module_file=$f
 	break
 done
-if [ -f /root/mesa/b-wildcat/src/gallium/targets/dri/libgallium-26.1.4.so ]; then
-	gallium=/root/mesa/b-wildcat/src/gallium/targets/dri/libgallium-26.1.4.so
-else
+gallium=$(find /root/mesa/b-wildcat/src/gallium/targets/dri -maxdepth 1 \
+	-name 'libgallium-*.so' -type f 2>/dev/null | sort | tail -1)
+if [ "${MESA_INSTALLED:-0}" = 1 ] || [ -z "$gallium" ]; then
 	gallium=$(dpkg -L mesa-libgallium 2>/dev/null | grep '/libgallium-.*\.so$' | head -1)
 fi
 echo "module file:       ${module_file:-unknown} $(test -n "$module_file" && sha256sum "$module_file" | cut -c1-16)"
