@@ -683,6 +683,115 @@ int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
  * target inside the same job makes the FILL independent of who drew last.
  * `target` must be the shared display target (no explicit base).
  */
+/*
+ * LAB: the RHEL3 swap request as three separately routed pieces -- the shared
+ * display target's preamble for the ordinary FIFO, the stop for every Cougar
+ * but the head, and the request for the head Cougar's own FIFO
+ * (wc3d_build_swap_vendor()).  Each `out_words` is that piece's length.
+ */
+static int wc_3d_emit_piece(__le32 *dst, u32 capacity_words,
+			    int (*build)(struct wc3d_writer *, void *),
+			    void *arg, u32 expect, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (build(&writer, arg) || emit.index != writer.count ||
+	    (expect && writer.count != expect))
+		return -EINVAL;
+	*out_words = writer.count;
+	return 0;
+}
+
+struct wc_3d_vendor_swap_args {
+	const struct wc3d_target *target;
+	u32 buffer, width, height, slots;
+};
+
+static int wc_3d_piece_preamble(struct wc3d_writer *w, void *arg)
+{
+	const struct wc_3d_vendor_swap_args *a = arg;
+
+	return wc3d_build_preamble(w, a->target, false);
+}
+
+static int wc_3d_piece_swap(struct wc3d_writer *w, void *arg)
+{
+	const struct wc_3d_vendor_swap_args *a = arg;
+
+	return wc3d_build_swap_vendor(w, a->buffer, a->width, a->height,
+				      a->slots);
+}
+
+static int wc_3d_piece_stop(struct wc3d_writer *w, void *arg)
+{
+	(void)arg;
+	return wc3d_build_swap_vendor_stop(w);
+}
+
+int wc_3d_build_swap_vendor_pieces(__le32 *preamble, __le32 *stop,
+				   __le32 *swap, u32 capacity_words,
+				   const struct wc3d_target *target,
+				   u32 buffer, u32 width, u32 height, u32 slots,
+				   u32 *preamble_words, u32 *stop_words,
+				   u32 *swap_words)
+{
+	struct wc_3d_vendor_swap_args a = {
+		.target = target, .buffer = buffer, .width = width,
+		.height = height, .slots = slots,
+	};
+
+	if (!target || target->explicit_base)
+		return -EINVAL;
+	return wc_3d_emit_piece(preamble, capacity_words, wc_3d_piece_preamble,
+				&a, WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS,
+				preamble_words) ?:
+	       wc_3d_emit_piece(stop, capacity_words, wc_3d_piece_stop, &a,
+				WC3D_SWAP_VENDOR_STOP_WORDS, stop_words) ?:
+	       wc_3d_emit_piece(swap, capacity_words, wc_3d_piece_swap, &a,
+				WC3D_SWAP_VENDOR_WORDS, swap_words);
+}
+
+/* LAB: wc_3d_build_swap_for_target() with the vendor's in-stream vertical-
+ * blank wait ahead of the FILL (wc3d_build_swap_wait()). */
+int wc_3d_build_swap_wait_for_target(__le32 *dst, u32 capacity_words,
+				     const struct wc3d_target *target,
+				     u32 buffer, u32 width, u32 height,
+				     u32 mode, u32 *out_words)
+{
+	struct wc_3d_emit_state emit = {
+		.dst = dst,
+	};
+	struct wc3d_writer writer = {
+		.emit_word = wc_3d_emit_le,
+		.opaque = &emit,
+		.capacity = capacity_words,
+	};
+
+	*out_words = 0;
+	if (!target || target->explicit_base)
+		return -EINVAL;
+	if (capacity_words < WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS +
+			     WC3D_SWAP_WAIT_WORDS)
+		return -E2BIG;
+	if (wc3d_build_preamble(&writer, target, false) ||
+	    wc3d_build_swap_wait(&writer, buffer, width, height, mode))
+		return -EINVAL;
+	if (emit.index != writer.count ||
+	    writer.count != WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS +
+			    WC3D_SWAP_WAIT_WORDS)
+		return -EIO;
+	*out_words = writer.count;
+	return 0;
+}
+
 int wc_3d_build_swap_for_target(__le32 *dst, u32 capacity_words,
 				const struct wc3d_target *target, u32 buffer,
 				u32 width, u32 height, u32 *out_words)

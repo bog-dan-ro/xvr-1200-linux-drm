@@ -2066,6 +2066,116 @@ wc3d_build_swap(struct wc3d_writer *writer, wc3d_u32 buffer,
 }
 
 /*
+ * LAB: the same swap with the vendor's in-stream vertical-blank wait.
+ * RHEL3 CGSwapBuffers@000219c0 patches its swap request's sync slots, under
+ * SysConfig.SynVerBlank or a swap interval, with
+ *
+ *	0x530d0000, 0x51000000, 0x535e0000 | interval, 0x531c0000, 0x51000004
+ *
+ * (Wait 0x0d, Noop, Wait 0x5e, Wait 0x1c, then a Noop skipping its four
+ * unused slots) ahead of the control-plane FILL.  The Solaris form above has a
+ * lone 0x51000000 Noop in that position; this variant puts the four live words
+ * there.  What each wait condition means is NOT decoded -- that is what the
+ * swap_stream_wait probe measures.
+ */
+#define WC3D_SWAP_WAIT_WORDS		(WC3D_SWAP_WORDS + 3u)
+/* `mode` 1 = the vendor's four words; 2, 3, 4 = only its Wait 0x0d, 0x5e or
+ * 0x1c, the other slots Noop, so the stream keeps its length. */
+static inline int
+wc3d_build_swap_wait(struct wc3d_writer *writer, wc3d_u32 buffer,
+		     wc3d_u32 width, wc3d_u32 height, wc3d_u32 mode)
+{
+	static const wc3d_u32 slots[4][4] = {
+		{ 0x530d0000, 0x51000000, 0x535e0000, 0x531c0000 },
+		{ 0x530d0000, 0x51000000, 0x51000000, 0x51000000 },
+		{ 0x51000000, 0x51000000, 0x535e0000, 0x51000000 },
+		{ 0x51000000, 0x51000000, 0x51000000, 0x531c0000 },
+	};
+	wc3d_u32 start = writer->count;
+
+	if (buffer > 1 || !width || !height ||
+	    width > 0xffff || height > 0xffff || mode < 1 || mode > 4)
+		return -1;
+	if (wc3d_put(writer, 0x00400006) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, 0x64000002) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, 0x0040000c) ||
+	    wc3d_put(writer, 0x5b000002) ||
+	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, slots[mode - 1][0]) ||
+	    wc3d_put(writer, slots[mode - 1][1]) ||
+	    wc3d_put(writer, slots[mode - 1][2]) ||
+	    wc3d_put(writer, slots[mode - 1][3]) ||
+	    wc3d_put(writer, 0x13010000 | (buffer << 8)) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, (height << 16) | width) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x5a000001) ||
+	    wc3d_put(writer, 0x5b000001) ||
+	    writer->count - start != WC3D_SWAP_WAIT_WORDS)
+		return -1;
+	return 0;
+}
+
+/*
+ * LAB: the RHEL3 swap request itself, for one screen and one rectangle, as
+ * WCCreateSwapRequestBuffers@00021df1 builds it and CGSwapBuffers@000219c0
+ * patches it: an envelope over 18 words, nine sync slots, SetPipelineRouting
+ * 0x54ff00ff, SetPipeLineLoadRouting 0x5c0000ff, bank 0x64 register 9 (the
+ * stereo word, 0), the screen's dwAlphaRouting (0x54ff00ff for one head,
+ * WCDrmInit@00022644), the control-plane FILL from
+ * __CGControlPlanesFillRequestHeaders, and PassToken 3.  No PassThrough
+ * bracket: the vendor sends it to the head Cougar's own FIFO (TBus
+ * 0x4000 | cougar << 10, WCDmaTransfer flag 0x8000), and each other Cougar
+ * gets wc3d_build_swap_vendor_stop().  `slots` 1 = the vsync patch, 2 = only
+ * Wait 0x0d.
+ */
+#define WC3D_SWAP_VENDOR_WORDS		19u
+#define WC3D_SWAP_VENDOR_STOP_WORDS	2u
+static inline int
+wc3d_build_swap_vendor(struct wc3d_writer *writer, wc3d_u32 buffer,
+		       wc3d_u32 width, wc3d_u32 height, wc3d_u32 slots)
+{
+	static const wc3d_u32 sync[2][9] = {
+		{ 0x530d0000, 0x51000000, 0x535e0000, 0x531c0000, 0x51000004,
+		  0, 0, 0, 0 },
+		{ 0x530d0000, 0x51000007, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	wc3d_u32 start = writer->count, i;
+
+	if (buffer > 1 || !width || !height ||
+	    width > 0xffff || height > 0xffff || slots < 1 || slots > 2)
+		return -1;
+	if (wc3d_put(writer, 0x00400000 | (WC3D_SWAP_VENDOR_WORDS - 1)))
+		return -1;
+	for (i = 0; i < 9; i++)
+		if (wc3d_put(writer, sync[slots - 1][i]))
+			return -1;
+	if (wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, 0x64000200) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, 0x54ff00ff) ||
+	    wc3d_put(writer, 0x13010000 | (buffer << 8)) ||
+	    wc3d_put(writer, 0x00000000) ||
+	    wc3d_put(writer, (height << 16) | width) ||
+	    wc3d_put(writer, 0x5b000003) ||
+	    writer->count - start != WC3D_SWAP_VENDOR_WORDS)
+		return -1;
+	return 0;
+}
+
+static inline int
+wc3d_build_swap_vendor_stop(struct wc3d_writer *writer)
+{
+	return wc3d_put(writer, 0x00400001) || wc3d_put(writer, 0x5b000003);
+}
+
+/*
  * Exact render commands selected by __TCReadPixels@0013cf4c for the bounded
  * cases.  The word is 0x4B......02 where B selects the BUFFER and the middle
  * field the host element width, read straight out of that function's arms:

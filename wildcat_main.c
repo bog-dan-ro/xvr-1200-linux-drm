@@ -6607,6 +6607,14 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_after_explicit);
 	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
 	seq_printf(m,
+		   "swap_stream_wait  %u swaps: finish %llu us avg, %llu us max; beam in blank %u, first eighth %u, mid-frame %u (last vpos %d)\n",
+		   wc->swap_wait_runs,
+		   wc->swap_wait_runs ?
+		   div_u64(wc->swap_wait_ns / 1000, wc->swap_wait_runs) : 0ull,
+		   div_u64(wc->swap_wait_max_ns, 1000),
+		   wc->swap_wait_in_blank, wc->swap_wait_after_blank,
+		   wc->swap_wait_mid_frame, wc->swap_wait_last_vpos);
+	seq_printf(m,
 		   "texcopy_ring      %u queued, %u witnessed (%u by the worker), %u pending, %u FRAMEs without a drain (%u paced, %llu us), %llu us IRQ deferred%s\n",
 		   wc->texcopy_ring_jobs, wc->texcopy_ring_witnessed,
 		   wc->texcopy_ring_by_worker, READ_ONCE(wc->texcopy_ring_queued),

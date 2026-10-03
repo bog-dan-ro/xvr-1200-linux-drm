@@ -450,6 +450,10 @@
 #define WC_TBUS_FIFO_RD		0x4000	/* FIFO readback path (reads) */
 #define WC_TBUS_DB_READ		0x8000	/* pbuffer pixel DB read (device -> host) */
 #define WC_TBUS_NULL		0x40f0	/* no-op sink (vendor wait-all fence) */
+/* One Cougar's own command FIFO: WCDmaTransfer request flag 0x8000 selects
+ * 0x4000 | cougar << 10, which CGSwapBuffers uses to send its request to the
+ * head Cougar and a PassToken stop to every other one. */
+#define WC_TBUS_COUGAR(c)	(0x4000u | ((u32)(c) << 10))
 
 /* ---- Ternary ROP codes + blit direction for the JFB 2D engine ------------ */
 #define WC_ROP_CLEAR	0x00000000

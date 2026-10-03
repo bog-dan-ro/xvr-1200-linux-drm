@@ -667,6 +667,12 @@ struct wildcat_device {
 	u32 texcopy_ring_by_worker;	/* ... of which the witness worker ran */
 	u32 texcopy_frame_unblocked;	/* FRAMEs that needed no drain */
 	u32 texcopy_frame_throttled;	/* ... that waited for the previous one */
+	/* LAB swap_stream_wait: per swap, the time from the swap packet's GO to
+	 * the render finish behind it, and where the beam was at that point. */
+	u32 swap_wait_runs, swap_wait_in_blank, swap_wait_after_blank;
+	u32 swap_wait_mid_frame;
+	int swap_wait_last_vpos;
+	u64 swap_wait_ns, swap_wait_max_ns;
 	u64 texcopy_frame_throttle_ns;
 	u64 texcopy_masked_ns;		/* time the routed IRQ spent deferred */
 	ktime_t texcopy_masked_at;
@@ -1257,6 +1263,16 @@ int wc_3d_build_fragment_flush(__le32 *dst, u32 capacity_words,
 			       u32 num_cougars, u32 *out_words);
 int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
 		     u32 width, u32 height, u32 *out_words);
+int wc_3d_build_swap_vendor_pieces(__le32 *preamble, __le32 *stop,
+				   __le32 *swap, u32 capacity_words,
+				   const struct wc3d_target *target,
+				   u32 buffer, u32 width, u32 height, u32 slots,
+				   u32 *preamble_words, u32 *stop_words,
+				   u32 *swap_words);
+int wc_3d_build_swap_wait_for_target(__le32 *dst, u32 capacity_words,
+				     const struct wc3d_target *target,
+				     u32 buffer, u32 width, u32 height,
+				     u32 mode, u32 *out_words);
 int wc_3d_build_swap_for_target(__le32 *dst, u32 capacity_words,
 				const struct wc3d_target *target, u32 buffer,
 				u32 width, u32 height, u32 *out_words);

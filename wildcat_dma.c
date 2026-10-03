@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
+#include "wildcat_scanout.h"
 
 /* =========================== DMA engine + IRQ =============================
  *
@@ -1133,7 +1134,7 @@ static void wc_ring_append_locked(struct wildcat_device *wc, u32 len, u32 tbus,
  * this links normally and therefore executes after the flip.
  */
 static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
-				       u64 sequence, bool flushed)
+				       u64 sequence, bool flushed, u32 tbus)
 {
 	unsigned int slot = wc->ring_head & WC_RING_MASK;
 	struct wc_job *job = &wc->ring_job[slot];
@@ -1150,7 +1151,7 @@ static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
 	cb[3] = 0;
 	cb[4] = 0;
 	cb[5] = 0;
-	cb[6] = cpu_to_le32(WC_TBUS_FIFO);
+	cb[6] = cpu_to_le32(tbus);
 	cb[7] = 0;
 	wmb();
 
@@ -6570,6 +6571,88 @@ out:
  * exact vendor bank-0x64/control-plane packet selecting the completed draw
  * image.  State toggles only after that packet's DMA has retired.
  */
+/*
+ * LAB: swap_stream_wait=1 replaces the synchronous arm's CPU vblank poll with
+ * the vendor's in-stream wait words (wc3d_build_swap_wait()).  Nothing else
+ * changes, and the default is off: the words have never run on this hardware.
+ */
+static unsigned int param_swap_wait_drain;
+module_param_named(swap_wait_drain, param_swap_wait_drain, uint, 0644);
+MODULE_PARM_DESC(swap_wait_drain,
+	"LAB, with swap_queue=2/3: 1 = Wait 0x0d ahead of the held FILL; 2 = the vendor's per-Cougar request with only Wait 0x0d, held (default 0)");
+
+static unsigned int param_swap_stream_wait;
+module_param_named(swap_stream_wait, param_swap_stream_wait, uint, 0644);
+MODULE_PARM_DESC(swap_stream_wait,
+	"LAB, with swap_async=0: in-stream wait words instead of the CPU vblank poll; 1 = the vendor's four, 2/3/4 = only Wait 0x0d/0x5e/0x1c, 5/6 = the vendor's per-Cougar request with its vsync patch / only Wait 0x0d (default 0)");
+
+/* LAB: run the vendor-form swap's three pieces.  Caller holds dma_mutex and
+ * has drained and finished. */
+static int wc_swap_vendor_form_locked(struct wildcat_device *wc, u32 buffer,
+				      u32 slots)
+{
+	__le32 *base = wc->dmabuf;
+	const u32 stop_off = 0x400, swap_off = 0x600;
+	u32 pre_words, stop_words, swap_words, c;
+	int ret;
+
+	ret = wc_3d_build_swap_vendor_pieces(base,
+			(__le32 *)((u8 *)base + stop_off),
+			(__le32 *)((u8 *)base + swap_off), 0x100,
+			&wc->context3d.target, buffer, wc->width, wc->height,
+			slots, &pre_words, &stop_words, &swap_words);
+	if (ret)
+		return ret;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  pre_words * sizeof(__le32), WC_TBUS_FIFO, 0);
+	for (c = 1; !ret && c < wc->num_cougars; c++)
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus + stop_off,
+					  stop_words * sizeof(__le32),
+					  WC_TBUS_COUGAR(c), 0);
+	if (!ret)
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus + swap_off,
+					  swap_words * sizeof(__le32),
+					  WC_TBUS_COUGAR(0), 0);
+	return ret;
+}
+
+/* Where the engine was when the FILL behind the wait had executed: the
+ * render finish that follows it returns only after the FILL has drained. */
+static void wc_swap_stream_wait_record(struct wildcat_device *wc, ktime_t t0)
+{
+	const struct drm_display_mode *mode;
+	struct wc_scanout_position position;
+	u64 ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+	u32 raw;
+
+	wc->swap_wait_runs++;
+	wc->swap_wait_ns += ns;
+	if (ns > wc->swap_wait_max_ns)
+		wc->swap_wait_max_ns = ns;
+	if (!wc->pipe.crtc.state || wc_engine_is_wedged(wc))
+		return;
+	mode = &wc->pipe.crtc.state->adjusted_mode;
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	if (sparc64_readl_guarded(wc->regs + WC_CG_FRAME_LINE, &raw)) {
+		wc_engine_wedge(wc, "guarded stream-wait scanline read");
+		return;
+	}
+#else
+	raw = readl(wc->regs + WC_CG_FRAME_LINE);
+#endif
+	if (wc_decode_scanout_position(raw, mode->crtc_vdisplay,
+				       mode->crtc_vtotal, mode->crtc_htotal,
+				       &position))
+		return;
+	wc->swap_wait_last_vpos = position.vpos;
+	if (position.vpos < 0)
+		wc->swap_wait_in_blank++;
+	else if (position.vpos < mode->crtc_vdisplay / 8)
+		wc->swap_wait_after_blank++;
+	else
+		wc->swap_wait_mid_frame++;
+}
+
 int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	       u64 *out_seq)
 {
@@ -6697,6 +6780,7 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	    READ_ONCE(param_swap_queue)) {
 		unsigned int slot;
 		u32 flush_words;
+		u32 swap_tbus = WC_TBUS_FIFO;
 
 		/*
 		 * FULLY ASYNCHRONOUS (swap_queue=1, ABI 1.47, OPT-IN): the
@@ -6780,20 +6864,94 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			spin_unlock_irqrestore(&wc->irq_lock, flags);
 		}
 
+		/*
+		 * swap_wait_drain=2, LAB: the vendor's own request with only Wait
+		 * 0x0d, sent the vendor's way -- display preamble on the ordinary
+		 * FIFO and a PassToken stop to every other Cougar's FIFO as plain
+		 * ring jobs, then the request HELD on the head Cougar's FIFO.  The
+		 * question: does that barrier hold the FILL until every Cougar
+		 * has landed its frame, which the release's register ladder
+		 * cannot see?
+		 */
+		if (READ_ONCE(param_swap_wait_drain) == 2) {
+			u32 pre_words, stop_words, c;
+			__le32 *stop;
+
+			ret = wc_ring_reserve_locked(wc, &slot);
+			if (ret)
+				goto out;
+			stop = (__le32 *)(wc->slot_buf[slot] + 0x400);
+			ret = wc_3d_build_swap_vendor_pieces(
+				(__le32 *)wc->slot_buf[slot], stop,
+				(__le32 *)(wc->slot_buf[slot] + 0x800), 0x100,
+				&wc->context3d.target, completed_image,
+				wc->width, wc->height, 2, &pre_words,
+				&stop_words, &swap_words);
+			if (ret)
+				goto out;
+			spin_lock_irqsave(&wc->irq_lock, flags);
+			wc_ring_append_locked(wc, pre_words * sizeof(__le32),
+					      WC_TBUS_FIFO, WC_JOB_SCANOUT, 0);
+			spin_unlock_irqrestore(&wc->irq_lock, flags);
+			for (c = 1; c < wc->num_cougars; c++) {
+				ret = wc_ring_reserve_locked(wc, &slot);
+				if (ret)
+					goto out;
+				memcpy(wc->slot_buf[slot], stop,
+				       stop_words * sizeof(__le32));
+				spin_lock_irqsave(&wc->irq_lock, flags);
+				wc_ring_append_locked(wc,
+						stop_words * sizeof(__le32),
+						WC_TBUS_COUGAR(c),
+						WC_JOB_SCANOUT, 0);
+				spin_unlock_irqrestore(&wc->irq_lock, flags);
+			}
+			/* The request was built into the preamble's slot,
+			 * which the ring now owns; rebuild it in its own. */
+			ret = wc_ring_reserve_locked(wc, &slot);
+			if (ret)
+				goto out;
+			ret = wc_3d_build_swap_vendor_pieces(
+				(__le32 *)(wc->slot_buf[slot] + 0x800),
+				(__le32 *)(wc->slot_buf[slot] + 0x400),
+				(__le32 *)wc->slot_buf[slot], 0x100,
+				&wc->context3d.target, completed_image,
+				wc->width, wc->height, 2, &pre_words,
+				&stop_words, &swap_words);
+			if (ret)
+				goto out;
+			swap_tbus = WC_TBUS_COUGAR(0);
+			goto hold;
+		}
 		ret = wc_ring_reserve_locked(wc, &slot);
 		if (ret)
 			goto out;
-		ret = wc_3d_build_swap_for_target(
-			(__le32 *)wc->slot_buf[slot],
-			WC_RING_SLOT_BYTES / sizeof(__le32),
-			&wc->context3d.target, completed_image,
-			wc->width, wc->height, &swap_words);
+		/*
+		 * swap_wait_drain=1, LAB: the vendor's Wait 0x0d ahead of the
+		 * FILL (CGSwapBuffers' first sync slot).  The question it asks:
+		 * does it hold each Cougar until its own rendering has landed --
+		 * what the release's one-Cougar register ladder cannot see?
+		 */
+		if (READ_ONCE(param_swap_wait_drain))
+			ret = wc_3d_build_swap_wait_for_target(
+				(__le32 *)wc->slot_buf[slot],
+				WC_RING_SLOT_BYTES / sizeof(__le32),
+				&wc->context3d.target, completed_image,
+				wc->width, wc->height, 2, &swap_words);
+		else
+			ret = wc_3d_build_swap_for_target(
+				(__le32 *)wc->slot_buf[slot],
+				WC_RING_SLOT_BYTES / sizeof(__le32),
+				&wc->context3d.target, completed_image,
+				wc->width, wc->height, &swap_words);
 		if (ret)
 			goto out;
+hold:
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32),
 					   seq,
-					   READ_ONCE(param_swap_queue) != 3);
+					   READ_ONCE(param_swap_queue) != 3,
+					   swap_tbus);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		if (READ_ONCE(param_swap_queue) == 3)
 			queue_work(system_unbound_wq, &wc->swap_flush_work);
@@ -6837,7 +6995,8 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		/* Publishing here means the hold carries no sequence; the finish
 		 * pair just ran, so the hold is flushed. */
-		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32), 0, true);
+		wc_ring_append_hold_locked(wc, swap_words * sizeof(__le32), 0, true,
+					   WC_TBUS_FIFO);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		wc->swap_vblank_hits++;
 		wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
@@ -6860,13 +7019,49 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 				goto out;
 		}
 		t2 = ktime_get();
-		ret = wc_3d_build_swap_for_target(wc->dmabuf,
+		/*
+		 * swap_stream_wait=1, LAB: no CPU poll -- the vendor's in-stream
+		 * vertical-blank wait ahead of the FILL, then a render finish
+		 * behind it so the time and the scanline at which the engine got
+		 * past the FILL can be read off (wc_swap_stream_wait_record()).
+		 */
+		u32 stream_wait = param_swap_vblank ?
+				  READ_ONCE(param_swap_stream_wait) : 0;
+		ktime_t tpkt;
+
+		/*
+		 * swap_stream_wait=5/6, LAB: the vendor's own request -- its
+		 * full vsync patch (5) or only Wait 0x0d (6) -- sent the way
+		 * CGSwapBuffers sends it: the stop to every other Cougar's FIFO
+		 * first, then the request to the head Cougar's, after our
+		 * display preamble on the ordinary FIFO.
+		 */
+		if (stream_wait == 5 || stream_wait == 6) {
+			ret = wc_swap_vendor_form_locked(wc, completed_image,
+							 stream_wait - 4);
+			if (ret)
+				goto out;
+			tpkt = ktime_get();
+			ret = wc_3d_render_finish_locked(wc);
+			if (ret)
+				goto out;
+			wc_swap_stream_wait_record(wc, tpkt);
+			goto sync_done;
+		}
+		if (stream_wait)
+			ret = wc_3d_build_swap_wait_for_target(wc->dmabuf,
+				       WC_DMABUF_SIZE / sizeof(__le32),
+				       &wc->context3d.target, completed_image,
+				       wc->width, wc->height, stream_wait,
+				       &swap_words);
+		else
+			ret = wc_3d_build_swap_for_target(wc->dmabuf,
 				       WC_DMABUF_SIZE / sizeof(__le32),
 				       &wc->context3d.target, completed_image,
 				       wc->width, wc->height, &swap_words);
 		if (ret)
 			goto out;
-		if (param_swap_vblank) {
+		if (param_swap_vblank && !stream_wait) {
 			ktime_t tvb = ktime_get();
 
 			if (wc_vblank_window_open(wc, true))
@@ -6876,13 +7071,21 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 			wc->swap_vblank_wait_ns +=
 				ktime_to_ns(ktime_sub(ktime_get(), tvb));
 		}
+		tpkt = ktime_get();
 		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
 					  swap_words * sizeof(__le32),
 					  WC_TBUS_FIFO, 0);
-		if (param_swap_vblank)
+		if (param_swap_vblank && !stream_wait)
 			wc_vblank_window_close(wc);
 		if (ret)
 			goto out;
+		if (stream_wait) {
+			ret = wc_3d_render_finish_locked(wc);
+			if (ret)
+				goto out;
+			wc_swap_stream_wait_record(wc, tpkt);
+		}
+sync_done:
 		wc->swap_drain_ns += ktime_to_ns(ktime_sub(t1, t0));
 		wc->swap_finish_ns += ktime_to_ns(ktime_sub(t2, t1));
 		wc->swap_packet_ns += ktime_to_ns(ktime_sub(ktime_get(), t2));
