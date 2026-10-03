@@ -1,3 +1,19 @@
+xvr-1200-linux-drm (1.72-1) unstable; urgency=medium
+
+  * ABI 1.72: packed vertices (FEATURE_PACKED_VERTEX) — support one-word
+    RGBA8 colour and xy/xyz position across four IVA layouts.
+  * tests: gate packed vertices with glwcpacked test.
+  * Queue texture snapshot copy directly on the command ring.
+  * Pace drain-free FRAME to one frame in flight.
+  * Allow copy witness worker to leave busy ring to producers.
+  * Guard MISR accesses and ISR leaf-ack flush against bus errors.
+  * Lab instruments for vendor in-stream swap waits.
+  * Add engine lock beside dma_mutex.
+  * Convert wildcat screen unit in piglit tests to C.
+  * Repair libgallium A/B harness and add Dear ImGui arm.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 03 Oct 2026 14:05:00 +0300
+
 xvr-1200-linux-drm (1.71.3-1) unstable; urgency=medium
 
   * Add opt-in Solaris board reinitialization after a responsive DMA wedge.
