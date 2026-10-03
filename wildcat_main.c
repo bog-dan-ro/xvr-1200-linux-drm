@@ -1464,7 +1464,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	if ((e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_POINTS ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_LINES ||
-	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR) &&
+	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
 	    validation->fog && !validation->modelview)
 		return -EINVAL;
 
