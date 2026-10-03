@@ -1,7 +1,7 @@
 #!/bin/sh
 # benchlock.sh -- run exactly one timed workload on an otherwise idle blade.
 #
-# docs/16-testing-and-instruments.md section 16.11 makes this mandatory:
+# docs/15-testing-and-instruments.md section 15.11 makes this mandatory:
 # parallel benchmarks do not shorten the experiment, they invalidate it.  This
 # wrapper takes an exclusive host-wide lock, refuses to start if any other
 # benchmark, game, perf session or test client is present, records the

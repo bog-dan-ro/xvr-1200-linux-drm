@@ -5336,7 +5336,7 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
  *
  * wc_tex_copy_locked() runs it for the TEXCOPY and SNAPSHOT COPY ioctls.  The
  * debugfs probe further down runs the same packet as a lab instrument, behind
- * texcopy_probe=1 (docs/16-testing-and-instruments.md section 16.2.5).
+ * texcopy_probe=1 (docs/15-testing-and-instruments.md section 15.2.5).
  */
 struct wc_texcopy_emit {
 	__le32 *dst;
@@ -8428,7 +8428,7 @@ out:
  * written sample says where it came from, in either orientation.
  *
  * Behind zswrite_probe=1 and a named debugfs read, like the texcopy probe
- * (docs/16-testing-and-instruments.md section 16.2.5).  Caller holds
+ * (docs/15-testing-and-instruments.md section 15.2.5).  Caller holds
  * dma_mutex.
  */
 #define WC_ZSW_MARK	0xa5u

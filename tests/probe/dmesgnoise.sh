@@ -16,7 +16,7 @@
 #                    matched to the 4 s observation window and recoverable.
 #
 # WHY THE MODES.  That investigation proved (the documentation set in docs/
-# docs/16-testing-and-instruments.md section 16.12) that this blade's 9600-baud
+# docs/15-testing-and-instruments.md section 15.12) that this blade's 9600-baud
 # serial console transmits with LOCAL INTERRUPTS DISABLED -- sunsu_console_write
 # holds the port lock irqsave and wait_for_xmitr busy-waits ~1.04 ms per
 # CHARACTER -- and that wildcat's irq 40 is delivered to CPU0 alone.  So one

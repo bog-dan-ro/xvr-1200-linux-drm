@@ -239,7 +239,7 @@ group_drm() {
 	# quads, each a different colour: afterwards every sampled pixel -- and
 	# all four exact corners -- must be the last quad's colour, checked
 	# straight out of the BAR0 aperture.  This is the correctness half of the
-	# fill-rate measurement (docs/16-testing-and-instruments.md section 16.11); a
+	# fill-rate measurement (docs/15-testing-and-instruments.md section 15.11); a
 	# MPixel/s figure means nothing if the pixels were never written, and a
 	# viewport or scissor one pixel short shows up at the corners.
 	reg wc3dscene_fill 60 ./wc3dscene -F 3 -C

@@ -36,7 +36,7 @@ W=${Q3W:-1280}
 H=${Q3H:-720}
 # Q3DEMO/Q3CVARS exist so a run can match an EXTERNAL benchmark's published
 # conditions without editing this script.  The defaults reproduce every earlier
-# result in docs/16-testing-and-instruments.md section 16.11 unchanged (`demo four`, no extra cvars); the
+# result in docs/15-testing-and-instruments.md section 15.11 unchanged (`demo four`, no extra cvars); the
 # vogons.org Quake III comparison chart needs
 #   Q3DEMO=demo001 Q3W=1024 Q3H=768 Q3CVARS="$Q3CVARS_HQ"
 # and the X screen must be the same size or double buffering is silently
@@ -54,7 +54,7 @@ CVARS=${Q3CVARS:-}
 #
 # `nextdemo` is the hook: CL_DemoCompleted() calls CL_NextDemo(), which issues
 # the cvar's contents as a command (cl_main.c:927, :1181).  Default stays off so
-# every earlier result in docs/16-testing-and-instruments.md section 16.11 remains reproducible unchanged.
+# every earlier result in docs/15-testing-and-instruments.md section 15.11 remains reproducible unchanged.
 QUIT=${Q3QUIT:-0}
 [ "$QUIT" = "1" ] && CVARS="$CVARS +set nextdemo quit"
 STATE=/sys/kernel/debug/dri/0/wildcat_state

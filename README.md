@@ -112,7 +112,7 @@ wants its own server on a private display, never the greeter's.
 
 Profiling also needs the detached debug symbols installed: the driver is linked into
 the gallium megadriver with hidden visibility, so the shipped library carries none of
-its symbols. See `docs/16-testing-and-instruments.md` section 16.12.
+its symbols. See `docs/15-testing-and-instruments.md` section 15.12.
 
 ## Loading
 

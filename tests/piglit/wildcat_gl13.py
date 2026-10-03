@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Wildcat legacy-core profile: OpenGL 1.0 through 1.3.
 
-docs/16-testing-and-instruments.md section 16.11, workstream E:
+docs/15-testing-and-instruments.md section 15.11, workstream E:
 
     "Create a curated Wildcat legacy-core profile from the OpenGL
      specification, including the ARB/EXT groups promoted into each core

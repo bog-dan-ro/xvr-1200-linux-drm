@@ -4,7 +4,7 @@
 #
 #   usage: q3vogons.sh <tag> [WCENV assignments...]
 #
-# It fixes the conditions docs/16-testing-and-instruments.md section 16.11 established
+# It fixes the conditions docs/15-testing-and-instruments.md section 15.11 established
 # and that must not drift between runs:
 #
 #   * `demo four` (demo001 is protocol 43 and ioquake3 accepts only {67,66})

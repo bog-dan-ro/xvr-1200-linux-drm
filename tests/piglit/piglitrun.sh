@@ -1,7 +1,7 @@
 #!/bin/sh
 # piglitrun.sh -- run a piglit profile against the Wildcat native GL path.
 #
-# docs/16-testing-and-instruments.md section 16.11 workstream E: piglit is
+# docs/15-testing-and-instruments.md section 15.11 workstream E: piglit is
 # this project's OpenGL conformance criterion.  Two of its hygiene rules apply
 # directly here:
 #

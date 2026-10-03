@@ -4,7 +4,7 @@
  *
  * Goes straight to the DRM ABI: no Mesa, no X, no game.  So this measures the
  * HARDWARE, not our CPU path -- which matters, because the profile
- * (docs/16-testing-and-instruments.md section 16.11) showed 79.9% of an ioquake3 frame is
+ * (docs/15-testing-and-instruments.md section 15.11) showed 79.9% of an ioquake3 frame is
  * CPU work and told us almost nothing about what the GPU can do.
  *
  * The headline comparison, now that wc3dmvp proved execution function 0x10
@@ -376,7 +376,7 @@ static void build_scene(unsigned n, float size)
  * The random scene above cannot measure fill rate honestly: its triangles run
  * off the edges, so the summed screen-space area over-counts the pixels the
  * rasteriser actually writes, and the 341.6 MPixel/s of
- * docs/16-testing-and-instruments.md section 16.11 is explicitly only an upper bound.
+ * docs/15-testing-and-instruments.md section 15.11 is explicitly only an upper bound.
  * Here every pixel of every triangle is on-screen, so the covered area is
  * exactly N * W * H with nothing to estimate -- the two triangles tile the
  * viewport across the shared diagonal, and a fill rule can disagree only along

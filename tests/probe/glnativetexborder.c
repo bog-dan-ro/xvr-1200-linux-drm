@@ -4,7 +4,7 @@
  *
  * piglit's `texwrap {1d,2d,3d} * bordercolor` all fail the same way: the
  * driver returns the border colour at a probe point where the test expects a
- * real texel (docs/16-testing-and-instruments.md section 16.9 section 3, which
+ * real texel (docs/15-testing-and-instruments.md section 15.9 section 3, which
  * also eliminates NPOT padding and GL texture borders as explanations).  So
  * CLAMP_TO_BORDER and wildcat_vbuf_border_color() both work; what is unknown
  * is *where the hardware's border region begins*.

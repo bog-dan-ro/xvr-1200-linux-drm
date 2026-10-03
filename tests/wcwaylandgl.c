@@ -11,7 +11,7 @@
  * multisample.
  *
  * It prints GL_RENDERER, because a client reaching the screen is not evidence
- * that it reached the hardware (docs/16 section 16.6.2), and -d adds a depth
+ * that it reached the hardware (docs/15-testing-and-instruments.md section 15.6.2), and -d adds a depth
  * buffer so the same binary can show whether depth is what excludes a drawable
  * from the native path.
  *
