@@ -243,7 +243,7 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 
 static int wc_reinit_startup(struct wc_reinit_state *s)
 {
-	unsigned int i, j;
+	unsigned int i, j, ntc;
 
 	pr_info("Wildcat reinit: Init3 Tomcat/Cougar startup\n");
 	/* IRQs remain disabled in this standalone operation; KMS arms them. */
@@ -255,11 +255,28 @@ static int wc_reinit_startup(struct wc_reinit_state *s)
 	wc_reinit_wr(s, 0x302c, 0x6000);
 	wc_reinit_wr(s, 0x301c, 0x8000);
 	wc_reinit_wr(s, 0x31bc, 0x40);
-	wc_reinit_wr(s, 0x4040, 0x05020802);
-	wc_reinit_wr(s, 0x6040, 0x05020800);
-	wc_reinit_rd(s, 0x4010);
+	/* Init3's Tomcat topology.  DetermineConfiguration3@001180f4 takes both
+	 * the Tomcat count and the CBus count from header 0x32a4 & 0xf, one
+	 * Tomcat per CBus.  One Tomcat is configured directly; more take one
+	 * broadcast write carrying the CBus count, and every Tomcat's TC_CSR is
+	 * dummy-read before the start and polled after it
+	 * (docs/03-probe-init-and-safety.md section 3.7.3). */
+	ntc = wc_reinit_rd(s, 0x32a4) & 0xf;
+	if (!s->error && (!ntc || ntc > 4)) {
+		pr_err("Wildcat reinit: implausible Tomcat count %u\n", ntc);
+		s->error = -EINVAL;
+	}
+	if (s->error)
+		return s->error;
+	if (ntc == 1)
+		wc_reinit_wr(s, 0x4040, 0x05020802);
+	else
+		wc_reinit_wr(s, 0x6040, 0x05020800 | (ntc - 1) << 4);
+	for (i = 0; i < ntc; i++)
+		wc_reinit_rd(s, 0x4010 + 0x400 * i);
 	wc_reinit_wr(s, 0x6010, 1);
-	wc_reinit_poll(s, 0x4010, 4, 4, 1000000);
+	for (i = 0; i < ntc; i++)
+		wc_reinit_poll(s, 0x4010 + 0x400 * i, 4, 4, 1000000);
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
 		wc_reinit_wr(s, 0x8058, i ? 0x00010111 : 0x00001011);
