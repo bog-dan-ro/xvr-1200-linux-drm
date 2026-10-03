@@ -457,7 +457,7 @@
  *    plus a dummy r for the one permitted 2D unit.
  *  - routine 0x20 in the vertex headers AND as the execute-table image;
  *    0x22, its culled twin, under face culling -- like the two-unit 0x22
- *    it culls only via register 122's per-face discard codes (0xc6), so
+ *    it culls only via registers 38/39's per-face discard codes (0xc6), so
  *    the client emits that pair last beside it.
  *  - the light function word is DERIVED: 0x85 when any light attenuates
  *    (table words 19..21 live, __TC3ValidateLightParameters' dwFlags-bit-2
@@ -885,10 +885,10 @@ struct drm_wildcat_render_target {
  * scanout-lease frame (including the retained first fallback image) is already
  * independently persistent and remains copyable through its lease object.
  *
- * A texture wider than 1024 texels is E2BIG, a stopgap: copying a game's
- * frames into one wedged the engine (docs/11-textures.md section 11.14.6).
- * It is returned only once the source is known to be a render target, so the
- * consumer treats it like EBUSY: the staged buffer is the frame.
+ * A texture wider than the engine_copy_max_width parameter (default 2048) is
+ * E2BIG (docs/11-textures.md section 11.14.6).  It is returned only once the
+ * source is known to be a render target, so the consumer treats it like
+ * EBUSY: the staged buffer is the frame.
  *
  * `src_gem_handle` is a handle in the CALLER's table, naming a GEM object the
  * producer attached its target to; possession of it is the grant, exactly as
@@ -1012,8 +1012,8 @@ struct drm_wildcat_scanout_lease {
  *           Returns in `grants` how many other files may sample the snapshot.
  *           ENOENT without a snapshot, EACCES when the caller does not own it,
  *           EBUSY when the caller's target is not the bound one, E2BIG when
- *           the snapshot is wider than 1024 texels (the TEXCOPY stopgap
- *           above).  Neither sets nor consumes the FRAME token.
+ *           the snapshot is wider than the TEXCOPY limit above.  Neither
+ *           sets nor consumes the FRAME token.
  *   INVALIDATE  the owner declares that its snapshot of `gem_handle` does not
  *           hold the buffer's current frame.
  *
@@ -1179,9 +1179,10 @@ struct drm_wildcat_2d_upload {
  * resolution before changing the control planes; it is still not a promise
  * that a later display scanout has shown the new buffer.
  *
- * SUBMIT remains DRM_MASTER-only (a controlled primary-fd lab path).
- * DRIVER_RENDER exists for Mesa device discovery but relaxes no submission or
- * modeset ioctl.  Requires the geometry firmware (ucode=2) resident.
+ * SUBMIT is open to an authenticated primary file and to a render-node file;
+ * a render node may issue only DRAW, FINISH and FRAME, into a target it bound
+ * itself (docs/12-buffers-and-presentation.md section 12.12.1).  Requires the
+ * geometry firmware (ucode=2) resident.
  *
  * All records are fixed-width, explicitly padded, __u64 8-aligned and
  * byte-identical on i386 and sparc64 (no compat translation). flags/reserved

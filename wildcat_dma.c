@@ -184,8 +184,9 @@ void wc_engine_wedge_finish(struct wildcat_device *wc,
 		/* Persist the wedge in the device's own PCI config space so a
 		 * later insmod refuses instead of walking into the poisoned
 		 * aperture and panicking.  Config writes are pci_poke-guarded
-		 * and cannot panic even now.  A board reset clears this mark;
-		 * the 2026-09-30 warm reboot did so for a wide-copy wedge. */
+		 * and cannot panic even now.  A board reset clears this mark; a
+		 * warm reboot did in the one measured case.  See
+		 * docs/03-probe-init-and-safety.md section 3.14.8. */
 		wc_mark_write(to_pci_dev(wc->drm.dev), WC_MARK_WEDGED);
 
 		spin_lock_irqsave(&wc->irq_lock, flags);
@@ -449,8 +450,7 @@ static irqreturn_t wc_irq(int irq, void *arg)
 		/* A wide engine copy can leave the Cougar unable to answer its
 		 * VRT leaf before a drain timeout sets engine_wedged.  A plain
 		 * readl here then takes an irrecoverable sparc64 bus-error trap.
-		 * See docs/11-textures.md section 11.14.6 and
-		 * findings/PCI_recovery.md section 6.2.
+		 * See docs/11-textures.md section 11.14.6.
 		 * The guarded read is only needed for this routed leaf; keep the
 		 * common shared-IRQ status read on the ordinary path. */
 		if (sparc64_readl_guarded(wc->regs + WC_STATUS, &csr)) {
@@ -6620,7 +6620,8 @@ out:
 /*
  * LAB: swap_stream_wait=1 replaces the synchronous arm's CPU vblank poll with
  * the vendor's in-stream wait words (wc3d_build_swap_wait()).  Nothing else
- * changes, and the default is off: the words have never run on this hardware.
+ * changes, and the default is off; what the words do on this hardware is
+ * docs/12-buffers-and-presentation.md section 12.4.5.
  */
 static unsigned int param_swap_wait_drain;
 module_param_named(swap_wait_drain, param_swap_wait_drain, uint, 0644);
@@ -7274,7 +7275,7 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 	 * cannot repair that: the exit witness changed scanout only after this
 	 * full-screen select, with both colour images byte-identical throughout.
 	 * Always establish IMAGE0 when leaving double buffering; see
-	 * docs/12-buffers-and-presentation.md section 12.2.4. */
+	 * docs/12-buffers-and-presentation.md section 12.3.7. */
 	if (!enable) {
 		seq = wc->submit_seq_next;
 		if (seq) {

@@ -102,10 +102,10 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
  * indexing) and WC_RING_SLOTS * WC_CB_BYTES must fit one page (the CBs share a
  * single coherent page). WC_RING_SLOT_BYTES caps one image-write command's
  * payload; kept comfortably under the vendor's dwCmdBufferThreshold (~384 KB)
- * so a slot is never split. 16 * 256 KB = 4 MB of coherent DMA memory.
+ * so a slot is never split.  64 * 256 KiB = 16 MiB of coherent DMA memory.
  * (These, and the ucode counts below, are needed by struct wildcat_device.) */
 /*
- * 64 (was 16).  Ring depth is the client's run-ahead: every slot
+ * 64.  Ring depth is the client's run-ahead: every slot
  * queued behind a held swap is a frame's worth of CPU work that can overlap
  * the vblank wait.  With 16, matrix filled the ring ~0.4 times per frame and
  * slept 2.7 ms/frame in the hold wait once its CLEAR stopped waiting (see
@@ -1097,9 +1097,6 @@ u32 wc_intr_enable_mask(const struct wildcat_device *wc);
 void wc_intr_rearm(struct wildcat_device *wc);
 extern bool param_double_buffer;
 
-/* ---- DMA control-block / payload endianness (defined in wildcat_dma.c) -- */
-extern bool wc_cb_be, wc_data_be;
-
 /* ---- cross-file data objects -------------------------------------------- */
 extern const struct hwmon_chip_info wc_hwmon_chip;		/* wildcat_i2c.c */
 extern const u32 wc_cmc_console[4];				/* wildcat_modeset.c */
@@ -1212,9 +1209,9 @@ void wc_snapshot_reap_worker(struct work_struct *work);
 /*
  * The widest texture an engine copy (TEXCOPY, SNAPSHOT COPY) may write.
  * 2048 is the tested maximum supported by the packet builder and texture
- * allocator.  The former 1024 stopgap avoided an IRQ status read that could
- * fault while a wide copy was finishing; the copy now defers that leaf IRQ.
- * See findings/phase7_dri/wide_copy_completion_2026-09-30.md.
+ * allocator.  A copy defers the routed Cougar leaf IRQ until an ordered finish
+ * proves it drained: the Cougar cannot answer that status read while a copy
+ * completes.  See docs/11-textures.md section 11.14.6.
  */
 #define WC_ENGINE_COPY_MAX_WIDTH	2048u
 /* The limit in force, overridable for the 1024-width regression control. */

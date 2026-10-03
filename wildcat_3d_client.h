@@ -735,7 +735,7 @@ static inline uint32_t wc3c_cull_packed_functions(const uint32_t fn[3])
 }
 
 /*
- * THE PER-FACE CULL FUNCTIONS, register 122 (`0x1c413002`), and the third cull
+ * THE PER-FACE CULL FUNCTIONS, registers 38/39 (`0x1c413002`), and the third cull
  * mechanism this hardware has.
  *
  * __TC3ValidateSystem@0013738c composes them:

@@ -578,7 +578,7 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_LOAD_POLYGON_OFFSET_FACTOR	0x1c01d801u	/* glimPolygonOffsetFactor */
 #define WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS	0x1c40e002u	/* front, back: WC_TC_RASTER_OUTPUT_FN_* */
 #define WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS	0x1c40f002u	/* front, back: WC_TC_CLIP_OUTPUT_FN_* */
-#define WC_TC_LOAD_CULL_FUNCTIONS		0x1c413002u	/* registers 122/123: dwFrontCullFunction, dwBackCullFunction */
+#define WC_TC_LOAD_CULL_FUNCTIONS		0x1c413002u	/* registers 38/39: dwFrontCullFunction, dwBackCullFunction */
 #define WC_TC_LOAD_FOG_SCALE			0x1c41a002u	/* fogScale, fogScale.hi */
 #define WC_TC_LOAD_FOG_OFFSET			0x1c41b002u	/* fogOffset, fogOffset.hi */
 #define WC_TC_LOAD_POLYGON_RASTER_MODE		0x1c41c002u	/* 0, dwPolygonRasterMode */
@@ -698,13 +698,13 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_EXEC_STR				0x20u	/* three texture coordinates (3D/cube) */
 #define WC_TC_EXEC_STR_PACKED			0x21u	/* the packed selector for 3D/cube */
 #define WC_TC_EXEC_STR_CULL			0x22u
-#define WC_TC_EXEC_CLIP				0x24u	/* user clip planes (ABI 1.42) */
-#define WC_TC_EXEC_POLYGON			0x25u	/* GL_POLYGON / quads (ABI 1.51) */
+#define WC_TC_EXEC_CLIP				0x24u	/* user clip planes */
+#define WC_TC_EXEC_POLYGON			0x25u	/* GL_POLYGON / quads */
 
 /*
  * Register payload codes.  Vertex output (register 45): `0xbc + 2*textured +
  * (lit || fog)` (docs/09-geometry-engine.md section 9.10).  Per-face cull
- * functions (registers 122/123): the
+ * functions (registers 38/39): the
  * base follows the vertex output function, 0xc6 discards the face
  * (docs/09-geometry-engine.md section 9.6).  Raster and clip output
  * functions: __TC3ValidateRasterization's table as the emitter selects them.

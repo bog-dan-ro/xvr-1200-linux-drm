@@ -135,7 +135,7 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 	 * wildcat_postclose().  The owner release must repaint the full KMS shadow:
 	 * damage skipped here has already been consumed by X.  Waiting for its
 	 * next damage leaves game pixels behind, especially across a stride change.
-	 * See docs/12-buffers-and-presentation.md section 12.2.4.
+	 * See docs/12-buffers-and-presentation.md section 12.3.7.
 	 */
 	if (READ_ONCE(wc->context3d.double_buffer_owner) ||
 	    READ_ONCE(wc->context3d.msaa_active)) {

@@ -97,7 +97,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	/* Both kinds of display lease survive a modeset.  Keep the owner's
 	 * buffering policy as well as the hidden files': Mesa has already enabled
 	 * it and need not repeat the request after X changes the CRTC mode.
-	 * See docs/12-buffers-and-presentation.md section 12.2.4. */
+	 * See docs/12-buffers-and-presentation.md section 12.3.7. */
 	if (!ret && READ_ONCE(param_display_target) &&
 	    (READ_ONCE(param_double_buffer) ||
 	     wc->context3d.hidden_draw_count ||

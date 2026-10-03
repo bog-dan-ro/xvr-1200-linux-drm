@@ -2441,8 +2441,8 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	 * Solaris ogl_ifb_eval_buffers@11a020 proves 0x2000 enables the read
 	 * base, independently of 0x80 for the draw base. Read-image selects are
 	 * bits 10:8; preserve every other bit from the destination, including
-	 * its physical IMAGE1 selector. See gl_sparc_fbmem_allocator_and_target_
-	 * bind_2026-07-24f.md section 2.1 and copypixels_frame_re_2026-08-21.md.
+	 * its physical IMAGE1 selector. See
+	 * docs/12-buffers-and-presentation.md section 12.8.3.
 	 * Separate descriptors MUST name disjoint memory; the caller owns that
 	 * proof. Such a copy never uses same-drawable overlap directions. */
 	route = source->explicit_base ? target->route | 0x0000ff00u :
@@ -2454,9 +2454,9 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	/* Physical-image polarity is shared by read and draw. ICDCopyPixels
 	 * @0001deca flips read selector 1 <-> 2 (xor 0x300) when the two
 	 * drawables' image-polarity flags differ. TCProcessRequestBuffer
-	 * @00033f2f maps that destination flag to bit 24. Re-decompiled
-	 * 2026-09-21; omitting this read-selector correction copies the wrong
-	 * private plane whenever the destination is IMAGE1. */
+	 * @00033f2f maps that destination flag to bit 24. Omitting this
+	 * read-selector correction copies the wrong private plane whenever the
+	 * destination is IMAGE1. */
 	if (((source->color_mode ^ target->color_mode) & WC3D_COLOR_MODE_IMAGE1) &&
 	    ((mode & 0x700u) == 0x100u || (mode & 0x700u) == 0x200u))
 		mode ^= 0x300u;

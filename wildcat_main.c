@@ -185,7 +185,7 @@ MODULE_PARM_DESC(occlusion_probe, "1=reset and DMA-read depth visibility after e
  */
 int param_line_aa_quality;
 module_param_named(line_aa_quality, param_line_aa_quality, int, 0644);
-MODULE_PARM_DESC(line_aa_quality, "1=smooth lines use Tomcat line mode 0x8991 (default), 0=the DDX default of zero");
+MODULE_PARM_DESC(line_aa_quality, "1=smooth lines use Tomcat line mode 0x8991, 0=the client's word, which is the DDX default of zero (default)");
 
 int param_readback_engine = 1;
 /* ABI 1.45 bring-up aids: override the copy frame's GCR word, float anchor
@@ -199,7 +199,7 @@ module_param_named(copy_anchor, param_copy_anchor, int, 0644);
 MODULE_PARM_DESC(copy_anchor, "debug: override the copy frame's float destination anchor (0 = built-in 2048)");
 int param_copy_pos_scale;
 module_param_named(copy_pos_scale, param_copy_pos_scale, int, 0644);
-MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 4096)");
+MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 2048)");
 int param_zs_readback_explicit = 1;
 int param_target_trace;
 static int param_present_copy;
@@ -342,7 +342,8 @@ MODULE_PARM_DESC(pbuffer_bar0_probe, "1=overlay the private target on CPU-visibl
  * unwedge=1 lets a debugfs read request the same vendor recovery worker used
  * by auto_recover=1. It never clears the wedge latch without resetting.
  * Recovery is restricted to responsive apertures and released GPU resources.
- * Poisoned apertures remain a reboot/power-cycle case; see PCI_recovery.md.
+ * Poisoned apertures remain a reboot/power-cycle case; see
+ * docs/03-probe-init-and-safety.md section 3.14.8.
  */
 /*
  * lifecycle=1 : run the lifecycle state capture on a read of
@@ -3137,7 +3138,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					return -EINVAL;
 				if (complex_form ?
 				    /* 0x22 is the culled twin: it culls via
-				     * register 122's discard codes, which the
+				     * registers 38/39's discard codes, which the
 				     * client emits beside it
 				     * (docs/09-geometry-engine.md section 9.11); a
 				     * two-sided draw needs the facing test the
@@ -6492,11 +6493,12 @@ static const struct drm_driver wildcat_drm_driver = {
 	 * usable by a real GL client at all: Mesa's EGL device model assumes that
 	 * a device without one cannot render, and refuses to initialize (both
 	 * loader_is_device_render_capable() and EGL's own device enumeration skip
-	 * such a device).  ABI 1.56 permits bounded shmem GEM allocation; ABI 1.57
-	 * permits one owned private colour target and CLEAR while it is bound.
-	 * KMS, dumb buffers, display selection, WAIT and native DRAW submission
-	 * remain unavailable.  DRAW is DRM_AUTH -- an authenticated primary client,
-	 * which is how a direct GL client under X reaches the engine.
+	 * such a device).  A render-node file may allocate shmem GEM and bind a
+	 * private colour target of its own; it may draw into, finish, wait on and
+	 * read back that target only.  KMS, dumb buffers and display selection
+	 * remain unavailable (docs/12-buffers-and-presentation.md section 12.12.1).  A
+	 * direct GL client under X reaches the engine as an authenticated
+	 * primary client instead.
 	 */
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
 				  DRIVER_RENDER,
@@ -7555,9 +7557,10 @@ MODULE_PARM_DESC(nofbdev,
  * and only the sparc32 LEON hosts do (arch/sparc/kernel/leon_pci*.c) -- sun4u
  * never touches it.  The vendor driver writes the same byte itself
  * (ifb_pm_hw_init: pci_config_put32(0x3c, 0x109) => Interrupt Line 9), which is
- * what proves the device implements it read/write.  A power cycle clears it via
- * PCI RST#; one warm reboot also cleared it after the 2026-09-30 wide-copy
- * wedge.  See wildcat_kms.h for why config space is the only safe aperture here.
+ * what proves the device implements it read/write.  A board reset clears it; a
+ * warm reboot did in the one measured case (docs/03-probe-init-and-safety.md
+ * section 3.14.8).  See wildcat_kms.h for why config space is the only safe
+ * aperture here.
  */
 static int param_ignore_wedge;
 module_param_named(ignore_wedge, param_ignore_wedge, int, 0444);
@@ -7918,8 +7921,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
  *           -> "Bus error response from system bus", unrecoverable panic
  *
  * Driver teardown must leave the mark set.  A warm reboot cleared it and
- * restored an idle engine after the 2026-09-30 guarded-read wedge; other
- * failures may differ, so preflight still refuses whenever the mark remains.
+ * restored an idle engine in the one measured case; other failures may
+ * differ, so preflight still refuses whenever the mark remains.
  */
 static void wc_mark_teardown(struct pci_dev *pdev, struct wildcat_device *wc)
 {
