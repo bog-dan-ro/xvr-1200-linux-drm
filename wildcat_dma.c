@@ -1943,7 +1943,10 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	struct drm_framebuffer *fb = state->fb;
 	int x1 = rect->x1, y1 = rect->y1;
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
-	unsigned int cap_px = (WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
+	/* One image-write stays under the vendor's per-command cap, as in
+	 * wc_2d_upload(); the bounce alone would allow five times that. */
+	unsigned int cap_px = min_t(unsigned int, WC_IMGWR_MAX_WORDS,
+				    WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
 	unsigned int rows_per, ry;
 
 	if (!w || !h || wc_engine_is_wedged(wc) ||
@@ -9309,7 +9312,8 @@ void wc_dma_bench(struct wildcat_device *wc)
 	cpu_io_ns /= iter;
 
 	/* DMA path: R/B swap -> bounce image-write strips -> DMA to FIFO */
-	cap_px = (WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
+	cap_px = min_t(unsigned int, WC_IMGWR_MAX_WORDS,
+		       WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
 	rows_per = cap_px / w;
 	t0 = ktime_get();
 	for (k = 0; k < iter; k++)
