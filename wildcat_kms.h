@@ -681,6 +681,15 @@ struct wildcat_device {
 	struct mutex dma_mutex;		/* single producer for both paths */
 	/* Lock order is render_target_mutex -> dma_mutex. */
 	struct mutex render_target_mutex;
+	/*
+	 * The engine side of a dma_mutex section: held across every drain,
+	 * dedicated control-block run and ring link.  Taken inside dma_mutex,
+	 * never the reverse, and released by wc_dma_unlock().  See
+	 * docs/06-dma-and-memory.md section 6.7.7.
+	 */
+	struct mutex engine_mutex;
+	struct task_struct *engine_owner;
+	u32 engine_lock_misses;		/* engine primitive run without it */
 	struct completion dma_done;
 	bool dma_irq_seen;		/* set by ISR on DMA-done; polled by submit */
 	__le32 *cb;			/* one control block (coherent) */
@@ -939,6 +948,38 @@ static inline bool wc_engine_is_wedged(struct wildcat_device *wc)
 		(READ_ONCE(wc->recovery_active) &&
 		 (in_interrupt() || READ_ONCE(wc->recovery_task) != current));
 }
+
+/*
+ * The engine lock (docs/06-dma-and-memory.md section 6.7.7).  dma_mutex still
+ * excludes every other producer, so it never contends today: it marks the part
+ * of each dma_mutex section that drives the engine.  Taking it again from the
+ * same task is a no-op, and wc_dma_unlock() ends the span with the section.
+ */
+static inline void wc_engine_lock(struct wildcat_device *wc)
+{
+	lockdep_assert_held(&wc->dma_mutex);
+	if (READ_ONCE(wc->engine_owner) == current)
+		return;
+	mutex_lock(&wc->engine_mutex);
+	WRITE_ONCE(wc->engine_owner, current);
+}
+
+static inline bool wc_engine_held(struct wildcat_device *wc)
+{
+	return READ_ONCE(wc->engine_owner) == current;
+}
+
+static inline void wc_dma_unlock(struct wildcat_device *wc)
+{
+	if (wc_engine_held(wc)) {
+		WRITE_ONCE(wc->engine_owner, NULL);
+		mutex_unlock(&wc->engine_mutex);
+	}
+	mutex_unlock(&wc->dma_mutex);
+}
+
+void wc_engine_assert_held(struct wildcat_device *wc, const char *where);
+#define WC_ENGINE_ASSERT(wc)	wc_engine_assert_held((wc), __func__)
 
 void wc_recovery_init(struct wildcat_device *wc);
 void wc_recovery_start(struct wildcat_device *wc);

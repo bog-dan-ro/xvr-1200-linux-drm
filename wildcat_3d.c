@@ -185,7 +185,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 		wc->bound_render_target = NULL;
 	generation = ++wc->context3d.target_generation;
 	wc_3d_trace_target_locked(wc, NULL, "modeset-done", ret);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	mutex_unlock(&wc->render_target_mutex);
 
 	if (ret) {

@@ -36,6 +36,7 @@ static void wc_recovery_worker(struct work_struct *work)
 	drm_modeset_lock_all(&wc->drm);
 	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	ret = -EBUSY;
 	if (wc->tex.num_allocs || !list_empty(&wc->render_targets) ||
 	    wc->scanout_lease.active || wc->context3d.target_owner ||
@@ -100,7 +101,7 @@ static void wc_recovery_worker(struct work_struct *work)
 	readl(wc->regs + WC_INTR_STATUS);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	pci_set_master(pdev);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	mutex_unlock(&wc->render_target_mutex);
 	wake_up_all(&wc->submit_wq);
 	wake_up_all(&wc->ring_wq);
@@ -133,7 +134,7 @@ static void wc_recovery_worker(struct work_struct *work)
 	goto done;
 
 unlock_resources:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	mutex_unlock(&wc->render_target_mutex);
 done:
 	wc->recovery_result = ret;

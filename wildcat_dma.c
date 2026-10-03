@@ -736,6 +736,21 @@ fault:
  * (docs/06-dma-and-memory.md section 6.10). */
 
 
+/*
+ * Every engine primitive asserts the engine lock: a ring drain, a dedicated
+ * control-block kick, a ring link, the 2D machine restore and the copy witness
+ * (docs/06-dma-and-memory.md section 6.7.7).  A miss is counted in
+ * wildcat_state and warned about once; it is never fatal, because today
+ * dma_mutex still serializes the caller.
+ */
+void wc_engine_assert_held(struct wildcat_device *wc, const char *where)
+{
+	if (likely(wc_engine_held(wc)))
+		return;
+	wc->engine_lock_misses++;
+	WARN_ONCE(1, "wildcat: %s ran without the engine lock\n", where);
+}
+
 static void wc_dma_build_cb(__le32 *cb, dma_addr_t bus, u32 len, u32 tbus,
 			    u32 ctrl, dma_addr_t link)
 {
@@ -762,6 +777,7 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 	u32 v;
 	int ret = 0, i;
 
+	WC_ENGINE_ASSERT(wc);
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 
@@ -897,13 +913,14 @@ int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,
 		 * it before a legacy single-CB transfer so the two hardware queue
 		 * protocols can never overlap.
 		 */
+		wc_engine_lock(wc);
 		wc_ring_drain(wc);
 		if (wc_engine_is_wedged(wc))
 			ret = -EIO;
 		else
 			ret = __wc_dma_run_locked(wc, bus, len, tbus, ctrl_extra);
 	}
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -1055,6 +1072,7 @@ static void wc_ring_append_ctrl_locked(struct wildcat_device *wc, u32 len,
 	u32 *cb = (u32 *)&wc->cbring[slot * WC_CB_WORDS];
 	u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
 
+	WC_ENGINE_ASSERT(wc);
 	*job = (struct wc_job) {
 		.type = type,
 		.sequence = sequence,
@@ -1141,6 +1159,7 @@ static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
 	u32 *cb = (u32 *)&wc->cbring[slot * WC_CB_WORDS];
 	u32 cb_bus = (u32)wc->cbring_bus + slot * WC_CB_BYTES;
 
+	WC_ENGINE_ASSERT(wc);
 	*job = (struct wc_job) {
 		.type = WC_JOB_SCANOUT,
 		.sequence = 0,
@@ -1226,13 +1245,14 @@ static void wc_swap_flush_worker(struct work_struct *work)
 	if (READ_ONCE(wc->ring_held) && !wc->ring_held_flushed &&
 	    wc->ring_tail == wc->ring_held_pos &&
 	    !wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping)) {
+		wc_engine_lock(wc);
 		wc_write_gsr(wc, wc->gsr_main);
 		if (!wc_3d_render_finish_locked(wc)) {
 			WRITE_ONCE(wc->ring_held_flushed, true);
 			wc->swap_worker_runs++;
 		}
 	}
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 }
 
 void wc_swap_flush_work_init(struct wildcat_device *wc)
@@ -1252,6 +1272,7 @@ void wc_swap_flush_work_cancel(struct wildcat_device *wc)
  * fragment operation having actually selected 3D state. */
 static int wc_restore_2d_machine_locked(struct wildcat_device *wc)
 {
+	WC_ENGINE_ASSERT(wc);
 	if (!wc->context3d.machine_3d)
 		return 0;
 	if (!wc_rop_wait(wc->regs)) {
@@ -1303,6 +1324,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	mutex_lock(&wc->dma_mutex);		/* single producer for the ring */
 	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
 		goto out;
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
 		goto out;
@@ -1348,7 +1370,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	 * the uncached CPU memcpy_toio, since the strips ran chained. */
 	wc_ring_drain(wc);
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	if (param_dma_scanout > 1)
 		dev_info_ratelimited(wc->drm.dev,
 			"dma ring flush %ux%u @%d,%d rows_per %u sub %u reap %u restart %u\n",
@@ -1611,6 +1633,7 @@ static void wc_texcopy_witness_locked(struct wildcat_device *wc)
 	int ret;
 
 	lockdep_assert_held(&wc->dma_mutex);
+	WC_ENGINE_ASSERT(wc);
 	if (!READ_ONCE(wc->texcopy_ring_queued))
 		return;
 	seq = wc->submit_seq_next;
@@ -1690,9 +1713,10 @@ static void wc_texcopy_witness_worker(struct work_struct *work)
 	if (READ_ONCE(wc->texcopy_ring_queued) && !wc_engine_is_wedged(wc) &&
 	    !READ_ONCE(wc->dma_stopping)) {
 		wc->texcopy_ring_by_worker++;
+		wc_engine_lock(wc);
 		wc_ring_drain(wc);
 	}
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 }
 
 void wc_texcopy_witness_init(struct wildcat_device *wc)
@@ -1710,8 +1734,9 @@ void wc_texcopy_witness_cancel(struct wildcat_device *wc)
 void wc_ring_drain_unlocked(struct wildcat_device *wc)
 {
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 }
 
 void wc_ring_drain(struct wildcat_device *wc)
@@ -1721,6 +1746,7 @@ void wc_ring_drain(struct wildcat_device *wc)
 	bool idle = false;
 	int spin;
 
+	WC_ENGINE_ASSERT(wc);
 	if (!wc->ring_ok)
 		return;
 	/*
@@ -1930,6 +1956,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	mutex_lock(&wc->dma_mutex);
 	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
 		goto out;
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
 		goto out;
@@ -1980,7 +2007,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 			"dma flush rect %ux%u @%d,%d (rows_per %u, drain %d)\n",
 			w, h, x1, y1, rows_per, param_dma_drain);
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 }
 
 /* DMA scanout entry (forward-declared before wildcat_flush_rect): the chained
@@ -2030,6 +2057,7 @@ int wc_2d_op(struct wildcat_device *wc, struct drm_file *submit_file,
 		return -EIO;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	/* Legacy SUBMIT_CLEAR always writes IMAGE0.  A private pbuffer has no
 	 * legacy clear arm, and a hidden lease owns IMAGE1.  Check before
 	 * touching an owner's fast-clear tag; see
@@ -2099,7 +2127,7 @@ int wc_2d_op(struct wildcat_device *wc, struct drm_file *submit_file,
 		wake_up_all(&wc->submit_wq);
 	}
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -2850,6 +2878,7 @@ static int wc_msaa_probe_phase1_run(struct seq_file *m,
 		ret = -EIO;
 		goto out_unlock;
 	}
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -3009,7 +3038,7 @@ out_restore:
 	}
 out_unlock:
 	wc_msaa_stage(wc, 1, ret ? "failed" : "done");
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -3104,6 +3133,7 @@ int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
 		ret = -EIO;
 		goto out_report;
 	}
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -3497,7 +3527,7 @@ out_report:
 		   swap_ret, restore_ret, ret,
 		   wc_engine_is_wedged(wc));
 	wc_msaa_stage(wc, mode, ret ? "failed" : "done");
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 out_free:
 	kvfree(command_storage);
 	kvfree(capture);
@@ -3784,6 +3814,7 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	/*
 	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
@@ -3806,7 +3837,7 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 	ret = samples == DRM_WILDCAT_MSAA_SAMPLES_4 ?
 		wc_msaa_enable_locked(wc, file) : wc_msaa_disable_locked(wc);
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -3815,6 +3846,7 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc)
 	int ret;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	/*
 	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
@@ -3834,7 +3866,7 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc)
 		wc->context3d.execute_table_emitted = false;
 		wc->context3d.execute_table_function = 0;
 	}
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -3870,6 +3902,7 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 		return -E2BIG;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	/*
 	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
@@ -3929,7 +3962,7 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 		wc_engine_wedge(wc, "2D upload completion timeout");
 	}
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -4057,10 +4090,10 @@ static int wc_scanout_lease_wait_draw(struct wildcat_device *wc,
 		if (!wc->scanout_lease.active ||
 		    wc->scanout_lease.producer != file ||
 		    wc->scanout_lease.state != WC_SCANOUT_FRAME_READY) {
-			mutex_unlock(&wc->dma_mutex);
+			wc_dma_unlock(wc);
 			return 0;
 		}
-		mutex_unlock(&wc->dma_mutex);
+		wc_dma_unlock(wc);
 		ret = wait_event_interruptible(
 			wc->scanout_lease_wq,
 			!READ_ONCE(wc->scanout_lease.active) ||
@@ -4187,10 +4220,11 @@ int wc_3d_fastclear_retire(struct wildcat_device *wc)
 	int ret;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	if (wc->context3d.fastclear.armed)
 		wc->context3d.fastclear_draw_retired = true;
 	ret = wc_3d_fastclear_retire_locked(wc);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -4447,11 +4481,12 @@ retry_lease:
 	}
 	ret = wc_scanout_lease_draw_allowed_locked(wc, file);
 	if (ret == -EBUSY) {
-		mutex_unlock(&wc->dma_mutex);
+		wc_dma_unlock(wc);
 		goto retry_lease;
 	}
 	if (ret)
 		goto out;
+	wc_engine_lock(wc);
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret)
 		goto out;
@@ -4667,7 +4702,7 @@ retry_lease:
 		alpha_buffer, first_use ? " (context bootstrap)" : "");
 	ret = 0;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -4765,6 +4800,7 @@ int wc_3d_accum(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto failed;
 	}
+	wc_engine_lock(wc);
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret)
 		goto failed;
@@ -4847,7 +4883,7 @@ failed:
 	if (operation_accepted)
 		wc->accum_failures++;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -4862,7 +4898,7 @@ void wc_3d_accum_release(struct wildcat_device *wc, struct drm_file *file,
 		wc->context3d.accum_owner = NULL;
 		wc->context3d.accum_cookie = 0;
 	}
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 }
 
 /*
@@ -4976,6 +5012,7 @@ static int wc_3d_render_finish_locked(struct wildcat_device *wc)
 		     WC_FINISH_DRAIN_OFFSET);
 	BUILD_BUG_ON(2 * WC_CB_BYTES > PAGE_SIZE);
 
+	WC_ENGINE_ASSERT(wc);
 	ret = wc_3d_build_fragment_flush(command,
 					 WC_FINISH_DRAIN_OFFSET /
 					 sizeof(*command),
@@ -5016,6 +5053,7 @@ int wc_dma_recovery_prime(struct wildcat_device *wc)
 		ret = -EIO;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	wc_write_gsr(wc, wc->gsr_main);
 	ret = wc_3d_build_stream_locked(wc, wc->dmabuf,
 			WC_DMABUF_SIZE / sizeof(__le32), &empty, 0, 0,
@@ -5033,7 +5071,7 @@ int wc_dma_recovery_prime(struct wildcat_device *wc)
 	if (!ret)
 		wc->recovery_needs_prime = false;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -5123,6 +5161,7 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 	/* The drain below retires everything: nothing left to pace against. */
 	if (frame_boundary && target)
 		target->frame_throttle_seq = 0;
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);		/* prior source DMA retired first */
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -5152,7 +5191,7 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 	}
 	wake_up_all(&wc->submit_wq);
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	if (throttle)
 		wc_frame_throttle(wc, throttle);
 	return ret;
@@ -5554,6 +5593,7 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 			goto out;
 		}
 	}
+	wc_engine_lock(wc);
 	ret = wc_3d_select_target_locked(wc, src_owner);
 	if (ret)
 		goto out;
@@ -5624,7 +5664,7 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 	    live_target->attached_obj == src_obj)
 		live_target->frame_ready = true;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -5690,6 +5730,7 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret)
 		goto out;
@@ -5749,7 +5790,7 @@ copied:
 out:
 	if (al)
 		al->snapshot_filled = !ret;
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -5830,6 +5871,7 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EINVAL;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	ret = wc_3d_select_shared_locked(wc);
 	if (ret)
 		goto out;
@@ -5875,7 +5917,7 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		src_target->frame_ready = true;
 	}
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -5937,6 +5979,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 		goto out;
 	}
 
+	wc_engine_lock(wc);
 	/* Do not let the immediate post-bootstrap clear force the held first flip
 	 * out in the middle of scanout. */
 	wc_swap_wait_release(wc, 30000);
@@ -5985,7 +6028,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 	lease->acquired++;
 	ret = 0;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -6020,7 +6063,7 @@ int wc_scanout_lease_present(struct wildcat_device *wc,
 		goto unlock;
 	}
 	image = lease->frame_image;
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 
 	ret = wc_3d_swap(wc, master, out_seq);
 	if (ret)
@@ -6048,7 +6091,7 @@ int wc_scanout_lease_present(struct wildcat_device *wc,
 	wake_up_all(&wc->scanout_lease_wq);
 	ret = 0;
 unlock:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -6065,16 +6108,16 @@ int wc_scanout_lease_revoke(struct wildcat_device *wc,
 	 * the stable displayed source before falling back to GL composition. */
 	mutex_lock(&wc->dma_mutex);
 	if (!lease->active) {
-		mutex_unlock(&wc->dma_mutex);
+		wc_dma_unlock(wc);
 		return 0;
 	}
 	if (lease->master != master) {
-		mutex_unlock(&wc->dma_mutex);
+		wc_dma_unlock(wc);
 		return -EACCES;
 	}
 	if (obj && lease->state == WC_SCANOUT_FRAME_READY &&
 	    lease->frame_obj == obj) {
-		mutex_unlock(&wc->dma_mutex);
+		wc_dma_unlock(wc);
 		ret = wc_scanout_lease_present(wc, master, obj,
 					       wc->width, wc->height, out_seq);
 		if (ret)
@@ -6090,7 +6133,7 @@ int wc_scanout_lease_revoke(struct wildcat_device *wc,
 		wc, lease->presented_image);
 	lease->revoked++;
 	wc_scanout_lease_deactivate_locked(wc, true);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -6334,6 +6377,7 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		ret = -EIO;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	if (upload && wc->ring_ok && param_dma_ring) {
 		wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 		ret = wc_tex_upload_ring_locked(wc, target, width, height,
@@ -6353,7 +6397,7 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		wc_tex_readback_locked(wc, target, width, height, depth, address, 0,
 				       buffer);
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -6396,11 +6440,12 @@ int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
 		goto out;
 	}
 	*handled = true;
+	wc_engine_lock(wc);
 	wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 	ret = wc_tex_upload_ring_locked(wc, target, width, height, depth,
 					address, region, NULL, texels);
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -6543,6 +6588,7 @@ int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
 		ret = -EIO;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc)) {
 		ret = -EIO;
@@ -6557,7 +6603,7 @@ int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
 	if (!ret)
 		wc->context3d.machine_3d = true;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -6694,6 +6740,7 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	}
 	if (wc->context3d.explicit_programmed)
 		wc->swap_after_explicit++;
+	wc_engine_lock(wc);
 	ret = wc_3d_select_shared_locked(wc);
 	if (ret)
 		goto out;
@@ -7151,7 +7198,7 @@ publish:
 		wc->context3d.target.color_mode);
 	ret = 0;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -7182,6 +7229,7 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	/*
 	 * Fast clear: this consumer can expose the colour planes to a reader that does
 	 * NOT resolve a tag (the CPU BAR0 aperture), or it changes the target the
@@ -7257,7 +7305,7 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 		 wc->context3d.shared_target.color_mode);
 	ret = 0;
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -7325,7 +7373,7 @@ int wc_3d_settle_buffering(struct wildcat_device *wc)
 	owner = wc->context3d.double_buffer_owner != NULL;
 	hidden = wc->context3d.hidden_draw_count != 0;
 	display_image = wc->context3d.display_image;
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 
 	want = owner || hidden ||
 	       (READ_ONCE(param_double_buffer) &&
@@ -7381,6 +7429,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
+	wc_engine_lock(wc);
 	/*
 	 * A render-node file takes none of the presentation guards above.  It
 	 * can only ever draw into an explicit target of its own, which is
@@ -7551,7 +7600,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 out:
 	wc_3d_trace_target_locked(wc, file,
 				  offscreen ? "bind-exit" : "unbind-exit", ret);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -9039,11 +9088,12 @@ retry_lease:
 	}
 	ret = wc_scanout_lease_draw_allowed_locked(wc, file);
 	if (ret == -EBUSY) {
-		mutex_unlock(&wc->dma_mutex);
+		wc_dma_unlock(wc);
 		goto retry_lease;
 	}
 	if (ret)
 		goto out;
+	wc_engine_lock(wc);
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret)
 		goto out;
@@ -9202,7 +9252,7 @@ retry_lease:
 			 y < wc->context3d.target.height);
 	}
 out:
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 	return ret;
 }
 
@@ -9551,6 +9601,7 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 	wc->raw_dma_blocked = true;
 	spin_lock_init(&wc->irq_lock);
 	mutex_init(&wc->dma_mutex);
+	mutex_init(&wc->engine_mutex);
 	init_completion(&wc->dma_done);
 	init_waitqueue_head(&wc->ring_wq);
 	wc_swap_flush_work_init(wc);
@@ -9694,6 +9745,7 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	/* Wait out any submitter which entered before dma_stopping, then keep the
 	 * producer mutex until bus mastering is gone. */
 	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
 	if (wc->dma_ok)
 		wc_ring_drain(wc);
 
@@ -9755,7 +9807,7 @@ clear_master:
 	wc->vrt_period_ns = 0;
 	wc->vrt_period_samples = 0;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
-	mutex_unlock(&wc->dma_mutex);
+	wc_dma_unlock(wc);
 
 	/* The handler is devm-managed and is released after remove returns. Ensure
 	 * no invocation which saw the old ring state is still running first. */
