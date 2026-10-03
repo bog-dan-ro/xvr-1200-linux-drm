@@ -182,9 +182,9 @@ struct wc3d_target {
 	wc3d_u32 plane_mask_control;
 	wc3d_u32 route;
 	/*
-	 * Does this target have an alpha buffer?  See
-	 * WC3D_SYSTEM_FRAMEBUFFER_MODE_INDEX: 0 keeps the vendor's no-alpha
-	 * framebuffer mode, non-zero clears its "no alpha buffer" bit.
+	 * Does this target have an alpha buffer?  0 sets the colour mode's
+	 * "no alpha buffer" bit (WC3D_FRAMEBUFFER_MODE_NO_ALPHA) and makes an
+	 * accumulation RETURN write opaque alpha.
 	 */
 	wc3d_u32 alpha_buffer;
 };
@@ -772,50 +772,25 @@ wc3d_put_clip(struct wc3d_writer *writer, const struct wc3d_target *target)
 }
 
 /*
- * aStateWords08[0x025] is dwTcFramebufferMode, and bit 31 is "no alpha buffer".
+ * Bit 31 of the colour-mode word (CG_PLSCTRL) is "no alpha buffer".  The
+ * vendor sets it for a config whose alphaSize is 0 and clears it for one with
+ * an 8-bit alpha buffer -- `if (!bHaveAlphaBuffer) uVar7 = 0x80000000;` in
+ * WCRendInitializeContext@0004ef2e -- and the colour-mode words this driver
+ * builds carry it the same way (docs/12-buffers-and-presentation.md section
+ * 12.2.2).
  *
- * The vendor sets it for a config whose alphaSize is 0 and CLEARS it for one
- * with an 8-bit alpha buffer -- `if (!bHaveAlphaBuffer) uVar7 = 0x80000000;` in
- * WCRendInitializeContext@0004ef2e, driven straight off pFbConfig->alphaSize,
- * with __CGValidateFragmentSystemRegisters@001019da preserving the bit across
- * every later draw-buffer change (& 0xffffe083).  The DDX really did advertise
- * such visuals: WCDescribeVisualConfig@00013cfb sets alphaSize 8 with
- * alphaMask 0xff000000, which is the top byte of the 32-bit pixel this driver
- * already allocates -- so an alpha buffer costs no memory.
- *
- * The static image keeps the vendor's no-alpha value, so the bootstrap oracle
- * still validates that exact stream byte for byte; only this one word is
- * overridden, and only when a target asks for alpha.
+ * The first-use system image is sent exactly as the vendor's: its bank-0x64
+ * load (word 0x018, mask 0xf3ff) puts CG_PLSCTRL at index 0x022 and
+ * CG_FASTCLREN at 0x025, so nothing in it is per-target.
  */
-#define WC3D_SYSTEM_FRAMEBUFFER_MODE_INDEX	0x025u
 #define WC3D_FRAMEBUFFER_MODE_NO_ALPHA		0x80000000u
 
-static inline int wc3d_put_system_state(struct wc3d_writer *writer,
-				       wc3d_u32 alpha_buffer)
-{
-	wc3d_u32 i;
-
-	if (!alpha_buffer)
-		return wc3d_put_array(writer, wc3d_system_state,
-				      WC3D_SYSTEM_WORDS);
-	for (i = 0; i < WC3D_SYSTEM_WORDS; i++) {
-		wc3d_u32 word = wc3d_system_state[i];
-
-		if (i == WC3D_SYSTEM_FRAMEBUFFER_MODE_INDEX)
-			word &= ~WC3D_FRAMEBUFFER_MODE_NO_ALPHA;
-		if (wc3d_put(writer, word))
-			return -1;
-	}
-	return 0;
-}
-
-static inline int wc3d_put_first_use(struct wc3d_writer *writer,
-				     wc3d_u32 alpha_buffer)
+static inline int wc3d_put_first_use(struct wc3d_writer *writer)
 {
 	if (wc3d_put(writer, 0x004002c2) ||
 	    wc3d_put(writer, 0x5b000002) ||
 	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put_system_state(writer, alpha_buffer) ||
+	    wc3d_put_array(writer, wc3d_system_state, WC3D_SYSTEM_WORDS) ||
 	    wc3d_put(writer, 0x5a000001) ||
 	    wc3d_put(writer, 0x5b000001) ||
 	    wc3d_put(writer, 0x48000000) ||
@@ -902,7 +877,7 @@ wc3d_build_preamble(struct wc3d_writer *writer,
 	 * same dynamic clip frame used by every later DRAW.
 	 */
 	if (first_use &&
-	    (wc3d_put_first_use(writer, target->alpha_buffer) ||
+	    (wc3d_put_first_use(writer) ||
 	     wc3d_put_clip(writer, target)))
 		return -1;
 	if (wc3d_put_color_mode(writer, target) ||
