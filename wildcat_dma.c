@@ -574,7 +574,22 @@ static irqreturn_t wc_irq(int irq, void *arg)
 			wc->subsys_noleaf_run = 0;
 		}
 		writel(ack, wc->regs + WC_STATUS);
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+		/* The posted-write flush reads the same Cougar leaf, and may
+		 * come straight after a hold release has started an in-stream
+		 * wait the Cougar answers no read during. */
+		if (sparc64_readl_guarded(wc->regs + WC_STATUS, &csr)) {
+			bool newly_wedged = atomic_cmpxchg(&wc->engine_wedged,
+							   0, 1) == 0;
+
+			spin_unlock(&wc->irq_lock);
+			wc_engine_wedge_finish(wc, "guarded Cougar IRQ ack flush",
+					       newly_wedged);
+			return IRQ_HANDLED;
+		}
+#else
 		readl(wc->regs + WC_STATUS);
+#endif
 	}
 
 	/* Shared board-level group.  jfb gates its LM75 OS-pin handling on this

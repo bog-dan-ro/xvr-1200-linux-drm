@@ -6769,22 +6769,41 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 /*
  * One MISR access: the vendor's ARM (write 0, then its flush read), or the read.
  */
-static void wc_misr_access(struct wildcat_device *wc, bool arm, u32 *out)
+/*
+ * The MISR is a Cougar register, read from a debugfs file that takes no lock
+ * the engine's producers take -- concurrently with whatever the engine runs.
+ * A Cougar that has stopped answering turns a plain read into an
+ * unrecoverable bus-error trap: a probe that stalled the Cougar panicked the
+ * host exactly here, in wcswapmisr's MISR reader.  So the accesses are
+ * guarded, and a failure latches the wedge instead (docs/03-probe-init-and-
+ * safety.md section 3.14.1).  Returns -EIO once the engine is wedged.
+ */
+static int wc_misr_access(struct wildcat_device *wc, bool arm, u32 *out)
 {
-	if (arm) {
-		writel(0, wc->regs + WC_MISR);
-		/*
-		 * The vendor's flush: after the poke jfb_get_misr reads BAR1
-		 * 0x3040 (PY_DMACSR, our WC_DMA_CTRL) into sc->dwRegisterReadback
-		 * and issues a membar (0x0012338c..0x00123394).  Our next access
-		 * used to be a read of WC_MISR itself, so the ordering held by
-		 * accident of code shape; make it explicit, and use the same
-		 * register the vendor does.
-		 */
-		readl(wc->regs + WC_DMA_CTRL);
-	} else {
-		*out = readl(wc->regs + WC_MISR);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	if (arm ? sparc64_writel_guarded(wc->regs + WC_MISR, 0) :
+		  sparc64_readl_guarded(wc->regs + WC_MISR, out)) {
+		wc_engine_wedge(wc, "guarded MISR access");
+		return -EIO;
 	}
+#else
+	if (arm)
+		writel(0, wc->regs + WC_MISR);
+	else
+		*out = readl(wc->regs + WC_MISR);
+#endif
+	/*
+	 * The vendor's flush: after the poke jfb_get_misr reads BAR1 0x3040
+	 * (PY_DMACSR, our WC_DMA_CTRL) into sc->dwRegisterReadback and issues a
+	 * membar (0x0012338c..0x00123394).  Our next access used to be a read of
+	 * WC_MISR itself, so the ordering held by accident of code shape; make
+	 * it explicit, and use the same register the vendor does.
+	 */
+	if (arm)
+		readl(wc->regs + WC_DMA_CTRL);
+	return 0;
 }
 
 /*
@@ -6865,9 +6884,11 @@ static int wildcat_debugfs_misr(struct seq_file *m, void *unused)
 		u32 v = 0;
 		int t;
 
-		wc_misr_access(wc, true, NULL);		/* arm */
+		if (wc_misr_access(wc, true, NULL))		/* arm */
+			return -EIO;
 		for (t = 0; t < 400; t++) {
-			wc_misr_access(wc, false, &v);
+			if (wc_misr_access(wc, false, &v))
+				return -EIO;
 			if (v & WC_MISR_VALID)
 				break;
 			usleep_range(200, 400);
