@@ -183,6 +183,7 @@ int main(int argc, char **argv)
 	unsigned tris = 4000, i, W, H;
 	double min_s = 10.0, per_frame[16], sorted[16];
 	int reps = 3, rep, cull = 0, noswap = 0, noclear = 0, flush = 0;
+	int quads = 0;
 	unsigned ndraws = 1;
 	float size = 0.05f, proj[16];
 	float *verts, *cols;
@@ -197,13 +198,14 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-n")) noswap = 1;
 		else if (!strcmp(argv[i], "-k")) noclear = 1;
 		else if (!strcmp(argv[i], "-f")) flush = 1;
+		else if (!strcmp(argv[i], "-q")) quads = 1;
 		else if (!strcmp(argv[i], "-F") && i + 1 < (unsigned)argc)
 			fill_quads = (unsigned)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-d") && i + 1 < (unsigned)argc)
 			ndraws = (unsigned)atoi(argv[++i]);
 		else {
 			fprintf(stderr, "usage: %s [-t tris] [-s size] [-c] "
-				"[-n] [-T secs/rep] [-r reps] [-F quads] [-d N] [-f]\n"
+				"[-n] [-T secs/rep] [-r reps] [-F quads] [-d N] [-f] [-q]\n"
 				"       -n: draw and glFinish without swapping, "
 				"which is what wc3dscene does\n"
 				"       -F N: fill-rate mode, N viewport-filling "
@@ -212,7 +214,9 @@ int main(int argc, char **argv)
 				"glDrawArrays calls instead of one, which is "
 				"how a real application feeds the driver\n"
 				"       -f: glFlush after every glDrawArrays, "
-				"as an application that flushes mid-frame does\n",
+				"as an application that flushes mid-frame does\n"
+				"       -q: each triangle becomes the parallelogram "
+				"quad v0 v1 v2 v0+v2-v1, drawn as GL_QUADS\n",
 				argv[0]);
 			return 2;
 		}
@@ -250,19 +254,30 @@ int main(int argc, char **argv)
 	} else {
 		build_scene(tris, size);
 	}
-	verts = malloc((size_t)tris * 9 * sizeof(float));
-	cols  = malloc((size_t)tris * 9 * sizeof(float));
-	if (!verts || !cols) { fprintf(stderr, "array alloc failed\n"); return 1; }
-	for (i = 0; i < tris; i++) {
-		unsigned v;
+	{
+		/* -q: each triangle becomes the parallelogram v0 v1 v2 v3,
+		 * v3 = v0 + v2 - v1, so the quads stay as small as the
+		 * triangles and the scene keeps its fill cost per primitive. */
+		const unsigned per = quads ? 4u : 3u;
 
-		for (v = 0; v < 3; v++) {
-			cols [i * 9 + v * 3 + 0] = scene[i].v[v][0];
-			cols [i * 9 + v * 3 + 1] = scene[i].v[v][1];
-			cols [i * 9 + v * 3 + 2] = scene[i].v[v][2];
-			verts[i * 9 + v * 3 + 0] = scene[i].v[v][3];
-			verts[i * 9 + v * 3 + 1] = scene[i].v[v][4];
-			verts[i * 9 + v * 3 + 2] = scene[i].v[v][5];
+		verts = malloc((size_t)tris * per * 3 * sizeof(float));
+		cols  = malloc((size_t)tris * per * 3 * sizeof(float));
+		if (!verts || !cols) { fprintf(stderr, "array alloc failed\n"); return 1; }
+		for (i = 0; i < tris; i++) {
+			unsigned v, k;
+			float *ov = &verts[i * per * 3], *oc = &cols[i * per * 3];
+
+			for (v = 0; v < 3; v++) {
+				for (k = 0; k < 3; k++) {
+					oc[v * 3 + k] = scene[i].v[v][k];
+					ov[v * 3 + k] = scene[i].v[v][3 + k];
+				}
+			}
+			if (quads)
+				for (k = 0; k < 3; k++) {
+					oc[9 + k] = scene[i].v[0][k];
+					ov[9 + k] = ov[k] + ov[6 + k] - ov[3 + k];
+				}
 		}
 	}
 
@@ -337,22 +352,26 @@ int main(int argc, char **argv)
 			 * is fed to the driver, so any difference is
 			 * submission overhead and nothing else.
 			 */
+			/* -q: one small quad per scene triangle. */
+			const GLenum mode = quads ? GL_QUADS : GL_TRIANGLES;
+			const unsigned per = quads ? 4u : 3u;
+			const unsigned prims = tris;
+
 			if (ndraws <= 1) {
-				glDrawArrays(GL_TRIANGLES, 0,
-					     (GLsizei)(tris * 3));
+				glDrawArrays(mode, 0, (GLsizei)(prims * per));
 				if (flush)
 					glFlush();
 			} else {
 				unsigned d, done = 0;
 
 				for (d = 0; d < ndraws; d++) {
-					unsigned want = tris * (d + 1) / ndraws;
+					unsigned want = prims * (d + 1) / ndraws;
 					unsigned n = want - done;
 
 					if (n)
-						glDrawArrays(GL_TRIANGLES,
-							     (GLint)(done * 3),
-							     (GLsizei)(n * 3));
+						glDrawArrays(mode,
+							     (GLint)(done * per),
+							     (GLsizei)(n * per));
 					if (n && flush)
 						glFlush();
 					done = want;

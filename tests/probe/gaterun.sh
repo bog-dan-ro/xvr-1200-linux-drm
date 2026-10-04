@@ -24,6 +24,7 @@
 #                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum,
 #                 glwcfcalpha, glwcpushback, glwcpacked,
 #                 glwcclamp                                hardware PIXEL gates
+#   4g X up    -> glwcquads twice: native quads against triangle lists
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
@@ -586,6 +587,43 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		exit 1
 	fi
 done
+
+# Filled GL_QUADS / GL_QUAD_STRIP under their own begin headers.  The
+# reference is the same scene decomposed into triangle lists
+# (WILDCAT_NATIVE_QUADS=0): every compared region must hash identically, and
+# the native run must actually have sent its quads natively.  Region "diag" is
+# a non-planar quad, reported only.
+if [ -x /root/wildcat/probe/glwcquads ]; then
+	echo
+	echo "### glwcquads (X up, native quads against triangle lists)"
+	qlog0=/tmp/gate_glwcquads_lists_$TAG.log
+	qlog1=/tmp/gate_glwcquads_native_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_QUADS=0 \
+		DISPLAY=:1 /root/wildcat/probe/glwcquads >"$qlog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		DISPLAY=:1 /root/wildcat/probe/glwcquads >"$qlog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$qlog0" || ! grep -aq "^== PASS" "$qlog1"; then
+		echo "### GATE FAILED: glwcquads -- see $qlog0 and $qlog1"
+		exit 1
+	fi
+	grep -a '^region' "$qlog0" | grep -v informational >"$qlog0.regions"
+	grep -a '^region' "$qlog1" | grep -v informational >"$qlog1.regions"
+	if ! cmp -s "$qlog0.regions" "$qlog1.regions"; then
+		echo "### GATE FAILED: native quads drew different pixels from the lists"
+		diff "$qlog0.regions" "$qlog1.regions" || true
+		exit 1
+	fi
+	if ! grep -aqE 'wildcat: [1-9][0-9]* quad draws native' "$qlog1" ||
+	   grep -aqE 'quad draws native' "$qlog0"; then
+		echo "### GATE FAILED: glwcquads did not compare native quads with lists"
+		grep -aE 'quad draws native|hardware T.L' "$qlog0" "$qlog1" || true
+		exit 1
+	fi
+	grep -aE 'quad draws native|^diag' "$qlog1"
+	echo "== PASS: native quads match the triangle lists region for region =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcquads is absent (make probe-deploy)"
+fi
 
 # Explicit offscreen colour targets share the modeset's device-global depth
 # store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
