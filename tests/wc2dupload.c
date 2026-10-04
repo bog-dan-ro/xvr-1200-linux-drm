@@ -34,6 +34,14 @@ static unsigned int screen_w, screen_h, stride_px;
 static volatile uint8_t *bar0;
 static volatile unsigned long *thrash;
 static int passes, failures;
+/*
+ * Set once an upload reports the engine wedged (EIO) or timed out.  From then
+ * on BAR0 is never read again: with auto_recover=1 the driver is reprogramming
+ * the board's clocks and SDRAM, and a framebuffer read in that window is a bus
+ * error that panics the host even from userspace
+ * (docs/15-testing-and-instruments.md section 15.13.4).
+ */
+static int device_lost;
 
 static void check(int condition, const char *what)
 {
@@ -94,6 +102,10 @@ static int verify(unsigned int dst_x, unsigned int dst_y,
 {
 	unsigned int x, y, bad = 0;
 
+	if (device_lost) {
+		printf("    not verified: the engine is wedged, BAR0 left alone\n");
+		return 0;
+	}
 	cache_flush();
 	for (y = 0; y < height; y++) {
 		for (x = 0; x < width; x++) {
@@ -123,7 +135,11 @@ static int verify(unsigned int dst_x, unsigned int dst_y,
 
 static int do_upload(struct drm_wildcat_2d_upload *request)
 {
-	return drmIoctl(fd, DRM_IOCTL_WILDCAT_2D_UPLOAD, request);
+	int ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_2D_UPLOAD, request);
+
+	if (ret && (errno == EIO || errno == ETIMEDOUT))
+		device_lost = 1;
+	return ret;
 }
 
 static void negative_tests(uint8_t *source, unsigned int pitch,
@@ -348,7 +364,7 @@ int main(int argc, char **argv)
 
 		check(alpha_before != NULL, "alpha snapshot allocation");
 		cache_flush();
-		for (y = 0; y < ah; y++)
+		for (y = 0; !device_lost && y < ah; y++)
 			for (x = 0; x < aw; x++)
 				alpha_before[y * aw + x] =
 					bar0[((size_t)(ay + y) * stride_px +
@@ -381,12 +397,14 @@ int main(int argc, char **argv)
 			      "RGB exact under the alpha-laden source");
 		}
 		cache_flush();
-		for (y = 0; y < ah; y++)
+		for (y = 0; !device_lost && y < ah; y++)
 			for (x = 0; x < aw; x++)
 				if (bar0[((size_t)(ay + y) * stride_px +
 					  ax + x) * 4 + 3] !=
 				    alpha_before[y * aw + x])
 					changed++;
+		if (device_lost)
+			printf("    alpha not compared: the engine is wedged, BAR0 left alone\n");
 		printf("    alpha bytes changed: %u of %u\n", changed,
 		       aw * ah);
 		check(changed == 0,
