@@ -43,3 +43,5 @@ execute_after_dh_install:
 	# a VGA-class device and no userspace opens /dev/dri before X does.
 	install -D -m644 debian/wildcat.modules-load \
 		debian/xvr-1200-dkms/etc/modules-load.d/wildcat.conf
+	install -D -m644 debian/wildcat.modprobe \
+		debian/xvr-1200-dkms/etc/modprobe.d/wildcat.conf

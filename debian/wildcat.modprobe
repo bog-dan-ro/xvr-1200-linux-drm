@@ -1,0 +1,8 @@
+# Production options for the XVR-1200 DRM/KMS driver.
+#  indirect_exec=1  the Tomcat primitive execute table, which four-sample
+#                   multisampling needs (docs/13-linux-reference-drivers.md
+#                   section 13.2.3)
+#  present_copy=1   PRESENT_COPY and the scanout lease, which give a fullscreen
+#                   Wayland client the display without a composition pass
+#                   (docs/12-buffers-and-presentation.md section 12.12.5)
+options wildcat_kms indirect_exec=1 present_copy=1
