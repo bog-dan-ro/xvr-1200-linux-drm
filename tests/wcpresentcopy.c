@@ -31,8 +31,8 @@ static int call(int fd, unsigned long request, void *args, const char *what)
 static void refused(int fd, struct drm_wildcat_present_copy *copy,
 		    int expected, const char *what)
 {
-	/* libdrm retries EAGAIN internally, but ABI 1.64 deliberately uses it as
-	 * the nonblocking "FRAME has not arrived yet" result. */
+	/* A plain ioctl(): the nonblocking "FRAME has not arrived yet" result is
+	 * ENODATA (ABI 1.73), and drmIoctl() would retry EAGAIN or EINTR. */
 	int ret = ioctl(fd, DRM_IOCTL_WILDCAT_PRESENT_COPY, copy);
 	int error = ret ? errno : 0;
 	printf("%s: %s (errno %d, expected %d)\n",
@@ -221,7 +221,7 @@ int main(void)
 			printf("Pattern source: %d/9 red samples\n", red);
 		}
 		if (!frame)
-			refused(consumer, &copy, EAGAIN,
+			refused(consumer, &copy, ENODATA,
 				"present copy requires a completed-frame token");
 		if (call(producer, DRM_IOCTL_WILDCAT_SUBMIT, &frame_boundary,
 			 "source frame boundary"))

@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	72	/* ABI 1.72: packed vertices -- a one-word
+#define DRM_WILDCAT_ABI_MINOR	73	/* ABI 1.73: PRESENT_COPY and SCANOUT_LEASE
+					 * PRESENT answer "frame not ready" with
+					 * ENODATA instead of EAGAIN, which libdrm's
+					 * drmIoctl() retries for ever.
+					 * 1.72: packed vertices -- a one-word
 					 * RGBA8 colour and an xy position
 					 * (FEATURE_PACKED_VERTEX).
 					 * 1.71: the GL_DECAL texture environment.
@@ -923,9 +927,10 @@ struct drm_wildcat_texcopy {
  * and both its dimensions and the display must exactly equal width/height.
  * There are no user-supplied addresses, image selectors, scaling or offsets.
  * Completion is synchronous; success consumes the source before returning.
- * ABI 1.64 returns EAGAIN without engine work when the named live target has
- * not established its completed-frame token yet.  The caller may retain the
- * current scanout and retry; a stale object is reported separately as ESTALE.
+ * It returns ENODATA without engine work when the named live target has not
+ * established its completed-frame token yet (EAGAIN before ABI 1.73).  The
+ * caller may retain the current scanout and retry; a stale object is reported
+ * separately as ESTALE.
  */
 struct drm_wildcat_present_copy {
 	__u32 size;
@@ -954,7 +959,9 @@ struct drm_wildcat_present_copy {
  *
  * FINISH turns the producer's current image into a ready frame.  PRESENT only
  * accepts the object belonging to that ready frame, selects it at vblank, and
- * returns the ordinary swap sequence.  Further producer drawing is held until
+ * returns the ordinary swap sequence; before the producer's FRAME it returns
+ * ENODATA (EAGAIN before ABI 1.73), and for a newer frame than the object
+ * named, ESTALE.  Further producer drawing is held until
  * PRESENT consumes the ready frame; once it does, commands for the next frame
  * are ordered behind the held display-select packet and cannot overwrite the
  * scanned image.

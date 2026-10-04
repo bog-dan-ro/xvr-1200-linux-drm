@@ -5843,10 +5843,12 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 	}
 	/* The committed object is still the live target, but its FRAME boundary
 	 * has not reached the kernel yet (or the next target write won the race).
-	 * This is transient and distinct from an incompatible engine owner: BQS
-	 * retains the current scanout and retries without issuing any engine work. */
+	 * This is transient and distinct from an incompatible engine owner: the
+	 * compositor retains the current scanout and retries without issuing any
+	 * engine work.  ENODATA, not EAGAIN: libdrm's drmIoctl() retries EAGAIN
+	 * for ever (docs/12-buffers-and-presentation.md section 12.12.5). */
 	if (!src_target->frame_ready) {
-		ret = -EAGAIN;
+		ret = -ENODATA;
 		goto out;
 	}
 	if (wc->context3d.msaa_active ||
@@ -6050,8 +6052,10 @@ int wc_scanout_lease_present(struct wildcat_device *wc,
 		ret = -ENOENT;
 		goto unlock;
 	}
+	/* The producer has not reached its FRAME yet.  ENODATA, not EAGAIN,
+	 * for the same reason as PRESENT_COPY. */
 	if (lease->state != WC_SCANOUT_FRAME_READY) {
-		ret = -EAGAIN;
+		ret = -ENODATA;
 		goto unlock;
 	}
 	if (lease->frame_obj != obj) {
