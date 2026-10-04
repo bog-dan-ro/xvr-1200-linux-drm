@@ -362,10 +362,13 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # glwcpacked is the ABI 1.72 packed-vertex gate: GL_UNSIGNED_BYTE colours with
 # 2D/3D positions, untextured, textured, BGRA and blended; WILDCAT_PACKED_VERTEX=0
 # is its float-layout control.
+# glwcclamp measures where the engine clamps an out-of-range vertex colour
+# (per vertex, as GL requires, or after interpolation); WILDCAT_COLOR_CLAMP=0
+# drops the host clamp so the engine's own answer is what it reads.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
-	      glwcpushback glwcpacked
+	      glwcpushback glwcpacked glwcclamp
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

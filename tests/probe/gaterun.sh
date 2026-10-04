@@ -22,7 +22,8 @@
 #                 zero singletons, unless BQS_MISR=0
 #   4d X up    -> probe/glwcfog, glwcstipple, glwclogicop, glwcstencil,
 #                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum,
-#                 glwcfcalpha, glwcpushback, glwcpacked    hardware PIXEL gates
+#                 glwcfcalpha, glwcpushback, glwcpacked,
+#                 glwcclamp                                hardware PIXEL gates
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
@@ -360,7 +361,7 @@ x_up || { echo "### GATE FAILED: X did not come up"; exit 1; }
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
 	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \
-	     glwcpushback glwcpacked; do
+	     glwcpushback glwcpacked glwcclamp; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -483,6 +484,20 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aqE 'hw-copies=[1-9]' "$log"; then
 				echo "### GATE FAILED: glwccopy pixels passed without a hardware copy -- see $log"
 				grep -aE 'wildcat: .*batches submitted|hw-copies' "$log" || true
+				exit 1
+			fi
+		fi
+		# The engine clamps an out-of-range vertex colour per vertex, and
+		# the driver relies on it: under the default rule no host clamp
+		# runs on any of this probe's routines (docs 9.10.6).  Correct
+		# pixels from softpipe would prove nothing, so require geometry
+		# draws and no draw-module fallback.
+		if [ "$probe" = glwcclamp ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
+			   ! grep -aqE 'geometry engine, 0 fell back to the draw module' "$log"; then
+				echo "### GATE FAILED: glwcclamp pixels passed without native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true
 				exit 1
 			fi
 		fi
