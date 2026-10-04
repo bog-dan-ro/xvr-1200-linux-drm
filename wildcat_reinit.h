@@ -147,6 +147,10 @@ static void wc_reinit_pll(struct wc_reinit_state *s, u32 word)
 static int wc_reinit_clocks(struct wc_reinit_state *s)
 {
 	unsigned int i;
+	/* ProgramClocks3 toggles 0x31d0 bit 0 only when header 0x32ba bit 6 is
+	 * set; this board's header byte is 0xbc, so the vendor never touches it
+	 * (docs/03-probe-init-and-safety.md section 3.7.2, steps 5 and 20). */
+	bool toggle_31d0 = (wc_reinit_rd(s, 0x32b8) >> 16) & 0x40;
 
 	pr_info("Wildcat reinit: ProgramClocks3 A/B reset and SDRAM\n");
 	wc_reinit_rmw(s, 0x3184, ~0U, 3);
@@ -156,7 +160,8 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 	wc_reinit_rmw(s, 0x3004, ~0U, 0x8000);
 	wc_reinit_rmw(s, 0x3020, ~0U, 0xc00000);
 	wc_reinit_rmw(s, 0x3184, ~0U, 0x10);
-	wc_reinit_rmw(s, 0x31d0, ~1U, 0);
+	if (toggle_31d0)
+		wc_reinit_rmw(s, 0x31d0, ~1U, 0);
 	wc_reinit_rmw(s, 0x3184, ~0U, 8);
 	wc_reinit_rmw(s, 0x3184, ~0U, 4);
 	wc_reinit_rmw(s, 0x3004, 0xffffc0ff, 0x1300);
@@ -222,7 +227,8 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 	wc_reinit_pll(s, 0x01182f);
 	wc_reinit_pll(s, 0x61fcb3);
 	wc_reinit_pll(s, 0xc91000);
-	wc_reinit_rmw(s, 0x31d0, ~0U, 1);
+	if (toggle_31d0)
+		wc_reinit_rmw(s, 0x31d0, ~0U, 1);
 	wc_reinit_rmw(s, 0x3020, ~0x800000U, 0);
 	usleep_range(1000, 1100);
 	wc_reinit_rmw(s, 0x3020, ~0x400000U, 0);
