@@ -182,7 +182,7 @@ int main(int argc, char **argv)
 	Window win;
 	unsigned tris = 4000, i, W, H;
 	double min_s = 10.0, per_frame[16], sorted[16];
-	int reps = 3, rep, cull = 0, noswap = 0, noclear = 0;
+	int reps = 3, rep, cull = 0, noswap = 0, noclear = 0, flush = 0;
 	unsigned ndraws = 1;
 	float size = 0.05f, proj[16];
 	float *verts, *cols;
@@ -196,20 +196,23 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-c")) cull = 1;
 		else if (!strcmp(argv[i], "-n")) noswap = 1;
 		else if (!strcmp(argv[i], "-k")) noclear = 1;
+		else if (!strcmp(argv[i], "-f")) flush = 1;
 		else if (!strcmp(argv[i], "-F") && i + 1 < (unsigned)argc)
 			fill_quads = (unsigned)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-d") && i + 1 < (unsigned)argc)
 			ndraws = (unsigned)atoi(argv[++i]);
 		else {
 			fprintf(stderr, "usage: %s [-t tris] [-s size] [-c] "
-				"[-n] [-T secs/rep] [-r reps] [-F quads]\n"
+				"[-n] [-T secs/rep] [-r reps] [-F quads] [-d N] [-f]\n"
 				"       -n: draw and glFinish without swapping, "
 				"which is what wc3dscene does\n"
 				"       -F N: fill-rate mode, N viewport-filling "
 				"quads = exactly N*W*H pixels\n"
 				"       -d N: split the frame into N "
 				"glDrawArrays calls instead of one, which is "
-				"how a real application feeds the driver\n",
+				"how a real application feeds the driver\n"
+				"       -f: glFlush after every glDrawArrays, "
+				"as an application that flushes mid-frame does\n",
 				argv[0]);
 			return 2;
 		}
@@ -337,6 +340,8 @@ int main(int argc, char **argv)
 			if (ndraws <= 1) {
 				glDrawArrays(GL_TRIANGLES, 0,
 					     (GLsizei)(tris * 3));
+				if (flush)
+					glFlush();
 			} else {
 				unsigned d, done = 0;
 
@@ -348,6 +353,8 @@ int main(int argc, char **argv)
 						glDrawArrays(GL_TRIANGLES,
 							     (GLint)(done * 3),
 							     (GLsizei)(n * 3));
+					if (n && flush)
+						glFlush();
 					done = want;
 				}
 			}
