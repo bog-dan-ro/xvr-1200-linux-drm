@@ -1,3 +1,18 @@
+xvr-1200-linux-drm (1.73-1) unstable; urgency=medium
+
+  * ABI 1.73: PRESENT_COPY and SCANOUT_LEASE PRESENT return ENODATA
+    when a frame is not yet ready, avoiding retry spin loops.
+  * Ship production module options in /etc/modprobe.d/wildcat.conf
+    (indirect_exec=1, present_copy=1).
+  * Native filled quads and quad strips in hardware routines.
+  * Recovery: replay Init3 Tomcat topology and skip 0x31d0 toggle.
+  * Bootstrap: match vendor first-use system image exactly.
+  * DMA: keep synchronous image-writes under per-command cap.
+  * Validator: fogged n-gons require modelview.
+  * Add glwcquads, glwcclamp, and glwcscene -f test harnesses.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 10 Oct 2026 08:50:00 +0300
+
 xvr-1200-linux-drm (1.72-1) unstable; urgency=medium
 
   * ABI 1.72: packed vertices (FEATURE_PACKED_VERTEX) — support one-word
