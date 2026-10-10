@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	73	/* ABI 1.73: PRESENT_COPY and SCANOUT_LEASE
+#define DRM_WILDCAT_ABI_MINOR	74	/* ABI 1.74: fog beside lighting on the
+					 * geometry engine (FEATURE_LIT_FOG) -- a
+					 * lit primitive may carry the fog frame,
+					 * the modelview and the lit light function.
+					 * 1.73: PRESENT_COPY and SCANOUT_LEASE
 					 * PRESENT answer "frame not ready" with
 					 * ENODATA instead of EAGAIN, which libdrm's
 					 * drmIoctl() retries for ever.
@@ -696,6 +700,21 @@
  * docs/09-geometry-engine.md section 9.4.6.
  */
 #define DRM_WILDCAT_FEATURE_PACKED_VERTEX		(1ULL << 55)
+/*
+ * ABI 1.74: a LIT primitive may be fogged.  The vendor's light-function table
+ * (__TC3LightFunctionsTable, docs/09-geometry-engine.md section 9.13.1) has
+ * the same byte in its fog half for every lit selector -- 0x81, 0x83 and 0x85
+ * stay what the light table demands -- so a lit fogged frame carries the lit
+ * light function, the fog registers 52..55, the vertex-mode fog bit and the
+ * modelview (__TC3ValidateGeometry sends the modelview whenever fog is on, in
+ * every lighting class).  What fog changes on the lit rows is the vertex-state
+ * mask bit 0x04, "texture OR fog": an UNTEXTURED lit fogged draw takes the
+ * textured lit routine (0x13, 0x1d culled) and packed selector 0x1d, exactly
+ * as an untextured unlit fogged draw takes 0x1b (section 9.3.1).  Measured by
+ * tests/probe/glwcfog's lit arms.  Separate specular, two units, a 3D/cube
+ * target, user clipping and multisampling stay refused beside lighting.
+ */
+#define DRM_WILDCAT_FEATURE_LIT_FOG			(1ULL << 56)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

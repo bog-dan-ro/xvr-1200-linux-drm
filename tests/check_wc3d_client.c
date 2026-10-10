@@ -2814,6 +2814,61 @@ int main(void)
 			light.lights[0].atten[2] = 0.0f;
 			light.normalize = 0;
 
+			/*
+			 * ABI 1.74: the FOGGED lighting block.  The light
+			 * function stays the lit row (the vendor table's fog
+			 * half repeats it), register 45 keeps the texture rule,
+			 * register 58 takes the "texture OR fog" row 0x1d even
+			 * untextured, and the identity modelview is NOT
+			 * reloaded -- the state block's real matrix is the
+			 * engine's fog distance.
+			 */
+			{
+				uint32_t sel = 0, vout = 0, mv = 0, nm = 0;
+
+				stream.count = 0;
+				stream.entry_count = 0;
+				stream.failed = 0;
+				wc3c_emit_lighting_state_fogged(&stream, &light, 0x30u,
+								0, 1, 1);
+				fn = 0;
+				for (k = 0; k < stream.entry_count; k++) {
+					off = stream.entries[k].offset_words;
+					if (words[off] == 0x1c019001u)
+						fn = k + 1;
+					if (words[off] == 0x1c01d001u)
+						sel = k + 1;
+					if (words[off] == 0x1c016801u)
+						vout = k + 1;
+					if (stream.entries[k].type == WC3C_CMD_STATE_MODELVIEW)
+						mv = k + 1;
+					if (stream.entries[k].type == WC3C_CMD_STATE_NORMALMATRIX)
+						nm = k + 1;
+				}
+				check(!stream.failed && stream.entry_count == 10u &&
+				      fn && words[stream.entries[fn - 1].offset_words + 1] == 0x81u &&
+				      sel && words[stream.entries[sel - 1].offset_words + 1] == 0x1du &&
+				      vout && words[stream.entries[vout - 1].offset_words + 1] == 0xbdu &&
+				      !mv && nm,
+				      "fogged lighting block: function 0x81, selector 0x1d, output 0xbd, "
+				      "no identity modelview, the normal matrix kept (ABI 1.74)");
+				stream.count = 0;
+				stream.entry_count = 0;
+				wc3c_emit_lighting_state_fogged(&stream, &light, 0x30u,
+								0, 0, 1);
+				sel = mv = 0;
+				for (k = 0; k < stream.entry_count; k++) {
+					off = stream.entries[k].offset_words;
+					if (words[off] == 0x1c01d001u)
+						sel = k + 1;
+					if (stream.entries[k].type == WC3C_CMD_STATE_MODELVIEW)
+						mv = k + 1;
+				}
+				check(stream.entry_count == 11u && mv && sel &&
+				      words[stream.entries[sel - 1].offset_words + 1] == 0x1cu,
+				      "unfogged, the same emitter is the ABI 1.44 block byte for byte");
+			}
+
 			check(wc3c_vertex_layout_normal(0, 0, &floats, &iva) &&
 			      floats == 9 && iva == 0x70003c00u &&
 			      wc3c_vertex_layout_normal(2, 1, &floats, &iva) &&
@@ -2829,6 +2884,15 @@ int main(void)
 			check(wc3c_lit_exec_function(&cull, 0) == 0x18u &&
 			      wc3c_lit_exec_function(&cull, 1) == 0x1du,
 			      "lit routines 0x18 / 0x1d with culling");
+			/* ABI 1.74: a fogged untextured lit draw passes
+			 * texture-OR-fog and runs the textured rows. */
+			{
+				const int textured = 0, fogged = 1;
+
+				cull.enabled = 0;
+				check(wc3c_lit_exec_function(&cull, textured || fogged) == 0x13u,
+				      "a fogged untextured lit draw runs routine 0x13 (ABI 1.74)");
+			}
 		}
 	}
 

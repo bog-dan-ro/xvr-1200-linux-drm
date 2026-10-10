@@ -4557,6 +4557,12 @@ struct wc3c_lighting_state {
 #define WC3C_EXEC_FUNCTION_LIT_CULL	0x18u
 #define WC3C_EXEC_FUNCTION_LIT_CULL_TEX	0x1du
 
+/*
+ * The lit rows of __TC3VertexFunctionTable.  `textured` is vertex-state mask
+ * bit 0x04 -- "a texture unit is enabled OR fog is enabled" -- exactly as it is
+ * for wc3c_cull_exec_function below, so a fogged untextured lit draw passes 1
+ * and runs 0x13 / 0x1d (ABI 1.74, docs/09-geometry-engine.md section 9.3.1).
+ */
 static inline uint32_t wc3c_lit_exec_function(const struct wc3c_cull_state *cull,
 					      int textured)
 {
@@ -4665,10 +4671,33 @@ static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units,
 	wc3c_end(s);
 }
 
+static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
+						   struct wc3c_lighting_state *light,
+						   uint32_t wrap_nibble, int textured,
+						   int fogged, int with_material);
+
 static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 					    struct wc3c_lighting_state *light,
 					    uint32_t wrap_nibble, int textured,
 					    int with_material)
+{
+	wc3c_emit_lighting_state_fogged(s, light, wrap_nibble, textured, 0,
+					with_material);
+}
+
+/*
+ * ABI 1.74: the same block for a FOGGED lit draw.  Register 45 keeps the
+ * texture rule (0xbd untextured, 0xbf textured: __TC3ValidateFunctions tests
+ * `ef & 0x300` on its lit-or-fog arm), register 50 keeps the lit function (the
+ * table's fog half repeats the lit bytes), and only register 58 follows the
+ * vertex-state mask's "texture OR fog" bit -- table[0x46] = 0x1d for an
+ * untextured fogged lit draw.  The fog registers themselves travel in the
+ * fragment block, which precedes this one.
+ */
+static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
+						   struct wc3c_lighting_state *light,
+						   uint32_t wrap_nibble, int textured,
+						   int fogged, int with_material)
 {
 	unsigned i, l;
 	float scene[3];
@@ -4764,12 +4793,24 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	 * (wStateFrameModeFlags bit 2 -> the 0x1080005e frame header), so the
 	 * lit routines may read them; this client has no frame image and sends
 	 * the identities explicitly.
+	 *
+	 * ABI 1.74, FOGGED: the modelview register is the engine's fog
+	 * distance (eye z = (modelview x vertex).z), and the state block has
+	 * already loaded the real matrix for it -- __TC3ValidateGeometry@001375b6
+	 * writes the real modelview into the vendor's frame whenever fog is on,
+	 * in every lighting class, so that is what its lit frame image carries.
+	 * Reloading the identity here is what made the first lit fogged draw
+	 * come out unfogged at every distance (glwcfog lit, 153/76/38 at d=5
+	 * and d=80 alike: eye z read as the object z, 0).  Leave the state
+	 * block's matrix standing; the normal matrix is unrelated to fog.
 	 */
-	wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
-	wc3c_put(s, WC_TC_LOAD_MODELVIEW_MATRIX);
-	for (i = 0; i < 16; i++)
-		wc3c_put_f(s, (i % 5u) ? 0.0f : 1.0f);
-	wc3c_end(s);
+	if (!fogged) {
+		wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
+		wc3c_put(s, WC_TC_LOAD_MODELVIEW_MATRIX);
+		for (i = 0; i < 16; i++)
+			wc3c_put_f(s, (i % 5u) ? 0.0f : 1.0f);
+		wc3c_end(s);
+	}
 	wc3c_begin(s, WC3C_CMD_STATE_NORMALMATRIX);
 	wc3c_put(s, WC_TC_LOAD_NORMAL_MATRIX);
 	for (i = 0; i < 9; i++)
@@ -4806,10 +4847,11 @@ static inline void wc3c_emit_lighting_state(struct wc3c_stream *s,
 	wc3c_put(s, textured ? 0x000000bfu : 0x000000bdu);
 	wc3c_end(s);
 
-	/* Register 58: __TC3VertexFunctionTable[mask | 0x40], lit rows. */
+	/* Register 58: __TC3VertexFunctionTable[mask | 0x40], lit rows --
+	 * mask bit 0x04 is texture OR fog (ABI 1.74). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
-	wc3c_put(s, textured ? 0x0000001du : 0x0000001cu);
+	wc3c_put(s, (textured || fogged) ? 0x0000001du : 0x0000001cu);
 	wc3c_end(s);
 
 	/* The material: __TCColorMaterial's control then the both-face

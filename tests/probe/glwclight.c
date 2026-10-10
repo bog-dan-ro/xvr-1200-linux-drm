@@ -44,6 +44,16 @@
  *             0x83 with the table w word -1.0, function 0x85 with live
  *             attenuation words, and the isotropic object-space transform
  *             under a rotated+translated modelview.  All native.
+ *   anisoposrot  a positional, attenuated light under a modelview that is
+ *             anisotropic AND rotated AND translated: T(1,0,0) R(90,z)
+ *             S(1,1,2) over the rectangle x in [-1,1], y in [0.5,1.5],
+ *             which lands in eye space as x in [-0.5,0.5], y in [-1,1],
+ *             z = -2 -- centred, so every corner is equidistant from the
+ *             light at eye (0,0,98).  The eye-space-position form has to
+ *             use the real modelview ROWS and its translation: a transposed
+ *             rotation puts the rectangle at x in [1.5,2.5] and the centre
+ *             reads the clear colour, and before ABI 1.74 the translation
+ *             was read as a projective bottom row and the draw refused.
  *   normalize (opt-in) GL_NORMALIZE must FALL BACK: the engine's normalize is
  *             a table rsqrt (~14% off a non-unit normal); the CPU is exact.
  *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
@@ -130,7 +140,8 @@ int main(void)
 		"facing", "tilted", "away", "material", "specular", "emission",
 		"textured", "twolights", "positional", "attenuated", "rotated",
 		"culled", "spot", "localviewer", "twosided", "normalize",
-		"aniso", "flatlit", "anisopos", "sepspec", "anisolv", "eyespace"
+		"aniso", "flatlit", "anisopos", "sepspec", "anisolv",
+		"anisoposrot", "eyespace"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -145,22 +156,24 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 21; /* eyespace is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 22; /* eyespace is opt-in */
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 22; k++)
+		for (k = 0; k < 23; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 22) {
+		if (k == 23) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
 					"rotated, culled, spot, localviewer, "
-					"twosided, normalize or eyespace\n");
+					"twosided, normalize, aniso, flatlit, "
+					"anisopos, sepspec, anisolv, anisoposrot "
+					"or eyespace\n");
 			return 2;
 		}
 		arm_first = k;
@@ -723,7 +736,61 @@ int main(void)
 			glLoadIdentity();
 			break;
 		}
-		case 21: {	/* eyespace: opt-in (WILDCAT_X_EYE) --
+		case 21: {	/* anisoposrot: see the header.  Eye corners
+				 * (+-0.5, +-1, -2), light at eye (0,0,98): |VP| =
+				 * sqrt(10001.25) = 100.006, L.z = 0.99994, linear
+				 * attenuation 0.01 -> 0.49998.  The eye normal is
+				 * R S^-1 (0,0,1) = (0,0,0.5):
+				 *   raw        N.L 0.49997 -> 0.34998 c -> 45/22/89
+				 *   NORMALIZE  N.L 0.99994 -> 0.59995 c -> 76/38/153
+				 *   RESCALE    the inverse's third row is (0,0,0.5),
+				 *              factor 2 -> as NORMALIZE */
+			static const GLfloat far_pos[4] = { 0.0f, 0.0f, 98.0f, 1.0f };
+			int pass;
+
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity();
+			glLightfv(GL_LIGHT0, GL_POSITION, far_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.01f);
+			glTranslatef(1.0f, 0.0f, 0.0f);
+			glRotatef(90.0f, 0.0f, 0.0f, 1.0f);
+			glScalef(1.0f, 1.0f, 2.0f);
+			for (pass = 0; pass < 3; pass++) {
+				if (pass == 1)
+					glEnable(GL_NORMALIZE);
+				if (pass == 2)
+					glEnable(GL_RESCALE_NORMAL);
+				glClearColor(getenv("GLWCLIGHT_GREY") ? 0.25f : 0.0f,
+					     getenv("GLWCLIGHT_GREY") ? 0.25f : 0.0f,
+					     getenv("GLWCLIGHT_GREY") ? 0.25f : 0.0f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glColor3f(0.5f, 0.25f, 1.0f);
+				glBegin(GL_QUADS);
+				glNormal3f(0.0f, 0.0f, 1.0f);
+				glVertex3f(-1.0f, 0.5f, -1.0f);
+				glVertex3f( 1.0f, 0.5f, -1.0f);
+				glVertex3f( 1.0f, 1.5f, -1.0f);
+				glVertex3f(-1.0f, 1.5f, -1.0f);
+				glEnd();
+				glFinish();
+				if (pass == 0)
+					expect_rgb(45, 22, 89, "positional + attenuated, "
+						   "rotated, translated, anisotropic");
+				else if (pass == 1)
+					expect_rgb(76, 38, 153, "... + GL_NORMALIZE");
+				else
+					expect_rgb(76, 38, 153, "... + GL_RESCALE_NORMAL");
+				glDisable(GL_NORMALIZE);
+				glDisable(GL_RESCALE_NORMAL);
+			}
+			glLoadIdentity();
+			glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.0f);
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 22: {	/* eyespace: opt-in (WILDCAT_X_EYE) --
 				 * routine 0x14 / function 0x82 with the REAL
 				 * modelview and normal matrix.  MV =
 				 * T(0,-0.5,0) R(30,x): the object normal

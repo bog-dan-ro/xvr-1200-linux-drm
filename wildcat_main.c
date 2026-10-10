@@ -630,6 +630,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_NGON |
 				  DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR |
 				  DRM_WILDCAT_FEATURE_TWO_UNIT_FOG |
+				  DRM_WILDCAT_FEATURE_LIT_FOG |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -1538,8 +1539,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			u32 function = wc_cmd_word(cmd, off + 1);
 
 			/* ABI 1.44: 0x81 = __TC3LightFunctionsTable[3], infinite
-			 * lights, no GL_NORMALIZE (also [0x13], the same code
-			 * under fog -- but fog with lighting is refused below). */
+			 * lights, no GL_NORMALIZE.  ABI 1.74: the table's fog
+			 * half repeats the lit bytes ([0x13] = 0x81, [0x16] =
+			 * 0x83, [0x15]/[0x17]/[0x18] = 0x85), so a lit fogged
+			 * primitive carries the same function as an unfogged
+			 * one; only the unlit rows move (0 -> 0x88). */
 			/* ABI 1.48 adds the 0x83 (positional) and 0x85
 			 * (attenuated) rows; the primitive arm derives which
 			 * one the light table demands. */
@@ -3111,8 +3115,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 * never mis-light.  Culling's 0x22 was never
 				 * run: a culled complex draw is refused.  The
 				 * states neither ABI measured stay refused: a
-				 * second unit, a 3D/cube target, fog,
-				 * multisampling and user clipping.
+				 * second unit, a 3D/cube target, multisampling
+				 * and user clipping.
+				 *
+				 * ABI 1.74: fog beside lighting.  The light
+				 * function is unchanged (the vendor table's fog
+				 * half repeats the lit bytes), the fog frame and
+				 * the modelview ride beside the lit block, and
+				 * the simple rows follow the vendor's "texture OR
+				 * fog" mask bit: an untextured fogged lit draw
+				 * runs the textured lit routine 0x13 / 0x1d
+				 * (docs/09-geometry-engine.md section 9.3.1).
+				 * The complex rows do not move.
 				 */
 				u32 want_fn = (validation->lights_attenuated ||
 					       validation->lights_spot ||
@@ -3124,8 +3138,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					want_fn != 0x81u ||
 					/* ABI 1.48: the two-sided class. */
 					validation->lights_two_sided;
+				bool lit_tex_row = validation->texture_bound ||
+						   validation->fog;
 
-				if (!has_normal || validation->fog ||
+				if (!has_normal ||
 				    validation->clip_mode == 0xe4u ||
 				    (validation->msaa_visual &&
 				     validation->multisample_enabled) ||
@@ -3150,7 +3166,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				       tri_fn != WC_TC_EXEC_STR_CULL :
 				       tri_fn != WC_TC_EXEC_STR && tri_fn != WC_TC_EXEC_STR_CULL)) ||
 				     texcoords != 3u) :
-				    (validation->texture_bound ?
+				    (lit_tex_row ?
 				     (validation->lights_two_sided ?
 				      tri_fn != WC_TC_EXEC_LIT_CULL_TEX :
 				      tri_fn != WC_TC_EXEC_LIT_TEX && tri_fn != WC_TC_EXEC_LIT_CULL_TEX) :
@@ -3351,8 +3367,10 @@ ngon_count:
 		    validation->vertex_selector !=
 		    /* ABI 1.48: the lit selector keys on the TEXTURE, not the
 		     * texcoord count -- the complex layout carries texcoord
-		     * words even untextured. */
-		    (lit ? (validation->texture_bound ? 0x1du : 0x1cu) :
+		     * words even untextured.  ABI 1.74: or on FOG, the same
+		     * "texture OR fog" mask bit (table[0x46] = 0x1d). */
+		    (lit ? ((validation->texture_bound || validation->fog) ?
+			    0x1du : 0x1cu) :
 		     texcoords >= 3 ? 0x21 :
 		     (texcoords || validation->fog) ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL))
 			return -EINVAL;

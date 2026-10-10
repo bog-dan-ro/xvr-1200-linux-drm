@@ -32,8 +32,49 @@
  *
  * Run it BOTH ways -- WILDCAT_FOG=1 is the hardware, WILDCAT_FOG=0 diverts to
  * softpipe and is the reference arm.  GLWCFOG_ARM=untextured, textured,
- * textured-varying, tex3d or texcube selects one diagnostic arm; the gate
- * leaves it unset and always covers all five.
+ * textured-varying, tex3d, texcube, twounit, lit, littex, litpos, litcull,
+ * litrot, littwo, texturedrgb or littexrgb selects one diagnostic arm; the
+ * gate leaves it unset and always covers all fourteen.
+ *
+ * The LIT arms (ABI 1.74) fog a lit quad on the geometry engine.  The vendor
+ * fogs every lighting class on the engine; this driver used to divert any lit
+ * fogged draw to softpipe.  One directional light (eye (0,0,1,0), diffuse
+ * 0.5, no ambient) over a global ambient of 0.1 with GL_COLOR_MATERIAL
+ * tracking AMBIENT_AND_DIFFUSE lights a facing quad to 0.6 x colour, so:
+ *   lit      colour (1, 0.5, 0.25) untextured          -> base 153/77/38
+ *            (red-dominant on purpose: the clear is blue and the
+ *            did-not-cover check reads a blue-dominant centre as the clear)
+ *            (routine 0x13 and selector 0x1d -- the vendor's "texture OR
+ *            fog" row -- with the lit light function 0x81 and the real
+ *            modelview in the fog slot)
+ *   littex   colour white under the 224/128/64 texel  -> base 134/77/38
+ *   litpos   a POSITIONAL light at eye (0,0,1,1): the complex routine 0x20
+ *            with function 0x83, through the eye-space-position form (the
+ *            packer hands the engine eye-space vertices and the fog
+ *            modelview is the identity).  N.L depends on the distance --
+ *            the corners see (d+1)/sqrt(2e^2 + (d+1)^2), the same at all
+ *            four, so the centre reads it too -- and the probe computes it.
+ *   litcull  `lit` with GL_CULL_FACE on and the quad front-facing: the
+ *            culled lit row 0x1d.
+ *   litrot   `lit` under a modelview ROTATED 90 degrees about z, with the
+ *            object normal (0.6,0,0.8) -- eye (0,0.6,0.8) -- and the light
+ *            along eye (0,0.6,0.8): N.L = 1, base 153/77/38 as `lit`.  The
+ *            lights travel in OBJECT space while the engine's modelview
+ *            register holds the real, rotated matrix for the fog distance;
+ *            an engine that applied that register to the normal would read
+ *            N.L = 0.64 (107/54/27).
+ *   littwo   TWO directional lights (the complex routine 0x20, function
+ *            0x81) under the same rotation and normal: light 0 diffuse
+ *            (0.5,0,0) along eye +z (N.L 0.8), light 1 diffuse (0,0.5,0)
+ *            along eye +y (N.L 0.6), colour white -> (0.5,0.4,0.1),
+ *            128/102/26; the same register misuse would read 128/26/26.
+ *   texturedrgb / littexrgb  `textured` and `littex` over a GL_RGB texture of
+ *            the same colour.  st/mesa compiles the RGB ARM of the fogged
+ *            GL_MODULATE for it -- the product masked to .xyz, the alpha
+ *            from the primary colour (constant for texturedrgb, the lit
+ *            varying for littexrgb) -- which is planet_asteroid_belt_bench's
+ *            fogged sphere.  Same expected pixels as the RGBA arms.
+ * All four must run natively: gaterun.sh forbids the fog divert counters.
  *
  * The tex3d and texcube arms widen that: fog with one
  * 3D or one cube-map texture.  __TC3ValidateFunctions@00139acc selects vertex
@@ -135,10 +176,10 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer;
-	GLuint texture, texture1;
+	GLuint texture, texture1, texture_rgb;
 	const char *arm;
 	GLuint texture3d, texturecube;
-	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 6;
+	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 14;
 	int native, nofog;
 	void (*tex_image_3d)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei,
 			     GLint, GLenum, GLenum, const void *);
@@ -159,12 +200,38 @@ int main(void)
 		} else if (!strcmp(arm, "texcube")) {
 			arm_first = 4;
 			arm_end = 5;
-		} else if (!strcmp(arm, "twounit"))
+		} else if (!strcmp(arm, "twounit")) {
 			arm_first = 5;
+			arm_end = 6;
+		} else if (!strcmp(arm, "lit")) {
+			arm_first = 6;
+			arm_end = 7;
+		} else if (!strcmp(arm, "littex")) {
+			arm_first = 7;
+			arm_end = 8;
+		} else if (!strcmp(arm, "litpos")) {
+			arm_first = 8;
+			arm_end = 9;
+		} else if (!strcmp(arm, "litcull")) {
+			arm_first = 9;
+			arm_end = 10;
+		} else if (!strcmp(arm, "litrot")) {
+			arm_first = 10;
+			arm_end = 11;
+		} else if (!strcmp(arm, "littwo")) {
+			arm_first = 11;
+			arm_end = 12;
+		} else if (!strcmp(arm, "texturedrgb")) {
+			arm_first = 12;
+			arm_end = 13;
+		} else if (!strcmp(arm, "littexrgb"))
+			arm_first = 13;
 		else {
 			fprintf(stderr,
 				"GLWCFOG_ARM must be untextured, textured, "
-				"textured-varying, tex3d, texcube or twounit\n");
+				"textured-varying, tex3d, texcube, twounit, "
+				"lit, littex, litpos, litcull, litrot, "
+				"littwo, texturedrgb or littexrgb\n");
 			return 2;
 		}
 	}
@@ -249,6 +316,25 @@ int main(void)
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
 		     GL_UNSIGNED_BYTE, texels);
+	/* The same colour as a GL_RGB texture, for the RGB-arm programs. */
+	{
+		static const GLubyte texels_rgb[2 * 2 * 3] = {
+			224, 128, 64,  224, 128, 64,
+			224, 128, 64,  224, 128, 64,
+		};
+
+		glGenTextures(1, &texture_rgb);
+		glBindTexture(GL_TEXTURE_2D, texture_rgb);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 2, 2, 0, GL_RGB,
+			     GL_UNSIGNED_BYTE, texels_rgb);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		glBindTexture(GL_TEXTURE_2D, texture);
+	}
 
 	/*
 	 * One solid 2x2x2 3D texture and one solid 2x2 cube map, both a single
@@ -314,18 +400,51 @@ int main(void)
 	}
 
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
-		const int textured = arm_index != 0;
+		const int texturedrgb = arm_index == 12;
+		const int littexrgb = arm_index == 13;
+		const int lit = (arm_index >= 6 && arm_index <= 11) || littexrgb;
+		const int littex = arm_index == 7 || littexrgb;
+		const int litpos = arm_index == 8;
+		const int litcull = arm_index == 9;
+		const int litrot = arm_index == 10;
+		const int littwo = arm_index == 11;
+		const int rgbtex = texturedrgb || littexrgb;
+		const int textured = (arm_index >= 1 && arm_index <= 5) || littex ||
+				     texturedrgb;
 		const int varying_color = arm_index == 2;
 		const int tex3d = arm_index == 3;
 		const int texcube = arm_index == 4;
 		const int twounit = arm_index == 5;
+		/* The unlit base; the lit arms compute theirs per probe below. */
 		const unsigned base[3] = {
 			textured ? 224u : 255u,
 			textured ? 128u : 255u,
 			textured ?  64u : 255u,
 		};
+		/* The lit arms' vertex colour: GL_COLOR_MATERIAL makes it the
+		 * ambient and diffuse material. */
+		const float lit_color[3] = {
+			1.0f, (littex || littwo) ? 1.0f : 0.5f,
+			(littex || littwo) ? 1.0f : 0.25f
+		};
 
 		printf("\n-- %s fog arm --\n",
+		       littexrgb ?
+			"LIT, single 2D GL_RGB textured (the RGB arm, routine 0x13, ABI 1.74)" :
+		       texturedrgb ?
+			"single 2D GL_RGB textured, constant colour (the RGB arm)" :
+		       littwo ?
+			"LIT, two directional lights, rotated modelview (complex routine 0x20, ABI 1.74)" :
+		       litrot ?
+			"LIT, one directional light, rotated modelview (routine 0x13, ABI 1.74)" :
+		       litcull ?
+			"LIT, culled front-facing quad (routine 0x1d, ABI 1.74)" :
+		       litpos ?
+			"LIT, positional light (complex routine, eye-space form, ABI 1.74)" :
+		       littex ?
+			"LIT, single 2D textured (routine 0x13, ABI 1.74)" :
+		       lit ?
+			"LIT, one directional light, untextured (routine 0x13, ABI 1.74)" :
 		       twounit ?
 			"TWO 2D units (MODULATE x MODULATE), vertex colour (ABI 1.53)" :
 		       texcube ?
@@ -339,6 +458,7 @@ int main(void)
 			"untextured (output 0xbd control)");
 		/* Exactly one target enabled at a time; GL samples the highest
 		 * enabled one, so the others must be OFF, not merely unbound. */
+		glBindTexture(GL_TEXTURE_2D, rgbtex ? texture_rgb : texture);
 		if (textured && !tex3d && !texcube)
 			glEnable(GL_TEXTURE_2D);
 		else
@@ -361,6 +481,57 @@ int main(void)
 			check(0, "3D arm skipped: no glTexImage3D");
 			continue;
 		}
+		/*
+		 * ABI 1.74: the lighting state of the lit arms.  The light
+		 * position is set under the identity modelview so GL stores it
+		 * in eye space; each probe's glTranslatef then moves only the
+		 * quad.  Smooth shading, because GL_FLAT beside a positional
+		 * light is a refusal this driver keeps (the lit colour would
+		 * vary inside the primitive).
+		 */
+		if (lit) {
+			static const GLfloat global_ambient[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+			static const GLfloat half[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+			static const GLfloat black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat dir_light[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+			static const GLfloat pos_light[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+			static const GLfloat rot_light[4] = { 0.0f, 0.6f, 0.8f, 0.0f };
+			static const GLfloat up_light[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+			static const GLfloat red_half[4] = { 0.5f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat green_half[4] = { 0.0f, 0.5f, 0.0f, 1.0f };
+
+			glShadeModel(GL_SMOOTH);
+			glLoadIdentity();
+			glEnable(GL_LIGHTING);
+			glEnable(GL_LIGHT0);
+			glLightfv(GL_LIGHT0, GL_POSITION, litpos ? pos_light :
+				  litrot ? rot_light : dir_light);
+			glLightfv(GL_LIGHT0, GL_DIFFUSE, littwo ? red_half : half);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+			if (littwo) {
+				glLightfv(GL_LIGHT1, GL_POSITION, up_light);
+				glLightfv(GL_LIGHT1, GL_DIFFUSE, green_half);
+				glLightfv(GL_LIGHT1, GL_AMBIENT, black);
+				glLightfv(GL_LIGHT1, GL_SPECULAR, black);
+				glEnable(GL_LIGHT1);
+			} else {
+				glDisable(GL_LIGHT1);
+			}
+			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, global_ambient);
+			glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+			glEnable(GL_COLOR_MATERIAL);
+			if (litcull)
+				glEnable(GL_CULL_FACE);
+			else
+				glDisable(GL_CULL_FACE);
+		} else {
+			glShadeModel(GL_FLAT);
+			glDisable(GL_LIGHTING);
+			glDisable(GL_LIGHT1);
+			glDisable(GL_COLOR_MATERIAL);
+			glDisable(GL_CULL_FACE);
+		}
 
 		for (i = 0; i < NPROBE; i++) {
 			const float d = probe_distance[i];
@@ -376,12 +547,51 @@ int main(void)
 			float factor;
 			char label[160];
 
+			unsigned lit_base[3];
+			const unsigned *want_base = base;
+
+			if (lit) {
+				/* 0.1 global ambient + 0.5 x N.L on the colour,
+				 * then the texel for littex.  N.L is 1 for the
+				 * directional light; the positional light at eye
+				 * (0,0,1) sees the corners (+-e, +-e, -d).  The
+				 * two-light arm's channels differ: red is light 0
+				 * at N.L 0.8, green light 1 at N.L 0.6. */
+				float nl = 1.0f, k[3];
+
+				if (litpos)
+					nl = (d + 1.0f) /
+					     sqrtf(2.0f * e * e + (d + 1.0f) * (d + 1.0f));
+				k[0] = k[1] = k[2] = 0.1f + 0.5f * nl;
+				if (littwo) {
+					k[0] = 0.1f + 0.5f * 0.8f;
+					k[1] = 0.1f + 0.5f * 0.6f;
+					k[2] = 0.1f;
+				}
+				for (c = 0; c < 3; c++) {
+					float v = k[c] * lit_color[c];
+
+					if (littex)
+						v *= (float)base[c] / 255.0f;
+					lit_base[c] = (unsigned)(v * 255.0f + 0.5f);
+				}
+				want_base = lit_base;
+			}
 			glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 			glLoadIdentity();
 			glTranslatef(0.0f, 0.0f, -d);
-			glColor3f(1.0f, 1.0f, 1.0f);
+			if (litrot || littwo)
+				glRotatef(90.0f, 0.0f, 0.0f, 1.0f);
+			if (lit)
+				glColor3f(lit_color[0], lit_color[1], lit_color[2]);
+			else
+				glColor3f(1.0f, 1.0f, 1.0f);
 			glBegin(GL_QUADS);
+			if (litrot || littwo)
+				glNormal3f(0.6f, 0.0f, 0.8f);
+			else if (lit)
+				glNormal3f(0.0f, 0.0f, 1.0f);
 			if (texcube)
 				glTexCoord3f(0.0f, 0.0f, 1.0f);
 			else
@@ -428,7 +638,7 @@ int main(void)
 			factor = nofog ? 1.0f : expected_factor(d);
 			for (c = 0; c < 3; c++)
 				want[c] =
-					(unsigned)(factor * (float)base[c] + 0.5f);
+					(unsigned)(factor * (float)want_base[c] + 0.5f);
 			snprintf(label, sizeof(label),
 				 "d=%5.1f f=%.3f RGB got %3u/%3u/%3u, want "
 				 "%3u/%3u/%3u", d, factor, px[0], px[1], px[2],
@@ -447,6 +657,7 @@ int main(void)
 			: "== PASS: %d failure(s) ==\n", failures);
 	glDeleteTextures(1, &texture);
 	glDeleteTextures(1, &texture1);
+	glDeleteTextures(1, &texture_rgb);
 	glDeleteTextures(1, &texture3d);
 	glDeleteTextures(1, &texturecube);
 	glXMakeCurrent(dpy, None, NULL);
