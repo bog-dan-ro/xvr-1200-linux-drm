@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	76	/* ABI 1.76: up to 32 lights
+#define DRM_WILDCAT_ABI_MINOR	77	/* ABI 1.77: lighting beside texgen
+					 * (FEATURE_LIT_TEXGEN) -- a lit primitive
+					 * may carry live texgen codes, with light
+					 * function 0x81 or the eye-space 0x82.
+					 * 1.76: up to 32 lights
 					 * (FEATURE_LIGHTS_32) -- the light block
 					 * and register 27's count field [16:11].
 					 * 1.75: GL_FLAT on the Cougar
@@ -742,6 +746,16 @@
  * docs/09-geometry-engine.md sections 9.11.1 and 9.11.3.
  */
 #define DRM_WILDCAT_FEATURE_LIGHTS_32			(1ULL << 58)
+/*
+ * ABI 1.77: a lit primitive may carry live texgen codes (sphere, normal or
+ * reflection map, one 2D unit), on the complex routine 0x20 / 0x22 with
+ * directional lights and the lit packed selector 0x1d.  The light function
+ * may be 0x81 or __TC3LightFunctionsTable[4] = 0x82, the eye-space row the
+ * vendor's texgen states select (__C3ValidateSystem@00102964 sets
+ * dwEnableFlags 0x200000 when a texgen coordinate consumes the normal); 0x82
+ * is accepted only beside texgen.  docs/09-geometry-engine.md section 9.16.6.
+ */
+#define DRM_WILDCAT_FEATURE_LIT_TEXGEN			(1ULL << 59)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

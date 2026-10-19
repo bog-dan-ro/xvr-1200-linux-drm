@@ -633,6 +633,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LIT_FOG |
 				  DRM_WILDCAT_FEATURE_FLAT_SHADE |
 				  DRM_WILDCAT_FEATURE_LIGHTS_32 |
+				  DRM_WILDCAT_FEATURE_LIT_TEXGEN |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -1549,9 +1550,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			/* ABI 1.48 adds the 0x83 (positional) and 0x85
 			 * (attenuated) rows; the primitive arm derives which
 			 * one the light table demands. */
+			/* ABI 1.77 adds 0x82, __TC3LightFunctionsTable[4],
+			 * the eye-space directional row -- which the primitive
+			 * arm admits only beside texgen. */
 			if (function != 0 && function != 0x88u &&
-			    function != 0x81u && function != 0x83u &&
-			    function != 0x85u)
+			    function != 0x81u && function != 0x82u &&
+			    function != 0x83u && function != 0x85u)
 				return -EINVAL;
 			validation->light_function = function;
 			validation->light_function_seen = true;
@@ -2941,6 +2945,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		lit = validation->light_function_seen &&
 		      (validation->light_function == 0x81u ||
+		       validation->light_function == 0x82u ||
 		       validation->light_function == 0x83u ||
 		       validation->light_function == 0x85u);
 		/*
@@ -2994,11 +2999,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * codes all consume the vertex NORMAL, so the has_normal
 		 * pairing extends to unlit texgen draws.
 		 */
-		/* Lighting stays out: the combination draws black on this
-		 * firmware, measured four ways. */
+		/* ABI 1.77: lighting beside texgen, on the complex routine
+		 * with directional lights (the lit arm below). */
 		if (validation->texgen &&
 		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
-		     lit || validation->fog ||
+		     validation->fog ||
 		     validation->clip_mode == 0xe4u ||
 		     (validation->msaa_visual &&
 		      validation->multisample_enabled) ||
@@ -3144,9 +3149,32 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					validation->light_count != 1 ||
 					want_fn != 0x81u ||
 					/* ABI 1.48: the two-sided class. */
-					validation->lights_two_sided;
+					validation->lights_two_sided ||
+					/* texgen sets vertex-state mask bit 0x80 */
+					validation->texgen;
 				bool lit_tex_row = validation->texture_bound ||
 						   validation->fog;
+
+				/*
+				 * ABI 1.77: lighting beside texgen.  Directional
+				 * lights only, on either row: 0x81 with the
+				 * lights and normals in one space the client
+				 * chose, or the vendor's own 0x82 (eye space,
+				 * the raw normal through the normal matrix the
+				 * texgen block loads) -- __C3ValidateSystem
+				 * @00102964 sets the eye-space flag whenever a
+				 * texgen coordinate consumes the normal.  Both
+				 * measured exact (glwctexgen litsphere).
+				 */
+				if (validation->texgen && want_fn == 0x81u &&
+				    validation->light_function == 0x82u)
+					want_fn = 0x82u;
+				else if (!validation->texgen &&
+					 validation->light_function == 0x82u)
+					return -EINVAL;
+				if (validation->texgen &&
+				    want_fn != 0x81u && want_fn != 0x82u)
+					return -EINVAL;
 
 				if (!has_normal ||
 				    validation->clip_mode == 0xe4u ||

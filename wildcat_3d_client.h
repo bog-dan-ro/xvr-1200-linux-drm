@@ -4582,6 +4582,16 @@ struct wc3c_lighting_state {
 	float back_specular[3];
 	float back_emission[3];
 	float back_shininess;
+	/*
+	 * ABI 1.77: lighting beside texgen.  The texgen frame's real modelview
+	 * -- the engine's eye vector -- must survive this block, so it is not
+	 * reloaded with the identity.  `texgen_function`, when non-zero,
+	 * replaces the derived light function: 0x82 is
+	 * __TC3LightFunctionsTable[4], the vendor's eye-space directional row,
+	 * which its texgen states select.
+	 */
+	int texgen;
+	uint32_t texgen_function;
 	uint32_t color_material_mask;
 	float ambient[3];		/* material, both faces */
 	float diffuse[4];
@@ -4844,7 +4854,7 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 	 * and d=80 alike: eye z read as the object z, 0).  Leave the state
 	 * block's matrix standing; the normal matrix is unrelated to fog.
 	 */
-	if (!fogged) {
+	if (!fogged && !light->texgen) {
 		wc3c_begin(s, WC3C_CMD_STATE_MODELVIEW);
 		wc3c_put(s, WC_TC_LOAD_MODELVIEW_MATRIX);
 		for (i = 0; i < 16; i++)
@@ -4876,7 +4886,9 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 		     (light->lights[l].positional ? 1u : 0u);
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, WC_TC_LOAD_LIGHT_FUNCTION);
-	wc3c_put(s, ((i & 2u) || light->local_viewer) ? 0x00000085u :
+	wc3c_put(s, light->texgen && light->texgen_function ?
+		    light->texgen_function :
+		    ((i & 2u) || light->local_viewer) ? 0x00000085u :
 		    (i & 1u) ? 0x00000083u : 0x00000081u);
 	wc3c_end(s);
 

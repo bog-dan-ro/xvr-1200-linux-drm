@@ -52,6 +52,10 @@
  * The texgen arms draw with NO glTexCoord: a per-vertex texcoord input
  * beside generated coordinates keeps the draw on the CPU.
  *
+ * ABI 1.77 (DRM_WILDCAT_FEATURE_LIT_TEXGEN): `litsphere` -- one directional
+ * light beside a 2D sphere map, N.L 0.577 and 0.808 through colour material
+ * -- runs in the default run; lighting and texgen share the engine.
+ *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwctexgen glwctexgen.c -lGL -lX11 -lm
  *   cd /root/mesa && meson devenv -C b-wildcat \
@@ -199,7 +203,7 @@ int main(void)
 	static const char *const names[] = {
 		"objlinear", "eyelinear", "texmatrix", "sphere",
 		"reflect2d", "normalmap", "cubereflect", "sphererot",
-		"rescale", "nonunit", "normalize", "litcube"
+		"rescale", "nonunit", "normalize", "litcube", "litsphere"
 	};
 	static const GLfloat s_obj[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
 	static const GLfloat t_obj[4] = { 0.0f, 0.5f, 0.0f, 0.5f };
@@ -213,36 +217,40 @@ int main(void)
 	GLuint tex, cube;
 	const char *renderer, *arm;
 	unsigned arm_index, arm_first = 0, arm_end = 3, i;
+	int default_run = 0;
 	int native;
 
 	arm = getenv("GLWCTEXGEN_ARM");
 	if (arm && *arm && strcmp(arm, "all")) {
 		unsigned k;
 
-		for (k = 0; k < 12; k++)
+		for (k = 0; k < 13; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 12) {
+		if (k == 13) {
 			fprintf(stderr, "GLWCTEXGEN_ARM must be objlinear, eyelinear, "
 					"texmatrix, sphere, reflect2d, normalmap, "
 					"cubereflect, sphererot, rescale, "
-					"nonunit, litcube, normalize or all\n");
+					"nonunit, litcube, litsphere, normalize "
+					"or all\n");
 			return 2;
 		}
 		arm_first = k;
 		arm_end = k + 1;
 	} else if (arm && *arm) {
-		arm_end = 12;
+		arm_end = 13;
 	} else {
 		/*
 		 * ABI 1.50 default run: the sphere/reflection/normal-map arms
 		 * are NATIVE now (the gate's clean-statistics check covers
 		 * them).  `normalize` (GL_NORMALIZE stays on the exact CPU
 		 * path -- the engine's table rsqrt is the lighting campaign's
-		 * closed negative) and `nonunit` (a hardware measurement of
-		 * whether the engine normalizes internally) stay opt-in.
+		 * closed negative) and `litcube` (its cube rungs stay on the
+		 * draw module) stay opt-in.  ABI 1.77: `litsphere` joins the
+		 * default run.
 		 */
-		arm_end = 10;
+		arm_end = 13;
+		default_run = 1;
 	}
 
 	dpy = XOpenDisplay(NULL);
@@ -337,6 +345,9 @@ int main(void)
 
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
 		float tx = 0.0f;
+
+		if (default_run && (arm_index == 10 || arm_index == 11))
+			continue;
 
 		printf("\n-- %s arm --\n", names[arm_index]);
 		glDisable(GL_TEXTURE_GEN_S);
@@ -529,16 +540,15 @@ int main(void)
 			expect_texel(0.0f, 0.0f, tx, 1, "centre (CPU-normalized)");
 			break;
 		case 11: /* litcube (OPT-IN): LIGHTING and TEXGEN in the same
-			  * draw -- a measured hardware NEGATIVE.
-			  * Fed to the engine on routine 0x20 or 0x22, with a
-			  * 2D sphere map or a cube reflection, and even with
-			  * ambient-only light so the normal cannot be blamed,
-			  * the engine draws BLACK from a stream verified
-			  * register by register.  So the driver refuses the
-			  * combination and this arm asserts the refusal: the
-			  * pixels must be right (the draw module renders them)
-			  * AND the fallback counter must move, which gaterun
-			  * checks.  Opt-in for that reason. */
+			  * draw.  Once recorded as a hardware negative ("the
+			  * engine draws BLACK"): the pixels read the clear
+			  * colour because the kernel refused the submission
+			  * -- the client sent the one-light routine 0x13 where
+			  * the pair needs the complex class.  ABI 1.77 draws
+			  * the 2D sphere rungs here on the engine; the cube
+			  * rungs stay on the draw module (lighting beside a
+			  * cube target is not admitted), so this arm is a
+			  * mixed-path pixel check and stays opt-in. */
 			glDisable(GL_TEXTURE_2D);
 			glEnable(GL_TEXTURE_CUBE_MAP);
 			glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
@@ -660,6 +670,71 @@ int main(void)
 				check(abs((int)px[0] - 128) <= TOL &&
 				      abs((int)px[1] - 128) <= TOL &&
 				      abs((int)px[2] - 0) <= TOL, label);
+				glDisable(GL_COLOR_MATERIAL);
+				glDisable(GL_LIGHT0);
+				glDisable(GL_LIGHTING);
+			}
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+			break;
+		case 12: /* litsphere (OPT-IN): lighting beside texgen with
+			  * the NORMAL mattering, for the lit_texgen experiment
+			  * (handoff 05 task 3).  One directional light along
+			  * +z, diffuse white, no ambient, white material
+			  * through colour material; the quad's normal
+			  * (1,1,1)/sqrt(3) gives N.L = 0.577, so the white
+			  * sphere-map texel (the sphere arm's read point)
+			  * modulates to 147.  The cube arm's yellow face at
+			  * N.L = 1 x 0.5 is litcube's rung 2. */
+			{
+				static const GLfloat ldir[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+				static const GLfloat full[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+				static const GLfloat none[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+				unsigned char px[4];
+				unsigned wx, wy;
+				char label[200];
+
+				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+				glLightfv(GL_LIGHT0, GL_POSITION, ldir);
+				glLightfv(GL_LIGHT0, GL_DIFFUSE, full);
+				glLightfv(GL_LIGHT0, GL_AMBIENT, none);
+				glLightfv(GL_LIGHT0, GL_SPECULAR, none);
+				glLightModelfv(GL_LIGHT_MODEL_AMBIENT, none);
+				glEnable(GL_LIGHTING);
+				glEnable(GL_LIGHT0);
+				glEnable(GL_COLOR_MATERIAL);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glEnable(GL_TEXTURE_GEN_S);
+				glEnable(GL_TEXTURE_GEN_T);
+				draw_quad_n(0.57735f, 0.57735f, 0.57735f, -10.0f);
+				window_of(-0.5f, -0.5f, tx, &wx, &wy);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "lit (N.L = 0.577) + 2D sphere map, white "
+					 "texel at (%u,%u): %u/%u/%u, want 147",
+					 wx, wy, px[0], px[1], px[2]);
+				check(abs((int)px[0] - 147) <= TOL &&
+				      abs((int)px[1] - 147) <= TOL &&
+				      abs((int)px[2] - 147) <= TOL, label);
+				/* A light off the axis, (0, 0.6, 0.8): N.L =
+				 * 0.577 x 1.4 = 0.808, 206 -- the dot product
+				 * itself, not just its presence. */
+				{
+					static const GLfloat ld2[4] = { 0.0f, 0.6f, 0.8f, 0.0f };
+
+					glLightfv(GL_LIGHT0, GL_POSITION, ld2);
+				}
+				draw_quad_n(0.57735f, 0.57735f, 0.57735f, -10.0f);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "lit (L = (0, 0.6, 0.8), N.L = 0.808) + 2D "
+					 "sphere map: %u/%u/%u, want 206",
+					 px[0], px[1], px[2]);
+				check(abs((int)px[0] - 206) <= TOL &&
+				      abs((int)px[1] - 206) <= TOL &&
+				      abs((int)px[2] - 206) <= TOL, label);
 				glDisable(GL_COLOR_MATERIAL);
 				glDisable(GL_LIGHT0);
 				glDisable(GL_LIGHTING);
