@@ -370,10 +370,12 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # drops the host clamp so the engine's own answer is what it reads.
 # glwcflat measures GL_FLAT against GL's provoking-vertex rule per primitive
 # mode; WILDCAT_HW_FLAT=2 takes every arm to the Cougar flat bit (ABI 1.75).
+# glwcoffset reads back the depth glPolygonOffset adds on each path; the gate
+# runs it on the engine and on the draw module and compares.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
-	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat
+	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat glwcoffset
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

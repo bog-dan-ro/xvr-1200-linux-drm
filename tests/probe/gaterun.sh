@@ -659,6 +659,46 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcflat is absent (make probe-deploy)"
 fi
 
+# Polygon offset, read back from the depth buffer, on the geometry engine and on
+# the draw module (WILDCAT_HWTL=0).  The draw module used to offset a FILL face
+# itself AND arm the Cougar, so every CPU-T&L polygon was offset twice (3 LSB
+# per unit, twice the slope term).  Both runs must pass and print the same
+# RESULT lines: one offset rule whichever path draws the polygon.  The LINE and
+# POINT faces go to the draw module on purpose, so only the first run's FILL
+# arms are required to be geometry draws.
+if [ -x /root/wildcat/probe/glwcoffset ]; then
+	echo
+	echo "### glwcoffset (X up, polygon offset on HW T&L and on the draw module)"
+	olog0=/tmp/gate_glwcoffset_hwtl_$TAG.log
+	olog1=/tmp/gate_glwcoffset_cpu_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwcoffset >"$olog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_HWTL=0 \
+		DISPLAY=:1 /root/wildcat/probe/glwcoffset >"$olog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$olog0" || ! grep -aq "^== PASS" "$olog1"; then
+		echo "### GATE FAILED: glwcoffset -- see $olog0 and $olog1"
+		grep -aE "^  \[FAIL\]" "$olog0" "$olog1" | head -20
+		exit 1
+	fi
+	if ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$olog0" ||
+	   ! grep -aqE 'wildcat: hardware T.L: 0 draws' "$olog1"; then
+		echo "### GATE FAILED: glwcoffset did not compare the engine with the draw module"
+		grep -aE 'wildcat: hardware T.L' "$olog0" "$olog1" || true
+		exit 1
+	fi
+	grep -a '^RESULT' "$olog0" >"$olog0.results"
+	grep -a '^RESULT' "$olog1" >"$olog1.results"
+	if ! cmp -s "$olog0.results" "$olog1.results"; then
+		echo "### GATE FAILED: polygon offset differs between the engine and the draw module"
+		diff "$olog0.results" "$olog1.results" || true
+		exit 1
+	fi
+	cat "$olog0.results"
+	echo "== PASS: one polygon offset on the engine and on the draw module =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcoffset is absent (make probe-deploy)"
+fi
+
 # Explicit offscreen colour targets share the modeset's device-global depth
 # store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
 # mixed path and a colour+depth-clear path that must stay wholly native.  Each
