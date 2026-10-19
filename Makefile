@@ -373,11 +373,12 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # glwcoffset reads back the depth glPolygonOffset adds on each path; the gate
 # runs it on the engine and on the draw module and compares.  glwcarrays draws
 # the vertex formats and multi-draw calls the engine used to refuse or drop.
+# glwclstipple checks GL line stipple on independent lines by the Cougar.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
 	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat glwcoffset \
-	      glwcarrays
+	      glwcarrays glwclstipple
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

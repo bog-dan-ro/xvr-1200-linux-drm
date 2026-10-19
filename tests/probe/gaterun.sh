@@ -743,6 +743,26 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcarrays is absent (make probe-deploy)"
 fi
 
+# GL line stipple on independent GL_LINES by the Cougar (the draw module's
+# stage only keeps strips and loops).  The pixels would be the same from the
+# stage, so the census line that counts Cougar-stippled batches is required.
+if [ -x /root/wildcat/probe/glwclstipple ]; then
+	echo
+	echo "### glwclstipple (X up, Cougar line stipple)"
+	llog=/tmp/gate_glwclstipple_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwclstipple >"$llog" 2>&1 || true
+	if ! grep -aq "^== PASS" "$llog" ||
+	   ! grep -aqE 'wildcat: [1-9][0-9]* stippled line batches drawn with the Cougar' "$llog"; then
+		echo "### GATE FAILED: glwclstipple -- see $llog"
+		grep -aE "^  \[FAIL\]|stippled line batches" "$llog" | head -20
+		exit 1
+	fi
+	grep -aE 'stippled line batches|^== PASS' "$llog"
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwclstipple is absent (make probe-deploy)"
+fi
+
 # Explicit offscreen colour targets share the modeset's device-global depth
 # store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
 # mixed path and a colour+depth-clear path that must stay wholly native.  Each
