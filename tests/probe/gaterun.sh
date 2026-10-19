@@ -699,6 +699,37 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcoffset is absent (make probe-deploy)"
 fi
 
+# The vertex arrays and draw calls hardware T&L used to refuse or DROP: byte,
+# short, int and double arrays, vec4 positions, multi-draws (immediate mode's
+# glBegin groups too, and a fogged one, which lost its fog on the draw
+# module), primitive restart and instancing.  Every arm must be pixel-right
+# and on the engine, except vec4w2 (a w of 2), which must fall back -- and no
+# draw may be dropped.
+if [ -x /root/wildcat/probe/glwcarrays ]; then
+	echo
+	echo "### glwcarrays (X up, vertex formats and multi-draws on the engine)"
+	alog=/tmp/gate_glwcarrays_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwcarrays >"$alog" 2>&1 || true
+	if ! grep -aq "^== PASS" "$alog"; then
+		echo "### GATE FAILED: glwcarrays -- see $alog"
+		grep -aE "^  \[FAIL\]" "$alog" | head -20
+		exit 1
+	fi
+	if ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$alog" ||
+	   ! grep -aq ' 0 dropped for an undecodable vertex format' "$alog" ||
+	   ! grep -aqE 'fell back [0-9]+ x: a four-component position whose w is not 1' "$alog" ||
+	   [ "$(grep -ac 'fell back [0-9]* x:' "$alog")" != 1 ] ||
+	   grep -aq 'diverted to softpipe:.*fog=[1-9]' "$alog"; then
+		echo "### GATE FAILED: glwcarrays passed without the expected native statistics -- see $alog"
+		grep -aE 'wildcat: hardware T.L|fell back|multi-draw|diverted to softpipe' "$alog" || true
+		exit 1
+	fi
+	grep -aE 'multi-draw|^== PASS' "$alog"
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcarrays is absent (make probe-deploy)"
+fi
+
 # Explicit offscreen colour targets share the modeset's device-global depth
 # store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
 # mixed path and a colour+depth-clear path that must stay wholly native.  Each
