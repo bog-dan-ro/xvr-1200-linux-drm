@@ -1130,7 +1130,7 @@ struct wc3c_texture_state {
 	 * ABI 1.50: texture-coordinate generation on the geometry engine, unit 0
 	 * only.  `texgen_codes` packs the four per-coordinate function codes for
 	 * registers 110..113 (S in bits [7:0] .. Q in bits [31:24]), each
-	 * WC3C_TEXGEN_OFF / _SPHERE / _NORMAL / _REFLECT; zero means texgen off
+	 * WC3C_TEXGEN_OFF / _OBJECT / _SPHERE / _NORMAL / _REFLECT; zero means texgen off
 	 * (the field never carries four literal 0xa8s -- a fully pass-through
 	 * draw is simply not a texgen draw).  `prev_texgen_codes` is what the
 	 * previous state carried, so the off-transition can restore the
@@ -1141,12 +1141,27 @@ struct wc3c_texture_state {
 	 */
 	uint32_t texgen_codes;
 	uint32_t prev_texgen_codes;
+	/*
+	 * ABI 1.80: the GL_OBJECT_LINEAR planes (rows S, T, R, Q; read for the
+	 * coordinates whose code is WC3C_TEXGEN_OBJECT) and the unit-0 texture
+	 * matrix (row-major, as registers 94..109 take it), live when
+	 * `texture_matrix_live` -- otherwise the identity goes out.  A live
+	 * matrix is texgen state on its own: the vendor's complex class.
+	 * `prev_texture_matrix_live` keys the restore exactly as
+	 * `prev_texgen_codes` does.
+	 */
+	float texgen_planes[4][4];
+	float texture_matrix[16];
+	uint32_t texture_matrix_live;
+	uint32_t prev_texture_matrix_live;
 };
 
 /* ABI 1.50 texgen function codes, __TC3ValidateTexturing@00138dc4's own values
- * for registers 110..113 (docs/09-geometry-engine.md section 9.16).  The linear modes 0xa9/0xaa stay
- * client-side (they are an affine map the HWTL reader keeps native). */
+ * for registers 110..113 (docs/09-geometry-engine.md section 9.16).  ABI 1.80
+ * adds GL_OBJECT_LINEAR; an eye-linear plane is sent as an object plane with the
+ * modelview folded in, so 0xaa is never emitted. */
 #define WC3C_TEXGEN_OFF		0xa8u
+#define WC3C_TEXGEN_OBJECT	0xa9u
 #define WC3C_TEXGEN_SPHERE	0xabu
 #define WC3C_TEXGEN_NORMAL	0xacu
 #define WC3C_TEXGEN_REFLECT	0xadu
@@ -3578,9 +3593,8 @@ wc3c_emit_texture_state_units(
 	 * enabled makes both units' matrix and texgen blocks unconditional, and
 	 * dwTexCoordFunction becomes 0xa6 -- a different microcode selector that no
 	 * bisect covers.  So the two-unit stream follows the vendor and sends all
-	 * four blocks, as CMD_STATE_TEXCOORD.  glMatrixMode(GL_TEXTURE) and texgen
-	 * are still not implemented anywhere above this, so only the identity
-	 * matrix and 0xa8 ever go out.
+	 * four blocks, as CMD_STATE_TEXCOORD, with the identity matrices and 0xa8
+	 * (texgen and a live texture matrix are one-unit states).
 	 */
 	if (tex1) {
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
@@ -3597,25 +3611,43 @@ wc3c_emit_texture_state_units(
 		for (i = 0; i < 4; i++)
 			wc3c_put(s, WC_TC_TEXGEN_OFF);
 		wc3c_end(s);
-	} else if (enabled && tex->texgen_codes) {
+	} else if (enabled && (tex->texgen_codes || tex->texture_matrix_live)) {
 		/*
 		 * ABI 1.50: the one-unit texgen form -- __TC3ValidateTexturing's
 		 * unit-0 matrix and function-code blocks, which its changed-mask
 		 * gates (& 0x80300 / & 0x1f300) open whenever texgen state is
-		 * dirty.  The texture matrix is pinned identity (a texgen draw
-		 * under glMatrixMode(GL_TEXTURE) stays on the CPU) and the plane
-		 * registers 114..129 are not sent: no linear coordinate, so the
-		 * vendor's own plane count n is zero.
+		 * dirty.  ABI 1.80: the matrix is the live one when there is one,
+		 * and the GL_OBJECT_LINEAR planes go between the two blocks, as
+		 * many rows as reach the highest linear coordinate (the vendor's
+		 * n; zero rows, no block, without one).
 		 */
+		unsigned int rows = 0;
+
+		for (i = 0; i < 4; i++)
+			if (((tex->texgen_codes >> (8u * i)) & 0xffu) ==
+			    WC3C_TEXGEN_OBJECT)
+				rows = i + 1;
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
 		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX);		/* registers 94..109 */
-		for (i = 0; i < 16; i++)
-			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+		for (i = 0; i < 16; i++) {
+			if (tex->texture_matrix_live)
+				wc3c_put_f(s, tex->texture_matrix[i]);
+			else
+				wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+		}
+		if (rows) {
+			wc3c_put(s, WC_TC_LOAD_TEXGEN_PLANES(4u * rows));	/* registers 114..129 */
+			for (i = 0; i < 4u * rows; i++)
+				wc3c_put_f(s, tex->texgen_planes[i / 4u][i % 4u]);
+		}
 		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS);		/* registers 110..113 */
 		for (i = 0; i < 4; i++)
-			wc3c_put(s, (tex->texgen_codes >> (8u * i)) & 0xffu);
+			wc3c_put(s, tex->texgen_codes ?
+				 (tex->texgen_codes >> (8u * i)) & 0xffu :
+				 WC_TC_TEXGEN_OFF);
 		wc3c_end(s);
-	} else if (enabled && tex->prev_texgen_codes) {
+	} else if (enabled &&
+		   (tex->prev_texgen_codes || tex->prev_texture_matrix_live)) {
 		/*
 		 * The off-transition, texture still on: restore the no-texgen
 		 * codes once.  Register 51 below already returns to 0xa0, under
@@ -3663,19 +3695,27 @@ wc3c_emit_texture_state_units(
 		 * texgen or matrix sub-case at all.
 		 *
 		 * ABI 1.50: under texgen the vendor's register-51 selection is
-		 * 0xa4 for exactly "S and T generated, same mode, identity
-		 * matrix" -- for the modes this ABI takes, the sphere pair --
+		 * "S and T generated, same mode, identity matrix" -- 0xa2 for
+		 * the object-linear pair (ABI 1.80), 0xa4 for the sphere pair --
 		 * and 0xa5, the general form that consults registers 110..113,
-		 * for every other combination (docs/09-geometry-engine.md section 9.16).
+		 * for every other combination (docs/09-geometry-engine.md
+		 * section 9.16).  ABI 1.80: a live matrix without generation is
+		 * 0xa1.
 		 */
 		wc3c_put(s, tex1 ? 0x000000a6u :
 			 !enabled ? 0x00000000u :
-			 !tex->texgen_codes ? 0x000000a0u :
+			 !tex->texgen_codes ?
+			 (tex->texture_matrix_live ? 0x000000a1u : 0x000000a0u) :
+			 tex->texture_matrix_live ? 0x000000a5u :
 			 tex->texgen_codes == (WC3C_TEXGEN_OFF << 24 |
 					       WC3C_TEXGEN_OFF << 16 |
 					       WC3C_TEXGEN_SPHERE << 8 |
-					       WC3C_TEXGEN_SPHERE) ?
-			 0x000000a4u : 0x000000a5u);
+					       WC3C_TEXGEN_SPHERE) ? 0x000000a4u :
+			 tex->texgen_codes == (WC3C_TEXGEN_OFF << 24 |
+					       WC3C_TEXGEN_OFF << 16 |
+					       WC3C_TEXGEN_OBJECT << 8 |
+					       WC3C_TEXGEN_OBJECT) ? 0x000000a2u :
+			 0x000000a5u);
 		wc3c_end(s);
 	}
 
@@ -3707,7 +3747,7 @@ wc3c_emit_texture_state_units(
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* packed-vertex selector */
 	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
 	wc3c_put(s, !enabled ? WC_TC_EXEC_CULL :
-		 (!tex1 && !tex->texgen_codes &&
+		 (!tex1 && !tex->texgen_codes && !tex->texture_matrix_live &&
 		  tex->target == WC3C_TEX_TARGET_2D) ? WC_TC_EXEC_CULL_TEX :
 		 WC_TC_EXEC_STR_PACKED);
 	wc3c_end(s);

@@ -56,6 +56,18 @@
  * light beside a 2D sphere map, N.L 0.577 and 0.808 through colour material
  * -- runs in the default run; lighting and texgen share the engine.
  *
+ * ABI 1.80 (DRM_WILDCAT_FEATURE_LINEAR_TEXGEN): the engine's object-linear
+ * planes and live texture matrix.  Three arms read a 9x9 grid of pixels over
+ * an 8x8 texture whose every texel has its own colour, against GL's arithmetic
+ * worked here on the CPU (samples within 0.15 texel of a texel edge are
+ * skipped), each at three texture-matrix angles:
+ *   objrot     GL_OBJECT_LINEAR S,T with oblique planes under a rotated and
+ *              translated modelview (object-linear must ignore it)
+ *   eyemove    GL_EYE_LINEAR planes set under one modelview, the quad drawn
+ *              under another (the eye moved), and a rotating texture matrix
+ *   texmatrot  vertex texcoords under a rotating, scaling, translating
+ *              texture matrix
+ *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwctexgen glwctexgen.c -lGL -lX11 -lm
  *   cd /root/mesa && meson devenv -C b-wildcat \
@@ -64,6 +76,7 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <X11/Xlib.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +169,212 @@ static void expect_face(float x, float y, float tx, unsigned face,
 	      abs((int)px[2] - (int)face_rgb[face][2]) <= TOL, label);
 }
 
+/*
+ * ABI 1.80 arms: column-major 4x4 helpers, as GL stores matrices, and the
+ * 8x8 grid texture -- texel (i, j) is (32 i + 16, 32 j + 16, 200).
+ */
+static void mat_mul(const float *a, const float *b, float *out)
+{
+	float r[16];
+	unsigned c, k;
+
+	for (c = 0; c < 4; c++)
+		for (k = 0; k < 4; k++)
+			r[c * 4 + k] = a[0 * 4 + k] * b[c * 4 + 0] +
+				       a[1 * 4 + k] * b[c * 4 + 1] +
+				       a[2 * 4 + k] * b[c * 4 + 2] +
+				       a[3 * 4 + k] * b[c * 4 + 3];
+	memcpy(out, r, sizeof(r));
+}
+
+static void mat_apply(const float *m, const float v[4], float out[4])
+{
+	unsigned k;
+
+	for (k = 0; k < 4; k++)
+		out[k] = m[k] * v[0] + m[4 + k] * v[1] + m[8 + k] * v[2] +
+			 m[12 + k] * v[3];
+}
+
+/* Rotation about z by `deg`, then translation (tx, ty, tz): T * R. */
+static void mat_rt(float deg, float tx, float ty, float tz, float *m)
+{
+	const float a = deg * 3.14159265f / 180.0f;
+	const float c = cosf(a), sn = sinf(a);
+
+	memset(m, 0, 16 * sizeof(*m));
+	m[0] = c;  m[1] = sn;
+	m[4] = -sn; m[5] = c;
+	m[10] = 1.0f; m[15] = 1.0f;
+	m[12] = tx; m[13] = ty; m[14] = tz;
+}
+
+/* The inverse of a mat_rt matrix. */
+static void mat_rt_inverse(float deg, float tx, float ty, float tz, float *m)
+{
+	float r[16], t[16];
+
+	mat_rt(-deg, 0.0f, 0.0f, 0.0f, r);
+	mat_rt(0.0f, -tx, -ty, -tz, t);
+	mat_mul(r, t, m);
+}
+
+/* A plane (row vector) times a matrix: p' = p M. */
+static void plane_times(const float p[4], const float *m, float out[4])
+{
+	unsigned c;
+
+	for (c = 0; c < 4; c++)
+		out[c] = p[0] * m[c * 4 + 0] + p[1] * m[c * 4 + 1] +
+			 p[2] * m[c * 4 + 2] + p[3] * m[c * 4 + 3];
+}
+
+static GLuint grid_texture(void)
+{
+	unsigned char t[8 * 8 * 4];
+	GLuint id;
+	unsigned i, j;
+
+	for (j = 0; j < 8; j++)
+		for (i = 0; i < 8; i++) {
+			t[(j * 8 + i) * 4 + 0] = (unsigned char)(32 * i + 16);
+			t[(j * 8 + i) * 4 + 1] = (unsigned char)(32 * j + 16);
+			t[(j * 8 + i) * 4 + 2] = 200;
+			t[(j * 8 + i) * 4 + 3] = 255;
+		}
+	glGenTextures(1, &id);
+	glBindTexture(GL_TEXTURE_2D, id);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA,
+		     GL_UNSIGNED_BYTE, t);
+	return id;
+}
+
+/* The texel a clamped coordinate lands in, or -1 within 0.15 texel of an
+ * edge (where float rounding may legitimately pick either side). */
+static int grid_texel(float c)
+{
+	float f;
+
+	c = c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
+	f = c * 8.0f;
+	if (f >= 8.0f)
+		return 7;
+	if (f - (float)(int)f < 0.15f && f >= 0.15f)
+		return -1;
+	if ((float)(int)f + 1.0f - f < 0.15f && f <= 7.85f)
+		return -1;
+	return (int)f;
+}
+
+/*
+ * Read a 9x9 grid over the quad drawn under modelview `mv` at object z = 0,
+ * and compare each pixel with texel_of(object point) as GL computes it.
+ * glOrtho(-2,2,-2,2) maps eye (x, y) to window W (x/4 + 1/2), H (y/4 + 1/2).
+ */
+static void expect_grid(const char *what, const float *mv, const float *mv_inv,
+			void (*coord)(const float obj[4], float st[2],
+				      const void *ctx), const void *ctx)
+{
+	unsigned k, read = 0, bad = 0;
+	char label[200];
+
+	for (k = 0; k < 81; k++) {
+		const float o[4] = { -0.9f + 0.225f * (float)(k % 9),
+				     -0.9f + 0.225f * (float)(k / 9), 0.0f, 1.0f };
+		float e[4], obj[4], st[2];
+		unsigned char px[4];
+		int wx, wy, ti, tj;
+
+		mat_apply(mv, o, e);
+		wx = (int)((float)W * (e[0] / 4.0f + 0.5f));
+		wy = (int)((float)H * (e[1] / 4.0f + 0.5f));
+		/* The pixel centre, back in object space. */
+		e[0] = (((float)wx + 0.5f) / (float)W - 0.5f) * 4.0f;
+		e[1] = (((float)wy + 0.5f) / (float)H - 0.5f) * 4.0f;
+		mat_apply(mv_inv, e, obj);
+		coord(obj, st, ctx);
+		ti = grid_texel(st[0]);
+		tj = grid_texel(st[1]);
+		if (ti < 0 || tj < 0)
+			continue;
+		read++;
+		glReadPixels(wx, wy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		if (abs((int)px[0] - (32 * ti + 16)) > TOL ||
+		    abs((int)px[1] - (32 * tj + 16)) > TOL ||
+		    abs((int)px[2] - 200) > TOL) {
+			if (bad < 4)
+				printf("    object (%+.2f,%+.2f) window (%d,%d): "
+				       "s,t %.3f,%.3f want texel %d,%d, got "
+				       "%u/%u/%u\n", (double)obj[0],
+				       (double)obj[1], wx, wy, (double)st[0],
+				       (double)st[1], ti, tj, px[0], px[1],
+				       px[2]);
+			bad++;
+		}
+	}
+	snprintf(label, sizeof(label),
+		 "%s: %u of %u grid pixels sample GL's texel", what,
+		 read - bad, read);
+	check(read >= 24 && bad == 0, label);
+}
+
+/* Context of the ABI 1.80 arms' coordinate functions. */
+struct linear_ctx {
+	float s_plane[4], t_plane[4];	/* object planes (eye ones folded) */
+	float tm[16];			/* texture matrix, column-major */
+	const float *mv;		/* eye-linear: the drawing modelview */
+	int from_texcoord;		/* texmatrot: (s, t) = ((x+1)/2, (y+1)/2) */
+};
+
+static void linear_coord(const float obj[4], float st[2], const void *p)
+{
+	const struct linear_ctx *c = p;
+	float in[4], out[4];
+
+	if (c->from_texcoord) {
+		in[0] = (obj[0] + 1.0f) * 0.5f;
+		in[1] = (obj[1] + 1.0f) * 0.5f;
+	} else {
+		float pos[4];
+
+		memcpy(pos, obj, sizeof(pos));
+		if (c->mv)
+			mat_apply(c->mv, obj, pos);
+		in[0] = c->s_plane[0] * pos[0] + c->s_plane[1] * pos[1] +
+			c->s_plane[2] * pos[2] + c->s_plane[3] * pos[3];
+		in[1] = c->t_plane[0] * pos[0] + c->t_plane[1] * pos[1] +
+			c->t_plane[2] * pos[2] + c->t_plane[3] * pos[3];
+	}
+	in[2] = 0.0f;
+	in[3] = 1.0f;
+	mat_apply(c->tm, in, out);
+	st[0] = out[0] / out[3];
+	st[1] = out[1] / out[3];
+}
+
+/* The texgen arms' quad without texcoords, and with them, at object z = 0. */
+static void draw_quad_flat(int texcoords)
+{
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor3f(1.0f, 1.0f, 1.0f);
+	glBegin(GL_QUADS);
+	if (texcoords) glTexCoord2f(0.0f, 0.0f);
+	glVertex3f(-1.0f, -1.0f, 0.0f);
+	if (texcoords) glTexCoord2f(1.0f, 0.0f);
+	glVertex3f( 1.0f, -1.0f, 0.0f);
+	if (texcoords) glTexCoord2f(1.0f, 1.0f);
+	glVertex3f( 1.0f,  1.0f, 0.0f);
+	if (texcoords) glTexCoord2f(0.0f, 1.0f);
+	glVertex3f(-1.0f,  1.0f, 0.0f);
+	glEnd();
+	glFinish();
+}
+
 static void draw_quad(float nx, float ny, float nz, float z)
 {
 	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -203,8 +422,10 @@ int main(void)
 	static const char *const names[] = {
 		"objlinear", "eyelinear", "texmatrix", "sphere",
 		"reflect2d", "normalmap", "cubereflect", "sphererot",
-		"rescale", "nonunit", "normalize", "litcube", "litsphere"
+		"rescale", "nonunit", "normalize", "litcube", "litsphere",
+		"objrot", "eyemove", "texmatrot"
 	};
+	const unsigned narms = sizeof(names) / sizeof(names[0]);
 	static const GLfloat s_obj[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
 	static const GLfloat t_obj[4] = { 0.0f, 0.5f, 0.0f, 0.5f };
 	static const GLfloat s_eye[4] = { 0.25f, 0.0f, 0.0f, 0.75f };
@@ -214,7 +435,7 @@ int main(void)
 	GLXContext ctx;
 	XSetWindowAttributes swa;
 	Window win;
-	GLuint tex, cube;
+	GLuint tex, cube, grid;
 	const char *renderer, *arm;
 	unsigned arm_index, arm_first = 0, arm_end = 3, i;
 	int default_run = 0;
@@ -224,21 +445,21 @@ int main(void)
 	if (arm && *arm && strcmp(arm, "all")) {
 		unsigned k;
 
-		for (k = 0; k < 13; k++)
+		for (k = 0; k < narms; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 13) {
+		if (k == narms) {
 			fprintf(stderr, "GLWCTEXGEN_ARM must be objlinear, eyelinear, "
 					"texmatrix, sphere, reflect2d, normalmap, "
 					"cubereflect, sphererot, rescale, "
-					"nonunit, litcube, litsphere, normalize "
-					"or all\n");
+					"nonunit, litcube, litsphere, normalize, "
+					"objrot, eyemove, texmatrot or all\n");
 			return 2;
 		}
 		arm_first = k;
 		arm_end = k + 1;
 	} else if (arm && *arm) {
-		arm_end = 13;
+		arm_end = narms;
 	} else {
 		/*
 		 * ABI 1.50 default run: the sphere/reflection/normal-map arms
@@ -247,9 +468,9 @@ int main(void)
 		 * path -- the engine's table rsqrt is the lighting campaign's
 		 * closed negative) and `litcube` (its cube rungs stay on the
 		 * draw module) stay opt-in.  ABI 1.77: `litsphere` joins the
-		 * default run.
+		 * default run.  ABI 1.80: objrot, eyemove and texmatrot too.
 		 */
-		arm_end = 13;
+		arm_end = narms;
 		default_run = 1;
 	}
 
@@ -340,8 +561,9 @@ int main(void)
 		glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA,
 			     2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, face);
 	}
+	grid = grid_texture();
 	glBindTexture(GL_TEXTURE_2D, tex);
-	check(glGetError() == GL_NO_ERROR, "cube map created");
+	check(glGetError() == GL_NO_ERROR, "cube map and grid texture created");
 
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
 		float tx = 0.0f;
@@ -755,6 +977,95 @@ int main(void)
 			draw_quad_n(0.6f, 0.0f, 2.94f, -10.0f);
 			expect_texel(0.0f, 0.0f, tx, 1, "centre (GL's non-unit arithmetic)");
 			break;
+		case 13:	/* objrot */
+		case 14:	/* eyemove */
+		case 15: {	/* texmatrot */
+			/*
+			 * The texture matrix turns about the texture's centre
+			 * by `angle` with a scale (and, for texmatrot, a
+			 * translation), so every texel of the grid has a
+			 * different position at each angle.
+			 */
+			static const float angles[3] = { 0.0f, 30.0f, 75.0f };
+			struct linear_ctx c;
+			float mv[16], mv_inv[16];
+			unsigned a;
+
+			memset(&c, 0, sizeof(c));
+			glBindTexture(GL_TEXTURE_2D, grid);
+			if (arm_index == 13) {
+				/* Oblique object planes; the modelview turns
+				 * and moves the quad, which object-linear
+				 * generation must not see. */
+				static const float sp[4] = { 0.4f, 0.15f, 0.0f, 0.5f };
+				static const float tp[4] = { -0.1f, 0.45f, 0.0f, 0.5f };
+
+				memcpy(c.s_plane, sp, sizeof(sp));
+				memcpy(c.t_plane, tp, sizeof(tp));
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+				glTexGenfv(GL_S, GL_OBJECT_PLANE, sp);
+				glTexGenfv(GL_T, GL_OBJECT_PLANE, tp);
+				glEnable(GL_TEXTURE_GEN_S);
+				glEnable(GL_TEXTURE_GEN_T);
+				mat_rt(25.0f, 0.3f, -0.2f, -5.0f, mv);
+				mat_rt_inverse(25.0f, 0.3f, -0.2f, -5.0f, mv_inv);
+			} else if (arm_index == 14) {
+				/* Eye planes set under M1 = rotz(-20) then
+				 * translate(0.2, 0, 0): GL stores p M1^-1.  The
+				 * quad is drawn under M2, so s = (p M1^-1)(M2 o). */
+				static const float sp[4] = { 0.35f, 0.1f, 0.0f, 0.5f };
+				static const float tp[4] = { -0.05f, 0.4f, 0.0f, 0.5f };
+				float m1_inv[16];
+
+				mat_rt_inverse(-20.0f, 0.2f, 0.0f, 0.0f, m1_inv);
+				plane_times(sp, m1_inv, c.s_plane);
+				plane_times(tp, m1_inv, c.t_plane);
+				glLoadIdentity();
+				glTranslatef(0.2f, 0.0f, 0.0f);
+				glRotatef(-20.0f, 0.0f, 0.0f, 1.0f);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_EYE_LINEAR);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_EYE_LINEAR);
+				glTexGenfv(GL_S, GL_EYE_PLANE, sp);
+				glTexGenfv(GL_T, GL_EYE_PLANE, tp);
+				glEnable(GL_TEXTURE_GEN_S);
+				glEnable(GL_TEXTURE_GEN_T);
+				mat_rt(15.0f, -0.25f, 0.1f, -5.0f, mv);
+				mat_rt_inverse(15.0f, -0.25f, 0.1f, -5.0f, mv_inv);
+				c.mv = mv;
+			} else {
+				c.from_texcoord = 1;
+				mat_rt(10.0f, 0.0f, 0.0f, -5.0f, mv);
+				mat_rt_inverse(10.0f, 0.0f, 0.0f, -5.0f, mv_inv);
+			}
+			glLoadMatrixf(mv);
+			for (a = 0; a < 3; a++) {
+				const float sc = arm_index == 15 ? 0.8f : 0.9f;
+				const float tt = arm_index == 15 ? 0.1f : 0.0f;
+				float t1[16], r[16], t2[16], tmp[16];
+				char what[64];
+
+				/* T(0.5 + tt, 0.5) R(angle) S(sc) T(-0.5, -0.5) */
+				mat_rt(0.0f, 0.5f + tt, 0.5f, 0.0f, t1);
+				mat_rt(angles[a], 0.0f, 0.0f, 0.0f, r);
+				r[0] *= sc; r[1] *= sc; r[4] *= sc; r[5] *= sc;
+				mat_rt(0.0f, -0.5f, -0.5f, 0.0f, t2);
+				mat_mul(t1, r, tmp);
+				mat_mul(tmp, t2, c.tm);
+				glMatrixMode(GL_TEXTURE);
+				glLoadMatrixf(c.tm);
+				glMatrixMode(GL_MODELVIEW);
+				draw_quad_flat(arm_index == 15);
+				snprintf(what, sizeof(what), "%s, texture matrix at %.0f deg",
+					 names[arm_index], (double)angles[a]);
+				expect_grid(what, mv, mv_inv, linear_coord, &c);
+				glXSwapBuffers(dpy, win);
+			}
+			glMatrixMode(GL_TEXTURE);
+			glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW);
+			break;
+		}
 		}
 		glXSwapBuffers(dpy, win);
 	}

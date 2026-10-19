@@ -3001,6 +3001,90 @@ int main(void)
 		      fn51 && words[fn51] == 0xa0u,
 		      "the texgen off-transition restores 0xa8 codes and 0xa0");
 
+		/* ABI 1.80: an S,T object-linear pair sends the vendor's plane
+		 * block between the matrix and the codes -- two rows, n = 8 --
+		 * and takes register 51's object-linear pair, 0xa2. */
+		tex.prev_texgen_codes = 0;
+		tex.texgen_codes = WC3C_TEXGEN_OBJECT |
+				   (WC3C_TEXGEN_OBJECT << 8) |
+				   (WC3C_TEXGEN_OFF << 16) |
+				   (WC3C_TEXGEN_OFF << 24);
+		for (k = 0; k < 16; k++)
+			tex.texgen_planes[k / 4][k % 4] = (float)(k + 1);
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		codes = fn51 = sel = 0;
+		for (k = 0; k < stream.entry_count; k++) {
+			off = stream.entries[k].offset_words;
+			if (words[off] == 0x1d02f010u &&
+			    stream.entries[k].words == 31 &&
+			    words[off + 17] == 0x10839008u &&
+			    words[off + 18] == wc3c_float_bits(1.0f) &&
+			    words[off + 25] == wc3c_float_bits(8.0f) &&
+			    words[off + 26] == 0x10837004u)
+				codes = off + 27;
+			if (words[off] == 0x1c019801u)
+				fn51 = off + 1;
+			if (words[off] == 0x1c01d001u)
+				sel = off + 1;
+		}
+		check(!stream.failed && codes &&
+		      words[codes] == 0xa9u && words[codes + 1] == 0xa9u &&
+		      words[codes + 2] == 0xa8u && words[codes + 3] == 0xa8u,
+		      "object-linear S,T: matrix, 8 plane words (rows S,T), codes (ABI 1.80)");
+		check(fn51 && words[fn51] == 0xa2u,
+		      "the S,T object-linear pair takes register 51's 0xa2");
+		check(sel && words[sel] == 0x21u,
+		      "linear texgen keeps the packed-vertex selector at 0x21");
+
+		/* A live matrix alone: the codes stay 0xa8, register 51 0xa1, the
+		 * matrix goes out as given. */
+		tex.texgen_codes = 0;
+		tex.texture_matrix_live = 1;
+		for (k = 0; k < 16; k++)
+			tex.texture_matrix[k] = (float)k * 0.5f;
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		codes = fn51 = 0;
+		for (k = 0; k < stream.entry_count; k++) {
+			off = stream.entries[k].offset_words;
+			if (words[off] == 0x1d02f010u &&
+			    stream.entries[k].words == 22 &&
+			    words[off + 1] == wc3c_float_bits(0.0f) &&
+			    words[off + 16] == wc3c_float_bits(7.5f) &&
+			    words[off + 17] == 0x10837004u)
+				codes = off + 18;
+			if (words[off] == 0x1c019801u)
+				fn51 = off + 1;
+		}
+		check(!stream.failed && codes &&
+		      words[codes] == 0xa8u && words[codes + 3] == 0xa8u &&
+		      fn51 && words[fn51] == 0xa1u,
+		      "a live texture matrix alone: the matrix, 0xa8 codes, register 51 0xa1");
+
+		/* Its off-transition restores the identity once. */
+		tex.prev_texture_matrix_live = 1;
+		tex.texture_matrix_live = 0;
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		codes = fn51 = 0;
+		for (k = 0; k < stream.entry_count; k++) {
+			off = stream.entries[k].offset_words;
+			if (words[off] == 0x1d02f010u &&
+			    stream.entries[k].words == 22 &&
+			    words[off + 1] == wc3c_float_bits(1.0f) &&
+			    words[off + 2] == 0u)
+				codes = off + 18;
+			if (words[off] == 0x1c019801u)
+				fn51 = off + 1;
+		}
+		check(!stream.failed && codes && fn51 && words[fn51] == 0xa0u,
+		      "the live matrix's off-transition restores the identity and 0xa0");
+		tex.prev_texture_matrix_live = 0;
+
 		/* The normal matrix's vendor word order: row 0, row 1 rotated
 		 * (z, x, y), row 2 -- two vendors. */
 		start = stream.count;

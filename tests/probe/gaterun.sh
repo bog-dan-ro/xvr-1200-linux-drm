@@ -491,6 +491,15 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		# already covers it.  The old opt-in block asserted the
 		# OPPOSITE -- that the draw must fall back -- and failing that
 		# assertion is how the a19 gate caught the flip.
+		# ABI 1.80: the packer's affine map draws the same pixels as the
+		# engine's planes and texture matrix, so glwctexgen must also
+		# show both engine counts.
+		if [ "$probe" = glwctexgen ] &&
+		   ! grep -aqE 'hardware T.L: [1-9][0-9]* draws with object-linear texgen planes and [1-9][0-9]* with a live texture matrix' "$log"; then
+			echo "### GATE FAILED: glwctexgen drew linear texgen / the texture matrix without the engine -- see $log"
+			grep -aE 'object-linear texgen|hardware T.L' "$log" || true
+			exit 1
+		fi
 		# ABI 1.45: the native in-framebuffer copy.  Correct pixels alone
 		# could be a lucky CPU blit of the software shadow -- the exact
 		# bug the feature fixes -- so the copy counter is required, not

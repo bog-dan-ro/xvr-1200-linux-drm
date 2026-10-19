@@ -636,6 +636,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LIT_TEXGEN |
 				  DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE |
 				  DRM_WILDCAT_FEATURE_PROJECTIVE_TEXCOORD |
+				  DRM_WILDCAT_FEATURE_LINEAR_TEXGEN |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -2124,52 +2125,73 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 *
 		 * Only the identity matrix and 0xa8 ("no generation function on
 		 * this coordinate, take it from the vertex") are accepted in
-		 * the two-unit form.  The hardware meaning of 0xa9/0xaa (the
-		 * linear modes) is still not carried by this ABI: they are an
-		 * affine map the client keeps on its own T&L path.
+		 * the two-unit form.
 		 *
 		 * ABI 1.50: a 22-word ONE-UNIT form -- the unit-0 matrix and
 		 * function-code blocks __TC3ValidateTexturing emits when its
-		 * changed-mask gates open (& 0x80300 / & 0x1f300).  The
-		 * matrix is pinned identity; the codes are per-coordinate:
-		 * S,T from {0xa8, 0xab sphere, 0xac normal, 0xad reflection},
-		 * R from {0xa8, 0xac, 0xad} (GL refuses sphere on R), Q 0xa8
-		 * (GL refuses generating it in these modes).  All-0xa8 is the
-		 * off-transition restore.  The plane registers 114..129 are
-		 * never sent: no linear coordinate, so the vendor's own plane
-		 * count is zero.
+		 * changed-mask gates open (& 0x80300 / & 0x1f300).  The codes
+		 * are per-coordinate: S,T from {0xa8, 0xab sphere, 0xac
+		 * normal, 0xad reflection}, R from {0xa8, 0xac, 0xad} (GL
+		 * refuses sphere on R), Q 0xa8 (GL refuses generating it in
+		 * these modes).  All-0xa8 with the identity matrix is the
+		 * off-transition restore.
 		 */
-		if (n == 22 && validation->texture_bound &&
+		/*
+		 * ABI 1.80 (FEATURE_LINEAR_TEXGEN) widens the one-unit form to
+		 * the rest of __TC3ValidateTexturing's unit-0 blocks, in its
+		 * order: the texture matrix with any values (registers 94..109,
+		 * row-major), then -- when a coordinate is GL_OBJECT_LINEAR,
+		 * code 0xa9 -- the plane block {0x10839000 | n, n floats} with
+		 * n = 4 * (highest linear coordinate + 1), rows S, T, R, Q
+		 * (registers 114..129), then the codes.  0xa9 is accepted on
+		 * any coordinate, Q included (GL allows linear generation
+		 * there).  GL_EYE_LINEAR (0xaa) stays refused: an eye plane
+		 * is an object plane once the modelview is folded in, which
+		 * the client does.  A non-identity matrix is live state like
+		 * a code: the vendor's vertex-state mask takes the complex
+		 * class for either ((ef & 0x80600) / (ef & 0x1f000)), so the
+		 * primitive arm holds it to the texgen contract.
+		 */
+		if ((n == 22 || n == 27 || n == 31 || n == 35 || n == 39) &&
+		    validation->texture_bound &&
 		    validation->texture_units == 1) {
+			const u32 planes = n == 22 ? 0u : n - 23u;
+			const u32 codes = 18u + (planes ? planes + 1u : 0u);
+			u32 linear_end = 0;
 			bool live = false;
 
-			for (i = 0; i < 18; i++) {
-				u32 w = wc_cmd_word(cmd, off + i);
-				u32 expect;
-
-				if (i == 0)
-					expect = WC_TC_LOAD_TEXTURE_MATRIX;
-				else if (i < 17)
-					expect = ((i - 1) % 5) ? 0u :
-						 0x3f800000u;
-				else
-					expect = WC_TC_LOAD_TEXGEN_FUNCTIONS;
-				if (w != expect)
-					return -EINVAL;
-			}
-			for (i = 18; i < 22; i++) {
-				u32 w = wc_cmd_word(cmd, off + i);
-				u32 coord = i - 18;
+			if (wc_cmd_word(cmd, off) != WC_TC_LOAD_TEXTURE_MATRIX)
+				return -EINVAL;
+			for (i = 1; i < 17; i++)
+				if (wc_cmd_word(cmd, off + i) !=
+				    (((i - 1) % 5) ? 0u : 0x3f800000u))
+					live = true;
+			if (planes &&
+			    wc_cmd_word(cmd, off + 17) !=
+			    WC_TC_LOAD_TEXGEN_PLANES(planes))
+				return -EINVAL;
+			if (wc_cmd_word(cmd, off + codes - 1) !=
+			    WC_TC_LOAD_TEXGEN_FUNCTIONS)
+				return -EINVAL;
+			for (i = 0; i < 4; i++) {
+				u32 w = wc_cmd_word(cmd, off + codes + i);
 
 				if (w == WC_TC_TEXGEN_OFF)
 					continue;
-				if (coord == 3)
-					return -EINVAL;
-				if (w != 0xacu && w != 0xadu &&
-				    !(w == 0xabu && coord < 2))
-					return -EINVAL;
 				live = true;
+				if (w == WC_TC_TEXGEN_OBJECT_LINEAR) {
+					linear_end = i + 1;
+					continue;
+				}
+				if (i == 3)
+					return -EINVAL;
+				if (w != WC_TC_TEXGEN_NORMAL_MAP &&
+				    w != WC_TC_TEXGEN_REFLECTION_MAP &&
+				    !(w == WC_TC_TEXGEN_SPHERE_MAP && i < 2))
+					return -EINVAL;
 			}
+			if (planes != 4u * linear_end)
+				return -EINVAL;
 			validation->texgen = live;
 			break;
 		}
@@ -2997,9 +3019,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * tables were never measured with it), needs the real
 		 * modelview (the engine's eye vector) and normal matrix, and
 		 * combines with nothing unmeasured: no lighting, fog,
-		 * clipping, multisampling or a second unit.  The accepted
-		 * codes all consume the vertex NORMAL, so the has_normal
-		 * pairing extends to unlit texgen draws.
+		 * clipping, multisampling or a second unit.  The non-linear
+		 * codes consume the vertex NORMAL, so the has_normal pairing
+		 * extends to unlit texgen draws; ABI 1.80's object-linear
+		 * codes and live texture matrix ride the same layout and
+		 * leave the normal words unread.
 		 */
 		/* ABI 1.77: lighting beside texgen, on the complex routine
 		 * with directional lights (the lit arm below). */

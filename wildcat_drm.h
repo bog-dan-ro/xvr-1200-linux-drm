@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	79	/* ABI 1.79: one 2D unit may carry the
+#define DRM_WILDCAT_ABI_MINOR	80	/* ABI 1.80: object-linear texgen planes
+					 * and a live unit-0 texture matrix
+					 * (FEATURE_LINEAR_TEXGEN).
+					 * 1.79: one 2D unit may carry the
 					 * projective (s,t,r,q) four-coordinate
 					 * layout (FEATURE_PROJECTIVE_TEXCOORD).
 					 * 1.78: point smoothing under a
@@ -779,6 +782,19 @@
  * no user clipping or multisampling.  docs/08-command-stream.md section 8.10.4.
  */
 #define DRM_WILDCAT_FEATURE_PROJECTIVE_TEXCOORD		(1ULL << 61)
+/*
+ * ABI 1.80: CMD_STATE_TEXCOORD's one-unit form carries the rest of
+ * __TC3ValidateTexturing@00138dc4's unit-0 blocks, in its order -- the texture
+ * matrix with any values (registers 94..109, row-major), the GL_OBJECT_LINEAR
+ * planes {0x10839000 | n, n floats} (registers 114..129, rows S,T,R,Q, n = 4 *
+ * (highest linear coordinate + 1)) when a coordinate's code is 0xa9, then the
+ * codes, 0xa9 now accepted on any coordinate.  Register 51 is 0xa1 for a live
+ * matrix without generation and 0xa2 for an S,T object-linear pair.  Either
+ * state is a texgen state to the primitive arm: the complex routine and the
+ * normal-carrying layout (the normal words unread).  docs/09-geometry-engine.md
+ * section 9.16.
+ */
+#define DRM_WILDCAT_FEATURE_LINEAR_TEXGEN		(1ULL << 62)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
