@@ -438,13 +438,35 @@ static int quad_same_coords;
  * which is the only value that leaves a projective divide invisible.
  */
 static float coord_t0 = 0.5f, coord_t1 = 0.5f;
+/*
+ * `qvary` (handoff 05 task 2): q = 1 + 2u PER VERTEX -- 1 on the left edge, 3
+ * on the right -- with s = u q and t = 0.5 q, so every vertex's own s/q is u
+ * and t/q is 0.5.  Where the rasterizer divides decides where the half-texture
+ * boundary lands: per vertex (interpolate s/q) puts it at the quad's middle;
+ * per fragment (interpolate s and q, divide each pixel, GL's projective rule)
+ * puts it where 3f / (1 + 2f) = 0.5, a quarter of the way across.
+ */
+static int quad_qvary;
+/*
+ * `qvary1` (ABI 1.79): the same varying-q quad with ONE unit bound -- the
+ * vendor's own state for glTexCoord4 on one 2D unit
+ * (__TCCheckForIVAModeTransition@001b71ac sets the four-component texcoord
+ * field; the routine stays the state's).  WC3D_QEXEC picks the routine: 0x10
+ * (default) or the culling 0x1b; the packed selector is 0x1b either way.
+ * Measured per fragment on both 0x10 and the complex 0x20 before the ABI took
+ * the ordinary routines only.
+ */
+static int quad_one_unit_q;
+static uint32_t one_unit_q_exec = 0x10u;
 
 static void put_vertex(float *v, float u, float t, float x, float y)
 {
-	v[0] = u;			/* s0: horizontal */
-	v[1] = coord_t0;		/* t0 */
+	const float q = quad_qvary ? 1.0f + 2.0f * u : coord_t1;
+
+	v[0] = quad_qvary ? u * q : u;	/* s0: horizontal */
+	v[1] = quad_qvary ? 0.5f * q : coord_t0;	/* t0 */
 	v[2] = quad_same_coords ? u : t;	/* s1: vertical */
-	v[3] = coord_t1;		/* t1 */
+	v[3] = q;			/* t1 */
 	v[4] = 1.0f;			/* r */
 	v[5] = 1.0f;			/* g */
 	v[6] = 1.0f;			/* b */
@@ -476,6 +498,9 @@ static void emit_quad(void)
 
 	if (attr_stream)
 		wc3c_emit_triangles_attr(&stream, v, 6, 0);
+	else if (quad_one_unit_q)
+		wc3c_emit_triangles_iva(&stream, v, 6, WC3C_ST2_FLOATS_PER_VERTEX,
+					WC_TC_IVA_ST2_XYZ, one_unit_q_exec);
 	else
 		wc3c_emit_triangles_st2(&stream, v, 6);
 }
@@ -1261,10 +1286,11 @@ static int run_gate(const char *title)
 	{
 		const struct wc3c_fragment_state frag = {
 			.texture = 0x00060000u,
-			.texture_units = 2u,
+			.texture_units = quad_one_unit_q ? 1u : 2u,
 		};
 
-		wc3c_emit_texture_state_units(&stream, &tex0, &tex1,
+		wc3c_emit_texture_state_units(&stream, &tex0,
+					      quad_one_unit_q ? NULL : &tex1,
 					      frag_block ? &frag : NULL, NULL);
 		/* LAST among the state blocks, as wildcat_cs_begin emits it and
 		 * as the kernel's "next entry must be VMODES" arming requires. */
@@ -1400,6 +1426,26 @@ static int run_gate(const char *title)
 		return left_ok && right_ok ? 0 : 1;
 	}
 
+	if (quad_qvary) {
+		unsigned k = 0, i;
+
+		for (i = 1; i < PROFILE_N; i++)
+			if (profile_row[i] != profile_row[i - 1]) {
+				k = i;
+				break;
+			}
+		left_ok = transitions(profile_row) == 1;
+		check(left_ok, "q varying 1 -> 3: one half-texture transition");
+		/* sample i sits at (i + 0.5) / 12: a boundary at 1/4 (or 3/4
+		 * mirrored) falls between samples 2 and 3 (8 and 9), the middle
+		 * between 5 and 6. */
+		printf("  transition before sample %u of %u: %s\n", k, PROFILE_N,
+		       k == 3 || k == 9 ? "PER FRAGMENT (GL's projective rule)" :
+		       k == 6 ? "PER VERTEX (s/q interpolated)" : "neither");
+		check(left_ok && (k == 3 || k == 9),
+		      "the divide by q is per fragment");
+		return left_ok && (k == 3 || k == 9) ? 0 : 1;
+	}
 	{
 		unsigned expect = coord_t1 == 1.0f ? 1u : 3u;
 
@@ -1517,6 +1563,22 @@ int main(int argc, char **argv)
 		coord_t1 = 1.0f;
 		ret |= run_gate("two units, four packed floats, q = 1.0");
 		coord_t1 = 0.5f;
+	}
+	if (which && !strcmp(which, "qvary")) {
+		quad_qvary = 1;
+		ret |= run_gate("projective q varying across the quad");
+		quad_qvary = 0;
+	}
+	if (which && !strcmp(which, "qvary1")) {
+		const char *e = getenv("WC3D_QEXEC");
+
+		if (e)
+			one_unit_q_exec = (uint32_t)strtoul(e, NULL, 0);
+		quad_qvary = 1;
+		quad_one_unit_q = 1;
+		ret |= run_gate("projective q varying, ONE unit");
+		quad_one_unit_q = 0;
+		quad_qvary = 0;
 	}
 	if (which && !strcmp(which, "same")) {
 		quad_same_coords = 1;

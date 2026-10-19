@@ -303,6 +303,12 @@ group_multitex() {
 	# halves, so the gate reports which survived instead of assuming which face
 	# is front.
 	probe wc3dmultitex_cull  180 ./probe/wc3dmultitex "$NODE" cull
+	# The projective divide happens per FRAGMENT: q varying 1 -> 3 across a
+	# quad puts the half-texture boundary a quarter of the way across, not
+	# in the middle.  Two units bound (qvary) and ABI 1.79's one unit
+	# (qvary1, the layout Mesa sends for glTexCoord4).
+	probe wc3dmultitex_qvary  120 ./probe/wc3dmultitex "$NODE" qvary
+	probe wc3dmultitex_qvary1 120 ./probe/wc3dmultitex "$NODE" qvary1
 }
 
 group_fb() {

@@ -31,6 +31,11 @@
  *   multifog   the multidraw under linear fog, f = 0.5 at the quads
  *   restart    GL_NV_primitive_restart: three fans in one glDrawElements
  *   instanced  GL_ARB_draw_instanced: three additive copies of one quad
+ *   proj4      glTexCoord4f with q 1 on the left edge, 3 on the right, s = u q:
+ *              GL divides per fragment, so s/q = 3f / (1 + 2f) crosses the
+ *              2x2 texture's column boundary at f = 0.25, not 0.5; read at
+ *              f = 0.2 (red) and f = 0.3 (green -- red if divided per vertex)
+ *   projmat    the same q from a projective texture matrix on (u, t)
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwcarrays glwcarrays.c -lGL -lX11
@@ -50,7 +55,7 @@
 #endif
 
 #define TOL	6
-#define COLS	5
+#define COLS	6
 #define ROWS	3
 
 typedef void (*multidraw_fn)(GLenum, const GLint *, const GLsizei *, GLsizei);
@@ -155,7 +160,7 @@ int main(void)
 	static const char *const names[] = {
 		"short3", "int2", "double3", "uscolor", "bcolor", "stex",
 		"bnormal", "vec4w1", "vec4w2", "multidraw", "immediate",
-		"multifog", "restart", "instanced"
+		"multifog", "restart", "instanced", "proj4", "projmat"
 	};
 	const unsigned narms = sizeof(names) / sizeof(names[0]);
 	static const unsigned char texels[16] = {
@@ -521,6 +526,50 @@ int main(void)
 					  (unsigned)(255.0f * col[k][2] + 0.5f),
 					  what);
 			}
+		} else if (!strcmp(n, "proj4") || !strcmp(n, "projmat")) {
+			/* Texels: (0,0) red, (1,0) green; row 0 by t/q 0.25. */
+			const int mat = n[4] == 'm';
+			static const GLfloat tm[16] = {
+				3.0f, 0.5f, 0.0f, 2.0f,
+				0.0f, 0.0f, 0.0f, 0.0f,
+				0.0f, 0.0f, 1.0f, 0.0f,
+				0.0f, 0.25f, 0.0f, 1.0f
+			};
+			const float xs[4] = { cx - h, cx + h, cx + h, cx - h };
+			const float ys[4] = { cy - h, cy - h, cy + h, cy + h };
+			const float us[4] = { 0.0f, 1.0f, 1.0f, 0.0f };
+			unsigned k;
+
+			glEnable(GL_TEXTURE_2D);
+			if (mat) {
+				glMatrixMode(GL_TEXTURE);
+				glLoadMatrixf(tm);
+				glMatrixMode(GL_MODELVIEW);
+			}
+			glBegin(GL_QUADS);
+			for (k = 0; k < 4; k++) {
+				const float q = 1.0f + 2.0f * us[k];
+
+				if (mat)
+					glTexCoord2f(us[k], 0.0f);
+				else
+					glTexCoord4f(us[k] * q, 0.25f * q, 0.0f, q);
+				glVertex2f(xs[k], ys[k]);
+			}
+			glEnd();
+			if (mat) {
+				glMatrixMode(GL_TEXTURE);
+				glLoadIdentity();
+				glMatrixMode(GL_MODELVIEW);
+			}
+			expect_at(cx - h + 2.0f * h * 0.2f, cy, 255, 0, 0,
+				  mat ? "projective texture matrix, f = 0.2: s/q 0.43" :
+				  "glTexCoord4f, f = 0.2: s/q 0.43");
+			expect_at(cx - h + 2.0f * h * 0.3f, cy, 0, 255, 0,
+				  mat ? "projective texture matrix, f = 0.3: s/q 0.56 "
+					"(per-fragment divide)" :
+				  "glTexCoord4f, f = 0.3: s/q 0.56 (per-fragment "
+				  "divide)");
 		} else if (!strcmp(n, "instanced")) {
 			float v[8];
 

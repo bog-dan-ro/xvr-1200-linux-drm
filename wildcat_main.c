@@ -635,6 +635,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LIGHTS_32 |
 				  DRM_WILDCAT_FEATURE_LIT_TEXGEN |
 				  DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE |
+				  DRM_WILDCAT_FEATURE_PROJECTIVE_TEXCOORD |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -3415,7 +3416,24 @@ ngon_count:
 			     * ABI 1.50: the unlit texgen form is the same
 			     * layout -- generated words are dummies. */
 			    !((lit || validation->texgen) && has_normal &&
-			      texcoords == 3u && expected_texcoords == 2u))
+			      texcoords == 3u && expected_texcoords == 2u) &&
+			    /*
+			     * ABI 1.79: one 2D unit may carry the projective
+			     * (s, t, r, q) of the four-coordinate layout, on
+			     * the ordinary routine and selector -- the vendor's
+			     * glTexCoord4 vertex (__TCCheckForIVAModeTransition
+			     * @001b71ac sets the four-component texcoord field
+			     * and leaves the routine to the state).  The
+			     * rasterizer divides by q per fragment (wc3dmultitex
+			     * qvary1).  Unlit, unfogged triangle lists only.
+			     */
+			    !(texcoords == 4u && expected_texcoords == 2u &&
+			      !lit && !validation->texgen && !has_normal &&
+			      !validation->fog &&
+			      validation->clip_mode != 0xe4u &&
+			      !(validation->msaa_visual &&
+				validation->multisample_enabled) &&
+			      e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 				return -EINVAL;
 			/*
 			 * ABI 1.24: two units also require the four register
@@ -3451,7 +3469,10 @@ ngon_count:
 		    (lit ? ((validation->texture_bound || validation->fog) ?
 			    0x1du : 0x1cu) :
 		     texcoords >= 3 ? 0x21 :
-		     (texcoords || validation->fog) ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL))
+		     (texcoords || validation->fog) ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL) &&
+		    /* ABI 1.79: the one-unit projective layout keeps 0x1b */
+		    !(texcoords == 4u && validation->texture_units == 1 &&
+		      validation->vertex_selector == WC_TC_EXEC_CULL_TEX))
 			return -EINVAL;
 		/*
 		 * Register 45 is the vertex-output selector.  Every state block starts
@@ -3499,7 +3520,10 @@ ngon_count:
 		     !((lit || validation->texgen) && has_normal &&
 		       texcoords == 3u &&
 		       stride == validation->vertex_stride +
-				 (validation->texture_bound ? 4u : 6u))))
+				 (validation->texture_bound ? 4u : 6u)) &&
+		     /* ABI 1.79: q and r beside a 2D unit's (s, t) */
+		     !(texcoords == 4u && validation->texture_units == 1 &&
+		       stride == validation->vertex_stride + 2u)))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR: {

@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	78	/* ABI 1.78: point smoothing under a
+#define DRM_WILDCAT_ABI_MINOR	79	/* ABI 1.79: one 2D unit may carry the
+					 * projective (s,t,r,q) four-coordinate
+					 * layout (FEATURE_PROJECTIVE_TEXCOORD).
+					 * 1.78: point smoothing under a
 					 * GL_POINT polygon face
 					 * (FEATURE_SMOOTH_POINT_FACE).
 					 * 1.77: lighting beside texgen
@@ -767,6 +770,15 @@
  * bit 0x40).  docs/09-geometry-engine.md section 9.8.6.
  */
 #define DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE		(1ULL << 60)
+/*
+ * ABI 1.79: with one 2D unit a triangle list may carry the four-coordinate
+ * packed layout (IVA 0x70023400 / 0x70024400, s t r q before the colour) on
+ * the ordinary routine 0x10 / 0x1b and selector 0x1b -- the vendor's
+ * glTexCoord4 vertex.  The rasterizer divides by q per fragment (GL's
+ * projective rule), measured with q varying across a quad.  Unlit, unfogged,
+ * no user clipping or multisampling.  docs/08-command-stream.md section 8.10.4.
+ */
+#define DRM_WILDCAT_FEATURE_PROJECTIVE_TEXCOORD		(1ULL << 61)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

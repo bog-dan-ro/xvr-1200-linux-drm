@@ -733,12 +733,13 @@ if [ -x /root/wildcat/probe/glwcarrays ]; then
 	   ! grep -aq ' 0 dropped for an undecodable vertex format' "$alog" ||
 	   ! grep -aqE 'fell back [0-9]+ x: a four-component position whose w is not 1' "$alog" ||
 	   [ "$(grep -ac 'fell back [0-9]* x:' "$alog")" != 1 ] ||
+	   ! grep -aqE 'projective texture coordinates: [1-9][0-9]* vertices with q != 1 sent as' "$alog" ||
 	   grep -aq 'diverted to softpipe:.*fog=[1-9]' "$alog"; then
 		echo "### GATE FAILED: glwcarrays passed without the expected native statistics -- see $alog"
 		grep -aE 'wildcat: hardware T.L|fell back|multi-draw|diverted to softpipe' "$alog" || true
 		exit 1
 	fi
-	grep -aE 'multi-draw|^== PASS' "$alog"
+	grep -aE 'multi-draw|divided per fragment|^== PASS' "$alog"
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcarrays is absent (make probe-deploy)"
 fi
@@ -762,6 +763,7 @@ if [ -x /root/wildcat/probe/glwclstipple ]; then
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwclstipple is absent (make probe-deploy)"
 fi
+
 
 # Explicit offscreen colour targets share the modeset's device-global depth
 # store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
