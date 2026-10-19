@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	74	/* ABI 1.74: fog beside lighting on the
+#define DRM_WILDCAT_ABI_MINOR	75	/* ABI 1.75: GL_FLAT on the Cougar
+					 * (FEATURE_FLAT_SHADE) -- geometry-mode
+					 * bit 0 in the texture and fragment frames.
+					 * 1.74: fog beside lighting on the
 					 * geometry engine (FEATURE_LIT_FOG) -- a
 					 * lit primitive may carry the fog frame,
 					 * the modelview and the lit light function.
@@ -715,6 +718,18 @@
  * target, user clipping and multisampling stay refused beside lighting.
  */
 #define DRM_WILDCAT_FEATURE_LIT_FOG			(1ULL << 56)
+/*
+ * ABI 1.75: geometry-mode bit 0 (WC_CG_GEOMETRY_MODE_FLAT) may be set in the
+ * texture and fragment frames.  It is the vendor's GL_FLAT:
+ * __C3ValidateSystem@00102964 ORs it into dwTcGeometryMode when the shade
+ * model is GL_FLAT and clears it otherwise, and the frame it sends is the
+ * 0x61000001 record both frames carry.  The bit only chooses which corner's
+ * colour the Cougar spreads over a primitive; it cannot move a pixel outside
+ * the rectangle the rest of the frame already confines it to.  The depth-only
+ * frame keeps it closed (no client sends that frame with a shade model).
+ * docs/09-geometry-engine.md section 9.10.7.
+ */
+#define DRM_WILDCAT_FEATURE_FLAT_SHADE			(1ULL << 57)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

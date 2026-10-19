@@ -459,6 +459,15 @@ struct wc3c_fragment_state {
 	 * refuses any subset of the four.
 	 */
 	int separate_specular;
+	/*
+	 * ABI 1.75: GL_FLAT on the Cougar.  Both emitters OR geometry-mode bit 0
+	 * into the word they send, as __C3ValidateSystem does for shade model
+	 * GL_FLAT; the clip-output row is the raster state's business
+	 * (wc3c_clip_output_function_units).  The Cougar then colours each
+	 * triangle from one fixed corner (docs/09-geometry-engine.md section
+	 * 9.10.7), so the caller orders the corners.
+	 */
+	int flat_shade;
 	uint32_t depth_func;
 	uint32_t alpha_func;
 	uint32_t alpha_ref;
@@ -2846,6 +2855,8 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 					     state->texture_units ?
 						state->texture_units :
 						(state->texture ? 1u : 0u));
+	if (state->flat_shade)
+		geometry_mode |= WC_CG_GEOMETRY_MODE_FLAT;
 	if (state->separate_specular && state->texture) {
 		/* ABI 1.52: the Cougar and Tomcat halves of separate specular,
 		 * both shared registers, both OR'd the way fog's are. */
@@ -3278,6 +3289,10 @@ wc3c_emit_texture_state_units(
 					     wc3c_fragment_needs_alpha(frag),
 					     texture_bits, units);
 	clip_output = wc3c_clip_output_function_units(raster, enabled, units);
+	/* ABI 1.75: the same GL_FLAT bit the fragment block sends -- one
+	 * register, written by both. */
+	if (frag && frag->flat_shade)
+		geometry_mode |= WC_CG_GEOMETRY_MODE_FLAT;
 	if (frag && frag->separate_specular && enabled && units == 1u) {
 		/* ABI 1.52: separate specular -- geometry mode bit 0x40000,
 		 * vertex mode bit 0x100000, and the clip-output row with the

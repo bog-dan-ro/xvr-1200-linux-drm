@@ -25,6 +25,8 @@
 #                 glwcfcalpha, glwcpushback, glwcpacked,
 #                 glwcclamp                                hardware PIXEL gates
 #   4g X up    -> glwcquads twice: native quads against triangle lists
+#   4h X up    -> glwcflat twice: GL_FLAT by default, then every arm on the
+#                 Cougar flat bit (WILDCAT_HW_FLAT=2)
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
@@ -623,6 +625,38 @@ if [ -x /root/wildcat/probe/glwcquads ]; then
 	echo "== PASS: native quads match the triangle lists region for region =="
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcquads is absent (make probe-deploy)"
+fi
+
+# ABI 1.75: GL_FLAT on the Cougar (geometry-mode bit 0).  The default run puts
+# the lit arms on the bit and the unlit ones on provoking-vertex replication;
+# WILDCAT_HW_FLAT=2 puts every arm on the bit, which is the only run that
+# exercises the bit under a clip, a texture and fog.  Both must be pixel-exact
+# to GL's rule AND wholly native: the draw module draws GL_FLAT correctly too,
+# so a fallback would pass the pixels.
+if [ -x /root/wildcat/probe/glwcflat ]; then
+	for fm in 1 2; do
+		echo
+		echo "### glwcflat (X up, WILDCAT_HW_FLAT=$fm)"
+		flog=/tmp/gate_glwcflat_m${fm}_$TAG.log
+		/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+			WILDCAT_HW_FLAT=$fm DISPLAY=:1 /root/wildcat/probe/glwcflat \
+			>"$flog" 2>&1 || true
+		if ! grep -aq "^== PASS" "$flog"; then
+			echo "### GATE FAILED: glwcflat WILDCAT_HW_FLAT=$fm -- see $flog"
+			grep -a "FAIL" "$flog" | head -20 || true
+			exit 1
+		fi
+		if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$flog" ||
+		   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$flog" ||
+		   ! grep -aqE 'geometry engine, 0 fell back to the draw module' "$flog"; then
+			echo "### GATE FAILED: glwcflat WILDCAT_HW_FLAT=$fm passed without clean native statistics -- see $flog"
+			grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|wildcat: diverted to softpipe:' "$flog" || true
+			exit 1
+		fi
+		grep -a "^== PASS" "$flog"
+	done
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcflat is absent (make probe-deploy)"
 fi
 
 # Explicit offscreen colour targets share the modeset's device-global depth

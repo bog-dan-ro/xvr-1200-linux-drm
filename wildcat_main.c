@@ -631,6 +631,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR |
 				  DRM_WILDCAT_FEATURE_TWO_UNIT_FOG |
 				  DRM_WILDCAT_FEATURE_LIT_FOG |
+				  DRM_WILDCAT_FEATURE_FLAT_SHADE |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -2082,8 +2083,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * rasterisation.
 		 */
 		/* ABI 1.52: bit 0x40000 is separate specular's Cougar half
-		 * (__C3ValidateSystem, textured only). */
-		if ((geometry_mode & ~0x0e940000u) !=
+		 * (__C3ValidateSystem, textured only).  ABI 1.75: bit 0 is
+		 * GL_FLAT (WC_CG_GEOMETRY_MODE_FLAT), free in either form. */
+		if ((geometry_mode & ~0x0e940001u) !=
 		    (texture ? (WC_CG_GEOMETRY_MODE_BASE | WC_CG_GEOMETRY_MODE_TEXTURING) : WC_CG_GEOMETRY_MODE_BASE) ||
 		    ((geometry_mode & 0x00040000u) && !texture))
 			return -EINVAL;
@@ -2503,8 +2505,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * Bit 28, GL_DITHER, stays CLOSED: its vendor producer is dead
 		 * code (bClearRequestFlag4 has one writer, a store of 0), so the
 		 * bit is unproven and a client must not be able to set it.
+		 * ABI 1.75 opens bit 0, GL_FLAT (WC_CG_GEOMETRY_MODE_FLAT).
 		 */
-		if ((geometry_mode & ~0x0f9c0000u) !=
+		if ((geometry_mode & ~0x0f9c0001u) !=
 		    (validation->texture_bound ? (WC_CG_GEOMETRY_MODE_BASE | WC_CG_GEOMETRY_MODE_TEXTURING) : WC_CG_GEOMETRY_MODE_BASE) ||
 		    ((geometry_mode & 0x00040000u) &&
 		     !validation->texture_bound) ||

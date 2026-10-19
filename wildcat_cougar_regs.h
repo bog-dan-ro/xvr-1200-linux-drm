@@ -502,6 +502,7 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
  * producers: __C3ValidateTexturing@001037d6 for the texturing bit).
  */
 #define WC_CG_GEOMETRY_MODE_BASE	0x80201000u
+#define WC_CG_GEOMETRY_MODE_FLAT	0x00000001u	/* GL_FLAT: __C3ValidateSystem@00102b5f, shade model == 0x1d00 */
 #define WC_CG_GEOMETRY_MODE_TEXTURING	0x00020000u
 #define WC_CG_GEOMETRY_MODE_FOG		0x00080000u	/* the vendor rewrites the context copy as (old & 0xff00ffff) | 0x00080000 */
 #define WC_CG_GEOMETRY_MODE_SCISSOR	0x00100000u	/* as wc3c_geometry_mode drives it for the vendor's 0x600000 scissor branch */
