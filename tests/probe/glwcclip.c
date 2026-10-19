@@ -34,6 +34,15 @@
  *             carried for fog, ABI 1.32; the plane and fog must agree)
  *   twoplane  two planes, x >= TX and y <= 0 -- only the lower-right quadrant
  *             of the cut survives
+ *   after     (opt-in, not in the default run) the plain arm's clipped quad,
+ *             then the plane disabled and a GL_LINES line and a GL_POINTS
+ *             point drawn across the clipped-away half.  Points and lines go
+ *             through the draw module, which has already clipped them, so the
+ *             engine's user-clip state the quad left behind must not follow
+ *             them there (the clip routine takes triangles only, so a stale
+ *             one refuses the whole batch).  Opt-in because those two draws
+ *             are draw-module draws by design, and the default run's gate
+ *             forbids any.
  *
  * Refuses to report unless GL_RENDERER says the native path is installed, and
  * the gate additionally forbids the clip-plane divert counter, so a correct
@@ -97,6 +106,7 @@ int main(void)
 	Window win;
 	const char *renderer, *arm;
 	unsigned W, H, arm_index, arm_first = 0, arm_end = 3, cut, i;
+	int after = 0;
 	int native;
 
 	arm = getenv("GLWCCLIP_ARM");
@@ -108,9 +118,12 @@ int main(void)
 			arm_end = 2;
 		} else if (!strcmp(arm, "twoplane"))
 			arm_first = 2;
-		else {
-			fprintf(stderr, "GLWCCLIP_ARM must be plain, fogged or "
-					"twoplane\n");
+		else if (!strcmp(arm, "after")) {
+			after = 1;
+			arm_end = 1;
+		} else {
+			fprintf(stderr, "GLWCCLIP_ARM must be plain, fogged, "
+					"twoplane or after\n");
 			return 2;
 		}
 	}
@@ -257,6 +270,43 @@ int main(void)
 		}
 		for (i = 0; i < 2; i++)
 			glDisable(GL_CLIP_PLANE0 + i);
+		if (after) {
+			/*
+			 * Window column c / row r at their pixel centres, as eye
+			 * coordinates at distance D (x_ndc = x_eye / D).
+			 */
+			const float lx = (2.0f * ((float)(W / 8) + 0.5f) /
+					  (float)W - 1.0f) * D;
+			const float ly = (2.0f * ((float)(H * 5 / 8) + 0.5f) /
+					  (float)H - 1.0f) * D;
+			const float py = (2.0f * ((float)(H * 3 / 8) + 0.5f) /
+					  (float)H - 1.0f) * D;
+
+			glLoadIdentity();
+			glTranslatef(0.0f, 0.0f, -D);
+			glColor3f(1.0f, 1.0f, 0.0f);
+			glBegin(GL_LINES);
+			glVertex3f(-0.95f * D, ly, 0.0f);
+			glVertex3f(0.95f * D, ly, 0.0f);
+			glEnd();
+			glPointSize(5.0f);
+			glBegin(GL_POINTS);
+			glVertex3f(lx, py, 0.0f);
+			glEnd();
+			glPointSize(1.0f);
+			glFinish();
+			read_px(W / 8, H * 5 / 8, px);
+			snprintf(label, sizeof(label),
+				 "unclipped GL_LINES after the clipped quad, x=%u "
+				 "(in the clipped half) is drawn: %u/%u/%u", W / 8,
+				 px[0], px[1], px[2]);
+			check(near_rgb(px, 255, 255, 0), label);
+			read_px(W / 8, H * 3 / 8, px);
+			snprintf(label, sizeof(label),
+				 "unclipped GL_POINTS after the clipped quad, x=%u is "
+				 "drawn: %u/%u/%u", W / 8, px[0], px[1], px[2]);
+			check(near_rgb(px, 255, 255, 0), label);
+		}
 		glXSwapBuffers(dpy, win);
 	}
 

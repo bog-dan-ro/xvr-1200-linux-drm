@@ -764,6 +764,24 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwclstipple is absent (make probe-deploy)"
 fi
 
+# Points and lines drawn right after a clipped engine draw.  They go through
+# the draw module, which has already clipped them, so the engine's user-clip
+# state must not follow them there (its routine takes triangles only, and a
+# stale one refused the whole batch).  Pixels only: those two draws are
+# draw-module draws by design, which the default glwcclip run forbids.
+if [ -x /root/wildcat/probe/glwcclip ]; then
+	echo
+	echo "### glwcclip after (X up, points and lines after a clipped draw)"
+	clog=/tmp/gate_glwcclip_after_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		GLWCCLIP_ARM=after /root/wildcat/probe/glwcclip >"$clog" 2>&1 || true
+	if ! grep -aq "^== PASS" "$clog"; then
+		echo "### GATE FAILED: glwcclip after -- see $clog"
+		grep -aE "^  \[FAIL\]" "$clog" | head -20
+		exit 1
+	fi
+	grep -aE 'unclipped GL_|^== PASS' "$clog"
+fi
 
 # Explicit offscreen colour targets share the modeset's device-global depth
 # store.  Exercise both Z24 and packed Z24S8, and both the game's depth-only
