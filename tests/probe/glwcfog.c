@@ -33,9 +33,10 @@
  * Run it BOTH ways -- WILDCAT_FOG=1 is the hardware, WILDCAT_FOG=0 diverts to
  * softpipe and is the reference arm.  GLWCFOG_ARM=untextured, textured,
  * textured-varying, tex3d, texcube, twounit, lit, littex, litpos, litcull,
- * litrot, littwo, texturedrgb, littexrgb, twounitcull, tex3dcull or
- * littwotexcull selects one diagnostic arm; the gate leaves it unset and
- * always covers all seventeen.
+ * litrot, littwo, texturedrgb, littexrgb, twounitcull, tex3dcull,
+ * littwotexcull, exp, exp2, texexp2, litexp or twounitexp2 selects one
+ * diagnostic arm; the gate leaves it unset and always covers all
+ * twenty-two.
  *
  * The LIT arms (ABI 1.74) fog a lit quad on the geometry engine.  The vendor
  * fogs every lighting class on the engine; this driver used to divert any lit
@@ -86,6 +87,14 @@
  *            arms A/B: WILDCAT_CULL_BASE_LEGACY=1 sends the old
  *            texture-keyed 0xc5, the default the vendor's 0xc4 for any lit
  *            or fogged face -- measured identical.
+ *   exp / exp2 / texexp2 / litexp / twounitexp2  GL_EXP (density 0.04) and
+ *            GL_EXP2 (density 0.03) over the untextured, textured, lit and
+ *            two-unit programs.  st/mesa lowers both to an EX2 of the
+ *            density-scaled |fogc| (st_nir_lower_fog.c); the engine has
+ *            the vendor's two exponential ramps, __CGFogTableExp and
+ *            __CGFogTableExp2, behind scales 65536/6 and 65536/2.5 times
+ *            the density.  Expected: f = e^-(density d) and
+ *            e^-(density d)^2.
  * All four must run natively: gaterun.sh forbids the fog divert counters.
  *
  * The tex3d and texcube arms widen that: fog with one
@@ -166,6 +175,30 @@ static float expected_factor(float d)
 	return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
 }
 
+/*
+ * The exponential arms' densities, chosen so the eight probe distances
+ * spread across each curve and stay inside the engine's ramp domains
+ * (density * z in [0, 6] for GL_EXP and [0, 2.5] for GL_EXP2,
+ * docs/09-geometry-engine.md section 9.15.2): EXP at 0.04 runs
+ * f = 0.82 .. 0.04, EXP2 at 0.03 runs f = 0.98 .. 0.003.
+ */
+#define FOG_DENSITY_EXP		0.04f
+#define FOG_DENSITY_EXP2	0.03f
+
+/* GL_EXP and GL_EXP2, straight out of the GL specification. */
+static float expected_factor_mode(GLenum mode, float d)
+{
+	float k;
+
+	if (mode == GL_EXP)
+		return expf(-FOG_DENSITY_EXP * d);
+	if (mode == GL_EXP2) {
+		k = FOG_DENSITY_EXP2 * d;
+		return expf(-k * k);
+	}
+	return expected_factor(d);
+}
+
 int main(void)
 {
 	static int attribs[] = {
@@ -191,7 +224,7 @@ int main(void)
 	GLuint texture, texture1, texture_rgb;
 	const char *arm;
 	GLuint texture3d, texturecube;
-	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 17;
+	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 22;
 	int native, nofog;
 	void (*tex_image_3d)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei,
 			     GLint, GLenum, GLenum, const void *);
@@ -245,15 +278,31 @@ int main(void)
 		} else if (!strcmp(arm, "tex3dcull")) {
 			arm_first = 15;
 			arm_end = 16;
-		} else if (!strcmp(arm, "littwotexcull"))
+		} else if (!strcmp(arm, "littwotexcull")) {
 			arm_first = 16;
+			arm_end = 17;
+		} else if (!strcmp(arm, "exp")) {
+			arm_first = 17;
+			arm_end = 18;
+		} else if (!strcmp(arm, "exp2")) {
+			arm_first = 18;
+			arm_end = 19;
+		} else if (!strcmp(arm, "texexp2")) {
+			arm_first = 19;
+			arm_end = 20;
+		} else if (!strcmp(arm, "litexp")) {
+			arm_first = 20;
+			arm_end = 21;
+		} else if (!strcmp(arm, "twounitexp2"))
+			arm_first = 21;
 		else {
 			fprintf(stderr,
 				"GLWCFOG_ARM must be untextured, textured, "
 				"textured-varying, tex3d, texcube, twounit, "
 				"lit, littex, litpos, litcull, litrot, "
 				"littwo, texturedrgb, littexrgb, twounitcull, "
-				"tex3dcull or littwotexcull\n");
+				"tex3dcull, littwotexcull, exp, exp2, texexp2, "
+				"litexp or twounitexp2\n");
 			return 2;
 		}
 	}
@@ -301,6 +350,19 @@ int main(void)
 	 * softpipe and would "pass" while proving nothing about the hardware.
 	 */
 	native = renderer && strstr(renderer, "native draw submission") != NULL;
+	/*
+	 * GLWCFOG_ANY_RENDERER=1 runs the arms on whatever renderer is
+	 * installed -- the softpipe bootstrap (WILDCAT_NATIVE=0) as GL's own
+	 * reference, or to dump the fragment programs with SOFTPIPE_DEBUG=fs
+	 * without touching the engine.  The verdict then says nothing about
+	 * the hardware.
+	 */
+	if (!native && getenv("GLWCFOG_ANY_RENDERER") &&
+	    *getenv("GLWCFOG_ANY_RENDERER") == '1') {
+		printf("GLWCFOG_ANY_RENDERER: measuring %s, NOT the hardware\n",
+		       renderer ? renderer : "(null)");
+		native = 1;
+	}
 	check(native, "the native draw path is installed");
 	if (!native) {
 		printf("== FAIL: not measuring the hardware; "
@@ -426,10 +488,17 @@ int main(void)
 		const int tex3dcull = arm_index == 15;
 		const int littwotexcull = arm_index == 16;
 		const int cullarm = twounitcull || tex3dcull || littwotexcull;
+		const int texexp2 = arm_index == 19;
+		const int litexp = arm_index == 20;
+		const int twounitexp2 = arm_index == 21;
+		/* The fog mode this arm runs: LINEAR unless an exponential arm. */
+		const GLenum fog_mode = (arm_index == 17 || litexp) ? GL_EXP :
+					(arm_index == 18 || texexp2 ||
+					 twounitexp2) ? GL_EXP2 : GL_LINEAR;
 		const int texturedrgb = arm_index == 12;
 		const int littexrgb = arm_index == 13;
 		const int lit = (arm_index >= 6 && arm_index <= 11) || littexrgb ||
-				littwotexcull;
+				littwotexcull || litexp;
 		const int littex = arm_index == 7 || littexrgb || littwotexcull;
 		const int litpos = arm_index == 8;
 		const int litcull = arm_index == 9;
@@ -437,11 +506,12 @@ int main(void)
 		const int littwo = arm_index == 11 || littwotexcull;
 		const int rgbtex = texturedrgb || littexrgb;
 		const int textured = (arm_index >= 1 && arm_index <= 5) || littex ||
-				     texturedrgb || twounitcull || tex3dcull;
+				     texturedrgb || twounitcull || tex3dcull ||
+				     texexp2 || twounitexp2;
 		const int varying_color = arm_index == 2;
 		const int tex3d = arm_index == 3 || tex3dcull;
 		const int texcube = arm_index == 4;
-		const int twounit = arm_index == 5 || twounitcull;
+		const int twounit = arm_index == 5 || twounitcull || twounitexp2;
 		/* The unlit base; the lit arms compute theirs per probe below. */
 		const unsigned base[3] = {
 			textured ? 224u : 255u,
@@ -456,6 +526,16 @@ int main(void)
 		};
 
 		printf("\n-- %s fog arm --\n",
+		       twounitexp2 ?
+			"GL_EXP2, TWO 2D units" :
+		       litexp ?
+			"GL_EXP, LIT, one directional light, untextured" :
+		       texexp2 ?
+			"GL_EXP2, single 2D textured, constant colour" :
+		       fog_mode == GL_EXP2 ?
+			"GL_EXP2, untextured, constant colour" :
+		       fog_mode == GL_EXP ?
+			"GL_EXP, untextured, constant colour" :
 		       littwotexcull ?
 			"LIT, two lights, RGBA textured, CULLED (routine 0x22 + the discard pair)" :
 		       tex3dcull ?
@@ -514,6 +594,9 @@ int main(void)
 			check(0, "3D arm skipped: no glTexImage3D");
 			continue;
 		}
+		glFogi(GL_FOG_MODE, (GLint)fog_mode);
+		glFogf(GL_FOG_DENSITY, fog_mode == GL_EXP ? FOG_DENSITY_EXP :
+				       FOG_DENSITY_EXP2);
 		/*
 		 * ABI 1.74: the lighting state of the lit arms.  The light
 		 * position is set under the identity modelview so GL stores it
@@ -690,7 +773,7 @@ int main(void)
 					continue;
 				}
 
-				factor = nofog ? 1.0f : expected_factor(d);
+				factor = nofog ? 1.0f : expected_factor_mode(fog_mode, d);
 				for (c = 0; c < 3; c++)
 					want[c] =
 						(unsigned)(factor * (float)want_base[c] + 0.5f);
