@@ -55,12 +55,28 @@
  *             reads the clear colour, and before ABI 1.74 the translation
  *             was read as a projective bottom row and the draw refused.
  *   sepspec2s (opt-in) `sepspec`'s highlight with GL_LIGHT_MODEL_TWO_SIDE and a
- *             second (black) light: two-sided lighting with several lights is
- *             a corner the engine path refuses, so the draw leaves hardware
- *             T&L.  The separate specular must survive wherever it goes --
- *             GL still says 255/255/255; a path that drops COLOR[1] reads
- *             the folded 64/64/64.  Opt-in because the gate requires zero
- *             fallbacks from the default run.
+ *             second (black) light: separate specular beside two-sided
+ *             lighting is outside the engine's envelope (one 2D unit,
+ *             smooth, single-sided), so the draw leaves hardware T&L.  The
+ *             separate specular must survive wherever it goes -- GL still
+ *             says 255/255/255; a path that drops COLOR[1] reads the folded
+ *             64/64/64.  Opt-in because the gate requires zero fallbacks
+ *             from the default run.
+ *   twosided2 two-sided lighting with TWO directional lights, front and back
+ *             materials that differ in every channel (diffuse 1/0.5/0 and
+ *             0.25/1/0.5, ambient 0.2 red and 0.2 blue) and light colours
+ *             that differ per channel too: no single light-times-material
+ *             product serves both faces, so the per-face RATIO is what is
+ *             measured.  The lights carry specular too, front shininess 4
+ *             and back 8.  GL: front 199/92/24, back 46/175/124.
+ *   twosidedpos two-sided lighting under one POSITIONAL SPOT light at eye
+ *             (0,0,1), pointing down -z (cutoff 45, exponent 2), with linear
+ *             attenuation 0.25: every corner sees N.L = 2/sqrt6 at distance
+ *             sqrt6, inside the cone at cosine 2/sqrt6.  GL: front 86/43/0,
+ *             back 22/86/43.
+ *   twosidedpos2 the positional light of `twosidedpos` plus a directional
+ *             one: the ratio beside an attenuated light.  GL: front
+ *             165/92/0, back 41/183/101.
  *   normalize (opt-in) GL_NORMALIZE must FALL BACK: the engine's normalize is
  *             a table rsqrt (~14% off a non-unit normal); the CPU is exact.
  *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
@@ -82,6 +98,7 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <X11/Xlib.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,7 +165,8 @@ int main(void)
 		"textured", "twolights", "positional", "attenuated", "rotated",
 		"culled", "spot", "localviewer", "twosided", "normalize",
 		"aniso", "flatlit", "anisopos", "sepspec", "anisolv",
-		"anisoposrot", "eyespace", "sepspec2s"
+		"anisoposrot", "eyespace", "sepspec2s", "twosided2", "twosidedpos",
+		"twosidedpos2"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -164,28 +182,31 @@ int main(void)
 	Window win;
 	const char *renderer, *arm;
 	/* eyespace and sepspec2s are opt-in */
-	unsigned arm_index, arm_first = 0, arm_end = 22;
+	unsigned arm_index, arm_first = 0, arm_end = 27;
+	int one_arm = 0;
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 24; k++)
+		for (k = 0; k < 27; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 24) {
+		if (k == 27) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
 					"rotated, culled, spot, localviewer, "
 					"twosided, normalize, aniso, flatlit, "
-					"anisopos, sepspec, anisolv, anisoposrot "
-					"eyespace or sepspec2s\n");
+					"anisopos, sepspec, anisolv, anisoposrot, "
+					"eyespace, sepspec2s, twosided2, "
+					"twosidedpos or twosidedpos2\n");
 			return 2;
 		}
 		arm_first = k;
 		arm_end = k + 1;
+		one_arm = 1;
 	}
 
 	dpy = XOpenDisplay(NULL);
@@ -259,6 +280,8 @@ int main(void)
 	glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, 0);
 
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
+		if (!one_arm && (arm_index == 22 || arm_index == 23))
+			continue;	/* the opt-in arms */
 		printf("\n-- %s arm --\n", names[arm_index]);
 		glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 		glEnable(GL_COLOR_MATERIAL);
@@ -868,6 +891,136 @@ int main(void)
 			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
 			glDisable(GL_TEXTURE_2D);
 			glDeleteTextures(1, &tex);
+			break;
+		}
+		case 24:	/* twosided2 */
+		case 25:	/* twosidedpos */
+		case 26: {	/* twosidedpos2: see the header */
+			static const GLfloat mf[4] = { 1.0f, 0.5f, 0.0f, 1.0f };
+			static const GLfloat mb[4] = { 0.25f, 1.0f, 0.5f, 1.0f };
+			static const GLfloat af[4] = { 0.2f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat ab[4] = { 0.0f, 0.0f, 0.2f, 1.0f };
+			static const GLfloat l0d[4] = { 0.5f, 0.4f, 0.3f, 1.0f };
+			static const GLfloat l0a[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+			static const GLfloat l1d[4] = { 0.2f, 0.3f, 0.4f, 1.0f };
+			static const GLfloat l1p[4] = { 1.0f, 0.0f, 1.0f, 0.0f };
+			static const GLfloat ppos[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+			/* twosided2's specular: per-channel light colours,
+			 * per-face materials and per-face shininess. */
+			static const GLfloat l0s[4] = { 0.1f, 0.2f, 0.1f, 1.0f };
+			static const GLfloat l1s[4] = { 0.2f, 0.1f, 0.3f, 1.0f };
+			static const GLfloat sf[4] = { 0.4f, 0.2f, 0.3f, 1.0f };
+			static const GLfloat sb[4] = { 0.1f, 0.3f, 0.6f, 1.0f };
+			static const GLfloat blk4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat wht4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+			const int positional = arm_index != 24;
+			const int light1 = arm_index != 25;
+			/* Every corner (+-1,+-1,-1) sees the positional light at
+			 * (0,0,1) along (-+1,-+1,2): N.L = 2/sqrt6 at distance
+			 * sqrt6, linear attenuation 0.25 -- so the centre pixel is
+			 * the corners' common value. */
+			const float d = sqrtf(6.0f);
+			const float pndl = 2.0f / d, patt = 1.0f / (1.0f + 0.25f * d);
+			const float k1 = 0.70710678f;	/* N.L of (1,0,1) */
+			/* N.H of (1,0,1) beside the infinite viewer (0,0,1):
+			 * H = (0.707,0,1.707)/|.|; light 0's H is N itself. */
+			const float nh1 = 1.70710678f / sqrtf(0.5f + 1.70710678f * 1.70710678f);
+			const int spec = arm_index == 24;
+			/* twosidedpos's spot: direction (0,0,-1), cutoff 45,
+			 * exponent 2; each corner's light-to-vertex cosine is
+			 * 2/sqrt6 (inside the cone), so the factor is 4/6. */
+			static const GLfloat sdir[3] = { 0.0f, 0.0f, -1.0f };
+			const int spotted = arm_index == 25;
+			const float spotf = spotted ? pndl * pndl : 1.0f;
+			float ef[3], eb[3];
+			unsigned c;
+
+			glDisable(GL_COLOR_MATERIAL);
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+			glMatrixMode(GL_MODELVIEW);
+			glPushMatrix();
+			glLoadIdentity();
+			if (positional) {
+				glLightfv(GL_LIGHT0, GL_POSITION, ppos);
+				glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.25f);
+				if (spotted) {
+					glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, sdir);
+					glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 45.0f);
+					glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, 2.0f);
+				}
+				glLightfv(GL_LIGHT0, GL_DIFFUSE, wht4);
+				glLightfv(GL_LIGHT0, GL_AMBIENT, blk4);
+			} else {
+				glLightfv(GL_LIGHT0, GL_DIFFUSE, l0d);
+				glLightfv(GL_LIGHT0, GL_AMBIENT, l0a);
+			}
+			glLightfv(GL_LIGHT0, GL_SPECULAR, spec ? l0s : black);
+			if (light1) {
+				glLightfv(GL_LIGHT1, GL_POSITION, l1p);
+				glLightfv(GL_LIGHT1, GL_DIFFUSE, l1d);
+				glLightfv(GL_LIGHT1, GL_SPECULAR, spec ? l1s : blk4);
+				glLightfv(GL_LIGHT1, GL_AMBIENT, blk4);
+				glEnable(GL_LIGHT1);
+			}
+			glPopMatrix();
+			glMaterialfv(GL_FRONT, GL_DIFFUSE, mf);
+			glMaterialfv(GL_BACK, GL_DIFFUSE, mb);
+			glMaterialfv(GL_FRONT, GL_AMBIENT, positional ? blk4 : af);
+			glMaterialfv(GL_BACK, GL_AMBIENT, positional ? blk4 : ab);
+			if (spec) {
+				glMaterialfv(GL_FRONT, GL_SPECULAR, sf);
+				glMaterialfv(GL_BACK, GL_SPECULAR, sb);
+				glMaterialf(GL_FRONT, GL_SHININESS, 4.0f);
+				glMaterialf(GL_BACK, GL_SHININESS, 8.0f);
+			}
+			for (c = 0; c < 3; c++) {
+				/* GL: emission + global ambient x Ma + sum over the
+				 * lights of att x (La x Ma + N.L x Ld x Md). */
+				const float dif = (positional ? pndl * patt * spotf : l0d[c]) +
+						  (light1 ? k1 * l1d[c] : 0.0f);
+				const float amb = positional ? 0.0f :
+						  global_ambient[c] + l0a[c];
+				float f = dif * mf[c] + amb * af[c];
+				float b = dif * mb[c] + amb * ab[c];
+
+				if (spec) {
+					f += (l0s[c] + l1s[c] * powf(nh1, 4.0f)) * sf[c];
+					b += (l0s[c] + l1s[c] * powf(nh1, 8.0f)) * sb[c];
+				}
+
+				ef[c] = 255.0f * (f > 1.0f ? 1.0f : f);
+				eb[c] = 255.0f * (b > 1.0f ? 1.0f : b);
+			}
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb((unsigned)(ef[0] + 0.5f), (unsigned)(ef[1] + 0.5f),
+				   (unsigned)(ef[2] + 0.5f),
+				   "two-sided: front face, front materials");
+			glFrontFace(GL_CW);
+			draw_quad(0.0f, 0.0f, -1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb((unsigned)(eb[0] + 0.5f), (unsigned)(eb[1] + 0.5f),
+				   (unsigned)(eb[2] + 0.5f),
+				   "two-sided: back face, back materials");
+			glFrontFace(GL_CCW);
+
+			glDisable(GL_LIGHT1);
+			glMatrixMode(GL_MODELVIEW);
+			glPushMatrix();
+			glLoadIdentity();
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, sdir);
+			glPopMatrix();
+			glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 0.0f);
+			glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 180.0f);
+			glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, 0.0f);
+			glLightfv(GL_LIGHT0, GL_DIFFUSE,
+				  getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_SPECULAR,
+				  getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, wht4);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
+			glEnable(GL_COLOR_MATERIAL);
 			break;
 		}
 		}
