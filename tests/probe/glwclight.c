@@ -54,6 +54,13 @@
  *             rotation puts the rectangle at x in [1.5,2.5] and the centre
  *             reads the clear colour, and before ABI 1.74 the translation
  *             was read as a projective bottom row and the draw refused.
+ *   sepspec2s (opt-in) `sepspec`'s highlight with GL_LIGHT_MODEL_TWO_SIDE and a
+ *             second (black) light: two-sided lighting with several lights is
+ *             a corner the engine path refuses, so the draw leaves hardware
+ *             T&L.  The separate specular must survive wherever it goes --
+ *             GL still says 255/255/255; a path that drops COLOR[1] reads
+ *             the folded 64/64/64.  Opt-in because the gate requires zero
+ *             fallbacks from the default run.
  *   normalize (opt-in) GL_NORMALIZE must FALL BACK: the engine's normalize is
  *             a table rsqrt (~14% off a non-unit normal); the CPU is exact.
  *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
@@ -141,7 +148,7 @@ int main(void)
 		"textured", "twolights", "positional", "attenuated", "rotated",
 		"culled", "spot", "localviewer", "twosided", "normalize",
 		"aniso", "flatlit", "anisopos", "sepspec", "anisolv",
-		"anisoposrot", "eyespace"
+		"anisoposrot", "eyespace", "sepspec2s"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -156,24 +163,25 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 22; /* eyespace is opt-in */
+	/* eyespace and sepspec2s are opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 22;
 	int native;
 
 	arm = getenv("GLWCLIGHT_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 23; k++)
+		for (k = 0; k < 24; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 23) {
+		if (k == 24) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
 					"rotated, culled, spot, localviewer, "
 					"twosided, normalize, aniso, flatlit, "
 					"anisopos, sepspec, anisolv, anisoposrot "
-					"or eyespace\n");
+					"eyespace or sepspec2s\n");
 			return 2;
 		}
 		arm_first = k;
@@ -211,6 +219,15 @@ int main(void)
 	printf("GL_RENDERER: %s\nwindow     : %ux%u\n",
 	       renderer ? renderer : "(null)", W, H);
 	native = renderer && strstr(renderer, "native draw submission") != NULL;
+	/* GLWCLIGHT_ANY_RENDERER=1: run on whatever renderer is installed --
+	 * the softpipe bootstrap (WILDCAT_NATIVE=0) as GL's own reference.  The
+	 * verdict then says nothing about the hardware. */
+	if (!native && getenv("GLWCLIGHT_ANY_RENDERER") &&
+	    *getenv("GLWCLIGHT_ANY_RENDERER") == '1') {
+		printf("GLWCLIGHT_ANY_RENDERER: measuring %s, NOT the hardware\n",
+		       renderer ? renderer : "(null)");
+		native = 1;
+	}
 	check(native, "the native draw path is installed");
 	if (!native) {
 		printf("== FAIL: not measuring the hardware ==\n");
@@ -807,6 +824,50 @@ int main(void)
 				   "eye-space: rotated normal, eye light");
 			glLoadIdentity();
 			glLightfv(GL_LIGHT0, GL_SPECULAR, getenv("GLWCLIGHT_DARK") ? black : white);
+			break;
+		}
+		case 23: {	/* sepspec2s: see the header.  The sepspec scene
+				 * (grey 64/64/64 texel, white specular shininess
+				 * 4, N.H = 1) plus two-sided lighting and a
+				 * second light with no colour at all, so GL's
+				 * answer is sepspec's 255/255/255. */
+			static const GLubyte grey[4 * 4] = {
+				64, 64, 64, 255, 64, 64, 64, 255,
+				64, 64, 64, 255, 64, 64, 64, 255
+			};
+			static const GLfloat side_dir[4] = { 0.6f, 0.0f, 0.8f, 0.0f };
+			GLuint tex;
+
+			glGenTextures(1, &tex);
+			glBindTexture(GL_TEXTURE_2D, tex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
+				     GL_UNSIGNED_BYTE, grey);
+			glEnable(GL_TEXTURE_2D);
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+			glLightfv(GL_LIGHT1, GL_POSITION, side_dir);
+			glLightfv(GL_LIGHT1, GL_AMBIENT, black);
+			glLightfv(GL_LIGHT1, GL_DIFFUSE, black);
+			glLightfv(GL_LIGHT1, GL_SPECULAR, black);
+			glEnable(GL_LIGHT1);
+			glLightModeli(GL_LIGHT_MODEL_COLOR_CONTROL,
+				      GL_SEPARATE_SPECULAR_COLOR);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 4.0f);
+			draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+			expect_rgb(255, 255, 255, "separate specular beside two-sided "
+				   "lighting and two lights (off the engine)");
+			glLightModeli(GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, black);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+			glDisable(GL_LIGHT1);
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
+			glDisable(GL_TEXTURE_2D);
+			glDeleteTextures(1, &tex);
 			break;
 		}
 		}
