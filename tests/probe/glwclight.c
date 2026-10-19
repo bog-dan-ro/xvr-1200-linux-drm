@@ -77,6 +77,15 @@
  *   twosidedpos2 the positional light of `twosidedpos` plus a directional
  *             one: the ratio beside an attenuated light.  GL: front
  *             165/92/0, back 41/183/101.
+ *   twosidedcm two-sided lighting under GL_COLOR_MATERIAL: every face
+ *             (GL_FRONT, GL_BACK, GL_FRONT_AND_BACK) times every mode
+ *             (AMBIENT_AND_DIFFUSE, DIFFUSE, AMBIENT, SPECULAR), with
+ *             twosided2's lights and per-face materials plus a per-face
+ *             emission, the vertex colour 0.6/0.3/0.9 replacing the
+ *             tracked material on the tracked faces only.  The tracked
+ *             term carries the raw light colour while an untracked face of
+ *             it carries its product -- the mixed form.  GL_EMISSION is
+ *             not exercised (refused by name).
  *   normalize (opt-in) GL_NORMALIZE must FALL BACK: the engine's normalize is
  *             a table rsqrt (~14% off a non-unit normal); the CPU is exact.
  *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
@@ -166,7 +175,7 @@ int main(void)
 		"culled", "spot", "localviewer", "twosided", "normalize",
 		"aniso", "flatlit", "anisopos", "sepspec", "anisolv",
 		"anisoposrot", "eyespace", "sepspec2s", "twosided2", "twosidedpos",
-		"twosidedpos2"
+		"twosidedpos2", "twosidedcm"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -182,7 +191,7 @@ int main(void)
 	Window win;
 	const char *renderer, *arm;
 	/* eyespace and sepspec2s are opt-in */
-	unsigned arm_index, arm_first = 0, arm_end = 27;
+	unsigned arm_index, arm_first = 0, arm_end = 28;
 	int one_arm = 0;
 	int native;
 
@@ -190,10 +199,10 @@ int main(void)
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 27; k++)
+		for (k = 0; k < 28; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 27) {
+		if (k == 28) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
@@ -201,7 +210,7 @@ int main(void)
 					"twosided, normalize, aniso, flatlit, "
 					"anisopos, sepspec, anisolv, anisoposrot, "
 					"eyespace, sepspec2s, twosided2, "
-					"twosidedpos or twosidedpos2\n");
+					"twosidedpos, twosidedpos2 or twosidedcm\n");
 			return 2;
 		}
 		arm_first = k;
@@ -1020,6 +1029,124 @@ int main(void)
 			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, wht4);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
+			glEnable(GL_COLOR_MATERIAL);
+			break;
+		}
+		case 27: {	/* twosidedcm: see the header */
+			static const GLenum faces[3] = {
+				GL_FRONT, GL_BACK, GL_FRONT_AND_BACK
+			};
+			static const GLenum modes[4] = {
+				GL_AMBIENT_AND_DIFFUSE, GL_DIFFUSE, GL_AMBIENT,
+				GL_SPECULAR
+			};
+			static const char *const face_name[3] = {
+				"GL_FRONT", "GL_BACK", "GL_FRONT_AND_BACK"
+			};
+			static const char *const mode_name[4] = {
+				"AMBIENT_AND_DIFFUSE", "DIFFUSE", "AMBIENT", "SPECULAR"
+			};
+			/* [face][term]: ambient, diffuse, specular, emission */
+			static const GLfloat mat[2][4][4] = {
+				{ { 0.2f, 0.0f, 0.0f, 1.0f }, { 1.0f, 0.5f, 0.0f, 1.0f },
+				  { 0.4f, 0.2f, 0.3f, 1.0f }, { 0.05f, 0.1f, 0.0f, 1.0f } },
+				{ { 0.0f, 0.0f, 0.2f, 1.0f }, { 0.25f, 1.0f, 0.5f, 1.0f },
+				  { 0.1f, 0.3f, 0.6f, 1.0f }, { 0.0f, 0.05f, 0.1f, 1.0f } },
+			};
+			static const GLfloat shin[2] = { 4.0f, 8.0f };
+			static const GLfloat vc[3] = { 0.6f, 0.3f, 0.9f };
+			static const GLfloat l0d[4] = { 0.5f, 0.4f, 0.3f, 1.0f };
+			static const GLfloat l0a[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+			static const GLfloat l0s[4] = { 0.1f, 0.2f, 0.1f, 1.0f };
+			static const GLfloat l1d[4] = { 0.2f, 0.3f, 0.4f, 1.0f };
+			static const GLfloat l1s[4] = { 0.2f, 0.1f, 0.3f, 1.0f };
+			static const GLfloat l1p[4] = { 1.0f, 0.0f, 1.0f, 0.0f };
+			static const GLfloat blk4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			static const GLfloat wht4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+			const float k1 = 0.70710678f;
+			const float nh1 = 1.70710678f / sqrtf(0.5f + 1.70710678f * 1.70710678f);
+			unsigned fi, mi, side, c;
+
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+			glMatrixMode(GL_MODELVIEW);
+			glPushMatrix();
+			glLoadIdentity();
+			glLightfv(GL_LIGHT0, GL_DIFFUSE, l0d);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, l0a);
+			glLightfv(GL_LIGHT0, GL_SPECULAR, l0s);
+			glLightfv(GL_LIGHT1, GL_POSITION, l1p);
+			glLightfv(GL_LIGHT1, GL_DIFFUSE, l1d);
+			glLightfv(GL_LIGHT1, GL_SPECULAR, l1s);
+			glLightfv(GL_LIGHT1, GL_AMBIENT, blk4);
+			glEnable(GL_LIGHT1);
+			glPopMatrix();
+			for (fi = 0; fi < 3; fi++) {
+				for (mi = 0; mi < 4; mi++) {
+					float e[2][3];
+					char what[120];
+
+					/* Fresh materials every combination: a
+					 * tracked one keeps the last colour after
+					 * GL_COLOR_MATERIAL moves on. */
+					glDisable(GL_COLOR_MATERIAL);
+					for (side = 0; side < 2; side++) {
+						const GLenum f = side ? GL_BACK : GL_FRONT;
+
+						glMaterialfv(f, GL_AMBIENT, mat[side][0]);
+						glMaterialfv(f, GL_DIFFUSE, mat[side][1]);
+						glMaterialfv(f, GL_SPECULAR, mat[side][2]);
+						glMaterialfv(f, GL_EMISSION, mat[side][3]);
+						glMaterialf(f, GL_SHININESS, shin[side]);
+					}
+					glColorMaterial(faces[fi], modes[mi]);
+					glEnable(GL_COLOR_MATERIAL);
+					for (side = 0; side < 2; side++) {
+						const int tr = faces[fi] == GL_FRONT_AND_BACK ||
+							       (faces[fi] == GL_FRONT) == !side;
+						const int ta = tr && (mi == 0 || mi == 2);
+						const int td = tr && (mi == 0 || mi == 1);
+						const int ts = tr && mi == 3;
+
+						for (c = 0; c < 3; c++) {
+							const float ma = ta ? vc[c] : mat[side][0][c];
+							const float md = td ? vc[c] : mat[side][1][c];
+							const float ms = ts ? vc[c] : mat[side][2][c];
+							float v = mat[side][3][c] +
+								  global_ambient[c] * ma +
+								  l0a[c] * ma +
+								  (l0d[c] + k1 * l1d[c]) * md +
+								  (l0s[c] + powf(nh1, shin[side]) * l1s[c]) * ms;
+
+							e[side][c] = 255.0f * (v > 1.0f ? 1.0f : v);
+						}
+					}
+					draw_quad(0.0f, 0.0f, 1.0f, vc[0], vc[1], vc[2]);
+					snprintf(what, sizeof(what), "%s %s: front face",
+						 face_name[fi], mode_name[mi]);
+					expect_rgb((unsigned)(e[0][0] + 0.5f),
+						   (unsigned)(e[0][1] + 0.5f),
+						   (unsigned)(e[0][2] + 0.5f), what);
+					glFrontFace(GL_CW);
+					draw_quad(0.0f, 0.0f, -1.0f, vc[0], vc[1], vc[2]);
+					glFrontFace(GL_CCW);
+					snprintf(what, sizeof(what), "%s %s: back face",
+						 face_name[fi], mode_name[mi]);
+					expect_rgb((unsigned)(e[1][0] + 0.5f),
+						   (unsigned)(e[1][1] + 0.5f),
+						   (unsigned)(e[1][2] + 0.5f), what);
+				}
+			}
+			glDisable(GL_LIGHT1);
+			glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_FALSE);
+			glLightfv(GL_LIGHT0, GL_DIFFUSE,
+				  getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_SPECULAR,
+				  getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+			glDisable(GL_COLOR_MATERIAL);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, wht4);
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
+			glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 			glEnable(GL_COLOR_MATERIAL);
 			break;
 		}
