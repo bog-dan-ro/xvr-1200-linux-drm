@@ -2884,6 +2884,34 @@ int main(void)
 			check(wc3c_lit_exec_function(&cull, 0) == 0x18u &&
 			      wc3c_lit_exec_function(&cull, 1) == 0x1du,
 			      "lit routines 0x18 / 0x1d with culling");
+			/*
+			 * The per-face cull pair's base follows the vendor's
+			 * vertex-output rule (__TC3ValidateSystem@001370a8):
+			 * 0xc5 only for output 0xbe -- textured, unlit,
+			 * unfogged -- and 0xc4 for every lit or fogged face.
+			 */
+			{
+				uint32_t cf[2];
+
+				cull.enabled = 0;
+				wc3c_cull_functions_out(&cull, 1, 0, cf);
+				ok = cf[0] == 0xc5u && cf[1] == 0xc5u;
+				wc3c_cull_functions_out(&cull, 1, 1, cf);
+				ok = ok && cf[0] == 0xc4u && cf[1] == 0xc4u;
+				wc3c_cull_functions_out(&cull, 0, 0, cf);
+				ok = ok && cf[0] == 0xc4u && cf[1] == 0xc4u;
+				cull.enabled = 1;
+				cull.front_ccw = 1;
+				cull.cull_front = 0;
+				wc3c_cull_functions_out(&cull, 1, 1, cf);
+				ok = ok && cf[0] == 0xc4u && cf[1] == 0xc6u;
+				cull.cull_front = 1;
+				wc3c_cull_functions_out(&cull, 1, 0, cf);
+				ok = ok && cf[0] == 0xc6u && cf[1] == 0xc5u;
+				check(ok, "cull pair: base 0xc5 only for a textured unlit "
+					  "unfogged face, 0xc6 in the culled slot");
+				cull.cull_front = 0;
+			}
 			/* ABI 1.74: a fogged untextured lit draw passes
 			 * texture-OR-fog and runs the textured rows. */
 			{

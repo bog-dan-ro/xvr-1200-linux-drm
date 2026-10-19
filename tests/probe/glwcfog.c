@@ -33,8 +33,9 @@
  * Run it BOTH ways -- WILDCAT_FOG=1 is the hardware, WILDCAT_FOG=0 diverts to
  * softpipe and is the reference arm.  GLWCFOG_ARM=untextured, textured,
  * textured-varying, tex3d, texcube, twounit, lit, littex, litpos, litcull,
- * litrot, littwo, texturedrgb or littexrgb selects one diagnostic arm; the
- * gate leaves it unset and always covers all fourteen.
+ * litrot, littwo, texturedrgb, littexrgb, twounitcull, tex3dcull or
+ * littwotexcull selects one diagnostic arm; the gate leaves it unset and
+ * always covers all seventeen.
  *
  * The LIT arms (ABI 1.74) fog a lit quad on the geometry engine.  The vendor
  * fogs every lighting class on the engine; this driver used to divert any lit
@@ -74,6 +75,17 @@
  *            from the primary colour (constant for texturedrgb, the lit
  *            varying for littexrgb) -- which is planet_asteroid_belt_bench's
  *            fogged sphere.  Same expected pixels as the RGBA arms.
+ *   twounitcull / tex3dcull / littwotexcull  `twounit`, `tex3d` and a
+ *            textured `littwo` with GL_CULL_FACE.  The two-unit and the
+ *            complex lit draws run routine 0x22, which culls only through
+ *            the per-face cull pair (registers 38/39, docs 9.6.4-9.6.5); the
+ *            single 3D unit was measured to cull with or without it.  The
+ *            front face must fog exactly as unculled; at the first distance
+ *            the same quad is drawn again back-facing (glFrontFace(GL_CW))
+ *            and must leave the clear colour.  The pair's BASE is what these
+ *            arms A/B: WILDCAT_CULL_BASE_LEGACY=1 sends the old
+ *            texture-keyed 0xc5, the default the vendor's 0xc4 for any lit
+ *            or fogged face -- measured identical.
  * All four must run natively: gaterun.sh forbids the fog divert counters.
  *
  * The tex3d and texcube arms widen that: fog with one
@@ -179,7 +191,7 @@ int main(void)
 	GLuint texture, texture1, texture_rgb;
 	const char *arm;
 	GLuint texture3d, texturecube;
-	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 14;
+	unsigned W, H, i, arm_index, arm_first = 0, arm_end = 17;
 	int native, nofog;
 	void (*tex_image_3d)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei,
 			     GLint, GLenum, GLenum, const void *);
@@ -224,14 +236,24 @@ int main(void)
 		} else if (!strcmp(arm, "texturedrgb")) {
 			arm_first = 12;
 			arm_end = 13;
-		} else if (!strcmp(arm, "littexrgb"))
+		} else if (!strcmp(arm, "littexrgb")) {
 			arm_first = 13;
+			arm_end = 14;
+		} else if (!strcmp(arm, "twounitcull")) {
+			arm_first = 14;
+			arm_end = 15;
+		} else if (!strcmp(arm, "tex3dcull")) {
+			arm_first = 15;
+			arm_end = 16;
+		} else if (!strcmp(arm, "littwotexcull"))
+			arm_first = 16;
 		else {
 			fprintf(stderr,
 				"GLWCFOG_ARM must be untextured, textured, "
 				"textured-varying, tex3d, texcube, twounit, "
 				"lit, littex, litpos, litcull, litrot, "
-				"littwo, texturedrgb or littexrgb\n");
+				"littwo, texturedrgb, littexrgb, twounitcull, "
+				"tex3dcull or littwotexcull\n");
 			return 2;
 		}
 	}
@@ -400,21 +422,26 @@ int main(void)
 	}
 
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
+		const int twounitcull = arm_index == 14;
+		const int tex3dcull = arm_index == 15;
+		const int littwotexcull = arm_index == 16;
+		const int cullarm = twounitcull || tex3dcull || littwotexcull;
 		const int texturedrgb = arm_index == 12;
 		const int littexrgb = arm_index == 13;
-		const int lit = (arm_index >= 6 && arm_index <= 11) || littexrgb;
-		const int littex = arm_index == 7 || littexrgb;
+		const int lit = (arm_index >= 6 && arm_index <= 11) || littexrgb ||
+				littwotexcull;
+		const int littex = arm_index == 7 || littexrgb || littwotexcull;
 		const int litpos = arm_index == 8;
 		const int litcull = arm_index == 9;
 		const int litrot = arm_index == 10;
-		const int littwo = arm_index == 11;
+		const int littwo = arm_index == 11 || littwotexcull;
 		const int rgbtex = texturedrgb || littexrgb;
 		const int textured = (arm_index >= 1 && arm_index <= 5) || littex ||
-				     texturedrgb;
+				     texturedrgb || twounitcull || tex3dcull;
 		const int varying_color = arm_index == 2;
-		const int tex3d = arm_index == 3;
+		const int tex3d = arm_index == 3 || tex3dcull;
 		const int texcube = arm_index == 4;
-		const int twounit = arm_index == 5;
+		const int twounit = arm_index == 5 || twounitcull;
 		/* The unlit base; the lit arms compute theirs per probe below. */
 		const unsigned base[3] = {
 			textured ? 224u : 255u,
@@ -429,6 +456,12 @@ int main(void)
 		};
 
 		printf("\n-- %s fog arm --\n",
+		       littwotexcull ?
+			"LIT, two lights, RGBA textured, CULLED (routine 0x22 + the discard pair)" :
+		       tex3dcull ?
+			"single 3D textured, CULLED" :
+		       twounitcull ?
+			"TWO 2D units, CULLED (routine 0x22 + the discard pair)" :
 		       littexrgb ?
 			"LIT, single 2D GL_RGB textured (the RGB arm, routine 0x13, ABI 1.74)" :
 		       texturedrgb ?
@@ -521,7 +554,7 @@ int main(void)
 			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, global_ambient);
 			glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 			glEnable(GL_COLOR_MATERIAL);
-			if (litcull)
+			if (litcull || cullarm)
 				glEnable(GL_CULL_FACE);
 			else
 				glDisable(GL_CULL_FACE);
@@ -530,7 +563,10 @@ int main(void)
 			glDisable(GL_LIGHTING);
 			glDisable(GL_LIGHT1);
 			glDisable(GL_COLOR_MATERIAL);
-			glDisable(GL_CULL_FACE);
+			if (cullarm)
+				glEnable(GL_CULL_FACE);
+			else
+				glDisable(GL_CULL_FACE);
 		}
 
 		for (i = 0; i < NPROBE; i++) {
@@ -543,7 +579,7 @@ int main(void)
 			 */
 			const float e = 1.2f * d / Z_NEAR;
 			unsigned char px[4] = { 0, 0, 0, 0 };
-			unsigned want[3], c;
+			unsigned want[3], c, pass;
 			float factor;
 			char label[160];
 
@@ -577,79 +613,99 @@ int main(void)
 				}
 				want_base = lit_base;
 			}
-			glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
-			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-			glLoadIdentity();
-			glTranslatef(0.0f, 0.0f, -d);
-			if (litrot || littwo)
-				glRotatef(90.0f, 0.0f, 0.0f, 1.0f);
-			if (lit)
-				glColor3f(lit_color[0], lit_color[1], lit_color[2]);
-			else
-				glColor3f(1.0f, 1.0f, 1.0f);
-			glBegin(GL_QUADS);
-			if (litrot || littwo)
-				glNormal3f(0.6f, 0.0f, 0.8f);
-			else if (lit)
-				glNormal3f(0.0f, 0.0f, 1.0f);
-			if (texcube)
-				glTexCoord3f(0.0f, 0.0f, 1.0f);
-			else
-				glTexCoord3f(0.0f, 0.0f, 0.5f);
-			if (twounit)
-				glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 0.0f);
-			if (varying_color || twounit)
-				glColor3f(1.0f, 1.0f, 1.0f);
-			glVertex3f(-e, -e, 0.0f);
-			if (texcube)
-				glTexCoord3f(0.0f, 0.0f, 1.0f);
-			else
-				glTexCoord3f(1.0f, 0.0f, 0.5f);
-			if (twounit)
-				glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 0.0f);
-			if (varying_color || twounit)
-				glColor3f(1.0f, 1.0f, 1.0f);
-			glVertex3f( e, -e, 0.0f);
-			if (texcube)
-				glTexCoord3f(0.0f, 0.0f, 1.0f);
-			else
-				glTexCoord3f(1.0f, 1.0f, 0.5f);
-			if (twounit)
-				glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 1.0f);
-			if (varying_color || twounit)
-				glColor3f(1.0f, 1.0f, 1.0f);
-			glVertex3f( e,  e, 0.0f);
-			if (texcube)
-				glTexCoord3f(0.0f, 0.0f, 1.0f);
-			else
-				glTexCoord3f(0.0f, 1.0f, 0.5f);
-			if (twounit)
-				glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 1.0f);
-			if (varying_color || twounit)
-				glColor3f(1.0f, 1.0f, 1.0f);
-			glVertex3f(-e,  e, 0.0f);
-			glEnd();
+			/*
+			 * Pass 1 of a culled arm (the first distance only): the
+			 * same quad with glFrontFace(GL_CW), so it is BACK-facing
+			 * and must vanish -- routine 0x22 culls only through the
+			 * per-face discard pair (docs 9.6.5).
+			 */
+			for (pass = 0; pass < ((cullarm && i == 0) ? 2u : 1u); pass++) {
+				if (pass == 1)
+					glFrontFace(GL_CW);
+				glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				glLoadIdentity();
+				glTranslatef(0.0f, 0.0f, -d);
+				if (litrot || littwo)
+					glRotatef(90.0f, 0.0f, 0.0f, 1.0f);
+				if (lit)
+					glColor3f(lit_color[0], lit_color[1], lit_color[2]);
+				else
+					glColor3f(1.0f, 1.0f, 1.0f);
+				glBegin(GL_QUADS);
+				if (litrot || littwo)
+					glNormal3f(0.6f, 0.0f, 0.8f);
+				else if (lit)
+					glNormal3f(0.0f, 0.0f, 1.0f);
+				if (texcube)
+					glTexCoord3f(0.0f, 0.0f, 1.0f);
+				else
+					glTexCoord3f(0.0f, 0.0f, 0.5f);
+				if (twounit)
+					glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 0.0f);
+				if (varying_color || twounit)
+					glColor3f(1.0f, 1.0f, 1.0f);
+				glVertex3f(-e, -e, 0.0f);
+				if (texcube)
+					glTexCoord3f(0.0f, 0.0f, 1.0f);
+				else
+					glTexCoord3f(1.0f, 0.0f, 0.5f);
+				if (twounit)
+					glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 0.0f);
+				if (varying_color || twounit)
+					glColor3f(1.0f, 1.0f, 1.0f);
+				glVertex3f( e, -e, 0.0f);
+				if (texcube)
+					glTexCoord3f(0.0f, 0.0f, 1.0f);
+				else
+					glTexCoord3f(1.0f, 1.0f, 0.5f);
+				if (twounit)
+					glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 1.0f);
+				if (varying_color || twounit)
+					glColor3f(1.0f, 1.0f, 1.0f);
+				glVertex3f( e,  e, 0.0f);
+				if (texcube)
+					glTexCoord3f(0.0f, 0.0f, 1.0f);
+				else
+					glTexCoord3f(0.0f, 1.0f, 0.5f);
+				if (twounit)
+					glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 1.0f);
+				if (varying_color || twounit)
+					glColor3f(1.0f, 1.0f, 1.0f);
+				glVertex3f(-e,  e, 0.0f);
+				glEnd();
 
-			glFinish();
-			glReadPixels((GLint)(W / 2), (GLint)(H / 2), 1, 1,
-				     GL_RGBA, GL_UNSIGNED_BYTE, px);
-			glXSwapBuffers(dpy, win);
+				glFinish();
+				glReadPixels((GLint)(W / 2), (GLint)(H / 2), 1, 1,
+					     GL_RGBA, GL_UNSIGNED_BYTE, px);
+				glXSwapBuffers(dpy, win);
+				if (pass == 1) {
+					glFrontFace(GL_CCW);
+					snprintf(label, sizeof(label),
+						 "d=%5.1f back face: RGB got %3u/%3u/%3u, "
+						 "want the clear 0/0/255 (culled)", d,
+						 px[0], px[1], px[2]);
+					check(px[0] <= TOL && px[1] <= TOL &&
+					      px[2] >= 255 - TOL, label);
+					continue;
+				}
 
-			factor = nofog ? 1.0f : expected_factor(d);
-			for (c = 0; c < 3; c++)
-				want[c] =
-					(unsigned)(factor * (float)want_base[c] + 0.5f);
-			snprintf(label, sizeof(label),
-				 "d=%5.1f f=%.3f RGB got %3u/%3u/%3u, want "
-				 "%3u/%3u/%3u", d, factor, px[0], px[1], px[2],
-				 want[0], want[1], want[2]);
-			check(abs((int)px[0] - (int)want[0]) <= TOL &&
-			      abs((int)px[1] - (int)want[1]) <= TOL &&
-			      abs((int)px[2] - (int)want[2]) <= TOL, label);
-			/* The clear is blue and no expected sample is. */
-			if (px[2] > px[0] + TOL)
-				check(0, "  ...and the quad did not cover the "
-				         "centre (read back the clear colour)");
+				factor = nofog ? 1.0f : expected_factor(d);
+				for (c = 0; c < 3; c++)
+					want[c] =
+						(unsigned)(factor * (float)want_base[c] + 0.5f);
+				snprintf(label, sizeof(label),
+					 "d=%5.1f f=%.3f RGB got %3u/%3u/%3u, want "
+					 "%3u/%3u/%3u", d, factor, px[0], px[1], px[2],
+					 want[0], want[1], want[2]);
+				check(abs((int)px[0] - (int)want[0]) <= TOL &&
+				      abs((int)px[1] - (int)want[1]) <= TOL &&
+				      abs((int)px[2] - (int)want[2]) <= TOL, label);
+				/* The clear is blue and no expected sample is. */
+				if (px[2] > px[0] + TOL)
+					check(0, "  ...and the quad did not cover the "
+					         "centre (read back the clear colour)");
+			}
 		}
 	}
 

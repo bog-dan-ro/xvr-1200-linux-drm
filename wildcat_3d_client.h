@@ -770,10 +770,18 @@ static inline uint32_t wc3c_cull_packed_functions(const uint32_t fn[3])
  * they differ -- and that is the assignment the hardware run confirmed, the other
  * one culling the wrong face.
  */
-static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
-				       int textured, uint32_t fn[2])
+/*
+ * The per-face cull functions, registers 38/39 (docs/09-geometry-engine.md
+ * section 9.6.4).  __TC3ValidateSystem@001370a8's base is literally
+ * `dwVertexOutputFunction == 0xbe ? 0xc5 : 0xc4`, and 0xbe is the textured,
+ * UNLIT, UNFOGGED output function (0xbc + 2*textured + (lit || fog)), so a
+ * lit or fogged textured face takes 0xc4.  `lit_or_fog` carries that term.
+ */
+static inline void wc3c_cull_functions_out(const struct wc3c_cull_state *cull,
+					   int textured, int lit_or_fog,
+					   uint32_t fn[2])
 {
-	uint32_t base = textured ? 0xc5u : 0xc4u;
+	uint32_t base = textured && !lit_or_fog ? 0xc5u : 0xc4u;
 
 	fn[0] = fn[1] = base;
 	if (!cull || !cull->enabled)
@@ -782,6 +790,13 @@ static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
 		fn[0] = WC_TC_CULL_FN_DISCARD;		/* front */
 	else
 		fn[1] = WC_TC_CULL_FN_DISCARD;		/* back */
+}
+
+/* The unlit, unfogged form: the base the texture term alone selects. */
+static inline void wc3c_cull_functions(const struct wc3c_cull_state *cull,
+				       int textured, uint32_t fn[2])
+{
+	wc3c_cull_functions_out(cull, textured, 0, fn);
 }
 
 /*
@@ -3683,18 +3698,25 @@ wc3c_emit_texture_state_units(
  * position the hardware run used.  Nothing else needs it: with one unit the cull
  * routines do their own test and this register is inert.
  */
-static inline void wc3c_emit_cull_functions(struct wc3c_stream *s,
-					   const struct wc3c_cull_state *cull,
-					   int textured)
+static inline void wc3c_emit_cull_functions_out(struct wc3c_stream *s,
+					       const struct wc3c_cull_state *cull,
+					       int textured, int lit_or_fog)
 {
 	uint32_t fn[2];
 
-	wc3c_cull_functions(cull, textured, fn);
+	wc3c_cull_functions_out(cull, textured, lit_or_fog, fn);
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
 	wc3c_put(s, WC_TC_LOAD_CULL_FUNCTIONS);
 	wc3c_put(s, fn[0]);
 	wc3c_put(s, fn[1]);
 	wc3c_end(s);
+}
+
+static inline void wc3c_emit_cull_functions(struct wc3c_stream *s,
+					   const struct wc3c_cull_state *cull,
+					   int textured)
+{
+	wc3c_emit_cull_functions_out(s, cull, textured, 0);
 }
 
 /* One texture unit: the byte-identical pre-1.24 form. */
