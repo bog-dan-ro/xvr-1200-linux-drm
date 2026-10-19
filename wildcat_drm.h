@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	77	/* ABI 1.77: lighting beside texgen
+#define DRM_WILDCAT_ABI_MINOR	78	/* ABI 1.78: point smoothing under a
+					 * GL_POINT polygon face
+					 * (FEATURE_SMOOTH_POINT_FACE).
+					 * 1.77: lighting beside texgen
 					 * (FEATURE_LIT_TEXGEN) -- a lit primitive
 					 * may carry live texgen codes, with light
 					 * function 0x81 or the eye-space 0x82.
@@ -756,6 +759,14 @@
  * is accepted only beside texgen.  docs/09-geometry-engine.md section 9.16.6.
  */
 #define DRM_WILDCAT_FEATURE_LIT_TEXGEN			(1ULL << 59)
+/*
+ * ABI 1.78: a triangle with a GL_POINT polygon face may run under point
+ * smoothing: raster output 0xb5 in both words, clip output word 1 0x9c, the
+ * Cougar smooth point mode and the smooth diameter cap, on the cull-class
+ * routine 0x1a / 0x1b (__TC3ValidateFunctions@00139acc: vertex-state mask
+ * bit 0x40).  docs/09-geometry-engine.md section 9.8.6.
+ */
+#define DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE		(1ULL << 60)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

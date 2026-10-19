@@ -723,12 +723,13 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_CULL_FN_TEXTURED			0xc5u	/* base when it is 0xbe */
 #define WC_TC_CULL_FN_DISCARD			0xc6u	/* discard this face */
 #define WC_TC_RASTER_OUTPUT_FN			0xb4u	/* no multisampling, no point smoothing */
-#define WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE 0xb5u	/* a POINT polygon face with smoothing: not implemented, refused */
+#define WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE 0xb5u	/* a POINT polygon face with smoothing (ABI 1.78) */
 #define WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINTS	0xb6u	/* GL_POINTS with point smoothing (refused under a POINT face) */
 #define WC_TC_RASTER_OUTPUT_FN_MSAA		0xb7u
 #define WC_TC_RASTER_OUTPUT_FN_MSAA_FLAT	0xb8u
 #define WC_TC_RASTER_OUTPUT_FN_MSAA_OFFSET	0xb9u	/* the polygon-offset routines */
 #define WC_TC_CLIP_OUTPUT_FN			0x8fu
+#define WC_TC_CLIP_OUTPUT_FN_SMOOTH_POINT_FACE	0x9cu	/* word 1 beside raster output 0xb5 */
 #define WC_TC_CLIP_OUTPUT_FN_MSAA		0x9eu
 #define WC_TC_CLIP_OUTPUT_FN_MSAA_OFFSET	0x9fu
 #define WC_TC_CLIP_MODE_DISABLED		0xdau

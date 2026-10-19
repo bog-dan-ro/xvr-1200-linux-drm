@@ -460,7 +460,20 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		# must stay on the engine (the reader's two-input texcoord map).
 		# glwclight (ABI 1.44): one directional light, colour material,
 		# glMaterial, specular and emission, all on the lit routines.
-		if [ "$probe" = glwcclip ] || [ "$probe" = glwcpoly ] ||
+		# glwcpoly's pointsmooth arm compares the smooth POINT face with
+		# smooth GL_POINTS, which are not triangles and always take the
+		# draw module: that is the one fallback reason it may show.
+		if [ "$probe" = glwcpoly ]; then
+			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||
+			   grep -a 'fell back [0-9]* x:' "$log" |
+			   grep -avq 'not a triangle-producing primitive'; then
+				echo "### GATE FAILED: glwcpoly pixels passed without clean native statistics -- see $log"
+				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|fell back' "$log" || true
+				exit 1
+			fi
+		fi
+		if [ "$probe" = glwcclip ] ||
 		   [ "$probe" = glwctexgen ] || [ "$probe" = glwclight ]; then
 			if ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
 			   ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$log" ||

@@ -30,6 +30,15 @@
  *   twosided  front LINE + back FILL, then front FILL + back LINE, each drawn
  *             CCW (front-facing) and CW (back-facing); then GL_CULL_FACE on a
  *             CW triangle under LINE draws nothing
+ *   pointsmooth POINT/POINT under GL_POINT_SMOOTH, size 2.5 (ABI 1.78): the
+ *             7x7 pixels round each vertex must equal what smooth GL_POINTS
+ *             draw at the same three positions (the vendor moves the raster
+ *             output to 0xb5 and the clip output to 0x9c for the face, on the
+ *             cull-class routine; GL_POINTS use 0xb6), and the edges stay clear
+ *   linepoint front LINE + back POINT: the CCW (front) triangle draws its
+ *             edges, the CW (back) one only its vertices.  The stream needs
+ *             both the line and the point raster block; with only the line
+ *             block the kernel refused the whole submission.
  *
  * Refuses to report unless GL_RENDERER says the native path is installed, and
  * the gate additionally forbids the draw-module fallback counter, so a correct
@@ -177,7 +186,7 @@ int main(void)
 	};
 	static const char *const names[] = {
 		"fill", "line", "wide", "point", "twosided",
-		"quadline", "quadpoint", "polyline"
+		"quadline", "quadpoint", "polyline", "pointsmooth", "linepoint"
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -185,20 +194,20 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned W, H, arm_index, arm_first = 0, arm_end = 8;
+	unsigned W, H, arm_index, arm_first = 0, arm_end = 10;
 	int native;
 
 	arm = getenv("GLWCPOLY_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 8; k++)
+		for (k = 0; k < 10; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 8) {
+		if (k == 10) {
 			fprintf(stderr, "GLWCPOLY_ARM must be fill, line, wide, "
-					"point, twosided, quadline, quadpoint "
-					"or polyline\n");
+					"point, twosided, quadline, quadpoint, "
+					"polyline, pointsmooth or linepoint\n");
 			return 2;
 		}
 		arm_first = k;
@@ -357,6 +366,80 @@ int main(void)
 			expect_rect_corners(1);
 			expect_rect_edges(0);
 			expect((AX + BX) / 2, (AY + QY) / 2, 0, "interior");
+			break;
+		case 8:	/* pointsmooth */
+		{
+			static const unsigned vx[3] = { AX, BX, CX };
+			static const unsigned vy[3] = { AY, BY, CY };
+			unsigned char face[3][7 * 7 * 4], pts[3][7 * 7 * 4];
+			unsigned v, i, lit[3] = { 0, 0, 0 }, diff = 0;
+			char label[200];
+
+			glEnable(GL_POINT_SMOOTH);
+			glPointSize(2.5f);
+			glPolygonMode(GL_FRONT_AND_BACK, GL_POINT);
+			/* GLWCPOLY_PS_BACK=line|fill: a different BACK mode, so
+			 * the front-facing triangle's POINT face runs the
+			 * cull-class routine (__TC3VertexFunctionTable rows
+			 * 0x20..0x3f). */
+			if (getenv("GLWCPOLY_PS_BACK"))
+				glPolygonMode(GL_BACK,
+					      !strcmp(getenv("GLWCPOLY_PS_BACK"),
+						      "fill") ? GL_FILL : GL_LINE);
+			draw_triangle(1);
+			for (v = 0; v < 3; v++)
+				glReadPixels((GLint)vx[v] - 3, (GLint)vy[v] - 3, 7, 7,
+					     GL_RGBA, GL_UNSIGNED_BYTE, face[v]);
+			expect_interior(0);
+			expect_edges(0);
+			glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glBegin(GL_POINTS);
+			glVertex2f(AX + 0.5f, AY + 0.5f);
+			glVertex2f(BX + 0.5f, BY + 0.5f);
+			glVertex2f(CX + 0.5f, CY + 0.5f);
+			glEnd();
+			glFinish();
+			for (v = 0; v < 3; v++)
+				glReadPixels((GLint)vx[v] - 3, (GLint)vy[v] - 3, 7, 7,
+					     GL_RGBA, GL_UNSIGNED_BYTE, pts[v]);
+			glDisable(GL_POINT_SMOOTH);
+			for (v = 0; v < 3; v++)
+				for (i = 0; i < 7 * 7; i++) {
+					const unsigned char *a = &face[v][4 * i];
+					const unsigned char *b = &pts[v][4 * i];
+
+					if (!near_rgb(a, 0, 0, 255))
+						lit[v]++;
+					if (abs((int)a[0] - (int)b[0]) > TOL ||
+					    abs((int)a[1] - (int)b[1]) > TOL ||
+					    abs((int)a[2] - (int)b[2]) > TOL)
+						diff++;
+				}
+			for (v = 0; v < 3; v++) {
+				snprintf(label, sizeof(label),
+					 "smooth POINT face: %u pixels drawn round "
+					 "vertex %c", lit[v], 'A' + v);
+				check(lit[v] > 0, label);
+			}
+			snprintf(label, sizeof(label),
+				 "the face's points equal smooth GL_POINTS: %u of "
+				 "147 pixels differ", diff);
+			check(diff == 0, label);
+			break;
+		}
+		case 9:	/* linepoint */
+			glPolygonMode(GL_FRONT, GL_LINE);
+			glPolygonMode(GL_BACK, GL_POINT);
+			printf("   front LINE, back POINT; CCW (front-facing) triangle\n");
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(1);
+			printf("   the same, CW (back-facing) triangle\n");
+			draw_triangle(0);
+			expect_interior(0);
+			expect_vertices(1);
+			expect((AX + BX) / 2, AY, 0, "bottom edge midpoint (POINT face)");
 			break;
 		case 7:	/* polyline: GL_POLYGON under LINE/LINE runs routine
 			 * 0x25 (the vendor's dwPolygonExecAddress) -- same

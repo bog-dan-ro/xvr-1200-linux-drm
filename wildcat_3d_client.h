@@ -672,6 +672,14 @@ struct wc3c_cull_state {
 	uint32_t polygon_front;	/* WC3C_POLYGON_* for front-facing polygons */
 	uint32_t polygon_back;	/* WC3C_POLYGON_* for back-facing polygons */
 	int two_sided_light;	/* ABI 1.48: GL_LIGHT_MODEL_TWO_SIDE */
+	/*
+	 * ABI 1.78: point smoothing under a GL_POINT face selects
+	 * vertex-state mask bit 0x40 (__TC3ValidateFunctions@00139acc), whose
+	 * rows 0x40..0x47 are the cull octet -- the smooth point geometry comes
+	 * from that routine class.  On the ordinary routine the face draws
+	 * one-pixel points (measured, glwcpoly pointsmooth).
+	 */
+	int smooth_point_class;
 };
 
 static inline int wc3c_polygon_two_sided(const struct wc3c_cull_state *cull)
@@ -828,7 +836,8 @@ static inline uint32_t wc3c_cull_exec_function(const struct wc3c_cull_state *c,
 	 * (bytes read: 1a 1a 1c 1e 1b 1b 1d 1f) -- the routine that classifies
 	 * the face is the one that can apply a per-face mode.
 	 */
-	if (!c || (!c->enabled && !wc3c_polygon_two_sided(c)))
+	if (!c || (!c->enabled && !wc3c_polygon_two_sided(c) &&
+		   !c->smooth_point_class))
 		return WC3C_EXEC_FUNCTION;
 	return textured ? WC3C_EXEC_FUNCTION_CULL_TEX : WC3C_EXEC_FUNCTION_CULL;
 }
@@ -848,7 +857,19 @@ struct wc3c_primitive_raster_state {
 	int point_smooth;
 	int line_smooth;
 	int line_stipple;
+	/*
+	 * ABI 1.78: a triangle draw with a GL_POINT polygon face under
+	 * GL_POINT_SMOOTH.  __TC3ValidateFunctions@00139acc moves the raster
+	 * output base to 0xb5 for it (0xb6 is smooth GL_POINTS) and clip output
+	 * word 1 to 0x9c, keeping word 2 the table row; the point packet takes
+	 * the smooth diameter cap (__TC3ValidateRasterization@00138a5a).  Set by
+	 * the client, read by both emitters below.
+	 */
+	int smooth_point_face;
 };
+
+#define WC3C_RASTER_OUTPUT_SMOOTH_POINT_FACE	0xb5u
+#define WC3C_CLIP_OUTPUT_SMOOTH_POINT_FACE	0x9cu
 
 /*
  * __TC3ClipOutputFunctionsTable selectors for the bounded texture states.
@@ -2040,61 +2061,34 @@ static inline void wc3c_emit_normal_matrix(struct wc3c_stream *s,
 	wc3c_end(s);
 }
 
-/*
- * The common-C3 raster transition which __TC3ValidateSystem emits before its
- * Tomcat state.  The 0x61 records travel inside the exact dynamically sized
- * PassThrough/routing envelope built by __C3ValidateSystem@00102964.
- */
-static inline void wc3c_emit_primitive_raster_state_cull(
-	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster,
-	const struct wc3c_cull_state *cull)
+/* The Cougar point raster block (CG_PTCTRL) for points or a POINT face. */
+static inline void wc3c_emit_point_raster_block(
+	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster)
+{
+	uint32_t mode = raster->point_smooth ? 0u :
+		wc3c_point_integer(wc3c_point_size(raster)) - 1u;
+
+	wc3c_begin(s, WC3C_CMD_STATE_PRIM_RASTER);
+	wc3c_put(s, WC_CG_PACKET_HEADER(6));
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
+	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
+	wc3c_put(s, WC_CG_WAIT);
+	wc3c_put(s, WC_CG_ROUTING_BROADCAST);
+	wc3c_put(s, WC_CG_LOAD(0x61, CG_PTCTRL));
+	wc3c_put(s, mode);
+	wc3c_put(s, WC_CG_PACKET_HEADER(2));
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
+	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
+	wc3c_end(s);
+}
+
+/* The Cougar line raster block (CG_LNCTRL..CG_LNSTPAT, CG_LNSMTHFILTER) for
+ * lines or a LINE face. */
+static inline void wc3c_emit_line_raster_block(
+	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster)
 {
 	uint32_t mode;
-	uint32_t primitive;
 
-	if (!raster)
-		return;
-	/*
-	 * ABI 1.43: a triangle draw whose polygon mode draws edges or vertices
-	 * rasterizes them with the very same Cougar line / point registers, which
-	 * persist across submissions -- so it carries the block a lines / points
-	 * draw would.  A LINE face wins over a POINT face here because a
-	 * two-sided LINE/POINT draw needs both blocks; the point block is then
-	 * emitted by the caller's second pass (wc3c_emit_primitive_raster_state
-	 * is not two-pass: such a state is refused above this layer).
-	 */
-	primitive = raster->primitive;
-	if (primitive == WC3C_PRIMITIVE_TRIANGLES) {
-		if (wc3c_polygon_has(cull, WC3C_POLYGON_LINE))
-			primitive = WC3C_PRIMITIVE_LINES;
-		else if (wc3c_polygon_has(cull, WC3C_POLYGON_POINT))
-			primitive = WC3C_PRIMITIVE_POINTS;
-		else
-			return;
-	}
-
-	if (primitive == WC3C_PRIMITIVE_POINTS) {
-		mode = raster->point_smooth ? 0u :
-			wc3c_point_integer(wc3c_point_size(raster)) - 1u;
-		wc3c_begin(s, WC3C_CMD_STATE_PRIM_RASTER);
-		wc3c_put(s, WC_CG_PACKET_HEADER(6));
-		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
-		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
-		wc3c_put(s, WC_CG_WAIT);
-		wc3c_put(s, WC_CG_ROUTING_BROADCAST);
-		wc3c_put(s, WC_CG_LOAD(0x61, CG_PTCTRL));
-		wc3c_put(s, mode);
-		wc3c_put(s, WC_CG_PACKET_HEADER(2));
-		wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
-		wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
-		wc3c_end(s);
-		return;
-	}
-
-	if (primitive != WC3C_PRIMITIVE_LINES) {
-		s->failed = 1;
-		return;
-	}
 	mode = raster->line_smooth ? 0x80000000u :
 		wc3c_line_integer(raster->line_width) - 1u;
 	if (raster->line_stipple &&
@@ -2151,6 +2145,40 @@ static inline void wc3c_emit_primitive_raster_state_cull(
 	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
 	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);
 	wc3c_end(s);
+}
+
+/*
+ * The common-C3 raster transition which __TC3ValidateSystem emits before its
+ * Tomcat state.  The 0x61 records travel inside the exact dynamically sized
+ * PassThrough/routing envelope built by __C3ValidateSystem@00102964.
+ */
+static inline void wc3c_emit_primitive_raster_state_cull(
+	struct wc3c_stream *s, const struct wc3c_primitive_raster_state *raster,
+	const struct wc3c_cull_state *cull)
+{
+	if (!raster)
+		return;
+	/*
+	 * ABI 1.43: a triangle draw whose polygon mode draws edges or vertices
+	 * rasterizes them with the very same Cougar line / point registers, which
+	 * persist across submissions -- so it carries the block a lines / points
+	 * draw would.  A two-sided LINE/POINT draw carries both (the kernel
+	 * requires each face's block; with only the line block it refused the
+	 * submission).
+	 */
+	if (raster->primitive == WC3C_PRIMITIVE_TRIANGLES) {
+		if (wc3c_polygon_has(cull, WC3C_POLYGON_LINE))
+			wc3c_emit_line_raster_block(s, raster);
+		if (wc3c_polygon_has(cull, WC3C_POLYGON_POINT))
+			wc3c_emit_point_raster_block(s, raster);
+		return;
+	}
+	if (raster->primitive == WC3C_PRIMITIVE_POINTS)
+		wc3c_emit_point_raster_block(s, raster);
+	else if (raster->primitive == WC3C_PRIMITIVE_LINES)
+		wc3c_emit_line_raster_block(s, raster);
+	else
+		s->failed = 1;
 }
 
 /* The pre-1.43 form: no polygon mode, so nothing for a triangle stream. */
@@ -2275,14 +2303,18 @@ static inline void wc3c_emit_default_state_cull_live(
 		/*
 		 * ABI 1.43: a POINT face draws the vertices at the Tomcat
 		 * point diameter (__TC3ValidateRasterization's non-smooth
-		 * arm, mode 0xc).  Point smoothing here would move the raster
-		 * output to 0xb5 -- not implemented; the caller refuses it.
+		 * arm, mode 0xc).  ABI 1.78: under point smoothing the
+		 * diameter takes the smooth cap and the raster output moves
+		 * to 0xb5.
 		 */
 		float size = wc3c_point_size(raster);
+		float limit = raster->smooth_point_face ? 3.0f : 256.0f;
 
-		if (size > 256.0f)
-			size = 256.0f;
+		if (size > limit)
+			size = limit;
 		point_diameter = size * 0.5f;
+		if (raster->smooth_point_face)
+			raster_output = WC3C_RASTER_OUTPUT_SMOOTH_POINT_FACE;
 	}
 
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* clip mode disabled */
@@ -2342,7 +2374,8 @@ static inline void wc3c_emit_default_state_cull_live(
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
 	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
-	wc3c_put(s, clip_output);
+	wc3c_put(s, raster_output == WC3C_RASTER_OUTPUT_SMOOTH_POINT_FACE ?
+		    WC3C_CLIP_OUTPUT_SMOOTH_POINT_FACE : clip_output);
 	wc3c_put(s, clip_output);
 	wc3c_end(s);
 
@@ -3656,7 +3689,8 @@ wc3c_emit_texture_state_units(
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);	/* clip output function + base */
 	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
-	wc3c_put(s, clip_output);
+	wc3c_put(s, raster && raster->smooth_point_face ?
+		    WC3C_CLIP_OUTPUT_SMOOTH_POINT_FACE : clip_output);
 	wc3c_put(s, clip_output);
 	wc3c_end(s);
 

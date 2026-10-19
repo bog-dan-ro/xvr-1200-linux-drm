@@ -634,6 +634,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_FLAT_SHADE |
 				  DRM_WILDCAT_FEATURE_LIGHTS_32 |
 				  DRM_WILDCAT_FEATURE_LIT_TEXGEN |
+				  DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -3066,6 +3067,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * 0x1c012801 / 0x1c811003 / 0x1c014001 packets, which the CLIPCULL
 		 * and RASTER classes above already carry.
 		 */
+		/* ABI 1.78: raster output 0xb5 and clip output 0x9c belong to
+		 * the smooth POINT face alone (its other words are checked in
+		 * the polygon-mode arm below). */
+		if ((validation->raster_output_front ==
+		     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
+		     validation->raster_output_back ==
+		     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
+		     validation->clip_output_front ==
+		     WC_TC_CLIP_OUTPUT_FN_SMOOTH_POINT_FACE) &&
+		    (e->type == DRM_WILDCAT_CMD_PRIM_POINTS ||
+		     e->type == DRM_WILDCAT_CMD_PRIM_LINES ||
+		     (validation->polygon_front != 0x00800000u &&
+		      validation->polygon_back != 0x00800000u)))
+			return -EINVAL;
 		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 		    e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 		    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
@@ -3275,8 +3290,8 @@ ngon_count:
 			 * routine class (__TC3VertexFunctionTable rows 0x20..0x3f)
 			 * and are held to the states glwcpoly measured: one 2D unit
 			 * at most, no multisampling, no user clipping.  Point
-			 * smoothing under a POINT face would move the raster
-			 * output to 0xb5 -- not implemented, so 0xb6 is refused.
+			 * smoothing under a POINT face moves the raster output to
+			 * 0xb5 (ABI 1.78, below); 0xb6 is smooth GL_POINTS'.
 			 */
 			if (validation->polygon_front != 0x2u ||
 			    validation->polygon_back != 0x2u) {
@@ -3301,6 +3316,35 @@ ngon_count:
 					      !wc_positive_float_le(
 						      validation->point_diameter,
 						      0x43000000u)))
+					return -EINVAL;
+				/*
+				 * ABI 1.78: point smoothing under the POINT
+				 * face (__TC3ValidateFunctions@00139acc) --
+				 * raster output 0xb5 in both words, clip output
+				 * word 1 0x9c, the Cougar smooth point mode (0),
+				 * the smooth diameter cap and the cull-class
+				 * routine (vertex-state mask bit 0x40, rows
+				 * 0x40..0x47): all together or none.
+				 */
+				if (point &&
+				    (validation->raster_output_front ==
+				     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
+				     validation->raster_output_back ==
+				     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
+				     validation->clip_output_front ==
+				     WC_TC_CLIP_OUTPUT_FN_SMOOTH_POINT_FACE) &&
+				    (validation->raster_output_front !=
+				     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
+				     validation->raster_output_back !=
+				     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
+				     validation->clip_output_front !=
+				     WC_TC_CLIP_OUTPUT_FN_SMOOTH_POINT_FACE ||
+				     validation->point_raster_mode != 0 ||
+				     (tri_fn != WC_TC_EXEC_CULL &&
+				      tri_fn != WC_TC_EXEC_CULL_TEX) ||
+				     !wc_positive_float_le(
+					     validation->point_diameter,
+					     0x3fc00000u)))
 					return -EINVAL;
 				if (validation->polygon_front !=
 				    validation->polygon_back &&
