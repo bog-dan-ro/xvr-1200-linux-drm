@@ -632,6 +632,7 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_TWO_UNIT_FOG |
 				  DRM_WILDCAT_FEATURE_LIT_FOG |
 				  DRM_WILDCAT_FEATURE_FLAT_SHADE |
+				  DRM_WILDCAT_FEATURE_LIGHTS_32 |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
 		if (wildcat_msaa_supported(wc))
@@ -1588,11 +1589,14 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			/* ABI 1.48: bit 8 is two-sided lighting -- the
 			 * cull-class routines compute the facing and the BDU
 			 * back pairs carry the back material. */
-			if (glc & ~0x0000f9f5u)
+			/* ABI 1.76: the count field is six bits, [16:11]
+			 * (__TC3ValidateLightParameters@0013843c clears it with
+			 * 0xfffe07ff), and takes up to 32 lights. */
+			if (glc & ~0x0001f9f5u)
 				return -EINVAL;
 			validation->lights_two_sided = (glc & 0x100u) != 0;
-			validation->light_count = (glc >> 11) & 0x1fu;
-			if (validation->light_count > 8u)
+			validation->light_count = (glc >> 11) & 0x3fu;
+			if (validation->light_count > 32u)
 				return -EINVAL;
 			/* ABI 1.48: bit 2 selects the 0x85 row like the
 			 * spot/attenuation table words do. */
@@ -3568,7 +3572,8 @@ ngon_count:
 		    ((n - 1) / 22) & 1)
 			return -EINVAL;
 		lights = (n - 1) / 22;
-		if (lights > 8)
+		/* ABI 1.76: up to 32 lights, 704 words (the vendor's maximum). */
+		if (lights > 32)
 			return -EINVAL;
 		for (l = 0; l < lights; l++) {
 			u32 base = off + 1 + l * 22;

@@ -193,6 +193,10 @@ group_drm() {
 	# bit 28.
 	reg wc3dlogicop  120 ./wc3dlogicop
 	reg wc3dstencil  180 ./wc3dstencil
+	# ABI 1.76: up to 32 lights, which no GL client can ask for while Mesa's
+	# MAX_LIGHTS is 8 -- every slot of a 32-light table read, the sums up
+	# to 32, and register 27's count of 33 refused.
+	reg wc3dlights   180 ./wc3dlights "$NODE" all
 	# A fragment clear used to leave shared raster state selected for 3D,
 	# turning the otherwise-green 2D result from 33/0 into 11/22.
 	reg wc2d_after_3d 120 ./wc2dtest

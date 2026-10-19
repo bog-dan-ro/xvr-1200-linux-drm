@@ -86,6 +86,13 @@
  *             term carries the raw light colour while an untracked face of
  *             it carries its product -- the mixed form.  GL_EMISSION is
  *             not exercised (refused by name).
+ *   manylights more than 8 lights (ABI 1.76): 9, 16 and 32 lights of 1/32
+ *             grey each sum to 72, 128 and 255, and with all 32 enabled
+ *             each of lights 8, 15, 23 and 31 alone reads 128/64/191.
+ *             SKIPs while GL_MAX_LIGHTS < 32: Mesa's MAX_LIGHTS is 8 in the
+ *             development tree and 32 only in the package build
+ *             (debian/patches/xvr-max-lights-32.patch); wc3dlights covers
+ *             the engine without Mesa.
  *   normalize (opt-in) GL_NORMALIZE must FALL BACK: the engine's normalize is
  *             a table rsqrt (~14% off a non-unit normal); the CPU is exact.
  *   normalize (opt-in) GL_NORMALIZE with non-unit normals: (3,0,4) is
@@ -175,7 +182,7 @@ int main(void)
 		"culled", "spot", "localviewer", "twosided", "normalize",
 		"aniso", "flatlit", "anisopos", "sepspec", "anisolv",
 		"anisoposrot", "eyespace", "sepspec2s", "twosided2", "twosidedpos",
-		"twosidedpos2", "twosidedcm"
+		"twosidedpos2", "twosidedcm", "manylights"
 	};
 	static const GLfloat light_pos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -191,7 +198,7 @@ int main(void)
 	Window win;
 	const char *renderer, *arm;
 	/* eyespace and sepspec2s are opt-in */
-	unsigned arm_index, arm_first = 0, arm_end = 28;
+	unsigned arm_index, arm_first = 0, arm_end = 29;
 	int one_arm = 0;
 	int native;
 
@@ -199,10 +206,10 @@ int main(void)
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 28; k++)
+		for (k = 0; k < 29; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 28) {
+		if (k == 29) {
 			fprintf(stderr, "GLWCLIGHT_ARM must be facing, tilted, away, "
 					"material, specular, emission, textured, "
 					"twolights, positional, attenuated, "
@@ -210,7 +217,8 @@ int main(void)
 					"twosided, normalize, aniso, flatlit, "
 					"anisopos, sepspec, anisolv, anisoposrot, "
 					"eyespace, sepspec2s, twosided2, "
-					"twosidedpos, twosidedpos2 or twosidedcm\n");
+					"twosidedpos, twosidedpos2, twosidedcm or "
+					"manylights\n");
 			return 2;
 		}
 		arm_first = k;
@@ -1148,6 +1156,79 @@ int main(void)
 			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, blk4);
 			glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 			glEnable(GL_COLOR_MATERIAL);
+			break;
+		}
+		case 28: {	/* manylights: see the header */
+			static const unsigned sums[3] = { 9, 16, 32 };
+			static const unsigned slots[4] = { 8, 15, 23, 31 };
+			static const GLfloat dir[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+			static const GLfloat lit[4] = { 0.5f, 0.25f, 0.75f, 1.0f };
+			static const GLfloat blk4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			const GLfloat d32[4] = { 1.0f / 32.0f, 1.0f / 32.0f,
+						 1.0f / 32.0f, 1.0f };
+			GLint max_lights = 0;
+			unsigned i, l;
+			char what[96];
+
+			glGetIntegerv(GL_MAX_LIGHTS, &max_lights);
+			if (max_lights < 32) {
+				printf("  [SKIP] GL_MAX_LIGHTS is %d: the packaged Mesa "
+				       "carries 32 (debian/patches/"
+				       "xvr-max-lights-32.patch)\n", max_lights);
+				break;
+			}
+			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, blk4);
+			glMatrixMode(GL_MODELVIEW);
+			glPushMatrix();
+			glLoadIdentity();
+			for (l = 0; l < 32; l++) {
+				glLightfv(GL_LIGHT0 + l, GL_POSITION, dir);
+				glLightfv(GL_LIGHT0 + l, GL_AMBIENT, blk4);
+				glLightfv(GL_LIGHT0 + l, GL_SPECULAR, blk4);
+			}
+			glPopMatrix();
+			/* N lights of 1/32 grey each: N/32 grey. */
+			for (i = 0; i < 3; i++) {
+				const unsigned e = (sums[i] * 255u + 16u) / 32u;
+
+				for (l = 0; l < 32; l++) {
+					glLightfv(GL_LIGHT0 + l, GL_DIFFUSE, d32);
+					if (l < sums[i])
+						glEnable(GL_LIGHT0 + l);
+					else
+						glDisable(GL_LIGHT0 + l);
+				}
+				draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+				snprintf(what, sizeof(what), "%u lights x 1/32",
+					 sums[i]);
+				expect_rgb(e, e, e, what);
+			}
+			/* All 32 enabled, only light k lit. */
+			for (i = 0; i < 4; i++) {
+				for (l = 0; l < 32; l++) {
+					glLightfv(GL_LIGHT0 + l, GL_DIFFUSE,
+						  l == slots[i] ? lit : blk4);
+					glEnable(GL_LIGHT0 + l);
+				}
+				draw_quad(0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+				snprintf(what, sizeof(what),
+					 "light %u of 32 alone", slots[i]);
+				expect_rgb(128, 64, 191, what);
+			}
+			for (l = 1; l < 32; l++)
+				glDisable(GL_LIGHT0 + l);
+			glEnable(GL_LIGHT0);
+			glMatrixMode(GL_MODELVIEW);
+			glPushMatrix();
+			glLoadIdentity();
+			glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+			glPopMatrix();
+			glLightfv(GL_LIGHT0, GL_DIFFUSE,
+				  getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_SPECULAR,
+				  getenv("GLWCLIGHT_DARK") ? black : white);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, global_ambient);
 			break;
 		}
 		}

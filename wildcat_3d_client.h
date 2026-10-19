@@ -374,11 +374,14 @@ static inline uint32_t wc3c_logicop_control(int enabled, uint32_t rop)
 #define WC3C_CLIP_STATE_WORDS		31u
 /* ABI 1.44: model ambient, scene ambient, lights, register 27, light function,
  * vertex output, packed selector, material; the disabled form is register 27
- * alone.  Words are the eight-light maximum. */
+ * alone.  Words are the 32-light maximum (ABI 1.76): 1 + 22 x 32 for the
+ * light block.  A kernel older than 1.76 takes 8 (DRM_WILDCAT_FEATURE_LIGHTS_32);
+ * the caller holds the count to that. */
 #define WC3C_LIGHTING_STATE_ENTRIES	11u
-#define WC3C_LIGHTING_STATE_WORDS	(4u + 4u + 177u + 2u + 2u + 2u + 2u + 17u + \
+#define WC3C_LIGHTING_STATE_WORDS	(4u + 4u + 705u + 2u + 2u + 2u + 2u + 17u + \
 					 17u + 10u + 13u + 21u)
-#define WC3C_MAX_LIGHTS			8u
+#define WC3C_MAX_LIGHTS			32u
+#define WC3C_MAX_LIGHTS_ABI_1_75	8u
 #define WC3C_TRAILER_ENTRIES		1u
 #define WC3C_MAX_PRIM_ENTRIES		(WC3C_MAX_ENTRIES_ABI_1_22 - \
 					 WC3C_MAX_STATE_ENTRIES - \

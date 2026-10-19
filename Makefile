@@ -240,7 +240,7 @@ mesa-stream-gate:
 # list is empty today.
 
 ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wcsnapwide wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3dtexsub wc3ddepth \
-		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec \
+		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec wc3dlights \
 		   wcauth wcreadback \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  The group includes

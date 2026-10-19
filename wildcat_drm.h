@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	75	/* ABI 1.75: GL_FLAT on the Cougar
+#define DRM_WILDCAT_ABI_MINOR	76	/* ABI 1.76: up to 32 lights
+					 * (FEATURE_LIGHTS_32) -- the light block
+					 * and register 27's count field [16:11].
+					 * 1.75: GL_FLAT on the Cougar
 					 * (FEATURE_FLAT_SHADE) -- geometry-mode
 					 * bit 0 in the texture and fragment frames.
 					 * 1.74: fog beside lighting on the
@@ -730,6 +733,15 @@
  * docs/09-geometry-engine.md section 9.10.7.
  */
 #define DRM_WILDCAT_FEATURE_FLAT_SHADE			(1ULL << 57)
+/*
+ * ABI 1.76: a lit primitive may carry up to 32 lights (was 8).  The vendor's
+ * light block is `0x10860000 | 22 n` with n rounded up to even, 704 words for
+ * 32 lights (__TC3ValidateLightParameters@0013843c), and it composes register
+ * 27 as `(glc & 0xfffe07ff) | count << 11` -- a six-bit count field [16:11],
+ * so 32 sets bit 16.  The validator takes 1..32 lights and that field.
+ * docs/09-geometry-engine.md sections 9.11.1 and 9.11.3.
+ */
+#define DRM_WILDCAT_FEATURE_LIGHTS_32			(1ULL << 58)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
