@@ -392,7 +392,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	# A draw-module batch the stream layer refused was not drawn at all; a
 	# probe's pixels may still pass (it reads a clear colour it expected), so
 	# the census line fails the gate on its own.
-	if grep -aq 'draw-module batches NOT DRAWN' "$log"; then
+	if grep -aqE '(draw-module batches|hardware T.L payloads) NOT DRAWN' "$log"; then
 		echo "### GATE FAILED: $probe lost draws the stream layer refused -- see $log"
 		grep -a 'NOT DRAWN' "$log"
 		exit 1

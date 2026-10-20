@@ -651,7 +651,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXGEN_FOG |
 					   DRM_WILDCAT_FEATURE2_TEXGEN_MSAA |
 					   DRM_WILDCAT_FEATURE2_TEXGEN_CLIP |
-					   DRM_WILDCAT_FEATURE2_LIT_NGON;
+					   DRM_WILDCAT_FEATURE2_LIT_NGON |
+					   DRM_WILDCAT_FEATURE2_TEXGEN_NGON;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -3047,8 +3048,17 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * through register 50, so the light function must have been
 		 * sent (the pin below then holds it to 0x88); the fog frame's
 		 * modelview is the matrix texgen's eye vector reads. */
+		/* ABI 1.84: a filled quad list or quad strip runs the
+		 * triangles' routine (__TC3FillVertexExecAddressTable gives
+		 * quads the triangles' word), lit ones included; ABI 1.85:
+		 * texgen ones too. */
+		filled_quads = (e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
+				e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP) &&
+			       validation->polygon_front == 0x2u &&
+			       validation->polygon_back == 0x2u;
 		if (validation->texgen &&
-		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+		    ((e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES &&
+		      !filled_quads) ||
 		     (validation->fog &&
 		      (lit || !validation->light_function_seen)) ||
 		     /* ABI 1.83: user clip planes beside unlit texgen --
@@ -3061,14 +3071,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     validation->texture_units != 1 ||
 		     !validation->modelview || !validation->normal_matrix))
 			return -EINVAL;
-		/* ABI 1.84: a filled quad list or quad strip runs the
-		 * triangles' routine (__TC3FillVertexExecAddressTable gives
-		 * quads the triangles' word), lit ones included. */
-		filled_quads = (e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
-				e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP) &&
-			       validation->polygon_front == 0x2u &&
-			       validation->polygon_back == 0x2u;
-		if (has_normal != ((lit && filled_quads) ||
+		if (has_normal != (((lit || validation->texgen) &&
+				    filled_quads) ||
 				   ((lit || validation->texgen) &&
 				    e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES)))
 			return -EINVAL;
@@ -3081,7 +3085,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if ((e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 		     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
 		     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
-		    ((lit && !filled_quads) || validation->texgen ||
+		    ((lit && !filled_quads) ||
+		     (validation->texgen && !filled_quads) ||
 		     validation->clip_mode == 0xe4u ||
 		     (validation->msaa_visual &&
 		      validation->multisample_enabled) ||

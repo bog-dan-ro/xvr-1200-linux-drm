@@ -32,6 +32,10 @@
  *            normal (so one colour, which either split interpolates alike)
  *   litstrip (ABI 1.84) a lit GL_QUAD_STRIP, one normal per column: the
  *            colour varies only along the strip, affine in each quad
+ *   texgen   (ABI 1.85) GL_QUADS with GL_OBJECT_LINEAR S,T over the 8x8
+ *            checker (affine coordinates, either split samples alike)
+ *   texnormal (ABI 1.85) GL_QUADS with a normal map, one normal per quad (one
+ *            coordinate per quad)
  *
  * PASS here means only that every comparable region drew something and
  * the culled quads did not; the hashes are compared across the two runs.
@@ -176,6 +180,8 @@ int main(void)
 		{ "diag", 510, 370, 240, 160, 0 },
 		{ "lit", 760, 370, 240, 160, 1 },
 		{ "litstrip", 10, 550, 240, 160, 1 },
+		{ "texgen", 260, 550, 240, 160, 1 },
+		{ "texnormal", 510, 550, 240, 160, 1 },
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -407,6 +413,44 @@ int main(void)
 		glDisableClientState(GL_NORMAL_ARRAY);
 		glDisable(GL_LIGHTING);
 		glDisable(GL_LIGHT0);
+	}
+	/* texgen and texnormal: the checker under GL_REPLACE */
+	{
+		static const float sp[4] = { 1.0f / 60.0f, 0.0f, 0.0f,
+					     -260.0f / 60.0f };
+		static const float tp[4] = { 0.0f, 1.0f / 40.0f, 0.0f,
+					     -550.0f / 40.0f };
+		float nrm[4096 * 3];
+		int k;
+
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glEnable(GL_TEXTURE_2D);
+		glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+		glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+		glTexGenfv(GL_S, GL_OBJECT_PLANE, sp);
+		glTexGenfv(GL_T, GL_OBJECT_PLANE, tp);
+		glEnable(GL_TEXTURE_GEN_S);
+		glEnable(GL_TEXTURE_GEN_T);
+		n = quad_grid(v, c, 260, 550, 240, 160, 6, 4);
+		draw_arrays(GL_QUADS, v, c, n);
+		glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+		glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+		n = quad_grid(v, c, 510, 550, 240, 160, 6, 4);
+		for (k = 0; k < n; k++) {
+			const int q = k / 4;
+
+			nrm[k * 3] = 0.06f + 0.13f * (float)(q % 6);
+			nrm[k * 3 + 1] = 0.08f + 0.2f * (float)(q / 6);
+			nrm[k * 3 + 2] = 0.5f;
+		}
+		glEnableClientState(GL_NORMAL_ARRAY);
+		glNormalPointer(GL_FLOAT, 0, nrm);
+		draw_arrays(GL_QUADS, v, c, n);
+		glDisableClientState(GL_NORMAL_ARRAY);
+		glDisable(GL_TEXTURE_GEN_S);
+		glDisable(GL_TEXTURE_GEN_T);
+		glDisable(GL_TEXTURE_2D);
 	}
 	glFinish();
 

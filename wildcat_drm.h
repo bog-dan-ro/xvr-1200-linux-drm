@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	84	/* ABI 1.84: lit filled quads and quad
+#define DRM_WILDCAT_ABI_MINOR	85	/* ABI 1.85: texgen beside filled quads
+					 * and quad strips (FEATURE2_TEXGEN_NGON).
+					 * 1.84: lit filled quads and quad
 					 * strips (FEATURE2_LIT_NGON).
 					 * 1.83: user clip planes beside
 					 * texgen (FEATURE2_TEXGEN_CLIP).
@@ -838,6 +840,12 @@
  * under the class's own begin header.
  */
 #define DRM_WILDCAT_FEATURE2_LIT_NGON			(1ULL << 3)
+/*
+ * ABI 1.85: a filled quad list or quad strip may carry texgen (any code or a
+ * live texture matrix): the triangles' complex routine 0x20 / 0x22 and the
+ * normal-carrying layout under the class's own begin header.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXGEN_NGON		(1ULL << 4)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
