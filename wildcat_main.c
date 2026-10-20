@@ -655,7 +655,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TEXGEN_NGON |
 					   DRM_WILDCAT_FEATURE2_TARGET_NGON |
 					   DRM_WILDCAT_FEATURE2_MSAA_NGON |
-					   DRM_WILDCAT_FEATURE2_CLIP_NGON;
+					   DRM_WILDCAT_FEATURE2_CLIP_NGON |
+					   DRM_WILDCAT_FEATURE2_NGON_FACES;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -3082,8 +3083,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		/*
 		 * ABI 1.51: the n-gon classes are held to the glwcpoly-measured
 		 * state family -- unlit, no texgen, untextured or one ordinary
-		 * 2D unit, no multisampling or user clipping; a POLYGON's two
-		 * faces must agree (routine 0x25 was measured same-face only).
+		 * 2D unit, no multisampling or user clipping.  ABI 1.89: the
+		 * two faces may differ (glwcpoly quadtwosided/polytwosided).
 		 */
 		if ((e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 		     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
@@ -3102,18 +3103,19 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		      * triangles' STR routine 0x20 / 0x22) */
 		     (validation->texture_bound &&
 		      validation->texture_vertex_mode != 0x00060000u &&
-		      !filled_quads) ||
-		     (e->type == DRM_WILDCAT_CMD_PRIM_POLYGON &&
-		      validation->polygon_front != validation->polygon_back)))
+		      !filled_quads)))
 			return -EINVAL;
 		/* The non-FILL polygon's routine 0x25 is the whole-submission
 		 * table image, decided inside wc_cmd_validate_msaa_primitive
 		 * exactly like the clip routine 0x24.  Explicit LINE/POINT
-		 * witnesses only -- both faces already agree above. */
+		 * witnesses only.  ABI 1.89: either face -- the vendor's
+		 * polygon slot takes 0x25 unless both faces are FILL. */
 		validation->ngon_polygon_25 =
 			e->type == DRM_WILDCAT_CMD_PRIM_POLYGON &&
 			(validation->polygon_front == 0x00800001u ||
-			 validation->polygon_front == 0x00800000u);
+			 validation->polygon_front == 0x00800000u ||
+			 validation->polygon_back == 0x00800001u ||
+			 validation->polygon_back == 0x00800000u);
 		validation->lit = lit;
 		validation->lit_exec = exec_fn;
 		if (wc_cmd_validate_msaa_primitive(validation, &msaa_exec))

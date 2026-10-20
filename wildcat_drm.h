@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	88	/* ABI 1.88: user clip planes beside
+#define DRM_WILDCAT_ABI_MINOR	89	/* ABI 1.89: differing polygon modes
+					 * on quads, quad strips and polygons
+					 * (FEATURE2_NGON_FACES).
+					 * 1.88: user clip planes beside
 					 * filled quads (FEATURE2_CLIP_NGON).
 					 * 1.87: 4x multisampling beside
 					 * filled quads (FEATURE2_MSAA_NGON).
@@ -871,6 +874,13 @@
  * through register 41 -- the triangles' id, as the vendor fills it.
  */
 #define DRM_WILDCAT_FEATURE2_CLIP_NGON			(1ULL << 7)
+/*
+ * ABI 1.89: a quad list, quad strip or polygon may take different polygon
+ * modes on its two faces.  Quads and quad strips keep the triangles' word
+ * (the two-sided cull-class routine); the polygon runs routine 0x25
+ * whenever either face is not FILL, as the vendor's polygon slot does.
+ */
+#define DRM_WILDCAT_FEATURE2_NGON_FACES			(1ULL << 8)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

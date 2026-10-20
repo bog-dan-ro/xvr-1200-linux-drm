@@ -49,6 +49,11 @@
  *             driver hands them to the draw module -- before, a refusal at
  *             begin dropped them, nothing drawn.  The gate requires that
  *             fallback reason.
+ *   quadtwosided (ABI 1.89) differing faces on a native GL_QUADS and
+ *             GL_QUAD_STRIP rectangle, drawn front- and back-facing: front
+ *             LINE/back FILL, front FILL/back POINT, front POINT/back LINE
+ *             -- the facing face's mode, edges without a diagonal
+ *   polytwosided (ABI 1.89) the same with GL_POLYGON, routine 0x25
  *
  * Refuses to report unless GL_RENDERER says the native path is installed, and
  * the gate additionally forbids the draw-module fallback counter, so a correct
@@ -117,18 +122,39 @@ static void expect(unsigned x, unsigned y, int lit, const char *what)
  * (the ordinary one for quads, 0x25 for the unfilled polygon). */
 #define QY 700
 
-static void draw_rect_ngon(GLenum mode)
+static void draw_rect_ngon_wound(GLenum mode, int ccw)
 {
 	glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glColor3f(1.0f, 1.0f, 1.0f);
 	glBegin(mode);
 	glVertex2f(AX + 0.5f, AY + 0.5f);
-	glVertex2f(BX + 0.5f, AY + 0.5f);
-	glVertex2f(BX + 0.5f, QY + 0.5f);
-	glVertex2f(AX + 0.5f, QY + 0.5f);
+	if (mode == GL_QUAD_STRIP) {
+		/* One strip quad is v0 v1 v3 v2. */
+		if (ccw) {
+			glVertex2f(BX + 0.5f, AY + 0.5f);
+			glVertex2f(AX + 0.5f, QY + 0.5f);
+		} else {
+			glVertex2f(AX + 0.5f, QY + 0.5f);
+			glVertex2f(BX + 0.5f, AY + 0.5f);
+		}
+		glVertex2f(BX + 0.5f, QY + 0.5f);
+	} else if (ccw) {
+		glVertex2f(BX + 0.5f, AY + 0.5f);
+		glVertex2f(BX + 0.5f, QY + 0.5f);
+		glVertex2f(AX + 0.5f, QY + 0.5f);
+	} else {
+		glVertex2f(AX + 0.5f, QY + 0.5f);
+		glVertex2f(BX + 0.5f, QY + 0.5f);
+		glVertex2f(BX + 0.5f, AY + 0.5f);
+	}
 	glEnd();
 	glFinish();
+}
+
+static void draw_rect_ngon(GLenum mode)
+{
+	draw_rect_ngon_wound(mode, 1);
 }
 
 static void expect_rect_edges(int lit)
@@ -145,6 +171,59 @@ static void expect_rect_corners(int lit)
 	expect(BX, AY, lit, "corner (BX,AY)");
 	expect(BX, QY, lit, "corner (BX,QY)");
 	expect(AX, QY, lit, "corner (AX,QY)");
+}
+
+static void expect_rect_diagonals_clear(void)
+{
+	expect((AX + BX) / 2, (AY + QY) / 2, 0,
+	       "centre (both diagonals' midpoint)");
+	expect((AX + BX) / 2 - 100, (AY + QY) / 2 - 75, 0,
+	       "on the A-to-(BX,QY) diagonal, off centre");
+	expect((AX + BX) / 2 + 100, (AY + QY) / 2 - 75, 0,
+	       "on the (BX,AY)-to-(AX,QY) diagonal, off centre");
+}
+
+static void expect_rect_filled(void)
+{
+	expect((AX + BX) / 2, (AY + QY) / 2, 1, "centre (filled)");
+	expect(AX + 50, AY + 50, 1, "lower-left interior");
+	expect(BX - 50, QY - 50, 1, "upper-right interior");
+}
+
+/*
+ * ABI 1.89: the two faces in different modes on one n-gon.  The facing
+ * picks the face: the front-facing (CCW) rectangle takes the front mode,
+ * the back-facing (CW) one the back mode.  LINE is four edges and no
+ * diagonal, POINT the four corners only, FILL the interior.
+ */
+static void twosided_ngon(GLenum mode, const char *name)
+{
+	printf("   %s: front LINE, back FILL; CCW (front-facing)\n", name);
+	glPolygonMode(GL_FRONT, GL_LINE);
+	glPolygonMode(GL_BACK, GL_FILL);
+	draw_rect_ngon_wound(mode, 1);
+	expect_rect_edges(1);
+	expect_rect_diagonals_clear();
+	printf("   %s: front LINE, back FILL; CW (back-facing)\n", name);
+	draw_rect_ngon_wound(mode, 0);
+	expect_rect_filled();
+	printf("   %s: front FILL, back POINT; CCW (front-facing)\n", name);
+	glPolygonMode(GL_FRONT, GL_FILL);
+	glPolygonMode(GL_BACK, GL_POINT);
+	draw_rect_ngon_wound(mode, 1);
+	expect_rect_filled();
+	printf("   %s: front FILL, back POINT; CW (back-facing)\n", name);
+	draw_rect_ngon_wound(mode, 0);
+	expect_rect_corners(1);
+	expect_rect_edges(0);
+	expect((AX + BX) / 2, (AY + QY) / 2, 0, "interior");
+	printf("   %s: front POINT, back LINE; CW (back-facing)\n", name);
+	glPolygonMode(GL_FRONT, GL_POINT);
+	glPolygonMode(GL_BACK, GL_LINE);
+	draw_rect_ngon_wound(mode, 0);
+	expect_rect_edges(1);
+	expect_rect_diagonals_clear();
+	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 }
 
 /* The textured arms' per-vertex coordinates: 0 none, 1 one unit (s,t,r),
@@ -213,7 +292,7 @@ int main(void)
 	static const char *const names[] = {
 		"fill", "line", "wide", "point", "twosided",
 		"quadline", "quadpoint", "polyline", "pointsmooth", "linepoint",
-		"twosided3d", "twosided2u"
+		"twosided3d", "twosided2u", "quadtwosided", "polytwosided"
 	};
 	const unsigned narms = sizeof(names) / sizeof(names[0]);
 	GLuint tex3d = 0, tex2d[2] = { 0, 0 };
@@ -237,7 +316,8 @@ int main(void)
 			fprintf(stderr, "GLWCPOLY_ARM must be fill, line, wide, "
 					"point, twosided, quadline, quadpoint, "
 					"polyline, pointsmooth, linepoint, "
-					"twosided3d or twosided2u\n");
+					"twosided3d, twosided2u, quadtwosided or "
+					"polytwosided\n");
 			return 2;
 		}
 		arm_first = k;
@@ -560,6 +640,13 @@ int main(void)
 			}
 			break;
 		}
+		case 12:	/* quadtwosided */
+			twosided_ngon(GL_QUADS, "GL_QUADS");
+			twosided_ngon(GL_QUAD_STRIP, "GL_QUAD_STRIP");
+			break;
+		case 13:	/* polytwosided */
+			twosided_ngon(GL_POLYGON, "GL_POLYGON");
+			break;
 		}
 		glXSwapBuffers(dpy, win);
 	}
