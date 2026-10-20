@@ -34,6 +34,11 @@
  *             carried for fog, ABI 1.32; the plane and fog must agree)
  *   twoplane  two planes, x >= TX and y <= 0 -- only the lower-right quadrant
  *             of the cut survives
+ *   texgen    (ABI 1.83) the plain arm with texgen: a 2x2 red/green/blue/
+ *             white texture under GL_REPLACE, object-linear S,T planes that
+ *             sample the white texel, then a normal map (n = (0.9, 0.3, 0.3):
+ *             s 0.9, t 0.3, green) -- generation that did not happen would
+ *             sample the red corner instead
  *   after     (opt-in, not in the default run) the plain arm's clipped quad,
  *             then the plane disabled and a GL_LINES line and a GL_POINTS
  *             point drawn across the clipped-away half.  Points and lines go
@@ -105,7 +110,8 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned W, H, arm_index, arm_first = 0, arm_end = 3, cut, i;
+	unsigned W, H, arm_index, arm_first = 0, arm_end = 4, cut, i;
+	GLuint tex = 0;
 	int after = 0;
 	int native;
 
@@ -116,14 +122,17 @@ int main(void)
 		else if (!strcmp(arm, "fogged")) {
 			arm_first = 1;
 			arm_end = 2;
-		} else if (!strcmp(arm, "twoplane"))
+		} else if (!strcmp(arm, "twoplane")) {
 			arm_first = 2;
+			arm_end = 3;
+		} else if (!strcmp(arm, "texgen"))
+			arm_first = 3;
 		else if (!strcmp(arm, "after")) {
 			after = 1;
 			arm_end = 1;
 		} else {
 			fprintf(stderr, "GLWCCLIP_ARM must be plain, fogged, "
-					"twoplane or after\n");
+					"twoplane, texgen or after\n");
 			return 2;
 		}
 	}
@@ -190,6 +199,7 @@ int main(void)
 	for (arm_index = arm_first; arm_index < arm_end; arm_index++) {
 		const int fogged = arm_index == 1;
 		const int twoplane = arm_index == 2;
+		const int texgen = arm_index == 3;
 		const float e = 1.2f * D / Z_NEAR;
 		/* fog factor at distance D: (END - D)/(END - START) = 0.5 */
 		const unsigned base = fogged ? 128u : 255u;
@@ -197,8 +207,38 @@ int main(void)
 		char label[160];
 
 		printf("\n-- %s arm --\n",
+		       texgen ? "one plane, object-linear texgen" :
 		       twoplane ? "two planes (x >= TX, y <= 0)" :
 		       fogged ? "one plane, fogged" : "one plane, plain");
+		if (texgen) {
+			static const GLubyte texels[16] = {
+				255, 0, 0, 255,   0, 255, 0, 255,
+				0, 0, 255, 255,   255, 255, 255, 255
+			};
+			static const GLfloat white_plane[4] = { 0, 0, 0, 0.75f };
+
+			glGenTextures(1, &tex);
+			glBindTexture(GL_TEXTURE_2D, tex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+					GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+					GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+					GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+					GL_CLAMP_TO_EDGE);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
+				     GL_UNSIGNED_BYTE, texels);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
+				  GL_REPLACE);
+			glEnable(GL_TEXTURE_2D);
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+			glTexGenfv(GL_S, GL_OBJECT_PLANE, white_plane);
+			glTexGenfv(GL_T, GL_OBJECT_PLANE, white_plane);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+		}
 		if (fogged)
 			glEnable(GL_FOG);
 		else
@@ -267,6 +307,34 @@ int main(void)
 				 "upper right (y > 0) is clipped by plane 1: %u/%u/%u",
 				 px[0], px[1], px[2]);
 			check(near_rgb(px, 0, 0, 255), label);
+		}
+		if (texgen) {
+			/* The normal map under the same plane: s 0.9, t 0.3. */
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glNormal3f(0.9f, 0.3f, 0.3f);
+			glBegin(GL_QUADS);
+			glVertex3f(-e - TX, -e, 0.0f);
+			glVertex3f( e - TX, -e, 0.0f);
+			glVertex3f( e - TX,  e, 0.0f);
+			glVertex3f(-e - TX,  e, 0.0f);
+			glEnd();
+			glFinish();
+			read_px(W / 8, H / 2, px);
+			snprintf(label, sizeof(label),
+				 "normal map, x=%u (clipped) is the clear colour: "
+				 "%u/%u/%u", W / 8, px[0], px[1], px[2]);
+			check(near_rgb(px, 0, 0, 255), label);
+			read_px(W - W / 8, H / 2, px);
+			snprintf(label, sizeof(label),
+				 "normal map, x=%u (kept) samples s 0.9 t 0.3, "
+				 "green: %u/%u/%u", W - W / 8, px[0], px[1], px[2]);
+			check(near_rgb(px, 0, 255, 0), label);
+			glDisable(GL_TEXTURE_GEN_S);
+			glDisable(GL_TEXTURE_GEN_T);
+			glDisable(GL_TEXTURE_2D);
+			glDeleteTextures(1, &tex);
 		}
 		for (i = 0; i < 2; i++)
 			glDisable(GL_CLIP_PLANE0 + i);

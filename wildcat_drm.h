@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	82	/* ABI 1.82: texgen beside 4x
+#define DRM_WILDCAT_ABI_MINOR	83	/* ABI 1.83: user clip planes beside
+					 * texgen (FEATURE2_TEXGEN_CLIP).
+					 * 1.82: texgen beside 4x
 					 * multisampling (FEATURE2_TEXGEN_MSAA).
 					 * 1.81: GET_INFO's features2;
 					 * texgen beside fog
@@ -819,6 +821,13 @@
  * multisampling -- so that is the triangle routine, culled or not.
  */
 #define DRM_WILDCAT_FEATURE2_TEXGEN_MSAA		(1ULL << 1)
+/*
+ * ABI 1.83: an unlit texgen primitive (any code or a live texture matrix) may
+ * be clipped by user planes: routine 0x24 displacing texgen's own routines --
+ * 0x20 for points and lines (the complex bit), 0x20/0x22 for triangles.  Not
+ * beside multisampling, which a clip plane is refused beside in any state.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXGEN_CLIP		(1ULL << 2)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

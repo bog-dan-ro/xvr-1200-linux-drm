@@ -649,7 +649,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		 * the word anyway. */
 		if (size == sizeof(*info))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXGEN_FOG |
-					   DRM_WILDCAT_FEATURE2_TEXGEN_MSAA;
+					   DRM_WILDCAT_FEATURE2_TEXGEN_MSAA |
+					   DRM_WILDCAT_FEATURE2_TEXGEN_CLIP;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -3048,7 +3049,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 		     (validation->fog &&
 		      (lit || !validation->light_function_seen)) ||
-		     validation->clip_mode == 0xe4u ||
+		     /* ABI 1.83: user clip planes beside unlit texgen --
+		      * routine 0x24 displacing texgen's own routines */
+		     (validation->clip_mode == 0xe4u && lit) ||
 		     /* ABI 1.82: multisampling beside unlit texgen (the
 		      * routine is the msaa one, 0x21) */
 		     (validation->msaa_visual &&
@@ -3156,7 +3159,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			if (validation->clip_mode == 0xe4u) {
 				u32 packed = validation->packed_clip_ids;
+				/* ABI 1.83: texgen's complex bit puts points and
+				 * lines on table[0x80..0x87] = 0x20 too. */
 				u32 pl = (validation->texture_units == 2 ||
+					  validation->texgen ||
 					  validation->texture_vertex_mode ==
 						  WC_TC_VERTEX_MODE_TARGET_3D ||
 					  validation->texture_vertex_mode ==
