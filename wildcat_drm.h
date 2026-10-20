@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	81	/* ABI 1.81: GET_INFO's features2;
+#define DRM_WILDCAT_ABI_MINOR	82	/* ABI 1.82: texgen beside 4x
+					 * multisampling (FEATURE2_TEXGEN_MSAA).
+					 * 1.81: GET_INFO's features2;
 					 * texgen beside fog
 					 * (FEATURE2_TEXGEN_FOG).
 					 * 1.80: object-linear texgen planes
@@ -809,6 +811,14 @@
  * same one texgen's eye vector reads.  docs/09-geometry-engine.md section 9.16.
  */
 #define DRM_WILDCAT_FEATURE2_TEXGEN_FOG			(1ULL << 0)
+/*
+ * ABI 1.82: a texgen primitive (any code or a live texture matrix) may be drawn
+ * under 4x multisampling.  Multisampling sets vertex-state mask bit 0x40 beside
+ * texgen's 0x80, and __TC3VertexFunctionTable@0022fb60[0xc0..0xff] is 0x21 --
+ * the routine and packed-vertex selector a 3D/cube target already takes under
+ * multisampling -- so that is the triangle routine, culled or not.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXGEN_MSAA		(1ULL << 1)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

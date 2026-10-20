@@ -648,7 +648,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		 * 1.80-size request through the new number would otherwise see
 		 * the word anyway. */
 		if (size == sizeof(*info))
-			info->features2 |= DRM_WILDCAT_FEATURE2_TEXGEN_FOG;
+			info->features2 |= DRM_WILDCAT_FEATURE2_TEXGEN_FOG |
+					   DRM_WILDCAT_FEATURE2_TEXGEN_MSAA;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -1081,7 +1082,9 @@ static u32 wc_cmd_unit1_mode_bit(const struct wc_cmd_validation *validation)
 static u32 wc_cmd_msaa_execute_function(
 	const struct wc_cmd_validation *validation)
 {
-	if (validation->texture_units == 2 ||
+	/* ABI 1.82: texgen sets the complex bit 0x80 beside multisampling's
+	 * 0x40, and __TC3VertexFunctionTable[0xc0..0xff] is 0x21 throughout. */
+	if (validation->texture_units == 2 || validation->texgen ||
 	    validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D ||
 	    validation->texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_CUBE)
 		return WC_TC_EXEC_STR_PACKED;
@@ -3046,8 +3049,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     (validation->fog &&
 		      (lit || !validation->light_function_seen)) ||
 		     validation->clip_mode == 0xe4u ||
+		     /* ABI 1.82: multisampling beside unlit texgen (the
+		      * routine is the msaa one, 0x21) */
 		     (validation->msaa_visual &&
-		      validation->multisample_enabled) ||
+		      validation->multisample_enabled && lit) ||
 		     validation->texture_units != 1 ||
 		     !validation->modelview || !validation->normal_matrix))
 			return -EINVAL;

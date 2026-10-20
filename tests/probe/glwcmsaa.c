@@ -11,6 +11,13 @@
  * repeated presentation, and release of both MSAA and double-buffer ownership
  * when the GL context is destroyed.
  *
+ * ABI 1.82 (DRM_WILDCAT_FEATURE2_TEXGEN_MSAA): a texgen phase -- object-linear
+ * S,T over the frame (each quadrant one texel of a red/green/blue/white 2x2
+ * texture), a normal map (n = (0.9, 0.3, 0.3): s = 0.9, t = 0.3, green), and
+ * a triangle whose texgen samples white, whose edges must still resolve to
+ * intermediate values -- all under 4x multisampling, on the complex routine
+ * the vendor's table gives the pair (0x21).
+ *
  * Run as root with X up:
  *   cd /root/mesa && meson devenv -C b-wildcat \
  *      env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwcmsaa
@@ -365,6 +372,100 @@ static struct pixel_stats alpha_coverage_phase(uint8_t *pixels)
        return result;
 }
 
+static int expect_rgb(int x, int y, unsigned r, unsigned g, unsigned b,
+		      const char *what)
+{
+       uint8_t px[4];
+       char label[160];
+       int ok;
+
+       glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+       ok = abs((int)px[0] - (int)r) <= 8 && abs((int)px[1] - (int)g) <= 8 &&
+            abs((int)px[2] - (int)b) <= 8;
+       snprintf(label, sizeof(label), "%s at (%d,%d): %u/%u/%u, want %u/%u/%u",
+                what, x, y, px[0], px[1], px[2], r, g, b);
+       check(ok, label);
+       return ok;
+}
+
+/* ABI 1.82: texgen beside 4x multisampling. */
+static void texgen_phase(uint8_t *pixels)
+{
+       static const GLubyte texels[16] = {
+               255, 0, 0, 255,   0, 255, 0, 255,
+               0, 0, 255, 255,   255, 255, 255, 255
+       };
+       static const GLfloat s_plane[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
+       static const GLfloat t_plane[4] = { 0.0f, 0.5f, 0.0f, 0.5f };
+       static const GLfloat white_plane[4] = { 0.0f, 0.0f, 0.0f, 0.75f };
+       struct pixel_stats edges;
+       GLuint tex;
+
+       clear_errors();
+       glGenTextures(1, &tex);
+       glBindTexture(GL_TEXTURE_2D, tex);
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
+                    GL_UNSIGNED_BYTE, texels);
+       glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+       glEnable(GL_TEXTURE_2D);
+       glEnable(GL_MULTISAMPLE);
+       glDisable(GL_SAMPLE_COVERAGE);
+       glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+       glDisable(GL_SAMPLE_ALPHA_TO_ONE);
+
+       /* Object-linear S,T: s = 0.5 x + 0.5, t = 0.5 y + 0.5. */
+       glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+       glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+       glTexGenfv(GL_S, GL_OBJECT_PLANE, s_plane);
+       glTexGenfv(GL_T, GL_OBJECT_PLANE, t_plane);
+       glEnable(GL_TEXTURE_GEN_S);
+       glEnable(GL_TEXTURE_GEN_T);
+       glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+       glClear(GL_COLOR_BUFFER_BIT);
+       draw_fullscreen(1.0f);
+       expect_rgb(WIDTH / 4, HEIGHT / 4, 255, 0, 0,
+                  "4x object-linear texgen, lower left");
+       expect_rgb(3 * WIDTH / 4, HEIGHT / 4, 0, 255, 0,
+                  "4x object-linear texgen, lower right");
+       expect_rgb(WIDTH / 4, 3 * HEIGHT / 4, 0, 0, 255,
+                  "4x object-linear texgen, upper left");
+       expect_rgb(3 * WIDTH / 4, 3 * HEIGHT / 4, 255, 255, 255,
+                  "4x object-linear texgen, upper right");
+
+       /* A normal map: the identity normal matrix hands s = 0.9, t = 0.3. */
+       glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+       glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_NORMAL_MAP);
+       glClear(GL_COLOR_BUFFER_BIT);
+       glNormal3f(0.9f, 0.3f, 0.3f);
+       draw_fullscreen(1.0f);
+       expect_rgb(WIDTH / 2, HEIGHT / 2, 0, 255, 0,
+                  "4x normal-map texgen (s 0.9, t 0.3)");
+
+       /* Edges: a white-sampling texgen triangle still resolves 4x. */
+       glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+       glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+       glTexGenfv(GL_S, GL_OBJECT_PLANE, white_plane);
+       glTexGenfv(GL_T, GL_OBJECT_PLANE, white_plane);
+       glClear(GL_COLOR_BUFFER_BIT);
+       draw_triangle();
+       edges = read_pixels(pixels);
+       printf("texgen triangle 4x: intermediate=%zu black=%zu centre=%02x%02x%02x\n",
+              edges.intermediate, edges.black, edges.centre[0],
+              edges.centre[1], edges.centre[2]);
+       check(edges.intermediate >= 100,
+             "a 4x texgen triangle resolves intermediate edge pixels");
+       check(glGetError() == GL_NO_ERROR, "the texgen phase has no GL error");
+
+       glDisable(GL_TEXTURE_GEN_S);
+       glDisable(GL_TEXTURE_GEN_T);
+       glDisable(GL_TEXTURE_2D);
+       glDeleteTextures(1, &tex);
+}
+
 static int released_state(void)
 {
        char state[8192];
@@ -511,6 +612,8 @@ int main(void)
              "alpha 0.5 reaches hardware coverage instead of becoming opaque");
 
        glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+       texgen_phase(pixels);
+
        glEnable(GL_MULTISAMPLE);
        clear_errors();
        for (i = 0; i < 8; i++) {
