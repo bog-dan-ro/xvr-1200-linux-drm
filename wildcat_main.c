@@ -409,6 +409,13 @@ module_param_named(tex_formats, param_tex_formats, bool, 0644);
 MODULE_PARM_DESC(tex_formats,
 	"1=accept the native texel formats in TEX_ALLOC/UPLOAD/READBACK (ABI 1.92, default); 0=RGBA8 only");
 
+/* ABI 1.93: GL_COMBINE stage words in a texture entry (wc_tex_combine_words_valid).
+ * 0 refuses them and withdraws FEATURE2_TEXENV_COMBINE. */
+static bool param_texenv_combine = true;
+module_param_named(texenv_combine, param_texenv_combine, bool, 0644);
+MODULE_PARM_DESC(texenv_combine,
+	"1=accept GL_COMBINE texture-environment words (ABI 1.93, default); 0=refuse them");
+
 static int param_zswrite_probe;
 module_param_named(zswrite_probe, param_zswrite_probe, int, 0444);
 MODULE_PARM_DESC(zswrite_probe,
@@ -671,6 +678,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
+		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
+			info->features2 |= DRM_WILDCAT_FEATURE2_TEXENV_COMBINE;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -1371,6 +1380,111 @@ static bool wc_tex_env_words_valid_unit(u32 combine, u32 rgb_operand,
 		alpha_operand == 0x00183221u);
 }
 
+/*
+ * GL_COMBINE (ABI 1.93, FEATURE2_TEXENV_COMBINE): the RGB or alpha word of one
+ * combiner function, __C3ValidateTexturing@001037d6's envMode == 0x8570 arm,
+ * for `scale` 1, 2 or 4 and the operands inverted in `inverted` (bit i:
+ * argument i is GL_ONE_MINUS_*).  The client emitter's
+ * wc3c_tex_combine_operand_word() is the same transcription; the two must not
+ * drift (docs/11-textures.md section 11.10.7).
+ */
+static u32 wc_tex_combine_operand_word(u32 func, u32 scale, u32 inverted)
+{
+	const bool inv0 = inverted & 1u, inv1 = inverted & 2u;
+	const bool inv2 = inverted & 4u;
+	u32 w, base, sub;
+
+	switch (func) {
+	case 0:		/* GL_REPLACE */
+		if (scale == 1)
+			return inv0 ? 0x00030081u : 0x00000081u;
+		if (scale == 2)
+			return inv0 ? 0x000b0081u : 0x00080081u;
+		return inv0 ? 0x000c0081u : 0x00090081u;
+	case 1:		/* GL_MODULATE */
+		if (scale == 1)
+			return (inv0 ? 0x00030021u : 0x00000021u) |
+			       (inv1 ? 0x00180000u : 0u);
+		base = scale == 2 ? (inv0 ? 0x00030021u : 0x00000021u) :
+				    (inv0 ? 0x00040021u : 0x00010021u);
+		return base | (inv1 ? 0x00200000u : 0x00080000u);
+	case 2:		/* GL_ADD */
+	case 5:		/* GL_SUBTRACT: GL_ADD's tree with 0x9281 */
+		sub = func == 5 ? 0x1000u : 0u;
+		if (scale > 2) {
+			base = (inv0 ? 0x00048281u : 0x00018281u) | sub;
+			w = base | (inv1 ? 0x01000000u : 0x00400000u);
+		} else {
+			base = (inv0 ? 0x00038281u : 0x00008281u) | sub;
+			w = inv1 ? base | 0x00c00000u : base;
+		}
+		return scale >= 2 ? w | 0x02080000u : w;
+	case 3:		/* GL_ADD_SIGNED */
+		w = !inv1 ? 0x00008281u : inv0 ? 0x00008291u : 0x00009281u;
+		w |= !inv0 ? 0x01410000u : inv1 ? 0x01050000u : 0x01440000u;
+		if (scale == 1)
+			w |= 0x10000000u;
+		else if (scale == 4)
+			w |= 0x02080000u;
+		return w;
+	case 4:		/* GL_INTERPOLATE */
+		if (scale == 1)
+			w = (inv0 ? 0x00033231u : 0x00003231u) |
+			    (inv1 ? 0x00c00000u : 0u);
+		else
+			w = (inv0 ? 0x00043231u : 0x00013231u) |
+			    (inv1 ? 0x01000000u : 0x00400000u);
+		if (scale > 2)
+			return w | (inv2 ? 0x02200000u : 0x08080000u);
+		return w | (inv2 ? 0x00180000u : 0x06000000u);
+	case 6:		/* GL_DOT3_RGB */
+	case 7:		/* GL_DOT3_RGBA: the vendor ignores scale and operands */
+		return 0x302d0021u;
+	default:
+		return 0;
+	}
+}
+
+static bool wc_tex_combine_operand_word_valid(u32 word)
+{
+	static const u32 scales[3] = { 1, 2, 4 };
+	u32 func, s, inv;
+
+	for (func = 0; func <= 7; func++)
+		for (s = 0; s < ARRAY_SIZE(scales); s++)
+			for (inv = 0; inv < 8; inv++)
+				if (word &&
+				    word == wc_tex_combine_operand_word(func,
+								scales[s], inv))
+					return true;
+	return false;
+}
+
+/* A GL_COMBINE stage: three 9-bit argument controls (RGB source [3:0], the
+ * read-alpha bit 4, alpha source [8:5]) under bit 31, every source previous
+ * (0), primary (1), constant (2) or a BOUND texture unit (8 | unit). */
+static bool wc_tex_combine_words_valid(u32 combine, u32 rgb_word,
+				       u32 alpha_word, u32 units)
+{
+	u32 i;
+
+	if ((combine & 0xf8000000u) != 0x80000000u ||
+	    !wc_tex_combine_operand_word_valid(rgb_word) ||
+	    !wc_tex_combine_operand_word_valid(alpha_word))
+		return false;
+	for (i = 0; i < 3; i++) {
+		const u32 ctrl = (combine >> (9 * i)) & 0x1ffu;
+		const u32 src[2] = { ctrl & 0xfu, ctrl >> 5 };
+		u32 k;
+
+		for (k = 0; k < 2; k++)
+			if (src[k] > 2 && src[k] != 8 &&
+			    !(src[k] == 9 && units > 1))
+				return false;
+	}
+	return true;
+}
+
 static bool wc_scissor_words_valid(const struct wc3d_target *target,
 				    u32 lo, u32 hi)
 {
@@ -1989,14 +2103,19 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 *
 			 * Accept only the exact triples produced by the
 			 * GL_MODULATE, GL_REPLACE, GL_BLEND, GL_ADD and GL_DECAL
-			 * arms for the legacy base formats.  The three words are not
-			 * independently interchangeable.
+			 * arms for the legacy base formats, or (ABI 1.93) by the
+			 * GL_COMBINE arm.  The three words are not independently
+			 * interchangeable.
 			 */
 			combine = wc_cmd_word(cmd, off + 6);
 			rgb_operand = wc_cmd_word(cmd, off + 7);
 			alpha_operand = wc_cmd_word(cmd, off + 8);
 			if (!wc_tex_env_words_valid_unit(combine, rgb_operand,
-							 alpha_operand, 0))
+							 alpha_operand, 0) &&
+			    !(READ_ONCE(param_texenv_combine) &&
+			      wc_tex_combine_words_valid(combine, rgb_operand,
+							 alpha_operand,
+							 unit1 ? 2 : 1)))
 				return -EINVAL;
 			/*
 			 * off+9 and off+14 are stage register 3, the PACKED
@@ -2023,7 +2142,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				if (!wc_tex_env_words_valid_unit(
 					    wc_cmd_word(cmd, off + 11),
 					    wc_cmd_word(cmd, off + 12),
-					    wc_cmd_word(cmd, off + 13), 1))
+					    wc_cmd_word(cmd, off + 13), 1) &&
+				    !(READ_ONCE(param_texenv_combine) &&
+				      wc_tex_combine_words_valid(
+					    wc_cmd_word(cmd, off + 11),
+					    wc_cmd_word(cmd, off + 12),
+					    wc_cmd_word(cmd, off + 13), 2)))
 					return -EINVAL;
 			} else if (wc_cmd_word(cmd, off + 11) != 0x00000000 ||
 				   wc_cmd_word(cmd, off + 12) != 0x00000000 ||

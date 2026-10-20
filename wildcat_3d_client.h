@@ -1076,6 +1076,58 @@ static inline uint32_t wc3c_polygon_raster_mode(int stipple_live,
  * hold anyway. */
 #define WC3C_TEX_MAX_LEVELS		13u
 
+/*
+ * GL_COMBINE (ARB_texture_env_combine) and its DOT3 functions
+ * (ARB_texture_env_dot3), transcribed from __C3ValidateTexturing@001037d6's
+ * envMode == 0x8570 arm (RHEL3 DRI); the unit's state is WCGLTextureUnitState
+ * combineRgb +0xc0, aSourceRgb +0xc4, aOperandRgb +0xd0, flRgbScale +0xdc,
+ * combineAlpha +0xe0, aSourceAlpha +0xe4, aOperandAlpha +0xf0, flAlphaScale
+ * +0xfc.  docs/11-textures.md section 11.10.7.
+ *
+ * Each of the three arguments is a 9-bit control: its RGB source in [3:0], bit
+ * 4 when the RGB operand reads the source's alpha, its alpha source in [8:5].
+ * The combine word is 0x80000000 | arg0 | arg1 << 9 | arg2 << 18 -- the fixed
+ * environments' words (wc3c_tex_env_words_unit) are the same layout.  The RGB and alpha words hold the function,
+ * the scale and which operands are inverted (GL_ONE_MINUS_*); those come from a
+ * decision tree per function, wc3c_tex_combine_operand_word(), not from
+ * independent fields.
+ */
+#define WC3C_TEXENV_COMBINE		5u
+
+#define WC3C_COMBINE_REPLACE		0u
+#define WC3C_COMBINE_MODULATE		1u
+#define WC3C_COMBINE_ADD		2u
+#define WC3C_COMBINE_ADD_SIGNED		3u
+#define WC3C_COMBINE_INTERPOLATE	4u
+#define WC3C_COMBINE_SUBTRACT		5u
+#define WC3C_COMBINE_DOT3_RGB		6u
+#define WC3C_COMBINE_DOT3_RGBA		7u
+
+/* The vendor's source selectors: GL_PREVIOUS 0, GL_PRIMARY_COLOR 0x8577 -> 1,
+ * GL_CONSTANT 0x8576 -> 2, GL_TEXTURE 0x1702 -> 8 | unit, GL_TEXTUREn 8 | n. */
+#define WC3C_COMBINE_SRC_PREVIOUS	0u
+#define WC3C_COMBINE_SRC_PRIMARY	1u
+#define WC3C_COMBINE_SRC_CONSTANT	2u
+#define WC3C_COMBINE_SRC_TEXTURE0	8u
+#define WC3C_COMBINE_SRC_TEXTURE1	9u
+
+/* Operands.  RGB takes all four; alpha takes the two alpha ones. */
+#define WC3C_COMBINE_OP_COLOR			0u
+#define WC3C_COMBINE_OP_ONE_MINUS_COLOR		1u
+#define WC3C_COMBINE_OP_ALPHA			2u
+#define WC3C_COMBINE_OP_ONE_MINUS_ALPHA		3u
+
+struct wc3c_tex_combine {
+	uint8_t rgb_func;		/* WC3C_COMBINE_* */
+	uint8_t alpha_func;		/* REPLACE .. SUBTRACT */
+	uint8_t rgb_source[3];		/* WC3C_COMBINE_SRC_* */
+	uint8_t alpha_source[3];
+	uint8_t rgb_operand[3];		/* WC3C_COMBINE_OP_* */
+	uint8_t alpha_operand[3];	/* _ALPHA or _ONE_MINUS_ALPHA */
+	uint8_t rgb_scale;		/* 1, 2 or 4 */
+	uint8_t alpha_scale;
+};
+
 struct wc3c_texture_state {
 	uint32_t width;
 	uint32_t height;
@@ -1118,6 +1170,9 @@ struct wc3c_texture_state {
 	 * MODULATE/REPLACE stream byte-identical.
 	 */
 	uint32_t env_color;
+	/* GL_COMBINE: the unit's combiner state, read when env_mode is
+	 * WC3C_TEXENV_COMBINE (wc3c_tex_combine_words). */
+	struct wc3c_tex_combine combine;
 	/*
 	 * ABI 1.92.  The map's textureMemoryFormat, the configuration word's
 	 * bits [30:28] (WC3C_TEX_MEMORY_*): what the map was allocated as, from
@@ -1513,6 +1568,187 @@ wc3c_tex_env_words_valid(uint32_t combine, uint32_t rgb_operand,
 {
 	return wc3c_tex_env_words_valid_unit(combine, rgb_operand,
 					     alpha_operand, 0);
+}
+
+static inline int wc3c_tex_combine_source_valid(uint32_t source)
+{
+	return source == WC3C_COMBINE_SRC_PREVIOUS ||
+	       source == WC3C_COMBINE_SRC_PRIMARY ||
+	       source == WC3C_COMBINE_SRC_CONSTANT ||
+	       source == WC3C_COMBINE_SRC_TEXTURE0 ||
+	       source == WC3C_COMBINE_SRC_TEXTURE1;
+}
+
+/*
+ * The RGB or alpha word of one function: `scale` is 1, 2 or 4 and `inverted`
+ * has bit i set when argument i's operand is a GL_ONE_MINUS_* one.  Verbatim
+ * from the arm's per-function branches, which compare the scale against the
+ * doubles 1.0, 2.0 and 4.0 (_2il0floatpacket.15, .13 and .17).  The DOT3
+ * functions ignore both: the vendor writes 0x302d0021 whatever they are.
+ * 0 for a function the arm has no branch for.
+ */
+static inline uint32_t wc3c_tex_combine_operand_word(uint32_t func,
+						     uint32_t scale,
+						     uint32_t inverted)
+{
+	const int inv0 = (inverted & 1u) != 0;
+	const int inv1 = (inverted & 2u) != 0;
+	const int inv2 = (inverted & 4u) != 0;
+	uint32_t w, base;
+
+	if (scale != 1u && scale != 2u && scale != 4u)
+		return 0;
+	switch (func) {
+	case WC3C_COMBINE_REPLACE:
+		if (scale == 1u)
+			return inv0 ? 0x00030081u : 0x00000081u;
+		if (scale == 2u)
+			return inv0 ? 0x000b0081u : 0x00080081u;
+		return inv0 ? 0x000c0081u : 0x00090081u;
+	case WC3C_COMBINE_MODULATE:
+		if (scale == 1u)
+			return (inv0 ? 0x00030021u : 0x00000021u) |
+			       (inv1 ? 0x00180000u : 0u);
+		base = scale == 2u ? (inv0 ? 0x00030021u : 0x00000021u) :
+				     (inv0 ? 0x00040021u : 0x00010021u);
+		return base | (inv1 ? 0x00200000u : 0x00080000u);
+	case WC3C_COMBINE_ADD:
+	case WC3C_COMBINE_SUBTRACT: {
+		/* GL_SUBTRACT is GL_ADD's tree with 0x9281 for 0x8281. */
+		const uint32_t sub = func == WC3C_COMBINE_SUBTRACT ? 0x1000u : 0u;
+
+		if (scale > 2u) {
+			base = (inv0 ? 0x00048281u : 0x00018281u) | sub;
+			w = base | (inv1 ? 0x01000000u : 0x00400000u);
+		} else {
+			base = (inv0 ? 0x00038281u : 0x00008281u) | sub;
+			w = inv1 ? base | 0x00c00000u : base;
+		}
+		return scale >= 2u ? w | 0x02080000u : w;
+	}
+	case WC3C_COMBINE_ADD_SIGNED:
+		w = !inv1 ? 0x00008281u : inv0 ? 0x00008291u : 0x00009281u;
+		w |= !inv0 ? 0x01410000u : inv1 ? 0x01050000u : 0x01440000u;
+		if (scale == 1u)
+			w |= 0x10000000u;
+		else if (scale == 4u)
+			w |= 0x02080000u;
+		return w;
+	case WC3C_COMBINE_INTERPOLATE:
+		if (scale == 1u)
+			w = (inv0 ? 0x00033231u : 0x00003231u) |
+			    (inv1 ? 0x00c00000u : 0u);
+		else
+			w = (inv0 ? 0x00043231u : 0x00013231u) |
+			    (inv1 ? 0x01000000u : 0x00400000u);
+		if (scale > 2u)
+			return w | (inv2 ? 0x02200000u : 0x08080000u);
+		return w | (inv2 ? 0x00180000u : 0x06000000u);
+	case WC3C_COMBINE_DOT3_RGB:
+	case WC3C_COMBINE_DOT3_RGBA:
+		return 0x302d0021u;
+	default:
+		return 0;
+	}
+}
+
+/* Is `word` an RGB or alpha word the arm can write -- for some function, scale
+ * and operand inversion?  What the kernel validator accepts. */
+static inline int wc3c_tex_combine_operand_word_valid(uint32_t word)
+{
+	static const uint32_t scales[3] = { 1u, 2u, 4u };
+	uint32_t func, s, inv;
+
+	for (func = WC3C_COMBINE_REPLACE; func <= WC3C_COMBINE_DOT3_RGBA; func++)
+		for (s = 0; s < 3u; s++)
+			for (inv = 0; inv < 8u; inv++)
+				if (word && word ==
+				    wc3c_tex_combine_operand_word(func, scales[s], inv))
+					return 1;
+	return 0;
+}
+
+/*
+ * The three stage words of a GL_COMBINE unit.  0 if the state is not one the
+ * arm writes.  Arguments a function does not read are still encoded, as the
+ * vendor encodes all three from the GL state; a caller that knows only the
+ * arguments a function reads gives the others GL's defaults (sources TEXTURE,
+ * PREVIOUS, CONSTANT; RGB operands COLOR, COLOR, ALPHA; alpha operands ALPHA).
+ */
+static inline int wc3c_tex_combine_words(const struct wc3c_tex_combine *c,
+					 uint32_t *combine,
+					 uint32_t *rgb_word,
+					 uint32_t *alpha_word)
+{
+	uint32_t ctrl[3], rgb_inv = 0, alpha_inv = 0, i;
+
+	if (!c || !combine || !rgb_word || !alpha_word ||
+	    c->rgb_func > WC3C_COMBINE_DOT3_RGBA ||
+	    c->alpha_func > WC3C_COMBINE_SUBTRACT)
+		return 0;
+	for (i = 0; i < 3u; i++) {
+		if (!wc3c_tex_combine_source_valid(c->rgb_source[i]) ||
+		    !wc3c_tex_combine_source_valid(c->alpha_source[i]) ||
+		    c->rgb_operand[i] > WC3C_COMBINE_OP_ONE_MINUS_ALPHA ||
+		    (c->alpha_operand[i] != WC3C_COMBINE_OP_ALPHA &&
+		     c->alpha_operand[i] != WC3C_COMBINE_OP_ONE_MINUS_ALPHA))
+			return 0;
+		ctrl[i] = c->rgb_source[i] |
+			  (c->rgb_operand[i] >= WC3C_COMBINE_OP_ALPHA ? 0x10u : 0u) |
+			  (uint32_t)c->alpha_source[i] << 5;
+		if (c->rgb_operand[i] == WC3C_COMBINE_OP_ONE_MINUS_COLOR ||
+		    c->rgb_operand[i] == WC3C_COMBINE_OP_ONE_MINUS_ALPHA)
+			rgb_inv |= 1u << i;
+		if (c->alpha_operand[i] == WC3C_COMBINE_OP_ONE_MINUS_ALPHA)
+			alpha_inv |= 1u << i;
+	}
+	*combine = 0x80000000u | ctrl[0] | ctrl[1] << 9 | ctrl[2] << 18;
+	*rgb_word = wc3c_tex_combine_operand_word(c->rgb_func, c->rgb_scale,
+						  rgb_inv);
+	/* GL_DOT3_RGBA: the arm copies the RGB word into the alpha one and
+	 * never reads GL_COMBINE_ALPHA. */
+	*alpha_word = c->rgb_func == WC3C_COMBINE_DOT3_RGBA ? *rgb_word :
+		      wc3c_tex_combine_operand_word(c->alpha_func,
+						    c->alpha_scale, alpha_inv);
+	return *rgb_word && *alpha_word;
+}
+
+/* Can a combine word come out of wc3c_tex_combine_words() for a draw with
+ * `units` texture units bound?  A texture source names a bound unit. */
+static inline int wc3c_tex_combine_word_valid(uint32_t combine, uint32_t units)
+{
+	uint32_t i;
+
+	if ((combine & 0xf8000000u) != 0x80000000u)
+		return 0;
+	for (i = 0; i < 3u; i++) {
+		const uint32_t ctrl = (combine >> (9u * i)) & 0x1ffu;
+		const uint32_t rgb = ctrl & 0xfu, alpha = ctrl >> 5;
+
+		if (!wc3c_tex_combine_source_valid(rgb) ||
+		    !wc3c_tex_combine_source_valid(alpha) ||
+		    ((rgb == WC3C_COMBINE_SRC_TEXTURE1 ||
+		      alpha == WC3C_COMBINE_SRC_TEXTURE1) && units < 2u))
+			return 0;
+	}
+	return 1;
+}
+
+/* The three stage words for texture unit `unit` of a draw with `units` units
+ * bound: a fixed environment's vendor triple, or GL_COMBINE's. */
+static inline int wc3c_tex_unit_env_words(const struct wc3c_texture_state *tex,
+					  uint32_t unit, uint32_t units,
+					  uint32_t *combine,
+					  uint32_t *rgb_operand,
+					  uint32_t *alpha_operand)
+{
+	if (tex->env_mode != WC3C_TEXENV_COMBINE)
+		return wc3c_tex_env_words_unit(tex->env_mode, tex->base_format,
+					       unit, combine, rgb_operand,
+					       alpha_operand);
+	return wc3c_tex_combine_words(&tex->combine, combine, rgb_operand,
+				      alpha_operand) &&
+	       wc3c_tex_combine_word_valid(*combine, units);
 }
 
 /* The configuration register carries log2 of each extent, so only powers of two
@@ -3270,7 +3506,7 @@ wc3c_emit_texture_state_units(
 	    tex->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
-	    tex->env_mode > WC3C_TEXENV_DECAL ||
+	    tex->env_mode > WC3C_TEXENV_COMBINE ||
 	    tex->base_format > WC3C_TEX_BASE_INTENSITY ||
 	    !wc3c_tex_memory_format_valid(tex->memory_format)) {
 		s->failed = 1;
@@ -3340,8 +3576,8 @@ wc3c_emit_texture_state_units(
 		      wc3c_tex_min_filter_bits(tex->min_filter) |
 		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
 		      ((tex->levels > 1u ? tex->levels - 1u : 0u) << 4);
-	if (!wc3c_tex_env_words_unit(tex->env_mode, tex->base_format, 0, &combine,
-				     &rgb_operand, &alpha_operand)) {
+	if (!wc3c_tex_unit_env_words(tex, 0, units, &combine, &rgb_operand,
+				     &alpha_operand)) {
 		s->failed = 1;
 		return;
 	}
@@ -3351,7 +3587,7 @@ wc3c_emit_texture_state_units(
 		    tex1->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
-		    tex1->env_mode > WC3C_TEXENV_DECAL ||
+		    tex1->env_mode > WC3C_TEXENV_COMBINE ||
 		    tex1->base_format > WC3C_TEX_BASE_INTENSITY ||
 		    !wc3c_tex_memory_format_valid(tex1->memory_format) ||
 		    !wc3c_tex_extent_valid(tex1->width) ||
@@ -3360,9 +3596,8 @@ wc3c_emit_texture_state_units(
 		    tex1->cube_address[0] || tex1->cube_address[1] ||
 		    tex1->cube_address[2] || tex1->cube_address[3] ||
 		    tex1->cube_address[4] ||
-		    !wc3c_tex_env_words_unit(tex1->env_mode, tex1->base_format, 1,
-					     &combine1, &rgb_operand1,
-					     &alpha_operand1)) {
+		    !wc3c_tex_unit_env_words(tex1, 1, units, &combine1,
+					     &rgb_operand1, &alpha_operand1)) {
 			s->failed = 1;
 			return;
 		}

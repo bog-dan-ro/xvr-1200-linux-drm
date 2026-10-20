@@ -62,6 +62,17 @@
 #define GL_CONSTANT		0x8576
 #define GL_PRIMARY_COLOR	0x8577
 #endif
+#ifndef GL_DOT3_RGB
+#define GL_DOT3_RGB		0x86ae
+#endif
+#ifndef GL_RGB_SCALE
+#define GL_RGB_SCALE		0x8573
+#define GL_SOURCE1_RGB		0x8581
+#define GL_OPERAND1_RGB		0x8591
+#endif
+/* Not a GL enum: the probe's unreadable canary row, GL_COMBINE DOT3_RGB under
+ * RGB_SCALE 2 (see `modes`). */
+#define WC_DOT3_SCALED		0x10000
 
 #define TEX_W 8
 #define TEX_H 8
@@ -112,17 +123,19 @@ static const struct mode modes[] = {
 	{ GL_MODULATE,	"GL_MODULATE",	1 },
 	{ GL_REPLACE,	"GL_REPLACE",	1 },
 	{ GL_BLEND,	"GL_BLEND",	0 },
-	/* GL_ADD (ABI 1.68) and GL_DECAL (ABI 1.71) are read and native.
-	 * GL_COMBINE is still UNREAD: its programs are not among the
-	 * recognized shapes, so the driver must DIVERT them -- correct and
-	 * slow -- rather than render them as GL_MODULATE, which is exactly
-	 * what it silently did for all three once (gl-1.3-texture-env's
-	 * ADD/DECAL rows, all of texture-env-combine).  gaterun.sh requires
-	 * this probe's run to show `texture-program=` diverts, which the
-	 * GL_COMBINE row now provides alone. */
+	/* GL_ADD (ABI 1.68), GL_DECAL (ABI 1.71) and GL_COMBINE (ABI 1.93)
+	 * are read and native.  An environment the driver cannot express must
+	 * still DIVERT -- correct and slow -- rather than render as
+	 * GL_MODULATE, which is exactly what it silently did once
+	 * (gl-1.3-texture-env's ADD/DECAL rows, all of texture-env-combine).
+	 * The DOT3x2 row is that canary: GL_DOT3_RGB under RGB_SCALE 2, which
+	 * the vendor's combine arm writes as the unscaled word, so no stage
+	 * the hardware has computes it.  gaterun.sh requires this probe's run
+	 * to show `texture-program=` diverts, which that row provides alone. */
 	{ GL_ADD,	"GL_ADD",	0 },
 	{ GL_DECAL,	"GL_DECAL",	0 },
 	{ GL_COMBINE,	"GL_COMBINE",	0 },
+	{ WC_DOT3_SCALED, "DOT3x2",	0 },
 };
 #define NMODES ((int)(sizeof(modes) / sizeof(modes[0])))
 
@@ -200,6 +213,19 @@ static void expected(GLenum mode, const char *fmt, float rgb[3], float *a)
 			rgb[i] = src[i] * Cc[i];
 		*a = Cf[3];
 		break;
+	case WC_DOT3_SCALED: {
+		/* RGB DOT3_RGB(ONE_MINUS_SRC_COLOR texture, CONSTANT) x 2,
+		 * alpha REPLACE(PRIMARY): 0.8 where the unscaled word gives 0.4.
+		 * RGB/RGBA only. */
+		float d = 0.0f;
+
+		for (i = 0; i < 3; i++)
+			d += (1.0f - src[i] - 0.5f) * (Cc[i] - 0.5f);
+		for (i = 0; i < 3; i++)
+			rgb[i] = 2.0f * 4.0f * d;
+		*a = Cf[3];
+		break;
+	}
 	default:	/* GL_BLEND */
 		for (i = 0; i < 3; i++)
 			rgb[i] = is_alpha ? Cf[i] :
@@ -360,8 +386,28 @@ int main(int argc, char **argv)
 	for (vc = 0; vc < 2; vc++) {
 	for (m = 0; m < NMODES; m++) {
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
+			  modes[m].gl == WC_DOT3_SCALED ? GL_COMBINE :
 			  (GLint)modes[m].gl);
+		if (modes[m].gl == WC_DOT3_SCALED) {
+			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGB);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB,
+				  GL_ONE_MINUS_SRC_COLOR);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_CONSTANT);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB,
+				  GL_SRC_COLOR);
+			glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 2.0f);
+			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA,
+				  GL_REPLACE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA,
+				  GL_PRIMARY_COLOR);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA,
+				  GL_SRC_ALPHA);
+		}
 		if (modes[m].gl == GL_COMBINE) {
+			glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB,
+				  GL_SRC_COLOR);
 			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
 			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
 			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB,
@@ -382,7 +428,8 @@ int main(int argc, char **argv)
 
 			/* GL leaves DECAL undefined off RGB/RGBA; one
 			 * format is enough for the combine canary. */
-			if ((modes[m].gl == GL_DECAL || modes[m].gl == GL_COMBINE) &&
+			if ((modes[m].gl == GL_DECAL || modes[m].gl == GL_COMBINE ||
+			     modes[m].gl == WC_DOT3_SCALED) &&
 			    formats[f].internal != GL_RGB &&
 			    formats[f].internal != GL_RGBA)
 				continue;

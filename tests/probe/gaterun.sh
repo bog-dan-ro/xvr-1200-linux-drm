@@ -787,6 +787,40 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwctexfmt is absent (make probe-deploy)"
 fi
 
+# ABI 1.93 GL_COMBINE.  Every combiner function, source, operand and scale
+# must be GL-exact natively and on the CPU reference arm, the default arm must
+# read programs as GL_COMBINE and divert fewer draws than the reference, and
+# the reference arm must read none.
+if [ -x /root/wildcat/probe/glwccombine ]; then
+	echo
+	echo "### glwccombine (X up, GL_COMBINE on the engine)"
+	clog0=/tmp/gate_glwccombine_native_$TAG.log
+	clog1=/tmp/gate_glwccombine_cpu_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwccombine >"$clog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		WILDCAT_TEXENV_COMBINE=0 DISPLAY=:1 \
+		/root/wildcat/probe/glwccombine >"$clog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$clog0" || ! grep -aq "^== PASS" "$clog1"; then
+		echo "### GATE FAILED: glwccombine -- see $clog0 and $clog1"
+		grep -aE "^  \[FAIL\]" "$clog0" "$clog1" | head -20
+		exit 1
+	fi
+	cdiv0=$(grep -aoE 'texture-program=[0-9]+' "$clog0" | head -1 | cut -d= -f2)
+	cdiv1=$(grep -aoE 'texture-program=[0-9]+' "$clog1" | head -1 | cut -d= -f2)
+	if ! grep -aqE '[1-9][0-9]* fragment programs read as GL_COMBINE' "$clog0" ||
+	   grep -aq 'read as GL_COMBINE' "$clog1" ||
+	   [ "${cdiv0:-0}" -ge "${cdiv1:-0}" ]; then
+		echo "### GATE FAILED: glwccombine did not run GL_COMBINE on the engine"
+		grep -aE 'read as GL_COMBINE|diverted to softpipe' "$clog0" "$clog1" || true
+		exit 1
+	fi
+	grep -a 'read as GL_COMBINE' "$clog0"
+	echo "== PASS: GL_COMBINE exact, ${cdiv0:-0} draws diverted against ${cdiv1:-0} on the CPU arm =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwccombine is absent (make probe-deploy)"
+fi
+
 # The vertex arrays and draw calls hardware T&L used to refuse or DROP: byte,
 # short, int and double arrays, vec4 positions, multi-draws (immediate mode's
 # glBegin groups too, and a fogged one, which lost its fog on the draw

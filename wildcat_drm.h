@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	92	/* ABI 1.92: the native texel formats
+#define DRM_WILDCAT_ABI_MINOR	93	/* ABI 1.93: GL_COMBINE texture
+					 * environments (FEATURE2_TEXENV_COMBINE).
+					 * 1.92: the native texel formats
 					 * in TEX_ALLOC/UPLOAD/READBACK
 					 * (FEATURE2_TEXEL_FORMATS).
 					 * 1.91: texgen beside a second
@@ -914,6 +916,13 @@
  * configuration word.  See struct drm_wildcat_texture.
  */
 #define DRM_WILDCAT_FEATURE2_TEXEL_FORMATS		(1ULL << 11)
+/*
+ * ABI 1.93: a CMD_STATE_TEXTURE unit may carry the stage words of the vendor's
+ * GL_COMBINE arm (__C3ValidateTexturing@001037d6, envMode 0x8570): every
+ * ARB_texture_env_combine and _dot3 function, source and operand, scales 1, 2
+ * and 4.  docs/11-textures.md section 11.10.7.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXENV_COMBINE		(1ULL << 12)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

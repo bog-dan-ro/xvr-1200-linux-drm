@@ -1759,6 +1759,67 @@ int main(void)
 		check(words[start] == 0x1c453002 && words[start + 1] == 0,
 		      "non-REPEAT axes clear the register-166 repeat mask");
 
+		/*
+		 * ABI 1.93: the GL_COMBINE transcription against the fixed
+		 * arms, which were transcribed separately from the same function
+		 * and are hardware-proven.  Each fixed environment is a combiner
+		 * state, and the combine arm must write the same three words for
+		 * it: MODULATE and REPLACE over RGBA, ADD over RGB, and DECAL over
+		 * RGBA, which is INTERPOLATE(previous, texture, 1 - texture alpha).
+		 */
+		{
+			struct wc3c_tex_combine c;
+			uint32_t w[3], fixed[3];
+			const uint8_t P = WC3C_COMBINE_SRC_PREVIOUS;
+			const uint8_t T = WC3C_COMBINE_SRC_TEXTURE0;
+
+			memset(&c, 0, sizeof(c));
+			c.rgb_func = WC3C_COMBINE_MODULATE;
+			c.alpha_func = WC3C_COMBINE_MODULATE;
+			c.rgb_source[1] = c.alpha_source[1] = T;
+			c.alpha_operand[0] = c.alpha_operand[1] =
+				c.alpha_operand[2] = WC3C_COMBINE_OP_ALPHA;
+			c.rgb_scale = c.alpha_scale = 1;
+			check(wc3c_tex_combine_words(&c, &w[0], &w[1], &w[2]) &&
+			      wc3c_tex_env_words(WC3C_TEXENV_MODULATE,
+						 WC3C_TEX_BASE_RGBA, &fixed[0],
+						 &fixed[1], &fixed[2]) &&
+			      !memcmp(w, fixed, sizeof(w)),
+			      "COMBINE MODULATE(previous, texture) is the fixed MODULATE RGBA triple");
+			c.rgb_func = c.alpha_func = WC3C_COMBINE_REPLACE;
+			c.rgb_source[0] = c.alpha_source[0] = T;
+			c.rgb_source[1] = c.alpha_source[1] = P;
+			check(wc3c_tex_combine_words(&c, &w[0], &w[1], &w[2]) &&
+			      wc3c_tex_env_words(WC3C_TEXENV_REPLACE,
+						 WC3C_TEX_BASE_RGBA, &fixed[0],
+						 &fixed[1], &fixed[2]) &&
+			      !memcmp(w, fixed, sizeof(w)),
+			      "COMBINE REPLACE(texture) is the fixed REPLACE RGBA triple");
+			c.rgb_func = WC3C_COMBINE_ADD;
+			c.rgb_source[0] = c.alpha_source[0] = P;
+			c.rgb_source[1] = T;
+			check(wc3c_tex_combine_words(&c, &w[0], &w[1], &w[2]) &&
+			      wc3c_tex_env_words(WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGB,
+						 &fixed[0], &fixed[1], &fixed[2]) &&
+			      !memcmp(w, fixed, sizeof(w)),
+			      "COMBINE ADD(previous, texture), alpha previous, is the fixed ADD RGB triple");
+			c.rgb_func = WC3C_COMBINE_INTERPOLATE;
+			c.rgb_source[2] = T;
+			c.rgb_operand[2] = WC3C_COMBINE_OP_ONE_MINUS_ALPHA;
+			check(wc3c_tex_combine_words(&c, &w[0], &w[1], &w[2]) &&
+			      wc3c_tex_env_words(WC3C_TEXENV_DECAL,
+						 WC3C_TEX_BASE_RGBA, &fixed[0],
+						 &fixed[1], &fixed[2]) &&
+			      !memcmp(w, fixed, sizeof(w)),
+			      "COMBINE INTERPOLATE(previous, texture, 1 - texture alpha) is the fixed DECAL RGBA triple");
+			check(wc3c_tex_combine_word_valid(w[0], 1) &&
+			      wc3c_tex_combine_operand_word_valid(w[1]) &&
+			      !wc3c_tex_combine_operand_word_valid(0x00183221u) &&
+			      !wc3c_tex_combine_word_valid(0x80001200u, 1) &&
+			      wc3c_tex_combine_word_valid(0x80001200u, 2),
+			      "combine words validate; a unit-1 source needs a second unit");
+		}
+
 		/* ABI 1.92: the map's textureMemoryFormat rides in bits
 		 * [30:28], beside the extents and the wrap codes. */
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
