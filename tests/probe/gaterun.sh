@@ -494,8 +494,11 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		# ABI 1.80: the packer's affine map draws the same pixels as the
 		# engine's planes and texture matrix, so glwctexgen must also
 		# show both engine counts.
+		# ABI 1.81: fogsphere/fogobjrot draw the same pixels on softpipe,
+		# so a fog divert fails the gate too.
 		if [ "$probe" = glwctexgen ] &&
-		   ! grep -aqE 'hardware T.L: [1-9][0-9]* draws with object-linear texgen planes and [1-9][0-9]* with a live texture matrix' "$log"; then
+		   { ! grep -aqE 'hardware T.L: [1-9][0-9]* draws with object-linear texgen planes and [1-9][0-9]* with a live texture matrix' "$log" ||
+		     grep -aqE 'diverted to softpipe:.* fog=[1-9]' "$log"; }; then
 			echo "### GATE FAILED: glwctexgen drew linear texgen / the texture matrix without the engine -- see $log"
 			grep -aE 'object-linear texgen|hardware T.L' "$log" || true
 			exit 1

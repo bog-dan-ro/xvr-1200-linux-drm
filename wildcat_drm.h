@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	80	/* ABI 1.80: object-linear texgen planes
+#define DRM_WILDCAT_ABI_MINOR	81	/* ABI 1.81: GET_INFO's features2;
+					 * texgen beside fog
+					 * (FEATURE2_TEXGEN_FOG).
+					 * 1.80: object-linear texgen planes
 					 * and a live unit-0 texture matrix
 					 * (FEATURE_LINEAR_TEXGEN).
 					 * 1.79: one 2D unit may carry the
@@ -796,6 +799,17 @@
  */
 #define DRM_WILDCAT_FEATURE_LINEAR_TEXGEN		(1ULL << 62)
 /*
+ * ABI 1.81: the second feature word, drm_wildcat_get_info.features2 (the first
+ * is full).  Its bits are DRM_WILDCAT_FEATURE2_*.
+ *
+ * TEXGEN_FOG: an unlit texgen primitive (any ABI 1.50/1.80 code or a live
+ * texture matrix) may be fogged.  The complex routine fogs through register
+ * 50, so the light function must have been sent, and the usual pin holds it to
+ * 0x88; the fog frame's modelview is the transform block's second matrix, the
+ * same one texgen's eye vector reads.  docs/09-geometry-engine.md section 9.16.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXGEN_FOG			(1ULL << 0)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -889,6 +903,14 @@ struct drm_wildcat_get_info {
 	 * exactly one texture could be live at address 0.
 	 */
 	__u64 tex_pool_bytes;
+	/*
+	 * ABI 1.81: DRM_WILDCAT_FEATURE2_* bits.  `size` may also be the 1.80
+	 * size, offsetof(struct drm_wildcat_get_info, features2): the kernel
+	 * then answers without this word, so a client built before it keeps
+	 * working, and a newer client can retry with that size against an
+	 * older kernel (which refuses any size but its own).
+	 */
+	__u64 features2;
 };
 
 #define DRM_WILDCAT_GET_INFO	0x00

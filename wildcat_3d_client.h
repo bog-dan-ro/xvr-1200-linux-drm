@@ -634,6 +634,13 @@ struct wc3c_fragment_state {
 	int scissor;
 	uint32_t scissor_min;
 	uint32_t scissor_max;
+	/*
+	 * ABI 1.81: one unit with texgen or a live texture matrix -- the
+	 * vertex-state mask's complex bit 0x80, so the packed-vertex selector
+	 * is table[mask | 0x40] = 0x21 whatever the target.  Only the fog block
+	 * reads it (it re-emits the selector the texture block chose).
+	 */
+	int complex_texcoord;
 };
 
 /*
@@ -3107,7 +3114,10 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * 0x80600)`), so their row is 0x21 too. */
 	wc3c_put(s, (state->texture == WC_TC_VERTEX_MODE_TARGET_3D ||
 		     state->texture == WC_TC_VERTEX_MODE_TARGET_CUBE ||
-		     state->texture_units == 2u) ? WC_TC_EXEC_STR_PACKED : WC_TC_EXEC_CULL_TEX);
+		     state->texture_units == 2u ||
+		     /* ABI 1.81: texgen / a live matrix beside fog */
+		     (state->texture && state->complex_texcoord)) ?
+		    WC_TC_EXEC_STR_PACKED : WC_TC_EXEC_CULL_TEX);
 	wc3c_end(s);
 
 	wc3c_emit_light_function(s, state, 0x88u);

@@ -68,6 +68,20 @@
  *   texmatrot  vertex texcoords under a rotating, scaling, translating
  *              texture matrix
  *
+ * ABI 1.81 (DRM_WILDCAT_FEATURE2_TEXGEN_FOG): fog beside texgen.  Both arms
+ * draw under GL_MODULATE with a white colour: the textured-fog program reader
+ * knows the MODULATE shape (a REPLACE fog program diverts to softpipe whatever
+ * the coordinates).
+ *   fogsphere  the sphere arm under GL_LINEAR fog (start 5, end 15, black):
+ *              the quad sits at eye distance 10, f = 0.5, so the white texel
+ *              reads 128
+ *   fogobjrot  objrot's planes and rotated modelview at 30 degrees under
+ *              GL_LINEAR fog (start 0, end 10): the quad sits at eye distance
+ *              5, f = 0.5, so every grid texel reads half its colour.  Fog
+ *              puts the real modelview in the transform block's second
+ *              matrix, so this also says whether object-linear generation
+ *              reads it.
+ *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwctexgen glwctexgen.c -lGL -lX11 -lm
  *   cd /root/mesa && meson devenv -C b-wildcat \
@@ -102,6 +116,10 @@
 
 static int failures;
 static unsigned W, H;
+
+/* ABI 1.81: the fog factor the grid's expected colours are scaled by (fog
+ * colour black). */
+static float grid_scale = 1.0f;
 
 static void check(int ok, const char *what)
 {
@@ -303,9 +321,9 @@ static void expect_grid(const char *what, const float *mv, const float *mv_inv,
 			continue;
 		read++;
 		glReadPixels(wx, wy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-		if (abs((int)px[0] - (32 * ti + 16)) > TOL ||
-		    abs((int)px[1] - (32 * tj + 16)) > TOL ||
-		    abs((int)px[2] - 200) > TOL) {
+		if (abs((int)px[0] - (int)((float)(32 * ti + 16) * grid_scale + 0.5f)) > TOL ||
+		    abs((int)px[1] - (int)((float)(32 * tj + 16) * grid_scale + 0.5f)) > TOL ||
+		    abs((int)px[2] - (int)(200.0f * grid_scale + 0.5f)) > TOL) {
 			if (bad < 4)
 				printf("    object (%+.2f,%+.2f) window (%d,%d): "
 				       "s,t %.3f,%.3f want texel %d,%d, got "
@@ -423,7 +441,7 @@ int main(void)
 		"objlinear", "eyelinear", "texmatrix", "sphere",
 		"reflect2d", "normalmap", "cubereflect", "sphererot",
 		"rescale", "nonunit", "normalize", "litcube", "litsphere",
-		"objrot", "eyemove", "texmatrot"
+		"objrot", "eyemove", "texmatrot", "fogsphere", "fogobjrot"
 	};
 	const unsigned narms = sizeof(names) / sizeof(names[0]);
 	static const GLfloat s_obj[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
@@ -453,7 +471,8 @@ int main(void)
 					"texmatrix, sphere, reflect2d, normalmap, "
 					"cubereflect, sphererot, rescale, "
 					"nonunit, litcube, litsphere, normalize, "
-					"objrot, eyemove, texmatrot or all\n");
+					"objrot, eyemove, texmatrot, fogsphere, "
+					"fogobjrot or all\n");
 			return 2;
 		}
 		arm_first = k;
@@ -469,6 +488,7 @@ int main(void)
 		 * closed negative) and `litcube` (its cube rungs stay on the
 		 * draw module) stay opt-in.  ABI 1.77: `litsphere` joins the
 		 * default run.  ABI 1.80: objrot, eyemove and texmatrot too.
+		 * ABI 1.81: fogsphere and fogobjrot.
 		 */
 		arm_end = narms;
 		default_run = 1;
@@ -578,6 +598,8 @@ int main(void)
 		glDisable(GL_NORMALIZE);
 		glDisable(GL_RESCALE_NORMAL);
 		glDisable(GL_TEXTURE_CUBE_MAP);
+		glDisable(GL_FOG);
+		grid_scale = 1.0f;
 		glEnable(GL_TEXTURE_2D);
 		glBindTexture(GL_TEXTURE_2D, tex);
 		glMatrixMode(GL_TEXTURE);
@@ -1061,6 +1083,87 @@ int main(void)
 				expect_grid(what, mv, mv_inv, linear_coord, &c);
 				glXSwapBuffers(dpy, win);
 			}
+			glMatrixMode(GL_TEXTURE);
+			glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW);
+			break;
+		}
+		case 16:	/* fogsphere */
+			glFogi(GL_FOG_MODE, GL_LINEAR);
+			glFogf(GL_FOG_START, 5.0f);
+			glFogf(GL_FOG_END, 15.0f);
+			{
+				static const GLfloat black[4] = { 0, 0, 0, 1 };
+				unsigned char px[4];
+				unsigned wx, wy;
+				char label[160];
+
+				glFogfv(GL_FOG_COLOR, black);
+				glEnable(GL_FOG);
+				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
+					  GL_MODULATE);
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glEnable(GL_TEXTURE_GEN_S);
+				glEnable(GL_TEXTURE_GEN_T);
+				draw_quad_n(0.57735f, 0.57735f, 0.57735f, -10.0f);
+				window_of(0.5f, 0.5f, 0.0f, &wx, &wy);
+				glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA,
+					     GL_UNSIGNED_BYTE, px);
+				snprintf(label, sizeof(label),
+					 "fogged sphere map at eye distance 10 "
+					 "(f = 0.5): %u/%u/%u, want 128",
+					 px[0], px[1], px[2]);
+				check(abs((int)px[0] - 128) <= TOL &&
+				      abs((int)px[1] - 128) <= TOL &&
+				      abs((int)px[2] - 128) <= TOL, label);
+				glDisable(GL_FOG);
+				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
+					  GL_REPLACE);
+			}
+			break;
+		case 17: {	/* fogobjrot */
+			static const GLfloat black[4] = { 0, 0, 0, 1 };
+			static const float sp[4] = { 0.4f, 0.15f, 0.0f, 0.5f };
+			static const float tp[4] = { -0.1f, 0.45f, 0.0f, 0.5f };
+			struct linear_ctx c;
+			float mv[16], mv_inv[16], t1[16], r[16], t2[16], tmp[16];
+
+			memset(&c, 0, sizeof(c));
+			glBindTexture(GL_TEXTURE_2D, grid);
+			memcpy(c.s_plane, sp, sizeof(sp));
+			memcpy(c.t_plane, tp, sizeof(tp));
+			glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+			glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+			glTexGenfv(GL_S, GL_OBJECT_PLANE, sp);
+			glTexGenfv(GL_T, GL_OBJECT_PLANE, tp);
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			mat_rt(25.0f, 0.3f, -0.2f, -5.0f, mv);
+			mat_rt_inverse(25.0f, 0.3f, -0.2f, -5.0f, mv_inv);
+			glLoadMatrixf(mv);
+			mat_rt(0.0f, 0.5f, 0.5f, 0.0f, t1);
+			mat_rt(30.0f, 0.0f, 0.0f, 0.0f, r);
+			r[0] *= 0.9f; r[1] *= 0.9f; r[4] *= 0.9f; r[5] *= 0.9f;
+			mat_rt(0.0f, -0.5f, -0.5f, 0.0f, t2);
+			mat_mul(t1, r, tmp);
+			mat_mul(tmp, t2, c.tm);
+			glMatrixMode(GL_TEXTURE);
+			glLoadMatrixf(c.tm);
+			glMatrixMode(GL_MODELVIEW);
+			glFogi(GL_FOG_MODE, GL_LINEAR);
+			glFogf(GL_FOG_START, 0.0f);
+			glFogf(GL_FOG_END, 10.0f);
+			glFogfv(GL_FOG_COLOR, black);
+			glEnable(GL_FOG);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			grid_scale = 0.5f;
+			draw_quad_flat(0);
+			expect_grid("fogobjrot, f = 0.5, texture matrix at 30 deg",
+				    mv, mv_inv, linear_coord, &c);
+			grid_scale = 1.0f;
+			glDisable(GL_FOG);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 			glMatrixMode(GL_TEXTURE);
 			glLoadIdentity();
 			glMatrixMode(GL_MODELVIEW);

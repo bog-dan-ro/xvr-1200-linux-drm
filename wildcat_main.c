@@ -565,11 +565,15 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	u32 max_texture_bytes_in = info->max_texture_bytes;
 
 	(void)file;
-	if (size != sizeof(*info) || flags || max_texture_bytes_in)
+	/* ABI 1.81: the 1.80 size (no features2) is accepted too, and answered
+	 * at that size: features2 stays zero below. */
+	if ((size != sizeof(*info) &&
+	     size != offsetof(struct drm_wildcat_get_info, features2)) ||
+	    flags || max_texture_bytes_in)
 		return -EINVAL;
 
 	memset(info, 0, sizeof(*info));
-	info->size = sizeof(*info);
+	info->size = size;
 	info->abi_major = DRM_WILDCAT_ABI_MAJOR;
 	info->abi_minor = DRM_WILDCAT_ABI_MINOR;
 	info->pci_device_id = pdev->device;
@@ -639,6 +643,12 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  DRM_WILDCAT_FEATURE_LINEAR_TEXGEN |
 				  DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK |
 				  DRM_WILDCAT_FEATURE_ASYNC_SWAP;
+		/* ABI 1.81: only for a caller of the full size.  The DRM core
+		 * copies back as many bytes as the ioctl NUMBER says, so a
+		 * 1.80-size request through the new number would otherwise see
+		 * the word anyway. */
+		if (size == sizeof(*info))
+			info->features2 |= DRM_WILDCAT_FEATURE2_TEXGEN_FOG;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -3026,10 +3036,15 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * leave the normal words unread.
 		 */
 		/* ABI 1.77: lighting beside texgen, on the complex routine
-		 * with directional lights (the lit arm below). */
+		 * with directional lights (the lit arm below).  ABI 1.81:
+		 * fog beside unlit texgen -- the complex routine fogs only
+		 * through register 50, so the light function must have been
+		 * sent (the pin below then holds it to 0x88); the fog frame's
+		 * modelview is the matrix texgen's eye vector reads. */
 		if (validation->texgen &&
 		    (e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
-		     validation->fog ||
+		     (validation->fog &&
+		      (lit || !validation->light_function_seen)) ||
 		     validation->clip_mode == 0xe4u ||
 		     (validation->msaa_visual &&
 		      validation->multisample_enabled) ||
