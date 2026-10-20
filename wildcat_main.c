@@ -650,7 +650,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		if (size == sizeof(*info))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXGEN_FOG |
 					   DRM_WILDCAT_FEATURE2_TEXGEN_MSAA |
-					   DRM_WILDCAT_FEATURE2_TEXGEN_CLIP;
+					   DRM_WILDCAT_FEATURE2_TEXGEN_CLIP |
+					   DRM_WILDCAT_FEATURE2_LIT_NGON;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -1443,6 +1444,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool fog = false, fog_ramp = false;
 	bool has_normal = false, lit = false;	/* ABI 1.44 */
 	bool packed = false;			/* ABI 1.72 */
+	bool filled_quads = false;		/* ABI 1.84 */
 	bool stencil = false, logicop_present = false;
 	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
@@ -3059,8 +3061,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     validation->texture_units != 1 ||
 		     !validation->modelview || !validation->normal_matrix))
 			return -EINVAL;
-		if (has_normal != ((lit || validation->texgen) &&
-				   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
+		/* ABI 1.84: a filled quad list or quad strip runs the
+		 * triangles' routine (__TC3FillVertexExecAddressTable gives
+		 * quads the triangles' word), lit ones included. */
+		filled_quads = (e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
+				e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP) &&
+			       validation->polygon_front == 0x2u &&
+			       validation->polygon_back == 0x2u;
+		if (has_normal != ((lit && filled_quads) ||
+				   ((lit || validation->texgen) &&
+				    e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES)))
 			return -EINVAL;
 		/*
 		 * ABI 1.51: the n-gon classes are held to the glwcpoly-measured
@@ -3071,7 +3081,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if ((e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 		     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
 		     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
-		    (lit || validation->texgen ||
+		    ((lit && !filled_quads) || validation->texgen ||
 		     validation->clip_mode == 0xe4u ||
 		     (validation->msaa_visual &&
 		      validation->multisample_enabled) ||

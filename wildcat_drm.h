@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	83	/* ABI 1.83: user clip planes beside
+#define DRM_WILDCAT_ABI_MINOR	84	/* ABI 1.84: lit filled quads and quad
+					 * strips (FEATURE2_LIT_NGON).
+					 * 1.83: user clip planes beside
 					 * texgen (FEATURE2_TEXGEN_CLIP).
 					 * 1.82: texgen beside 4x
 					 * multisampling (FEATURE2_TEXGEN_MSAA).
@@ -828,6 +830,14 @@
  * beside multisampling, which a clip plane is refused beside in any state.
  */
 #define DRM_WILDCAT_FEATURE2_TEXGEN_CLIP		(1ULL << 2)
+/*
+ * ABI 1.84: a filled quad list or quad strip may be lit.  The vendor gives the
+ * quad classes the triangles' execution word in every state
+ * (__TC3FillVertexExecAddressTable@001399ba), so a lit quad runs the lit row a
+ * lit triangle list of the same state runs, on the normal-carrying layout,
+ * under the class's own begin header.
+ */
+#define DRM_WILDCAT_FEATURE2_LIT_NGON			(1ULL << 3)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

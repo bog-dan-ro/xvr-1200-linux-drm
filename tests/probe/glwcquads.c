@@ -28,6 +28,10 @@
  *   ubyte    GL_QUADS with GL_UNSIGNED_BYTE colours
  *   imm      glBegin(GL_QUADS) immediate mode
  *   diag     one quad with a non-planar colour (informational)
+ *   lit      (ABI 1.84) lit GL_QUADS, one directional light, each quad one
+ *            normal (so one colour, which either split interpolates alike)
+ *   litstrip (ABI 1.84) a lit GL_QUAD_STRIP, one normal per column: the
+ *            colour varies only along the strip, affine in each quad
  *
  * PASS here means only that every comparable region drew something and
  * the culled quads did not; the hashes are compared across the two runs.
@@ -41,6 +45,7 @@
 #include <GL/glx.h>
 #include <X11/Xlib.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -169,6 +174,8 @@ int main(void)
 		{ "ubyte", 10, 370, 240, 160, 1 },
 		{ "imm", 260, 370, 240, 160, 1 },
 		{ "diag", 510, 370, 240, 160, 0 },
+		{ "lit", 760, 370, 240, 160, 1 },
+		{ "litstrip", 10, 550, 240, 160, 1 },
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -359,6 +366,48 @@ int main(void)
 	glColor3f(1, 1, 1); glVertex2f(750, 530);
 	glColor3f(0, 0, 0); glVertex2f(510, 530);
 	glEnd();
+	/* lit and litstrip: one directional light along +z, white diffuse,
+	 * no ambient; the normal tilts by quad (lit) or by column (litstrip). */
+	{
+		static const float light_dir[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+		static const float white[4] = { 1, 1, 1, 1 };
+		static const float black[4] = { 0, 0, 0, 1 };
+		float nrm[4096 * 3];
+		int k;
+
+		glLightfv(GL_LIGHT0, GL_POSITION, light_dir);
+		glLightfv(GL_LIGHT0, GL_DIFFUSE, white);
+		glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, black);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, white);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, black);
+		glEnable(GL_LIGHT0);
+		glEnable(GL_LIGHTING);
+		glEnableClientState(GL_NORMAL_ARRAY);
+		n = quad_grid(v, c, 760, 370, 240, 160, 6, 4);
+		for (k = 0; k < n; k++) {
+			const float a = 0.12f * (float)(k / 4);
+
+			nrm[k * 3] = sinf(a);
+			nrm[k * 3 + 1] = 0.0f;
+			nrm[k * 3 + 2] = cosf(a);
+		}
+		glNormalPointer(GL_FLOAT, 0, nrm);
+		draw_arrays(GL_QUADS, v, c, n);
+		n = quad_strip(v, c, 10, 550, 240, 160, 9);
+		for (k = 0; k < n; k++) {
+			const float a = 0.15f * (float)(k / 2);
+
+			nrm[k * 3] = sinf(a);
+			nrm[k * 3 + 1] = 0.0f;
+			nrm[k * 3 + 2] = cosf(a);
+		}
+		glNormalPointer(GL_FLOAT, 0, nrm);
+		draw_arrays(GL_QUAD_STRIP, v, c, n);
+		glDisableClientState(GL_NORMAL_ARRAY);
+		glDisable(GL_LIGHTING);
+		glDisable(GL_LIGHT0);
+	}
 	glFinish();
 
 	for (r = 0; r < sizeof(regions) / sizeof(regions[0]); r++) {
