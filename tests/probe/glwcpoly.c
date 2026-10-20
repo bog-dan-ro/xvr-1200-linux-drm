@@ -39,6 +39,16 @@
  *             edges, the CW (back) one only its vertices.  The stream needs
  *             both the line and the point raster block; with only the line
  *             block the kernel refused the whole submission.
+ *   twosided3d front LINE + back FILL and the reverse beside a 3D texture (a
+ *             white 2x2x2 map under GL_REPLACE)
+ *   twosided2u the same beside two units (white 2D maps, both MODULATE with a
+ *             per-vertex white -- the two-unit program the driver reads).
+ *             Both are the complex class with differing faces, whose routine
+ *             0x22 draws them nondeterministically (the same draw right in one
+ *             run and with the previous faces' modes in the next), so the
+ *             driver hands them to the draw module -- before, a refusal at
+ *             begin dropped them, nothing drawn.  The gate requires that
+ *             fallback reason.
  *
  * Refuses to report unless GL_RENDERER says the native path is installed, and
  * the gate additionally forbids the draw-module fallback counter, so a correct
@@ -137,6 +147,22 @@ static void expect_rect_corners(int lit)
 	expect(AX, QY, lit, "corner (AX,QY)");
 }
 
+/* The textured arms' per-vertex coordinates: 0 none, 1 one unit (s,t,r),
+ * 2 two units.  A texture sampled at a constant coordinate compiles to a
+ * program the driver does not read, so they must vary. */
+static int tri_texcoords;
+
+static void tri_vertex(float x, float y, float c)
+{
+	if (tri_texcoords)
+		glMultiTexCoord3f(GL_TEXTURE0, c, c, c);
+	if (tri_texcoords == 2) {
+		glMultiTexCoord2f(GL_TEXTURE1, c, 1.0f - c);
+		glColor3f(1.0f, 1.0f, 1.0f);	/* a COLOR varying */
+	}
+	glVertex2f(x, y);
+}
+
 static void draw_triangle(int ccw)
 {
 	glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
@@ -144,13 +170,13 @@ static void draw_triangle(int ccw)
 	glColor3f(1.0f, 1.0f, 1.0f);
 	glBegin(GL_TRIANGLES);
 	if (ccw) {
-		glVertex2f(AX + 0.5f, AY + 0.5f);
-		glVertex2f(BX + 0.5f, BY + 0.5f);
-		glVertex2f(CX + 0.5f, CY + 0.5f);
+		tri_vertex(AX + 0.5f, AY + 0.5f, 0.1f);
+		tri_vertex(BX + 0.5f, BY + 0.5f, 0.5f);
+		tri_vertex(CX + 0.5f, CY + 0.5f, 0.9f);
 	} else {
-		glVertex2f(AX + 0.5f, AY + 0.5f);
-		glVertex2f(CX + 0.5f, CY + 0.5f);
-		glVertex2f(BX + 0.5f, BY + 0.5f);
+		tri_vertex(AX + 0.5f, AY + 0.5f, 0.1f);
+		tri_vertex(CX + 0.5f, CY + 0.5f, 0.9f);
+		tri_vertex(BX + 0.5f, BY + 0.5f, 0.5f);
 	}
 	glEnd();
 	glFinish();
@@ -186,28 +212,32 @@ int main(void)
 	};
 	static const char *const names[] = {
 		"fill", "line", "wide", "point", "twosided",
-		"quadline", "quadpoint", "polyline", "pointsmooth", "linepoint"
+		"quadline", "quadpoint", "polyline", "pointsmooth", "linepoint",
+		"twosided3d", "twosided2u"
 	};
+	const unsigned narms = sizeof(names) / sizeof(names[0]);
+	GLuint tex3d = 0, tex2d[2] = { 0, 0 };
 	Display *dpy;
 	XVisualInfo *vi;
 	GLXContext ctx;
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned W, H, arm_index, arm_first = 0, arm_end = 10;
+	unsigned W, H, arm_index, arm_first = 0, arm_end = narms;
 	int native;
 
 	arm = getenv("GLWCPOLY_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 10; k++)
+		for (k = 0; k < narms; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 10) {
+		if (k == narms) {
 			fprintf(stderr, "GLWCPOLY_ARM must be fill, line, wide, "
 					"point, twosided, quadline, quadpoint, "
-					"polyline, pointsmooth or linepoint\n");
+					"polyline, pointsmooth, linepoint, "
+					"twosided3d or twosided2u\n");
 			return 2;
 		}
 		arm_first = k;
@@ -452,6 +482,84 @@ int main(void)
 			expect((AX + BX) / 2 - 100, (AY + QY) / 2 - 75, 0,
 			       "off-centre fan-diagonal probe");
 			break;
+		case 10:	/* twosided3d */
+		case 11: {	/* twosided2u */
+			static const GLubyte white[2 * 2 * 2 * 4] = {
+				255, 255, 255, 255, 255, 255, 255, 255,
+				255, 255, 255, 255, 255, 255, 255, 255,
+				255, 255, 255, 255, 255, 255, 255, 255,
+				255, 255, 255, 255, 255, 255, 255, 255
+			};
+			const int two_units = arm_index == 11;
+			unsigned u;
+
+			if (!two_units) {
+				glGenTextures(1, &tex3d);
+				glBindTexture(GL_TEXTURE_3D, tex3d);
+				glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER,
+						GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER,
+						GL_NEAREST);
+				glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA, 2, 2, 2, 0,
+					     GL_RGBA, GL_UNSIGNED_BYTE, white);
+				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
+					  GL_REPLACE);
+				glEnable(GL_TEXTURE_3D);
+			} else {
+				glGenTextures(2, tex2d);
+				for (u = 0; u < 2; u++) {
+					glActiveTexture(GL_TEXTURE0 + u);
+					glBindTexture(GL_TEXTURE_2D, tex2d[u]);
+					glTexParameteri(GL_TEXTURE_2D,
+							GL_TEXTURE_MIN_FILTER,
+							GL_NEAREST);
+					glTexParameteri(GL_TEXTURE_2D,
+							GL_TEXTURE_MAG_FILTER,
+							GL_NEAREST);
+					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2,
+						     2, 0, GL_RGBA,
+						     GL_UNSIGNED_BYTE, white);
+					glTexEnvi(GL_TEXTURE_ENV,
+						  GL_TEXTURE_ENV_MODE,
+						  GL_MODULATE);
+					glEnable(GL_TEXTURE_2D);
+				}
+				glActiveTexture(GL_TEXTURE0);
+			}
+			glPolygonMode(GL_FRONT, GL_LINE);
+			glPolygonMode(GL_BACK, GL_FILL);
+			tri_texcoords = two_units ? 2 : 1;
+			printf("   front LINE, back FILL; CCW (front-facing) triangle\n");
+			draw_triangle(1);
+			expect_interior(0);
+			expect_edges(1);
+			printf("   front LINE, back FILL; CW (back-facing) triangle\n");
+			draw_triangle(0);
+			expect_interior(1);
+			expect(CX, AY + 1, 1, "first row inside the bottom edge");
+			glPolygonMode(GL_FRONT, GL_FILL);
+			glPolygonMode(GL_BACK, GL_LINE);
+			printf("   front FILL, back LINE; CCW (front-facing) triangle\n");
+			draw_triangle(1);
+			expect_interior(1);
+			expect(CX, AY + 1, 1, "first row inside the bottom edge");
+			printf("   front FILL, back LINE; CW (back-facing) triangle\n");
+			draw_triangle(0);
+			expect_interior(0);
+			expect_edges(1);
+			tri_texcoords = 0;
+			if (!two_units) {
+				glDisable(GL_TEXTURE_3D);
+				glDeleteTextures(1, &tex3d);
+			} else {
+				for (u = 2; u-- > 0;) {
+					glActiveTexture(GL_TEXTURE0 + u);
+					glDisable(GL_TEXTURE_2D);
+				}
+				glDeleteTextures(2, tex2d);
+			}
+			break;
+		}
 		}
 		glXSwapBuffers(dpy, win);
 	}
