@@ -654,7 +654,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_LIT_NGON |
 					   DRM_WILDCAT_FEATURE2_TEXGEN_NGON |
 					   DRM_WILDCAT_FEATURE2_TARGET_NGON |
-					   DRM_WILDCAT_FEATURE2_MSAA_NGON;
+					   DRM_WILDCAT_FEATURE2_MSAA_NGON |
+					   DRM_WILDCAT_FEATURE2_CLIP_NGON;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -3089,7 +3090,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
 		    ((lit && !filled_quads) ||
 		     (validation->texgen && !filled_quads) ||
-		     validation->clip_mode == 0xe4u ||
+		     /* ABI 1.88: routine 0x24 displacing the quads' id, which
+		      * is the triangles' (the clip block checks the field) */
+		     (validation->clip_mode == 0xe4u && !filled_quads) ||
 		     /* ABI 1.87: filled quads take the msaa routine like
 		      * triangles */
 		     (validation->msaa_visual &&

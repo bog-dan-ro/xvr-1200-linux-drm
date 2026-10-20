@@ -496,6 +496,13 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
+		# ABI 1.88: glwcclip's arms draw GL_QUADS, which go to the clip
+		# routine natively under their own begin header.
+		if [ "$probe" = glwcclip ] &&
+		   ! grep -aqE 'wildcat: [1-9][0-9]* quad draws native' "$log"; then
+			echo "### GATE FAILED: glwcclip clipped no native quads -- see $log"
+			exit 1
+		fi
 		# ABI 1.48 flipped the twolights assertion, and the lighting work flipped
 		# glwclight's `normalize` one the same way: GL_NORMALIZE is
 		# native AND exact now (the PACKER computes the unit normal;

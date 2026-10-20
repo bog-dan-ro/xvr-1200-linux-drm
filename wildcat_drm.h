@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	87	/* ABI 1.87: 4x multisampling beside
+#define DRM_WILDCAT_ABI_MINOR	88	/* ABI 1.88: user clip planes beside
+					 * filled quads (FEATURE2_CLIP_NGON).
+					 * 1.87: 4x multisampling beside
 					 * filled quads (FEATURE2_MSAA_NGON).
 					 * 1.86: a 3D/cube target beside
 					 * filled quads (FEATURE2_TARGET_NGON).
@@ -863,6 +865,12 @@
  * @001399ba), under the class's own begin header.
  */
 #define DRM_WILDCAT_FEATURE2_MSAA_NGON			(1ULL << 6)
+/*
+ * ABI 1.88: a filled quad list or quad strip may be clipped by user planes:
+ * routine 0x24 under the class's own begin header, displacing the quads' id
+ * through register 41 -- the triangles' id, as the vendor fills it.
+ */
+#define DRM_WILDCAT_FEATURE2_CLIP_NGON			(1ULL << 7)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
