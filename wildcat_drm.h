@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	89	/* ABI 1.89: differing polygon modes
+#define DRM_WILDCAT_ABI_MINOR	90	/* ABI 1.90: two texture units on
+					 * filled quads and quad strips
+					 * (FEATURE2_TWO_UNIT_NGON).
+					 * 1.89: differing polygon modes
 					 * on quads, quad strips and polygons
 					 * (FEATURE2_NGON_FACES).
 					 * 1.88: user clip planes beside
@@ -882,6 +885,14 @@
  */
 #define DRM_WILDCAT_FEATURE2_NGON_FACES			(1ULL << 8)
 /*
+ * ABI 1.90: a filled quad list or quad strip may carry two texture units: the
+ * per-attribute stream (DRM_WILDCAT_CMD_PRIM_QUADS_ATTR / _QUAD_STRIP_ATTR)
+ * under the class's own begin header.  __TCDrawArraysGeneric@0016e992 takes
+ * the header from __TCBeginHeaders[mode] and every position word from
+ * aSegmentIds[mode + 0xc], which for quads is the triangles' word.
+ */
+#define DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON		(1ULL << 9)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -1621,6 +1632,16 @@ struct drm_wildcat_2d_upload {
 #define DRM_WILDCAT_CMD_PRIM_QUADS		28
 #define DRM_WILDCAT_CMD_PRIM_QUAD_STRIP		29
 #define DRM_WILDCAT_CMD_PRIM_POLYGON		30
+/*
+ * ABI 1.90.  The per-attribute stream of DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR
+ * under the quads' and the quad strip's begin headers (0x6201736f,
+ * 0x61818377): the same four commands a vertex, a multiple of four vertices
+ * (at most 508) or an even count of at least four (at most 510).  Filled
+ * faces, no user clipping or multisampling; see
+ * DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON.
+ */
+#define DRM_WILDCAT_CMD_PRIM_QUADS_ATTR		31
+#define DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR	32
 
 /*
  * Typed entries one DRAW may carry.

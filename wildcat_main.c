@@ -656,7 +656,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TARGET_NGON |
 					   DRM_WILDCAT_FEATURE2_MSAA_NGON |
 					   DRM_WILDCAT_FEATURE2_CLIP_NGON |
-					   DRM_WILDCAT_FEATURE2_NGON_FACES;
+					   DRM_WILDCAT_FEATURE2_NGON_FACES |
+					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -1493,6 +1494,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	     e->type == DRM_WILDCAT_CMD_PRIM_POINTS ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_LINES ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_QUADS_ATTR ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
@@ -3603,7 +3606,9 @@ ngon_count:
 		       stride == validation->vertex_stride + 2u)))
 			return -EINVAL;
 		break;
-	case DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR: {
+	case DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR:
+	case DRM_WILDCAT_CMD_PRIM_QUADS_ATTR:		/* ABI 1.90 */
+	case DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR: {
 		/*
 		 * ABI 1.25.  A triangle list built from per-attribute commands,
 		 * the only stream that carries two texture coordinate sets --
@@ -3629,11 +3634,31 @@ ngon_count:
 		 * vertex count in the stream and the vendor's producer supplies
 		 * none; the count is derived from the word span and must still
 		 * be a multiple of three.
+		 *
+		 * ABI 1.90: the same producer frames quads and quad strips with
+		 * __TCBeginHeaders[mode] and the position word it reads per mode
+		 * (aSegmentIds[mode + 0xc]), which for a quad is the triangles'
+		 * word -- so the classes differ only in the header and the
+		 * count, and are held to filled faces without user clipping or
+		 * multisampling (glwcquads' two-unit scene).
 		 */
+		const bool attr_quads = e->type == DRM_WILDCAT_CMD_PRIM_QUADS_ATTR;
+		const bool attr_strip =
+			e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR;
 		u32 vstride, nverts, color_n, v, attr_exec_fn = 0;
 
-		if (n < 2 + 14 || hdr != WC_TC_BEGIN_TRIANGLES ||
+		if (n < 2 + 14 ||
+		    hdr != (attr_quads ? WC_TC_BEGIN_QUADS :
+			    attr_strip ? WC_TC_BEGIN_QUAD_STRIP :
+			    WC_TC_BEGIN_TRIANGLES) ||
 		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
+			return -EINVAL;
+		if ((attr_quads || attr_strip) &&
+		    (validation->clip_mode == 0xe4u ||
+		     (validation->msaa_visual &&
+		      validation->multisample_enabled) ||
+		     validation->polygon_front != 0x2u ||
+		     validation->polygon_back != 0x2u))
 			return -EINVAL;
 		switch (wc_cmd_word(cmd, off + 7)) {
 		case 0x30004003:
@@ -3649,7 +3674,9 @@ ngon_count:
 		if ((n - 2) % vstride)
 			return -EINVAL;
 		nverts = (n - 2) / vstride;
-		if (!nverts || nverts % 3 || nverts > 510)
+		if (attr_quads ? (!nverts || nverts % 4 || nverts > 508) :
+		    attr_strip ? (nverts < 4 || nverts % 2 || nverts > 510) :
+		    (!nverts || nverts % 3 || nverts > 510))
 			return -EINVAL;
 		if (wc_cmd_validate_msaa_primitive(validation, &msaa_exec))
 			return -EINVAL;

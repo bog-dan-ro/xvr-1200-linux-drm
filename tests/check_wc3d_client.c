@@ -981,6 +981,63 @@ int main(void)
 			      "a per-attribute vertex count that is not a multiple of three is refused");
 
 			/*
+			 * ABI 1.90: the same stream under the quads' and the
+			 * quad strip's begin headers, in their own quanta.
+			 */
+			{
+				float q[6 * 10];
+				uint32_t qs;
+
+				for (k = 0; k < 6 * 10; k++)
+					q[k] = (float)k;
+				stream.count = 0;
+				stream.entry_count = 0;
+				stream.failed = 0;
+				wc3c_emit_attr_class(&stream, q, 4, 0,
+						     WC3C_EXEC_FUNCTION_STR,
+						     WC3C_CMD_PRIM_QUADS_ATTR);
+				qs = stream.entries[0].offset_words;
+				check(!stream.failed &&
+				      stream.entries[0].type ==
+				      WC3C_CMD_PRIM_QUADS_ATTR &&
+				      stream.entries[0].words ==
+				      wc3c_triangles_attr_words(4, 0) &&
+				      words[qs] == 0x6201736f &&
+				      words[qs + 1] == 0x30002002 &&
+				      words[qs + 1 + 3 * 14 + 10] == 0x78000401 &&
+				      words[qs + 4 * 14 + 1] == 0x61c00000,
+				      "four per-attribute vertices under the QUADS header 0x6201736f");
+				stream.count = 0;
+				stream.entry_count = 0;
+				stream.failed = 0;
+				wc3c_emit_attr_class(&stream, q, 6, 0,
+						     WC3C_EXEC_FUNCTION_STR,
+						     WC3C_CMD_PRIM_QUAD_STRIP_ATTR);
+				check(!stream.failed &&
+				      stream.entries[0].type ==
+				      WC3C_CMD_PRIM_QUAD_STRIP_ATTR &&
+				      words[stream.entries[0].offset_words] ==
+				      0x61818377,
+				      "six per-attribute vertices under the QUAD_STRIP header 0x61818377");
+				stream.count = 0;
+				stream.entry_count = 0;
+				stream.failed = 0;
+				wc3c_emit_attr_class(&stream, q, 6, 0,
+						     WC3C_EXEC_FUNCTION_STR,
+						     WC3C_CMD_PRIM_QUADS_ATTR);
+				check(stream.failed,
+				      "a per-attribute quad list of six vertices is refused");
+				stream.count = 0;
+				stream.entry_count = 0;
+				stream.failed = 0;
+				wc3c_emit_attr_class(&stream, q, 3, 0,
+						     WC3C_EXEC_FUNCTION_STR,
+						     WC3C_CMD_PRIM_QUAD_STRIP_ATTR);
+				check(stream.failed,
+				      "a per-attribute quad strip of three vertices is refused");
+			}
+
+			/*
 			 * ABI 1.27: the culling routine.  Only the position word
 			 * changes -- 0x22 in bits [27:22] instead of 0x20 -- and
 			 * every other word, including all ten floats, is the word

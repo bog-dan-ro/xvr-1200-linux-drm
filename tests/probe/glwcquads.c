@@ -40,6 +40,16 @@
  *            affine (s, t) and a constant r, its right half GL_QUADS over a
  *            cube map with one direction per quad
  *
+ * A second scene (ABI 1.90) puts TWO 2D texture units on the quads -- the
+ * per-attribute stream under the quads' own begin headers.  Both units
+ * MODULATE, each with its own affine coordinate (either split samples alike):
+ *
+ *   twounit  GL_QUADS
+ *   twostrip GL_QUAD_STRIP
+ *   twofog   GL_QUADS, linear fog varying across the region
+ *   twocull  back-face culling, CCW quads kept and CW quads culled
+ *   twobig   a 600-vertex quad list and a 700-vertex quad strip (split)
+ *
  * PASS here means only that every comparable region drew something and
  * the culled quads did not; the hashes are compared across the two runs.
  *
@@ -163,6 +173,87 @@ static void draw_arrays(GLenum mode, const float *v, const float *c, int n)
 	glDisableClientState(GL_VERTEX_ARRAY);
 }
 
+static void draw_arrays2(GLenum mode, const float *v, const float *c,
+			 const float *t0, const float *t1, int n)
+{
+	glClientActiveTexture(GL_TEXTURE0);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, t0);
+	glClientActiveTexture(GL_TEXTURE1);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, t1);
+	draw_arrays(mode, v, c, n);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glClientActiveTexture(GL_TEXTURE0);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+}
+
+/* Two affine coordinates at different scales, so the units disagree. */
+static void two_coords(const float *v, int n, int x0, int y0, float *t0,
+		       float *t1)
+{
+	int k;
+
+	for (k = 0; k < n; k++) {
+		const float x = v[k * 3] - (float)x0, y = v[k * 3 + 1] - (float)y0;
+
+		t0[k * 2] = x / 60.0f;
+		t0[k * 2 + 1] = y / 40.0f;
+		t1[k * 2] = 0.1f + x / 96.0f;
+		t1[k * 2 + 1] = 0.05f + y / 64.0f;
+	}
+}
+
+static void report_regions(const struct region *regions, unsigned count,
+			   const char *cull_name)
+{
+	unsigned r;
+
+	for (r = 0; r < count; r++) {
+		unsigned lit;
+		uint64_t hsh = hash_region(&regions[r], &lit);
+		char label[160];
+
+		printf("region %-8s hash %016llx lit %u%s\n", regions[r].name,
+		       (unsigned long long)hsh, lit,
+		       regions[r].compared ? "" : " (informational)");
+		if (!strcmp(regions[r].name, cull_name)) {
+			/* The right half (x >= 130) must be empty. */
+			struct region rr = { "cull-right", 132, 190, 118, 160, 0 };
+			unsigned lr;
+
+			hash_region(&rr, &lr);
+			snprintf(label, sizeof(label),
+				 "%s: CW quads culled (%u lit pixels right)",
+				 cull_name, lr);
+			check(lr == 0, label);
+		}
+		if (regions[r].compared) {
+			snprintf(label, sizeof(label), "%s drew pixels",
+				 regions[r].name);
+			check(lit > 0, label);
+		}
+	}
+}
+
+/* Reverse every quad whose first vertex lies right of x = 130 (CW). */
+static void wind_right_half_cw(float *v, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i += 4) {
+		if (v[i * 3] >= 130.0f) {
+			float tmp[3 * 4];
+			int k;
+
+			memcpy(tmp, &v[i * 3], sizeof(tmp));
+			for (k = 0; k < 4; k++)
+				memcpy(&v[(i + k) * 3], &tmp[(3 - k) * 3],
+				       3 * sizeof(float));
+		}
+	}
+}
+
 int main(void)
 {
 	static int attribs[] = {
@@ -196,7 +287,6 @@ int main(void)
 	GLuint tex;
 	unsigned char checker[8 * 8 * 4];
 	int n, i, native;
-	unsigned r;
 
 	dpy = XOpenDisplay(NULL);
 	if (!dpy) {
@@ -308,17 +398,7 @@ int main(void)
 	glShadeModel(GL_SMOOTH);
 	/* cull: the left half CCW (kept), the right half CW (culled) */
 	n = quad_grid(v, c, 10, 190, 240, 160, 6, 4);
-	for (i = 0; i < n; i += 4) {
-		if (v[i * 3] >= 130.0f) {
-			float tmp[3 * 4];
-			int k;
-
-			memcpy(tmp, &v[i * 3], sizeof(tmp));
-			for (k = 0; k < 4; k++)
-				memcpy(&v[(i + k) * 3], &tmp[(3 - k) * 3],
-				       3 * sizeof(float));
-		}
-	}
+	wind_right_half_cw(v, n);
 	glCullFace(GL_BACK);
 	glFrontFace(GL_CCW);
 	glEnable(GL_CULL_FACE);
@@ -525,30 +605,7 @@ int main(void)
 	}
 	glFinish();
 
-	for (r = 0; r < sizeof(regions) / sizeof(regions[0]); r++) {
-		unsigned lit;
-		uint64_t hsh = hash_region(&regions[r], &lit);
-		char label[160];
-
-		printf("region %-8s hash %016llx lit %u%s\n", regions[r].name,
-		       (unsigned long long)hsh, lit,
-		       regions[r].compared ? "" : " (informational)");
-		if (!strcmp(regions[r].name, "cull")) {
-			/* The right half (x >= 130) must be empty. */
-			struct region rr = { "cull-right", 132, 190, 118, 160, 0 };
-			unsigned lr;
-
-			hash_region(&rr, &lr);
-			snprintf(label, sizeof(label),
-				 "cull: CW quads culled (%u lit pixels right)", lr);
-			check(lr == 0, label);
-		}
-		if (regions[r].compared) {
-			snprintf(label, sizeof(label), "%s drew pixels",
-				 regions[r].name);
-			check(lit > 0, label);
-		}
-	}
+	report_regions(regions, sizeof(regions) / sizeof(regions[0]), "cull");
 	{
 		unsigned char px[4];
 
@@ -558,6 +615,84 @@ int main(void)
 		printf("diag centre %u/%u/%u: %s\n", px[0], px[1], px[2],
 		       px[0] > 200 ? "split along v0-v2" :
 		       px[0] < 55 ? "split along v1-v3" : "neither diagonal");
+	}
+
+	/* Scene 2 (ABI 1.90): two 2D units on quads. */
+	{
+		static const struct region regions2[] = {
+			{ "twounit", 10, 10, 240, 160, 1 },
+			{ "twostrip", 260, 10, 240, 160, 1 },
+			{ "twofog", 510, 10, 240, 160, 1 },
+			{ "twocull", 10, 190, 240, 160, 1 },
+			{ "twobig", 260, 190, 490, 160, 1 },
+		};
+		static float t0[4096 * 2], t1[4096 * 2];
+		unsigned char tex1[4 * 4 * 4];
+		GLuint tex2;
+		int k;
+
+		for (k = 0; k < 16; k++) {
+			tex1[k * 4] = (unsigned char)(255 - 40 * (k % 4));
+			tex1[k * 4 + 1] = (unsigned char)(120 + 40 * (k / 4));
+			tex1[k * 4 + 2] = (unsigned char)(k & 1 ? 255 : 150);
+			tex1[k * 4 + 3] = 255;
+		}
+		glClear(GL_COLOR_BUFFER_BIT);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glEnable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE1);
+		glGenTextures(1, &tex2);
+		glBindTexture(GL_TEXTURE_2D, tex2);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		/* RGB, as Quake III's lightmaps: the two-unit fog program
+		 * Mesa reads is that shape (an RGBA unit 1 diverts). */
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 4, 4, 0, GL_RGBA,
+			     GL_UNSIGNED_BYTE, tex1);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glEnable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE0);
+
+		/* twounit */
+		n = quad_grid(v, c, 10, 10, 240, 160, 6, 4);
+		two_coords(v, n, 10, 10, t0, t1);
+		draw_arrays2(GL_QUADS, v, c, t0, t1, n);
+		/* twostrip */
+		n = quad_strip(v, c, 260, 10, 240, 160, 9);
+		two_coords(v, n, 260, 10, t0, t1);
+		draw_arrays2(GL_QUAD_STRIP, v, c, t0, t1, n);
+		/* twofog: eye distance 0..0.8 across x, fog factor 1..0.2 */
+		glEnable(GL_FOG);
+		n = quad_grid(v, c, 510, 10, 240, 160, 6, 4);
+		for (k = 0; k < n; k++)
+			v[k * 3 + 2] = -0.8f * (v[k * 3] - 510.0f) / 240.0f;
+		two_coords(v, n, 510, 10, t0, t1);
+		draw_arrays2(GL_QUADS, v, c, t0, t1, n);
+		glDisable(GL_FOG);
+		/* twocull: the left half CCW (kept), the right half CW */
+		n = quad_grid(v, c, 10, 190, 240, 160, 6, 4);
+		wind_right_half_cw(v, n);
+		two_coords(v, n, 10, 190, t0, t1);
+		glEnable(GL_CULL_FACE);
+		draw_arrays2(GL_QUADS, v, c, t0, t1, n);
+		glDisable(GL_CULL_FACE);
+		/* twobig: 150 quads as a list, then 349 as one strip */
+		n = quad_grid(v, c, 260, 190, 240, 160, 15, 10);
+		two_coords(v, n, 260, 190, t0, t1);
+		draw_arrays2(GL_QUADS, v, c, t0, t1, n);
+		n = quad_strip(v, c, 510, 190, 240, 160, 349);
+		two_coords(v, n, 510, 190, t0, t1);
+		draw_arrays2(GL_QUAD_STRIP, v, c, t0, t1, n);
+
+		glActiveTexture(GL_TEXTURE1);
+		glDisable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE0);
+		glDisable(GL_TEXTURE_2D);
+		glFinish();
+		report_regions(regions2, sizeof(regions2) / sizeof(regions2[0]),
+			       "twocull");
 	}
 	glXSwapBuffers(dpy, win);
 

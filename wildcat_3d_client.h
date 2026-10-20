@@ -62,6 +62,8 @@
 #define WC3C_CMD_PRIM_QUADS		28u	/* ABI 1.51: native n-gons */
 #define WC3C_CMD_PRIM_QUAD_STRIP	29u
 #define WC3C_CMD_PRIM_POLYGON		30u
+#define WC3C_CMD_PRIM_QUADS_ATTR	31u	/* ABI 1.90: two units on quads */
+#define WC3C_CMD_PRIM_QUAD_STRIP_ATTR	32u
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -4449,10 +4451,17 @@ static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
  * the 0x24 override when clip state is active, but never GL_FRONT_AND_BACK
  * culling (see wc3c_cull_state).
  */
-static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
-						const float *vertices,
-						uint32_t n_vertices, int rgba,
-						uint32_t exec_function)
+/*
+ * ABI 1.90: `type` is the class -- WC3C_CMD_PRIM_TRIANGLES_ATTR, or
+ * WC3C_CMD_PRIM_QUADS_ATTR / WC3C_CMD_PRIM_QUAD_STRIP_ATTR for a filled quad
+ * list or quad strip.  The vendor's producer frames those with
+ * __TCBeginHeaders[mode] and the same per-mode position word, which for a quad
+ * is the triangles' word; only the header and the vertex quantum change.
+ */
+static inline void wc3c_emit_attr_class(struct wc3c_stream *s,
+					const float *vertices,
+					uint32_t n_vertices, int rgba,
+					uint32_t exec_function, uint32_t type)
 {
 	uint32_t exec_word = WC_TC_VERTEX_EXEC_WORD(exec_function);
 	uint32_t vertex_cmd = (exec_word & WC_TC_VERTEX_EXEC_KEEP_MASK) | WC_TC_VERTEX_EXEC_TEMPLATE | 1;
@@ -4463,8 +4472,12 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 	uint32_t *w;
 	uint32_t v;
 
-	if (!n_vertices || n_vertices % 3u ||
-	    n_vertices > WC3C_MAX_PRIM_TRI_VERTICES ||
+	if ((type == WC3C_CMD_PRIM_QUADS_ATTR ?
+	     (!n_vertices || n_vertices % 4u || n_vertices > 508u) :
+	     type == WC3C_CMD_PRIM_QUAD_STRIP_ATTR ?
+	     (n_vertices < 4u || n_vertices % 2u || n_vertices > 510u) :
+	     (type != WC3C_CMD_PRIM_TRIANGLES_ATTR || !n_vertices ||
+	      n_vertices % 3u || n_vertices > WC3C_MAX_PRIM_TRI_VERTICES)) ||
 	    (exec_function != WC3C_EXEC_FUNCTION_STR &&
 	     exec_function != WC3C_EXEC_FUNCTION_CULL_STR &&
 	     exec_function != WC3C_EXEC_FUNCTION_STR_POINT &&
@@ -4472,7 +4485,7 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 		s->failed = 1;
 		return;
 	}
-	wc3c_begin(s, WC3C_CMD_PRIM_TRIANGLES_ATTR);
+	wc3c_begin(s, type);
 	/*
 	 * This is the one emitter whose payload is INTERLEAVED with command
 	 * words, so it cannot hand its floats to wc3c_emit_primitive_iva's
@@ -4485,7 +4498,9 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 	w = wc3c_reserve(s, need);
 	if (!w)
 		return;
-	*w++ = WC_TC_BEGIN_TRIANGLES;
+	*w++ = type == WC3C_CMD_PRIM_QUADS_ATTR ? WC_TC_BEGIN_QUADS :
+	       type == WC3C_CMD_PRIM_QUAD_STRIP_ATTR ? WC_TC_BEGIN_QUAD_STRIP :
+	       WC_TC_BEGIN_TRIANGLES;
 	for (v = 0; v < n_vertices; v++) {
 		const float *p = vertices + (size_t)v * stride;
 		uint32_t i;
@@ -4506,6 +4521,15 @@ static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
 	*w++ = WC_TC_PRIMITIVE_TERMINATOR;
 	wc3c_commit(s, need);
 	wc3c_end(s);
+}
+
+static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,
+						const float *vertices,
+						uint32_t n_vertices, int rgba,
+						uint32_t exec_function)
+{
+	wc3c_emit_attr_class(s, vertices, n_vertices, rgba, exec_function,
+			     WC3C_CMD_PRIM_TRIANGLES_ATTR);
 }
 
 /*
