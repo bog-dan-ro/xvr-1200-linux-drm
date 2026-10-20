@@ -38,7 +38,8 @@
  *             white texture under GL_REPLACE, object-linear S,T planes that
  *             sample the white texel, then a normal map (n = (0.9, 0.3, 0.3):
  *             s 0.9, t 0.3, green) -- generation that did not happen would
- *             sample the red corner instead
+ *             sample the red corner instead; drawn smooth, so its quads stay
+ *             native quads beside the plane (ABI 1.88)
  *   after     (opt-in, not in the default run) the plain arm's clipped quad,
  *             then the plane disabled and a GL_LINES line and a GL_POINTS
  *             point drawn across the clipped-away half.  Points and lines go
@@ -238,6 +239,10 @@ int main(void)
 			glTexGenfv(GL_T, GL_OBJECT_PLANE, white_plane);
 			glEnable(GL_TEXTURE_GEN_S);
 			glEnable(GL_TEXTURE_GEN_T);
+			/* Smooth, so the clipped texgen quads stay native
+			 * quads (ABI 1.88; the general packer's quads are
+			 * smooth-only).  The colour is constant either way. */
+			glShadeModel(GL_SMOOTH);
 		}
 		if (fogged)
 			glEnable(GL_FOG);
