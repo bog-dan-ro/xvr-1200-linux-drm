@@ -3605,23 +3605,49 @@ wc3c_emit_texture_state_units(
 	 * enabled makes both units' matrix and texgen blocks unconditional, and
 	 * dwTexCoordFunction becomes 0xa6 -- a different microcode selector that no
 	 * bisect covers.  So the two-unit stream follows the vendor and sends all
-	 * four blocks, as CMD_STATE_TEXCOORD, with the identity matrices and 0xa8
-	 * (texgen and a live texture matrix are one-unit states).
+	 * four blocks, as CMD_STATE_TEXCOORD, with the identity matrices (a
+	 * two-unit texture matrix is folded into the coordinates).  ABI 1.91:
+	 * each unit's own codes, and its GL_OBJECT_LINEAR planes between its
+	 * matrix and codes exactly as the one-unit form below (unit 1's rows are
+	 * registers 150..165); 0xa8 throughout without texgen.
 	 */
 	if (tex1) {
+		const struct wc3c_texture_state *unit_tex[2] = { tex, tex1 };
+		static const uint32_t hdr_matrix[2] = {
+			WC_TC_LOAD_TEXTURE_MATRIX,		/* registers 94..109 */
+			WC_TC_LOAD_TEXTURE_MATRIX_UNIT1		/* registers 130..145 */
+		};
+		static const uint32_t hdr_codes[2] = {
+			WC_TC_LOAD_TEXGEN_FUNCTIONS,		/* registers 110..113 */
+			WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1	/* registers 146..149 */
+		};
+		unsigned int unit;
+
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
-		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX);		/* registers 94..109 */
-		for (i = 0; i < 16; i++)
-			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
-		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS);		/* registers 110..113 */
-		for (i = 0; i < 4; i++)
-			wc3c_put(s, WC_TC_TEXGEN_OFF);
-		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX_UNIT1);		/* registers 130..145 */
-		for (i = 0; i < 16; i++)
-			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
-		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1);		/* registers 146..149 */
-		for (i = 0; i < 4; i++)
-			wc3c_put(s, WC_TC_TEXGEN_OFF);
+		for (unit = 0; unit < 2; unit++) {
+			const uint32_t codes = unit_tex[unit]->texgen_codes;
+			unsigned int rows = 0;
+
+			for (i = 0; i < 4; i++)
+				if (((codes >> (8u * i)) & 0xffu) ==
+				    WC3C_TEXGEN_OBJECT)
+					rows = i + 1;
+			wc3c_put(s, hdr_matrix[unit]);
+			for (i = 0; i < 16; i++)
+				wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+			if (rows) {
+				wc3c_put(s, unit ?
+					 WC_TC_LOAD_TEXGEN_PLANES_UNIT1(4u * rows) :
+					 WC_TC_LOAD_TEXGEN_PLANES(4u * rows));
+				for (i = 0; i < 4u * rows; i++)
+					wc3c_put_f(s, unit_tex[unit]->
+						   texgen_planes[i / 4u][i % 4u]);
+			}
+			wc3c_put(s, hdr_codes[unit]);
+			for (i = 0; i < 4; i++)
+				wc3c_put(s, codes ? (codes >> (8u * i)) & 0xffu :
+						    WC_TC_TEXGEN_OFF);
+		}
 		wc3c_end(s);
 	} else if (enabled && (tex->texgen_codes || tex->texture_matrix_live)) {
 		/*
@@ -4381,10 +4407,18 @@ static inline void wc3c_emit_triangles_st2_rgba(struct wc3c_stream *s,
 				WC3C_EXEC_FUNCTION_STR);
 }
 
-/* Words one per-attribute vertex occupies: four command words plus its floats. */
+/* Words one per-attribute vertex occupies: four command words plus its floats
+ * (ABI 1.91: a fifth command and three floats with the normal). */
+static inline uint32_t wc3c_attr_words(uint32_t n_vertices, int rgba,
+				       int normals)
+{
+	return 2u + n_vertices * (4u + (4u + (rgba ? 4u : 3u) + 3u) +
+				  (normals ? 4u : 0u));
+}
+
 static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
 {
-	return 2u + n_vertices * (4u + (4u + (rgba ? 4u : 3u) + 3u));
+	return wc3c_attr_words(n_vertices, rgba, 0);
 }
 
 /*
@@ -4458,17 +4492,25 @@ static inline uint32_t wc3c_triangles_attr_words(uint32_t n_vertices, int rgba)
  * __TCBeginHeaders[mode] and the same per-mode position word, which for a quad
  * is the triangles' word; only the header and the vertex quantum change.
  */
-static inline void wc3c_emit_attr_class(struct wc3c_stream *s,
-					const float *vertices,
-					uint32_t n_vertices, int rgba,
-					uint32_t exec_function, uint32_t type)
+/*
+ * ABI 1.91: `normals` -- a texgen draw beside the second unit.  The payload
+ * then carries the normal between the colour and the position (the packed
+ * layouts' order), and every vertex opens with {0x30001003, nx, ny, nz}, which
+ * __TCDrawArraysGeneric@0016e992 writes before the coordinates.
+ */
+static inline void wc3c_emit_attr_class_n(struct wc3c_stream *s,
+					  const float *vertices,
+					  uint32_t n_vertices, int rgba,
+					  uint32_t exec_function, uint32_t type,
+					  int normals)
 {
 	uint32_t exec_word = WC_TC_VERTEX_EXEC_WORD(exec_function);
 	uint32_t vertex_cmd = (exec_word & WC_TC_VERTEX_EXEC_KEEP_MASK) | WC_TC_VERTEX_EXEC_TEMPLATE | 1;
 	uint32_t color_cmd = rgba ? 0x30004004u : 0x30004003u;
 	uint32_t color_n = rgba ? 4u : 3u;
-	uint32_t stride = 4u + color_n + 3u;
-	uint32_t need = wc3c_triangles_attr_words(n_vertices, rgba);
+	uint32_t normal_n = normals ? 3u : 0u;
+	uint32_t stride = 4u + color_n + normal_n + 3u;
+	uint32_t need = wc3c_attr_words(n_vertices, rgba, normals);
 	uint32_t *w;
 	uint32_t v;
 
@@ -4505,6 +4547,11 @@ static inline void wc3c_emit_attr_class(struct wc3c_stream *s,
 		const float *p = vertices + (size_t)v * stride;
 		uint32_t i;
 
+		if (normals) {
+			*w++ = 0x30001003;
+			for (i = 0; i < 3u; i++)
+				*w++ = wc3c_float_bits(p[4 + color_n + i]);
+		}
 		*w++ = 0x30002002;
 		*w++ = wc3c_float_bits(p[0]);
 		*w++ = wc3c_float_bits(p[1]);
@@ -4516,11 +4563,20 @@ static inline void wc3c_emit_attr_class(struct wc3c_stream *s,
 			*w++ = wc3c_float_bits(p[4 + i]);
 		*w++ = vertex_cmd;
 		for (i = 0; i < 3u; i++)
-			*w++ = wc3c_float_bits(p[4 + color_n + i]);
+			*w++ = wc3c_float_bits(p[4 + color_n + normal_n + i]);
 	}
 	*w++ = WC_TC_PRIMITIVE_TERMINATOR;
 	wc3c_commit(s, need);
 	wc3c_end(s);
+}
+
+static inline void wc3c_emit_attr_class(struct wc3c_stream *s,
+					const float *vertices,
+					uint32_t n_vertices, int rgba,
+					uint32_t exec_function, uint32_t type)
+{
+	wc3c_emit_attr_class_n(s, vertices, n_vertices, rgba, exec_function,
+			       type, 0);
 }
 
 static inline void wc3c_emit_triangles_attr_exec(struct wc3c_stream *s,

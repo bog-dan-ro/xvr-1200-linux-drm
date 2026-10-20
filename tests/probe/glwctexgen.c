@@ -82,6 +82,23 @@
  *              matrix, so this also says whether object-linear generation
  *              reads it.
  *
+ * ABI 1.91 (DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN): texgen beside a second
+ * unit.  Unit 0 is the red/green/blue/white texture, unit 1 a 2x2 RGB "shade"
+ * texture, both MODULATE under a white per-vertex colour, so every pixel is
+ * unit 0's texel times unit 1's (255 or 128).  Drawn smooth, so the quads go
+ * out under the quads' header (ABI 1.90) with the normal:
+ *   twoobj1    unit 0 per-vertex (s, t) = (0.5 x + 0.5, 0.5 y + 0.5), unit 1
+ *              GL_OBJECT_LINEAR S = -0.5 x + 0.5, T = 0.25 over a texture
+ *              whose column 1 is grey: the LEFT half is halved -- red 128,
+ *              green 255, blue 128, white 255 by quadrant
+ *   twoobj0    the roles swapped: unit 0 object-linear (objlinear's planes),
+ *              unit 1 per-vertex s = -0.5 x + 0.5 -- the same picture
+ *   twosphere  unit 0 per-vertex as twoobj1, unit 1 GL_SPHERE_MAP with the
+ *              sphere arm's normal and eye distance (s = t = 0.78) over a
+ *              texture grey only at texel (1,1): every quadrant halved
+ *   twocull    twoobj1 under back-face culling: a CW quad leaves nothing,
+ *              the CCW one twoobj1's picture
+ *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwctexgen glwctexgen.c -lGL -lX11 -lm
  *   cd /root/mesa && meson devenv -C b-wildcat \
@@ -158,6 +175,23 @@ static void expect_texel(float x, float y, float tx, unsigned texel,
 	check(abs((int)px[0] - (int)texel_rgb[texel][0]) <= TOL &&
 	      abs((int)px[1] - (int)texel_rgb[texel][1]) <= TOL &&
 	      abs((int)px[2] - (int)texel_rgb[texel][2]) <= TOL, label);
+}
+
+static void expect_rgb(float x, float y, unsigned r, unsigned g, unsigned b,
+		       const char *what)
+{
+	unsigned char px[4];
+	unsigned wx, wy;
+	char label[200];
+
+	window_of(x, y, 0.0f, &wx, &wy);
+	glReadPixels((GLint)wx, (GLint)wy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	snprintf(label, sizeof(label),
+		 "%s at object (%+.1f,%+.1f) -> window (%u,%u) is %u/%u/%u: "
+		 "%u/%u/%u", what, (double)x, (double)y, wx, wy, r, g, b,
+		 px[0], px[1], px[2]);
+	check(abs((int)px[0] - (int)r) <= TOL && abs((int)px[1] - (int)g) <= TOL &&
+	      abs((int)px[2] - (int)b) <= TOL, label);
 }
 
 /* Cube face colours, +X -X +Y -Y +Z -Z. */
@@ -416,6 +450,48 @@ static void draw_quad(float nx, float ny, float nz, float z)
  * pass-through coordinates read the current-attribute constant (0, 0, 0, 1),
  * which is the shape the recognizer takes.
  */
+/*
+ * ABI 1.91: the two-unit quad.  `coords` names the unit that takes per-vertex
+ * coordinates -- unit 0 (0.5 x + 0.5, 0.5 y + 0.5) or unit 1 (-0.5 x + 0.5,
+ * 0.25) -- the other unit's coordinate is generated.
+ */
+static void draw_quad_2u_wound(float nx, float ny, float nz, float z,
+			       int coords, int cw)
+{
+	static const float ccw_xy[4][2] = {
+		{ -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f }, { -1.0f, 1.0f }
+	};
+	static const float cw_xy[4][2] = {
+		{ -1.0f, -1.0f }, { -1.0f, 1.0f }, { 1.0f, 1.0f }, { 1.0f, -1.0f }
+	};
+	const float (*xy)[2] = cw ? cw_xy : ccw_xy;
+	unsigned k;
+
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glBegin(GL_QUADS);
+	glNormal3f(nx, ny, nz);
+	for (k = 0; k < 4; k++) {
+		/* Per vertex: a constant colour folds into the fragment program,
+		 * and the two-unit MODULATE reader takes the colour INPUT. */
+		glColor3f(1.0f, 1.0f, 1.0f);
+		if (coords == 0)
+			glMultiTexCoord2f(GL_TEXTURE0, 0.5f * xy[k][0] + 0.5f,
+					  0.5f * xy[k][1] + 0.5f);
+		else
+			glMultiTexCoord2f(GL_TEXTURE1, -0.5f * xy[k][0] + 0.5f,
+					  0.25f);
+		glVertex3f(xy[k][0], xy[k][1], z);
+	}
+	glEnd();
+	glFinish();
+}
+
+static void draw_quad_2u(float nx, float ny, float nz, float z, int coords)
+{
+	draw_quad_2u_wound(nx, ny, nz, z, coords, 0);
+}
+
 static void draw_quad_n(float nx, float ny, float nz, float z)
 {
 	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -441,7 +517,8 @@ int main(void)
 		"objlinear", "eyelinear", "texmatrix", "sphere",
 		"reflect2d", "normalmap", "cubereflect", "sphererot",
 		"rescale", "nonunit", "normalize", "litcube", "litsphere",
-		"objrot", "eyemove", "texmatrot", "fogsphere", "fogobjrot"
+		"objrot", "eyemove", "texmatrot", "fogsphere", "fogobjrot",
+		"twoobj1", "twoobj0", "twosphere", "twocull"
 	};
 	const unsigned narms = sizeof(names) / sizeof(names[0]);
 	static const GLfloat s_obj[4] = { 0.5f, 0.0f, 0.0f, 0.5f };
@@ -453,7 +530,7 @@ int main(void)
 	GLXContext ctx;
 	XSetWindowAttributes swa;
 	Window win;
-	GLuint tex, cube, grid;
+	GLuint tex, cube, grid, shade, corner;
 	const char *renderer, *arm;
 	unsigned arm_index, arm_first = 0, arm_end = 3, i;
 	int default_run = 0;
@@ -472,7 +549,8 @@ int main(void)
 					"cubereflect, sphererot, rescale, "
 					"nonunit, litcube, litsphere, normalize, "
 					"objrot, eyemove, texmatrot, fogsphere, "
-					"fogobjrot or all\n");
+					"fogobjrot, twoobj1, twoobj0, twosphere, "
+					"twocull or all\n");
 			return 2;
 		}
 		arm_first = k;
@@ -582,6 +660,38 @@ int main(void)
 			     2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, face);
 	}
 	grid = grid_texture();
+	/* ABI 1.91: unit 1's RGB textures -- column 1 grey, and texel (1,1)
+	 * alone grey. */
+	{
+		static const unsigned char shade_texels[2 * 2 * 3] = {
+			255, 255, 255, 128, 128, 128,
+			255, 255, 255, 128, 128, 128,
+		};
+		static const unsigned char corner_texels[2 * 2 * 3] = {
+			255, 255, 255, 255, 255, 255,
+			255, 255, 255, 128, 128, 128,
+		};
+		const unsigned char *const data[2] = { shade_texels, corner_texels };
+		GLuint *const names2[2] = { &shade, &corner };
+		unsigned k;
+
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		for (k = 0; k < 2; k++) {
+			glGenTextures(1, names2[k]);
+			glBindTexture(GL_TEXTURE_2D, *names2[k]);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+					GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+					GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+					GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+					GL_CLAMP_TO_EDGE);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 2, 2, 0, GL_RGB,
+				     GL_UNSIGNED_BYTE, data[k]);
+		}
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	}
 	glBindTexture(GL_TEXTURE_2D, tex);
 	check(glGetError() == GL_NO_ERROR, "cube map and grid texture created");
 
@@ -1167,6 +1277,91 @@ int main(void)
 			glMatrixMode(GL_TEXTURE);
 			glLoadIdentity();
 			glMatrixMode(GL_MODELVIEW);
+			break;
+		}
+		case 18:	/* twoobj1 */
+		case 19:	/* twoobj0 */
+		case 20:	/* twosphere */
+		case 21: {	/* twocull */
+			static const GLfloat s_rev[4] = { -0.5f, 0.0f, 0.0f, 0.5f };
+			static const GLfloat t_row[4] = { 0.0f, 0.0f, 0.0f, 0.25f };
+			const unsigned gen = arm_index == 19 ? 0u : 1u;
+			const unsigned half = 128;
+
+			/* Smooth, so the quads stay native quads (ABI 1.90's
+			 * per-attribute class, carrying the normal); the
+			 * colour is constant either way. */
+			glShadeModel(GL_SMOOTH);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			glActiveTexture(GL_TEXTURE1);
+			glBindTexture(GL_TEXTURE_2D,
+				      arm_index == 20 ? corner : shade);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+			glEnable(GL_TEXTURE_2D);
+			glActiveTexture(GL_TEXTURE0 + gen);
+			if (arm_index == 20) {
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+			} else {
+				glTexGeni(GL_S, GL_TEXTURE_GEN_MODE,
+					  GL_OBJECT_LINEAR);
+				glTexGeni(GL_T, GL_TEXTURE_GEN_MODE,
+					  GL_OBJECT_LINEAR);
+				glTexGenfv(GL_S, GL_OBJECT_PLANE,
+					   gen ? s_rev : s_obj);
+				glTexGenfv(GL_T, GL_OBJECT_PLANE,
+					   gen ? t_row : t_obj);
+			}
+			glEnable(GL_TEXTURE_GEN_S);
+			glEnable(GL_TEXTURE_GEN_T);
+			glActiveTexture(GL_TEXTURE0);
+			if (arm_index == 21) {
+				/* twoobj1 under back-face culling: the CW
+				 * quad first must leave nothing, then the CCW
+				 * one the twoobj1 picture. */
+				glCullFace(GL_BACK);
+				glFrontFace(GL_CCW);
+				glEnable(GL_CULL_FACE);
+				draw_quad_2u_wound(0.0f, 0.0f, 1.0f, -1.0f, 0, 1);
+				expect_rgb(-0.5f, -0.5f, 0, 0, 0,
+					   "the CW quad culled");
+				expect_rgb( 0.5f,  0.5f, 0, 0, 0,
+					   "the CW quad culled");
+			}
+			if (arm_index == 20)
+				draw_quad_2u(0.57735f, 0.57735f, 0.57735f,
+					     -10.0f, 0);
+			else
+				draw_quad_2u(0.0f, 0.0f, 1.0f, -1.0f,
+					     gen ? 0 : 1);
+			glDisable(GL_CULL_FACE);
+			if (arm_index == 20) {
+				expect_rgb(-0.5f, -0.5f, half, 0, 0,
+					   "unit 0 red x unit 1 grey");
+				expect_rgb( 0.5f, -0.5f, 0, half, 0,
+					   "unit 0 green x unit 1 grey");
+				expect_rgb(-0.5f,  0.5f, 0, 0, half,
+					   "unit 0 blue x unit 1 grey");
+				expect_rgb( 0.5f,  0.5f, half, half, half,
+					   "unit 0 white x unit 1 grey");
+			} else {
+				expect_rgb(-0.5f, -0.5f, half, 0, 0,
+					   "unit 0 red x unit 1 grey");
+				expect_rgb( 0.5f, -0.5f, 0, 255, 0,
+					   "unit 0 green x unit 1 white");
+				expect_rgb(-0.5f,  0.5f, 0, 0, half,
+					   "unit 0 blue x unit 1 grey");
+				expect_rgb( 0.5f,  0.5f, 255, 255, 255,
+					   "unit 0 white x unit 1 white");
+			}
+			glActiveTexture(GL_TEXTURE0 + gen);
+			glDisable(GL_TEXTURE_GEN_S);
+			glDisable(GL_TEXTURE_GEN_T);
+			glActiveTexture(GL_TEXTURE1);
+			glDisable(GL_TEXTURE_2D);
+			glActiveTexture(GL_TEXTURE0);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+			glShadeModel(GL_FLAT);
 			break;
 		}
 		}

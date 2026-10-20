@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	90	/* ABI 1.90: two texture units on
+#define DRM_WILDCAT_ABI_MINOR	91	/* ABI 1.91: texgen beside a second
+					 * texture unit (FEATURE2_TWO_UNIT_TEXGEN).
+					 * 1.90: two texture units on
 					 * filled quads and quad strips
 					 * (FEATURE2_TWO_UNIT_NGON).
 					 * 1.89: differing polygon modes
@@ -892,6 +894,17 @@
  * aSegmentIds[mode + 0xc], which for quads is the triangles' word.
  */
 #define DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON		(1ULL << 9)
+/*
+ * ABI 1.91: texture-coordinate generation on either unit of a two-unit
+ * draw.  The 44-word two-unit CMD_STATE_TEXCOORD block may carry each
+ * unit's codes and, for GL_OBJECT_LINEAR, its plane block (unit 1:
+ * 0x1084b000 | n, registers 150..165), in __TC3ValidateTexturing's order;
+ * register 51 stays 0xa6.  The per-attribute vertex then opens with the
+ * normal command {0x30001003, nx, ny, nz}, as __TCDrawArraysGeneric emits
+ * it.  Unlit, unfogged, no user clipping or multisampling, identity
+ * texture matrices.
+ */
+#define DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN		(1ULL << 10)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

@@ -657,7 +657,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_MSAA_NGON |
 					   DRM_WILDCAT_FEATURE2_CLIP_NGON |
 					   DRM_WILDCAT_FEATURE2_NGON_FACES |
-					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON;
+					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON |
+					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -2219,31 +2220,81 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			validation->texgen = live;
 			break;
 		}
-		if (n != 44 || !validation->texture_bound ||
+		/*
+		 * The two-unit form.  ABI 1.91: generation on either unit.
+		 * __TC3ValidateTexturing emits each unit's blocks in the order
+		 * the one-unit form above takes them -- matrix, the plane block
+		 * when a coordinate is GL_OBJECT_LINEAR, the codes -- unit 0's
+		 * (registers 94..129) and then unit 1's (130..165), and register
+		 * 51 stays 0xa6 whatever is generated.  The matrices stay the
+		 * identity (the client folds a two-unit texture matrix into the
+		 * coordinates); the codes and planes follow the one-unit rules.
+		 * Nothing generated and no planes is the 44-word ABI 1.24 block.
+		 */
+		if (n < 44 || !validation->texture_bound ||
 		    validation->texture_units != 2)
 			return -EINVAL;
-		for (i = 0; i < 44; i++) {
-			u32 w = wc_cmd_word(cmd, off + i);
-			u32 expect;
+		{
+			static const u32 hdr_matrix[2] = {
+				WC_TC_LOAD_TEXTURE_MATRIX,
+				WC_TC_LOAD_TEXTURE_MATRIX_UNIT1
+			};
+			static const u32 hdr_planes[2] = {
+				WC_TC_LOAD_TEXGEN_PLANES(0),
+				WC_TC_LOAD_TEXGEN_PLANES_UNIT1(0)
+			};
+			static const u32 hdr_codes[2] = {
+				WC_TC_LOAD_TEXGEN_FUNCTIONS,
+				WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1
+			};
+			u32 at = off, unit;
+			bool live = false;
 
-			if (i == 0)
-				expect = WC_TC_LOAD_TEXTURE_MATRIX;
-			else if (i < 17)
-				expect = ((i - 1) % 5) ? 0u : 0x3f800000u;
-			else if (i == 17)
-				expect = WC_TC_LOAD_TEXGEN_FUNCTIONS;
-			else if (i < 22)
-				expect = WC_TC_TEXGEN_OFF;
-			else if (i == 22)
-				expect = WC_TC_LOAD_TEXTURE_MATRIX_UNIT1;
-			else if (i < 39)
-				expect = ((i - 23) % 5) ? 0u : 0x3f800000u;
-			else if (i == 39)
-				expect = WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1;
-			else
-				expect = WC_TC_TEXGEN_OFF;
-			if (w != expect)
+			for (unit = 0; unit < 2; unit++) {
+				u32 linear_end = 0, planes = 0, k, w;
+
+				if (at + 22 > off + n ||
+				    wc_cmd_word(cmd, at) != hdr_matrix[unit])
+					return -EINVAL;
+				for (k = 1; k < 17; k++)
+					if (wc_cmd_word(cmd, at + k) !=
+					    (((k - 1) % 5) ? 0u : 0x3f800000u))
+						return -EINVAL;
+				at += 17;
+				w = wc_cmd_word(cmd, at);
+				if ((w & ~0xffu) == hdr_planes[unit]) {
+					planes = w & 0xffu;
+					if (planes != 4 && planes != 8 &&
+					    planes != 12 && planes != 16)
+						return -EINVAL;
+					at += 1 + planes;
+				}
+				if (at + 5 > off + n ||
+				    wc_cmd_word(cmd, at) != hdr_codes[unit])
+					return -EINVAL;
+				for (k = 0; k < 4; k++) {
+					w = wc_cmd_word(cmd, at + 1 + k);
+					if (w == WC_TC_TEXGEN_OFF)
+						continue;
+					live = true;
+					if (w == WC_TC_TEXGEN_OBJECT_LINEAR) {
+						linear_end = k + 1;
+						continue;
+					}
+					if (k == 3)
+						return -EINVAL;
+					if (w != WC_TC_TEXGEN_NORMAL_MAP &&
+					    w != WC_TC_TEXGEN_REFLECTION_MAP &&
+					    !(w == WC_TC_TEXGEN_SPHERE_MAP && k < 2))
+						return -EINVAL;
+				}
+				if (planes != 4u * linear_end)
+					return -EINVAL;
+				at += 5;
+			}
+			if (at != off + n)
 				return -EINVAL;
+			validation->texgen = live;
 		}
 		validation->texcoord_seen = true;
 		break;
@@ -3645,6 +3696,14 @@ ngon_count:
 		const bool attr_quads = e->type == DRM_WILDCAT_CMD_PRIM_QUADS_ATTR;
 		const bool attr_strip =
 			e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR;
+		/*
+		 * ABI 1.91: texgen beside the second unit.  The producer emits
+		 * {0x30001003, nx, ny, nz} FIRST in every vertex when the normal
+		 * array is live (__TCDrawArraysGeneric@0016e992, before the
+		 * coordinates); the generating modes read it, so a texgen
+		 * stream carries it and any other stream must not.
+		 */
+		const u32 nrm = wc_cmd_word(cmd, off + 1) == 0x30001003u ? 4u : 0u;
 		u32 vstride, nverts, color_n, v, attr_exec_fn = 0;
 
 		if (n < 2 + 14 ||
@@ -3660,7 +3719,14 @@ ngon_count:
 		     validation->polygon_front != 0x2u ||
 		     validation->polygon_back != 0x2u))
 			return -EINVAL;
-		switch (wc_cmd_word(cmd, off + 7)) {
+		if ((nrm != 0) != validation->texgen ||
+		    (validation->texgen &&
+		     (!validation->modelview || !validation->normal_matrix ||
+		      validation->fog || validation->clip_mode == 0xe4u ||
+		      (validation->msaa_visual &&
+		       validation->multisample_enabled))))
+			return -EINVAL;
+		switch (wc_cmd_word(cmd, off + 7 + nrm)) {
 		case 0x30004003:
 			vstride = 14;
 			break;
@@ -3671,6 +3737,7 @@ ngon_count:
 			return -EINVAL;
 		}
 		color_n = vstride - 11;
+		vstride += nrm;
 		if ((n - 2) % vstride)
 			return -EINVAL;
 		nverts = (n - 2) / vstride;
@@ -3699,7 +3766,7 @@ ngon_count:
 		    (validation->light_function_seen ?
 		     validation->light_function != (validation->fog ? 0x88u : 0u) :
 		     validation->fog) ||
-		    validation->vertex_stride != vstride - 4)
+		    validation->vertex_stride != vstride - 4 - nrm)
 			return -EINVAL;
 		/*
 		 * ABI 1.27: the position word's execution-routine field, bits
@@ -3723,11 +3790,12 @@ ngon_count:
 		 * same word every vertex, having read it once per draw.
 		 */
 		for (v = 0; v < nverts; v++) {
-			u32 g = off + 1 + v * vstride;
+			u32 g = off + 1 + v * vstride + nrm;
 			u32 pos = wc_cmd_word(cmd, g + 7 + color_n);
 			u32 pos_fn = (pos >> 22) & 0x3f;
 
-			if (wc_cmd_word(cmd, g) != 0x30002002 ||
+			if ((nrm && wc_cmd_word(cmd, g - 4) != 0x30001003u) ||
+			    wc_cmd_word(cmd, g) != 0x30002002 ||
 			    wc_cmd_word(cmd, g + 3) != 0x3000f002 ||
 			    wc_cmd_word(cmd, g + 6) !=
 				    (color_n == 4 ? 0x30004004 : 0x30004003) ||

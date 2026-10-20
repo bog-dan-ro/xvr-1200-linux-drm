@@ -594,6 +594,7 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_LOAD_TEXGEN_FUNCTIONS		0x10837004u	/* registers 110..113: S,T,R,Q WC_TC_TEXGEN_* */
 #define WC_TC_LOAD_TEXGEN_FUNCTIONS_UNIT1	0x10849004u	/* registers 146..149 */
 #define WC_TC_LOAD_TEXGEN_PLANES(n)		(0x10839000u | (unsigned int)(n))	/* registers 114..129: n = 4 * (highest linear coordinate + 1) floats, rows S,T,R,Q */
+#define WC_TC_LOAD_TEXGEN_PLANES_UNIT1(n)	(0x1084b000u | (unsigned int)(n))	/* registers 150..165, unit 1's rows */
 #define WC_TC_LOAD_CLIP_PLANES			0x10854018u	/* 24 floats (ABI 1.42) */
 #define WC_TC_LOAD_LIGHTS(n)			(0x10860000u | (unsigned int)(n))	/* n words (ABI 1.44) */
 #define WC_TC_LOAD_TRANSFORM_MATRIX		0x1d000010u	/* 16 floats; applied by WC_TC_EXEC_TRI and its cull variants */
