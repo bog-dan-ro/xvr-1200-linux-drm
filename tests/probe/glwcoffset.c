@@ -32,6 +32,17 @@
  *   lineonly   GL_LINE faces with only GL_POLYGON_OFFSET_FILL: no offset.
  *   point      GL_POINT faces (size 3) with GL_POLYGON_OFFSET_POINT, U = +64.
  *   pointonly  GL_POINT faces with only GL_POLYGON_OFFSET_FILL: no offset.
+ *   linefactor GL_LINE faces of the factor arm's sloped quad with
+ *              GL_POLYGON_OFFSET_LINE, F = 4, units 0: GL takes the POLYGON's
+ *              slope for its edges, so the factor arm's F * max|dz/dx|, read
+ *              on the left edge (across the slope)
+ *   linefactorx the same read on the bottom edge (along the slope)
+ *   pointfactor the same for GL_POINT faces
+ * The Cougar's line / point offset bits add the units but never a slope term
+ * -- 0 on all three factor arms even with the vendor's routine class 0x1a and
+ * outputs 0xb9 / 0x9b (findings/phase7_dri/face_offset_attempt_*.patch) -- so
+ * these faces stay on the draw module, which offsets the triangle before its
+ * unfilled stage splits it.
  *
  * Run it on each path and compare.  The gate runs it natively and with
  * WILDCAT_HWTL=0, and requires the same verdict from both.
@@ -51,6 +62,9 @@
 
 static int failures;
 static unsigned W, H;
+/* linefactorx: read the LINE face's bottom edge (along the slope) instead of
+ * its left edge (across it). */
+static int bottom_edge;
 static GLuint *row;
 
 static void check(int ok, const char *what)
@@ -81,6 +95,20 @@ static int first_written(unsigned y, unsigned x0, unsigned *x)
 	for (i = x0; i < W; i++)
 		if ((row[i] >> 8) != 0xffffffu) {
 			*x = i;
+			return 1;
+		}
+	return 0;
+}
+
+/* First pixel of column x, scanning upwards from y0, whose depth is not the
+ * clear value: the quad's bottom edge in LINE mode. */
+static int first_written_up(unsigned x, unsigned y0, unsigned *y)
+{
+	unsigned j;
+
+	for (j = y0; j < H; j++)
+		if (depth_at(x, j) != 0xffffffL) {
+			*y = j;
 			return 1;
 		}
 	return 0;
@@ -148,7 +176,11 @@ static int measure(enum face f, float factor, float units, int fill,
 	offset_enables(0, 0, 0);
 	glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
 	quad(-0.5f, 0.5f, slope);
-	if (f == LINE) {
+	if (f == LINE && bottom_edge) {
+		if (!first_written_up(W / 2 + W / 16, H / 8, &y))
+			return 0;
+		x = W / 2 + W / 16;
+	} else if (f == LINE) {
 		if (!first_written(H / 2, W / 8, &x))
 			return 0;
 	} else if (f == POINT) {
@@ -202,7 +234,7 @@ int main(void)
 	};
 	static const char *const names[] = {
 		"units", "factor", "fillonly", "line", "lineonly", "point",
-		"pointonly"
+		"pointonly", "linefactor", "pointfactor", "linefactorx"
 	};
 	const unsigned narms = sizeof(names) / sizeof(names[0]);
 	Display *dpy;
@@ -224,7 +256,8 @@ int main(void)
 		if (a == narms) {
 			fprintf(stderr, "GLWCOFFSET_ARM must be units, factor, "
 					"fillonly, line, lineonly, point, "
-					"pointonly or all\n");
+					"pointonly, linefactor, pointfactor, "
+					"linefactorx or all\n");
 			return 2;
 		}
 		arm_first = a;
@@ -362,6 +395,30 @@ int main(void)
 					    "offset enabled");
 			else
 				check(0, "pointonly: a vertex pixel was found");
+		} else if (!strcmp(n, "linefactor") ||
+			   !strcmp(n, "linefactorx") ||
+			   !strcmp(n, "pointfactor")) {
+			/* The factor arm's quad and F: the polygon's slope. */
+			const int line = strcmp(n, "pointfactor") != 0;
+
+			bottom_edge = !strcmp(n, "linefactorx");
+			double want = 4.0 * 0.5 / (double)W * 16777215.0;
+			char label[200];
+
+			if (measure(line ? LINE : POINT, 4.0f, 0.0f, 0, line,
+				    !line, 0.5f, &delta, &x, &y)) {
+				snprintf(label, sizeof(label),
+					 "%s factor 4: %+ld LSB, the polygon's "
+					 "F*max|dz/dx| = %.0f (ratio %.3f)",
+					 line ? "LINE face" : "POINT face", delta,
+					 want, (double)delta / want);
+				check(fabs((double)delta / want - 1.0) < 0.05,
+				      label);
+				printf("RESULT %s factor ratio=%.3f\n", n,
+				       (double)delta / want);
+			} else {
+				check(0, "the face was drawn");
+			}
 		}
 		glXSwapBuffers(dpy, win);
 	}
