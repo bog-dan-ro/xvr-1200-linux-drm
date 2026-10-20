@@ -599,6 +599,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aq '0 fell back to the draw module' "$log" ||
 			   ! grep -aq 'DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log" ||
 			   ! grep -aqE 'hardware T.L: [1-9][0-9]* draws with object-linear texgen planes' "$log" ||
+			   ! grep -aqE 'wildcat: [1-9][0-9]* quad draws native' "$log" ||
 			   grep -aqE 'diverted to softpipe:.*=[1-9]' "$log"; then
 				echo "### GATE FAILED: GLX MSAA pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L' "$log" || true

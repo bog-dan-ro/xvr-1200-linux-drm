@@ -18,6 +18,14 @@
  * intermediate values -- all under 4x multisampling, on the complex routine
  * the vendor's table gives the pair (0x21).
  *
+ * ABI 1.87 (DRM_WILDCAT_FEATURE2_MSAA_NGON): a quad phase -- an
+ * affine-coloured grid drawn as GL_QUADS (three rows) and as GL_QUAD_STRIPs
+ * (two rows), then the same cells as GL_TRIANGLES, under 4x.  The quad rows
+ * must match the triangles exactly (a quad's internal diagonal is no edge
+ * either way); the native strip rows interpolate 1 LSB apart in places
+ * (measured, stable across runs, whatever split the triangles use), which GL's
+ * invariance rules allow between primitive types, so they are held to 1 LSB.
+ *
  * Run as root with X up:
  *   cd /root/mesa && meson devenv -C b-wildcat \
  *      env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/glwcmsaa
@@ -466,6 +474,152 @@ static void texgen_phase(uint8_t *pixels)
        glDeleteTextures(1, &tex);
 }
 
+/* ABI 1.87: native quads beside 4x multisampling. */
+static uint64_t frame_hash(const uint8_t *pixels)
+{
+       uint64_t h = 1469598103934665603ull;
+       size_t i;
+
+       for (i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) {
+              h ^= pixels[i];
+              h *= 1099511628211ull;
+       }
+       return h;
+}
+
+static void quad_cell(int i, int j, int nx, int ny, float v[4][2],
+                      float c[4][3])
+{
+       const float x0 = -0.9f + 1.8f * (float)i / nx;
+       const float x1 = -0.9f + 1.8f * (float)(i + 1) / nx;
+       const float y0 = -0.9f + 1.8f * (float)j / ny;
+       const float y1 = -0.9f + 1.8f * (float)(j + 1) / ny;
+       const float xs[4] = { x0, x1, x1, x0 }, ys[4] = { y0, y0, y1, y1 };
+       int k;
+
+       for (k = 0; k < 4; k++) {
+              v[k][0] = xs[k];
+              v[k][1] = ys[k];
+              c[k][0] = 0.2f + 0.35f * (xs[k] + 1.0f);
+              c[k][1] = 0.2f + 0.35f * (ys[k] + 1.0f);
+              c[k][2] = 0.8f - 0.2f * (xs[k] + ys[k] + 2.0f);
+       }
+}
+
+static void quad_phase(uint8_t *pixels)
+{
+       const int nx = 7, ny = 5;
+       uint64_t hq = 0, ht = 0;
+       uint8_t *saved = malloc((size_t)WIDTH * HEIGHT * 4);
+       size_t p, quad_diff = 0, strip_diff = 0;
+       int i, j, k, pass, strip_max = 0;
+       /* rows 3 and 4 start at window y HEIGHT/2 (1 + y_ndc(row 3)) */
+       const int strip_y0 = (int)((float)HEIGHT * 0.5f *
+                                  (1.0f - 0.9f + 1.8f * 3.0f / 5.0f));
+
+       clear_errors();
+       glEnable(GL_MULTISAMPLE);
+       glDisable(GL_SAMPLE_COVERAGE);
+       glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+       glDisable(GL_SAMPLE_ALPHA_TO_ONE);
+       glShadeModel(GL_SMOOTH);
+       for (pass = 0; pass < 2; pass++) {
+              glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+              glClear(GL_COLOR_BUFFER_BIT);
+              /* rows 0..2 as GL_QUADS, rows 3..4 as one strip each */
+              for (j = 0; j < ny; j++) {
+                     if (pass == 0 && j < 3) {
+                            glBegin(GL_QUADS);
+                            for (i = 0; i < nx; i++) {
+                                   float v[4][2], c[4][3];
+
+                                   quad_cell(i, j, nx, ny, v, c);
+                                   for (k = 0; k < 4; k++) {
+                                          glColor3fv(c[k]);
+                                          glVertex2fv(v[k]);
+                                   }
+                            }
+                            glEnd();
+                     } else if (pass == 0) {
+                            glBegin(GL_QUAD_STRIP);
+                            for (i = 0; i < nx; i++) {
+                                   float v[4][2], c[4][3];
+
+                                   quad_cell(i, j, nx, ny, v, c);
+                                   if (i == 0) {
+                                          glColor3fv(c[0]);
+                                          glVertex2fv(v[0]);
+                                          glColor3fv(c[3]);
+                                          glVertex2fv(v[3]);
+                                   }
+                                   glColor3fv(c[1]);
+                                   glVertex2fv(v[1]);
+                                   glColor3fv(c[2]);
+                                   glVertex2fv(v[2]);
+                            }
+                            glEnd();
+                     } else {
+                            /* The split each class uses: a quad as
+                             * (0,1,2)(0,2,3), a strip cell -- strip vertices
+                             * v0 v3 v1 v2 -- as (v0,v3,v2)(v0,v2,v1), so the
+                             * rasterizer interpolates from the same corners
+                             * (a different split rounds 1 LSB apart). */
+                            static const int quad_tri[6] = { 0, 1, 2, 0, 2, 3 };
+                            static const int strip_tri[6] = { 0, 3, 2, 0, 2, 1 };
+                            const int *tri = j < 3 ? quad_tri : strip_tri;
+
+                            glBegin(GL_TRIANGLES);
+                            for (i = 0; i < nx; i++) {
+                                   float v[4][2], c[4][3];
+
+                                   quad_cell(i, j, nx, ny, v, c);
+                                   for (k = 0; k < 6; k++) {
+                                          glColor3fv(c[tri[k]]);
+                                          glVertex2fv(v[tri[k]]);
+                                   }
+                            }
+                            glEnd();
+                     }
+              }
+              read_pixels(pixels);
+              if (pass == 0) {
+                     hq = frame_hash(pixels);
+                     if (saved)
+                            memcpy(saved, pixels, (size_t)WIDTH * HEIGHT * 4);
+              } else
+                     ht = frame_hash(pixels);
+       }
+       for (p = 0; saved && p < (size_t)WIDTH * HEIGHT; p++) {
+              int ch, d = 0;
+
+              for (ch = 0; ch < 3; ch++) {
+                     const int dd = abs((int)saved[p * 4 + ch] -
+                                        (int)pixels[p * 4 + ch]);
+
+                     d = dd > d ? dd : d;
+              }
+              if (!d)
+                     continue;
+              if ((int)(p / WIDTH) < strip_y0 - 1) {
+                     quad_diff++;
+              } else {
+                     strip_diff++;
+                     strip_max = d > strip_max ? d : strip_max;
+              }
+       }
+       free(saved);
+       printf("quad phase 4x: quads/strips %016llx, triangles %016llx; "
+              "%zu quad-row and %zu strip-row pixels differ (strip max %d)\n",
+              (unsigned long long)hq, (unsigned long long)ht, quad_diff,
+              strip_diff, strip_max);
+       check(quad_diff == 0,
+             "4x native quads draw the triangle lists' pixels exactly");
+       check(strip_max <= 1,
+             "4x native quad strips draw within 1 LSB of the triangle lists");
+       check(glGetError() == GL_NO_ERROR, "the quad phase has no GL error");
+       glShadeModel(GL_FLAT);
+}
+
 static int released_state(void)
 {
        char state[8192];
@@ -613,6 +767,7 @@ int main(void)
 
        glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
        texgen_phase(pixels);
+       quad_phase(pixels);
 
        glEnable(GL_MULTISAMPLE);
        clear_errors();

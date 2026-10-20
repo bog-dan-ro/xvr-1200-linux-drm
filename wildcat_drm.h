@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	86	/* ABI 1.86: a 3D/cube target beside
+#define DRM_WILDCAT_ABI_MINOR	87	/* ABI 1.87: 4x multisampling beside
+					 * filled quads (FEATURE2_MSAA_NGON).
+					 * 1.86: a 3D/cube target beside
 					 * filled quads (FEATURE2_TARGET_NGON).
 					 * 1.85: texgen beside filled quads
 					 * and quad strips (FEATURE2_TEXGEN_NGON).
@@ -854,6 +856,13 @@
  * own begin header.
  */
 #define DRM_WILDCAT_FEATURE2_TARGET_NGON		(1ULL << 5)
+/*
+ * ABI 1.87: a filled quad list or quad strip may be drawn under 4x
+ * multisampling: the msaa routine a triangle list of the same state runs
+ * (the quad slots take the triangles' word, __TC3FillVertexExecAddressTable
+ * @001399ba), under the class's own begin header.
+ */
+#define DRM_WILDCAT_FEATURE2_MSAA_NGON			(1ULL << 6)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
