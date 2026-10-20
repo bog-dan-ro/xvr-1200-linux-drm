@@ -13,7 +13,7 @@
  *
  * Each frame, with depth test LESS and writes on (window z in brackets):
  *   A  native, red,   x 100..500, y 100..400   (0.5)
- *   B  GL_COMBINE,    x 300..700, y 250..550   (0.3)  <- diverted
+ *   B  GL_DOT3_RGB x2, x 300..700, y 250..550   (0.3)  <- diverted
  *   C  native, green, x   0..600, whole height (0.4)
  *   D  native, yellow x 620..680, y 480..520   (0.1)
  * C must lose to B's depth and win over A's: a depth push that is wrong or
@@ -49,6 +49,12 @@
 #define GL_OPERAND0_ALPHA	0x8598
 #define GL_CONSTANT		0x8576
 #define GL_PRIMARY_COLOR	0x8577
+#endif
+#ifndef GL_DOT3_RGB
+#define GL_DOT3_RGB		0x86ae
+#endif
+#ifndef GL_RGB_SCALE
+#define GL_RGB_SCALE		0x8573
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -98,6 +104,9 @@ struct probe {
 static const unsigned char BG[3] = { 0x33, 0x1a, 0x66 };
 static const unsigned char GREEN[3] = { 0x00, 0xff, 0x00 };
 static const unsigned char TEXEL[3] = { 0x33, 0x99, 0xe6 };
+/* B's colour: 2 * 4 * ((texel - 0.5) . (constant - 0.5)) with the constant
+ * (0.5, 0.5, 0.75) -- only blue counts -- is 8 * 0.402 * 0.249 = 0.80. */
+static const unsigned char DOT3_GREY[3] = { 0xcc, 0xcc, 0xcc };
 static const unsigned char YELLOW[3] = { 0xff, 0xff, 0x00 };
 
 static int near8(unsigned a, unsigned b)
@@ -117,13 +126,14 @@ int main(void)
 	struct probe probes[] = {
 		{ "A under C (C beats A's depth)",       200, 150, { 0 } },
 		{ "A and B under C (B's depth holds)",   400, 300, { 1 } },
-		{ "B alone (the decal texel)",           650, 380, { 1 } },
+		{ "B alone (the scaled dot product)",    650, 380, { 1 } },
 		{ "B under C (B's depth holds)",         550, 500, { 1 } },
 		{ "D on B (native after the push)",      650, 500, { 2 } },
 		{ "background",                          0, 0, { 3 } },
 		{ "C over the background",               100, 0, { 4 } },
 	};
-	const unsigned char *want_of[5] = { GREEN, TEXEL, YELLOW, BG, GREEN };
+	const unsigned char *want_of[5] = { GREEN, DOT3_GREY, YELLOW, BG,
+					    GREEN };
 	unsigned char texels[2 * 2 * 4];
 	Display *dpy;
 	XVisualInfo *vi;
@@ -187,25 +197,26 @@ int main(void)
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA,
 		     GL_UNSIGNED_BYTE, texels);
 	/*
-	 * A GL_COMBINE the hardware path refuses -- RGB is the texel times the
-	 * environment colour, alpha the primary colour's, which names two
-	 * different colours -- with the environment colour white, so the
-	 * divert's colour is the texel exactly.  (This was GL_DECAL until ABI
-	 * 1.71 made GL_DECAL native.)
+	 * An environment the hardware path cannot express, so B diverts:
+	 * GL_DOT3_RGB under RGB_SCALE 2, which the vendor's combine arm writes as
+	 * the unscaled word (docs/11-textures.md section 11.10.7).  (This was
+	 * GL_DECAL until ABI 1.71 and a plain GL_COMBINE until ABI 1.93 made
+	 * each native.)
 	 */
 	{
-		static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		static const GLfloat konst[4] = { 0.5f, 0.5f, 0.75f, 1.0f };
 
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
-		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGB);
 		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
 		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
 		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_CONSTANT);
 		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+		glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 2.0f);
 		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
 		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PRIMARY_COLOR);
 		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
-		glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, white);
+		glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, konst);
 	}
 
 	glViewport(0, 0, (GLsizei)W, (GLsizei)H);
