@@ -374,11 +374,13 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # runs it on the engine and on the draw module and compares.  glwcarrays draws
 # the vertex formats and multi-draw calls the engine used to refuse or drop.
 # glwclstipple checks GL line stipple on independent lines by the Cougar.
+# glwctexfmt draws every native texel format (ABI 1.92); the gate compares it
+# against an all-RGBA8 run.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
 	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat glwcoffset \
-	      glwcarrays glwclstipple
+	      glwcarrays glwclstipple glwctexfmt
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

@@ -1119,6 +1119,14 @@ struct wc3c_texture_state {
 	 */
 	uint32_t env_color;
 	/*
+	 * ABI 1.92.  The map's textureMemoryFormat, the configuration word's
+	 * bits [30:28] (WC3C_TEX_MEMORY_*): what the map was allocated as, from
+	 * the DRI's __CGTextureInternalFormatTable@0022cac0 dwHardwareFormat.
+	 * Zero is RGBA8 and RGB8, so every stream from before the field stays
+	 * byte-identical.  The kernel requires it to match the allocation.
+	 */
+	uint32_t memory_format;
+	/*
 	 * The mip chain.  `levels` counts resident levels starting at level 0, so
 	 * 0 and 1 both mean "base level only" and the pre-mipmap behaviour is the
 	 * zero-initialised one.  `level_address[0]` is unused -- level 0's address
@@ -1605,9 +1613,8 @@ static inline uint32_t wc3c_tex_map_count(uint32_t target)
  * word as "address mode, 0 for GL_REPEAT" -- 0 is only the *wrap* contribution;
  * the dimension bits still have to be there.
  *
- * Bounded to what this driver produces: 2D (depth 1 -> log2 0), RGBA8
- * (textureMemoryFormat 0, per the __CGTexelFormatTable anchor), no border, and
- * GL_REPEAT on every axis (wrap fields 0).
+ * No border.  The textureMemoryFormat term is OR'd in by the caller from
+ * wc3c_texture_state::memory_format (ABI 1.92; zero for RGBA8).
  */
 static inline uint32_t wc3c_tex_configuration(uint32_t width, uint32_t height,
 					      uint32_t depth, uint32_t wrap_s,
@@ -1616,6 +1623,25 @@ static inline uint32_t wc3c_tex_configuration(uint32_t width, uint32_t height,
 	return wc3c_log2(width) | (wc3c_log2(height) << 4) |
 	       (wc3c_log2(depth) << 8) | (wrap_s << 16) |
 	       (wrap_t << 19) | (wrap_r << 22);
+}
+
+/*
+ * ABI 1.92: the textureMemoryFormat term, DRI __CGTextureInternalFormatTable
+ * @0022cac0 dwHardwareFormat -- 0x10000000 for the 5/5/5/1 class, 0x20000000
+ * for the 4/4/4/4 class, 0x30000000 for luminance, alpha and luminance-alpha,
+ * 0x40000000 for intensity, 0 for RGB and RGBA.  Every class but 0 stores two
+ * bytes a texel (docs/11-textures.md section 11.4).
+ */
+#define WC3C_TEX_MEMORY_RGBA8		0x00000000u
+#define WC3C_TEX_MEMORY_RGB5_A1		0x10000000u
+#define WC3C_TEX_MEMORY_RGBA4		0x20000000u
+#define WC3C_TEX_MEMORY_LA8		0x30000000u
+#define WC3C_TEX_MEMORY_I8		0x40000000u
+
+static inline int wc3c_tex_memory_format_valid(uint32_t memory_format)
+{
+	return !(memory_format & ~0x70000000u) &&
+	       memory_format <= WC3C_TEX_MEMORY_I8;
 }
 
 /*
@@ -3245,7 +3271,8 @@ wc3c_emit_texture_state_units(
 	    tex->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->wrap_r > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 	    tex->env_mode > WC3C_TEXENV_DECAL ||
-	    tex->base_format > WC3C_TEX_BASE_INTENSITY) {
+	    tex->base_format > WC3C_TEX_BASE_INTENSITY ||
+	    !wc3c_tex_memory_format_valid(tex->memory_format)) {
 		s->failed = 1;
 		return;
 	}
@@ -3326,6 +3353,7 @@ wc3c_emit_texture_state_units(
 		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
 		    tex1->env_mode > WC3C_TEXENV_DECAL ||
 		    tex1->base_format > WC3C_TEX_BASE_INTENSITY ||
+		    !wc3c_tex_memory_format_valid(tex1->memory_format) ||
 		    !wc3c_tex_extent_valid(tex1->width) ||
 		    !wc3c_tex_extent_valid(tex1->height) ||
 		    (tex1->depth && tex1->depth != 1u) ||
@@ -3461,7 +3489,8 @@ wc3c_emit_texture_state_units(
 						   depth, tex->wrap_s,
 						   tex->wrap_t,
 						   tex->target == WC3C_TEX_TARGET_3D ?
-							tex->wrap_r : 0));
+							tex->wrap_r : 0) |
+			    tex->memory_format);
 		/* LOD clamp.  A single-level texture wants it fully open, which
 		 * is the word this driver always used to send. */
 		wc3c_put(s, tex->levels > 1u ?
@@ -3516,7 +3545,8 @@ wc3c_emit_texture_state_units(
 			wc3c_put(s, wc3c_tex_configuration(tex1->width,
 							   tex1->height, 1u,
 							   tex1->wrap_s,
-							   tex1->wrap_t, 0));
+							   tex1->wrap_t, 0) |
+				    tex1->memory_format);
 			wc3c_put(s, 0x7c008400);
 			wc3c_put(s, 0x00000000);
 			wc3c_put(s, 0x00000000);

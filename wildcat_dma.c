@@ -5266,18 +5266,27 @@ static u32 wc_tex_cougar_mask(struct wildcat_device *wc)
  */
 static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 				u32 width, u32 height, u32 depth,
-				u32 address, u32 load_mask, const void *texels)
+				u32 address, u32 load_mask, u32 map_format,
+				u32 host_format, const void *texels)
 {
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
 	const u8 *src = texels;
-	u64 left = (u64)width * height * depth * 4;
+	u64 left;
 	bool first = true;
 	int ret;
 
+	if (!f)
+		return -EINVAL;
+	left = (u64)width * height * depth * f->host_bytes;
 	while (left) {
-		u32 cmd_words, close_words = 0;
+		u32 cmd_words, close_words = 0, padded;
 		u32 chunk = left > WC_TEX_CHUNK_TEXEL_BYTES ?
 			    WC_TEX_CHUNK_TEXEL_BYTES : (u32)left;
 
+		/* Only the last chunk can end mid-word (ABI 1.92: a one- or
+		 * two-byte format); the map's last word is zero-padded, as
+		 * C3RestoreMap's (size + 3) & ~3 byte count is. */
+		padded = ALIGN(chunk, sizeof(__le32));
 		if (first)
 			ret = wc_3d_build_tex_upload(wc->dmabuf,
 						     WC3D_TEX_OPEN_WORDS +
@@ -5286,11 +5295,12 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 						     depth, address,
 						     load_mask,
 						     wc_tex_cougar_mask(wc),
-						     chunk / sizeof(__le32),
-						     0, 0, 0, 0, &cmd_words);
+						     padded / sizeof(__le32),
+						     0, 0, 0, 0, map_format,
+						     host_format, &cmd_words);
 		else
 			ret = wc_3d_build_tex_upload_continue(
-				wc->dmabuf, 1, chunk / sizeof(__le32),
+				wc->dmabuf, 1, padded / sizeof(__le32),
 				&cmd_words);
 		if (ret)
 			return ret;
@@ -5302,10 +5312,12 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 		 */
 		memcpy((u8 *)wc->dmabuf + cmd_words * sizeof(__le32), src,
 		       chunk);
+		memset((u8 *)wc->dmabuf + cmd_words * sizeof(__le32) + chunk, 0,
+		       padded - chunk);
 		if (chunk == left) {
 			ret = wc_3d_build_tex_close(
 				(__le32 *)((u8 *)wc->dmabuf +
-					   cmd_words * sizeof(__le32) + chunk),
+					   cmd_words * sizeof(__le32) + padded),
 				WC3D_TEX_CLOSE_WORDS, &close_words);
 			if (ret)
 				return ret;
@@ -5313,7 +5325,7 @@ static int wc_tex_upload_locked(struct wildcat_device *wc, u32 target,
 
 		wc_dma_build_cb(wc->cb, wc->dmabuf_bus,
 				(cmd_words + close_words) * sizeof(__le32) +
-				chunk,
+				padded,
 				WC_TBUS_FIFO, WC_CB_INT_EN, 0);
 		ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
 						"texture upload timeout");
@@ -6146,8 +6158,10 @@ int wc_scanout_lease_revoke(struct wildcat_device *wc,
 
 static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 				  u32 width, u32 height, u32 depth,
-				  u32 address, u32 cougar, void *out)
+				  u32 address, u32 cougar, u32 map_format,
+				  u32 host_format, void *out)
 {
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
 	__le32 *cmd = (__le32 *)((u8 *)wc->dmabuf + WC_TEX_CMD_OFFSET);
 	u8 *data = (u8 *)wc->dmabuf + WC_TEX_READ_DATA_OFFSET;
 	__le32 *cb0 = wc->cb;
@@ -6156,14 +6170,18 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 	dma_addr_t cb1_bus = wc->cb_bus + WC_CB_BYTES;
 	dma_addr_t cb2_bus = cb1_bus + WC_CB_BYTES;
 	__le32 *close;
-	u32 cmd_words, close_words, texel_bytes, close_offset;
+	u32 cmd_words, close_words, texel_bytes, read_bytes, close_offset;
 	int ret;
 
 	BUILD_BUG_ON((WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS) *
 		     sizeof(__le32) > WC_TEX_READ_DATA_OFFSET);
 	BUILD_BUG_ON(3 * WC_CB_BYTES > PAGE_SIZE);
-	texel_bytes = width * height * depth * 4;
-	close_offset = ALIGN(WC_TEX_READ_DATA_OFFSET + texel_bytes, 0x100);
+	if (!f)
+		return -EINVAL;
+	/* C3SaveMap@000266db reads the map's whole size, rounded to a word. */
+	texel_bytes = width * height * depth * f->host_bytes;
+	read_bytes = ALIGN(texel_bytes, sizeof(__le32));
+	close_offset = ALIGN(WC_TEX_READ_DATA_OFFSET + read_bytes, 0x100);
 	if (close_offset + WC3D_TEX_CLOSE_WORDS * sizeof(__le32) >
 	    WC_DMABUF_SIZE)
 		return -E2BIG;
@@ -6176,18 +6194,19 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 	ret = wc_3d_build_tex_readback(cmd,
 				       WC_TEX_READ_DATA_OFFSET / sizeof(__le32),
 				       target, width, height, depth, address,
-				       cougar, &cmd_words);
+				       cougar, map_format, host_format,
+				       &cmd_words);
 	if (ret)
 		return ret;
 	ret = wc_3d_build_tex_close(close, WC3D_TEX_CLOSE_WORDS, &close_words);
 	if (ret)
 		return ret;
-	memset(data, WC_POISON_BYTE, texel_bytes);
+	memset(data, WC_POISON_BYTE, read_bytes);
 
 	wc_dma_build_cb(cb0, wc->dmabuf_bus + WC_TEX_CMD_OFFSET,
 			cmd_words * sizeof(__le32), WC_TBUS_FIFO, 0, cb1_bus);
 	wc_dma_build_cb(cb1, wc->dmabuf_bus + WC_TEX_READ_DATA_OFFSET,
-			texel_bytes,
+			read_bytes,
 			WC_TBUS_DB_READ, WC_CB_READ, cb2_bus);
 	wc_dma_build_cb(cb2, wc->dmabuf_bus + close_offset,
 			close_words * sizeof(__le32), WC_TBUS_FIFO,
@@ -6257,18 +6276,21 @@ static bool wc_copy_user_rows(u8 *dst, struct wc_user_rows *c, u32 n)
 
 static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 				     u32 width, u32 height, u32 depth,
-				     u32 address,
+				     u32 address, u32 map_format,
+				     u32 host_format,
 				     const struct wc_tex_region *region,
 				     const void *texels,
 				     const void __user *user_texels)
 {
 	static const struct wc_tex_region whole;
 	const struct wc_tex_region *r = region ? region : &whole;
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
 	const u32 hdr_max = (WC3D_TEX_OPEN_WORDS + WC3D_TEX_UPLOAD_HDR_WORDS +
 			     WC3D_TEX_CLOSE_WORDS) * sizeof(__le32);
 	const u32 cap = (WC_RING_SLOT_BYTES - hdr_max) & ~3u;
 	const u8 *src = texels;
-	const u64 row_bytes = (u64)(r->cols ? r->cols : width) * 4;
+	const u64 row_bytes = (u64)(r->cols ? r->cols : width) *
+			      (f ? f->host_bytes : 4u);
 	u64 left = row_bytes * (r->rows ? r->rows : height) * depth;
 	struct wc_user_rows user_src = {
 		.row = user_texels,
@@ -6279,8 +6301,12 @@ static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 	unsigned long flags;
 	int ret;
 
+	if (!f)
+		return -EINVAL;
 	while (left) {
 		u32 chunk = left > cap ? cap : (u32)left;
+		/* ABI 1.92: only the last chunk can end mid-word; pad it. */
+		u32 padded = ALIGN(chunk, sizeof(__le32));
 		u32 cmd_words, close_words = 0, len;
 		unsigned int slot;
 		u8 *dst;
@@ -6297,12 +6323,13 @@ static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 						     depth, address,
 						     wc_tex_cougar_mask(wc),
 						     wc_tex_cougar_mask(wc),
-						     chunk / sizeof(__le32),
+						     padded / sizeof(__le32),
 						     r->y, r->rows, r->x, r->cols,
+						     map_format, host_format,
 						     &cmd_words);
 		else
 			ret = wc_3d_build_tex_upload_continue(
-				(__le32 *)dst, 1, chunk / sizeof(__le32),
+				(__le32 *)dst, 1, padded / sizeof(__le32),
 				&cmd_words);
 		if (ret)
 			goto broken;
@@ -6317,15 +6344,17 @@ static int wc_tex_upload_ring_locked(struct wildcat_device *wc, u32 target,
 		} else {
 			memcpy(dst + cmd_words * sizeof(__le32), src, chunk);
 		}
+		memset(dst + cmd_words * sizeof(__le32) + chunk, 0,
+		       padded - chunk);
 		if (chunk == left) {
 			ret = wc_3d_build_tex_close(
 				(__le32 *)(dst + cmd_words * sizeof(__le32) +
-					   chunk),
+					   padded),
 				WC3D_TEX_CLOSE_WORDS, &close_words);
 			if (ret)
 				goto broken;
 		}
-		len = (cmd_words + close_words) * sizeof(__le32) + chunk;
+		len = (cmd_words + close_words) * sizeof(__le32) + padded;
 		spin_lock_irqsave(&wc->irq_lock, flags);
 		wc_ring_append_locked(wc, len, WC_TBUS_FIFO, WC_JOB_TEXTURE, 0);
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
@@ -6349,10 +6378,17 @@ broken:
 }
 
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
-		    u32 width, u32 height, u32 depth, u32 address, void *buffer)
+		    u32 width, u32 height, u32 depth, u32 address,
+		    u32 map_format, u32 host_format, void *buffer)
 {
-	u64 texel_bytes = (u64)width * height * depth * 4;
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
+	u64 texel_bytes;
 	int ret;
+
+	if (!f)
+		return -EINVAL;
+	texel_bytes = ALIGN((u64)width * height * depth * f->host_bytes,
+			    sizeof(__le32));
 
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
 		return -ENODEV;
@@ -6388,7 +6424,8 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 	if (upload && wc->ring_ok && param_dma_ring) {
 		wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 		ret = wc_tex_upload_ring_locked(wc, target, width, height,
-						depth, address, NULL, buffer,
+						depth, address, map_format,
+						host_format, NULL, buffer,
 						NULL);
 		goto out;
 	}
@@ -6400,9 +6437,10 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 	wc_write_gsr(wc, wc->gsr_main);
 	ret = upload ?
 		wc_tex_upload_locked(wc, target, width, height, depth, address,
-				     wc_tex_cougar_mask(wc), buffer) :
+				     wc_tex_cougar_mask(wc), map_format,
+				     host_format, buffer) :
 		wc_tex_readback_locked(wc, target, width, height, depth, address, 0,
-				       buffer);
+				       map_format, host_format, buffer);
 out:
 	wc_dma_unlock(wc);
 	return ret;
@@ -6416,8 +6454,8 @@ out:
  * none of this driver's mmap or fault paths takes dma_mutex, so one is safe.
  */
 int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
-		       u32 height, u32 depth, u32 address,
-		       const struct wc_tex_region *region,
+		       u32 height, u32 depth, u32 address, u32 map_format,
+		       u32 host_format, const struct wc_tex_region *region,
 		       const void __user *texels, bool *handled)
 {
 	int ret;
@@ -6450,7 +6488,8 @@ int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
 	wc_engine_lock(wc);
 	wc_write_gsr(wc, wc->gsr_main);	/* no-op if set */
 	ret = wc_tex_upload_ring_locked(wc, target, width, height, depth,
-					address, region, NULL, texels);
+					address, map_format, host_format,
+					region, NULL, texels);
 out:
 	wc_dma_unlock(wc);
 	return ret;
@@ -7996,23 +8035,24 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	 */
 	memset(fill, WC_POISON_BYTE, tex_texels * sizeof(u32));
 	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
-				   1, address, 1, fill);
+				   1, address, 1, 0, 0, fill);
 	if (ret) {
 		seq_printf(m, "poison upload to Cougar 0 failed (%d)\n", ret);
 		goto out;
 	}
 	memset(fill, WC_TEXCOPY_POISON2_BYTE, tex_texels * sizeof(u32));
 	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
-				   1, address, 2, fill);
+				   1, address, 2, 0, 0, fill);
 	if (ret) {
 		seq_printf(m, "poison upload to Cougar 1 failed (%d)\n", ret);
 		goto out;
 	}
 	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
-				     tex_h, 1, address, 0, tex);
+				     tex_h, 1, address, 0, 0, 0, tex);
 	if (!ret)
 		ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D,
-					     tex_w, tex_h, 1, address, 1, mirror);
+					     tex_w, tex_h, 1, address, 1, 0,
+					     0, mirror);
 	if (ret) {
 		seq_printf(m, "control readback failed (%d)\n", ret);
 		goto out;
@@ -8029,7 +8069,8 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	/* Restore the uniform poison both replicas started from. */
 	memset(fill, WC_POISON_BYTE, tex_texels * sizeof(u32));
 	ret = wc_tex_upload_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w, tex_h,
-				   1, address, wc_tex_cougar_mask(wc), fill);
+				   1, address, wc_tex_cougar_mask(wc), 0,
+				   0, fill);
 	if (ret) {
 		seq_printf(m, "poison restore failed (%d)\n", ret);
 		goto out;
@@ -8051,7 +8092,7 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	}
 
 	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
-				     tex_h, 1, address, 0, tex);
+				     tex_h, 1, address, 0, 0, 0, tex);
 	if (ret) {
 		seq_printf(m, "texture readback failed (%d)\n", ret);
 		goto out;
@@ -8064,7 +8105,7 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	 * actually matters -- and reading only Cougar 0 cannot support it.
 	 */
 	ret = wc_tex_readback_locked(wc, DRM_WILDCAT_TEX_TARGET_2D, tex_w,
-				     tex_h, 1, address, 1, mirror);
+				     tex_h, 1, address, 1, 0, 0, mirror);
 	if (ret) {
 		seq_printf(m, "second-replica readback failed (%d); mirroring unproven\n",
 			   ret);

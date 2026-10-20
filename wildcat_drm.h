@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	91	/* ABI 1.91: texgen beside a second
+#define DRM_WILDCAT_ABI_MINOR	92	/* ABI 1.92: the native texel formats
+					 * in TEX_ALLOC/UPLOAD/READBACK
+					 * (FEATURE2_TEXEL_FORMATS).
+					 * 1.91: texgen beside a second
 					 * texture unit (FEATURE2_TWO_UNIT_TEXGEN).
 					 * 1.90: two texture units on
 					 * filled quads and quad strips
@@ -905,6 +908,12 @@
  * texture matrices.
  */
 #define DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN		(1ULL << 10)
+/*
+ * ABI 1.92: DRM_WILDCAT_TEX_FORMAT_RGB5_A1 .. _I8 in TEX_ALLOC, UPLOAD and
+ * READBACK, and the matching textureMemoryFormat in a CMD_STATE_TEXTURE
+ * configuration word.  See struct drm_wildcat_texture.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXEL_FORMATS		(1ULL << 11)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1948,6 +1957,35 @@ struct drm_wildcat_clear {
 #define DRM_WILDCAT_TEX_FREE		4
 
 #define DRM_WILDCAT_TEX_FORMAT_RGBA8	0
+/*
+ * ABI 1.92 (FEATURE2_TEXEL_FORMATS): the vendor's other seven native texel
+ * formats.  The value is the vendor's systemMemoryFormat, the index into the
+ * RHEL3 kernel's __CGTexelFormatTable@00048c60.  `format` names the HOST layout
+ * of the texels at `data`, one row after another with no padding:
+ *
+ *   RGB5_A1  2 bytes, a little-endian 16-bit word: R [4:0], G [9:5], B [14:10],
+ *            A [15] (GL_UNSIGNED_SHORT_1_5_5_5_REV)
+ *   RGBA4    2 bytes, a little-endian 16-bit word: R [3:0], G [7:4], B [11:8],
+ *            A [15:12] (GL_UNSIGNED_SHORT_4_4_4_4_REV)
+ *   LA8      2 bytes, L then A
+ *   RGB8     3 bytes, R, G, B
+ *   A8, L8, I8  1 byte
+ *
+ * and ALLOC's `format` the storage: RGBA8 and RGB8 store four bytes a texel in
+ * texture memory, every other class two (docs/11-textures.md section 11.4).
+ * UPLOAD and FREE may name any format that stores the same texture memory as
+ * the allocation's -- RGBA8 or RGB8; LA8, A8 or L8; or the format itself.
+ * READBACK may name any format at all: the engine converts the map to it, as
+ * the vendor's glGetTexImage does.  data_size is width * height * depth * the
+ * request's bytes per texel.
+ */
+#define DRM_WILDCAT_TEX_FORMAT_RGB5_A1	1
+#define DRM_WILDCAT_TEX_FORMAT_RGBA4	2
+#define DRM_WILDCAT_TEX_FORMAT_LA8	3
+#define DRM_WILDCAT_TEX_FORMAT_RGB8	4
+#define DRM_WILDCAT_TEX_FORMAT_A8	5
+#define DRM_WILDCAT_TEX_FORMAT_L8	6
+#define DRM_WILDCAT_TEX_FORMAT_I8	7
 
 /* ABI 1.21.  1D is deliberately lowered to a height-one 2D map in userspace;
  * cube faces are six independent 2D allocations and become a cube only in the
@@ -1966,14 +2004,15 @@ struct drm_wildcat_texture {
 	__u32 address;		/* bank bit 31 + local dword offset */
 	__u32 blocks;		/* ALLOC: out, 2048-byte allocator blocks */
 	__u64 data;		/* UPLOAD: in.  READBACK: out.  else 0 */
-	__u64 data_size;	/* bytes at `data`; must be width*height*depth*4 */
+	__u64 data_size;	/* bytes at `data`; must be width*height*depth*
+				 * the format's bytes per texel */
 	__u32 target;		/* DRM_WILDCAT_TEX_TARGET_* */
 	__u32 depth;		/* power of two; 2D requires 1 */
 	/*
 	 * ABI 1.67, UPLOAD of a 2D map: rows != 0 loads only rows [y, y + rows)
-	 * and data_size is then width * rows * 4.  0 = the whole map.  A client
-	 * built before these fields declares the shorter size (up to `depth`)
-	 * and gets 0 for both.  The engine takes the band as the load command's
+	 * and data_size is then width * rows * bytes per texel.  0 = the whole
+	 * map.  A client built before these fields declares the shorter size
+	 * (up to `depth`) and gets 0 for both.  The engine takes the band as the load command's
 	 * height word, rows << 16 | y (tests/wc3dtexsub.c).
 	 */
 	__u32 y;

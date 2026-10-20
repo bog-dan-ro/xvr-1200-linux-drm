@@ -399,6 +399,16 @@ module_param_named(tex_rect, param_tex_rect, bool, 0644);
 MODULE_PARM_DESC(tex_rect,
 	"1=accept TEX_UPLOAD column windows and row strides (ABI 1.70) and advertise FEATURE_TEX_RECT (default); 0=refuse them");
 
+/*
+ * ABI 1.92 native texel formats: TEX_ALLOC/UPLOAD/READBACK take any of the
+ * vendor's eight systemMemoryFormat classes (wc3d_tex_formats[]).  0 accepts
+ * RGBA8 alone and withdraws FEATURE2_TEXEL_FORMATS -- the A/B arm.
+ */
+static bool param_tex_formats = true;
+module_param_named(tex_formats, param_tex_formats, bool, 0644);
+MODULE_PARM_DESC(tex_formats,
+	"1=accept the native texel formats in TEX_ALLOC/UPLOAD/READBACK (ABI 1.92, default); 0=RGBA8 only");
+
 static int param_zswrite_probe;
 module_param_named(zswrite_probe, param_zswrite_probe, int, 0444);
 MODULE_PARM_DESC(zswrite_probe,
@@ -659,6 +669,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_NGON_FACES |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN;
+		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
+			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -1439,7 +1451,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 color_write_mask, framebuffer_mode;
 	u32 combine, rgb_operand, alpha_operand, configuration;
 	u32 begin, count, stride, exec_fn, msaa_exec = 0, depth_func, alpha_func;
-	u32 tex_width = 0, tex_height = 0, tex_depth = 0;
+	u32 tex_width = 0, tex_height = 0, tex_depth = 0, tex_format = 0;
 	u32 texture_target = 0, texture_vertex_mode = 0;
 	u32 map_count = 0, tail = 0, texcoords = 0;
 	u32 addr_header = 0, addr_words = 0, mode_word = 0, last_level = 0;
@@ -1930,7 +1942,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					wc_tex_find_sampled(wc, file,
 						    wc_cmd_word(cmd, off + 24 + i));
 
-				if (!al || al->target != texture_target) {
+				if (!al || al->target != texture_target ||
+				    (i && !wc3d_tex_format_compatible(al->format,
+								      tex_format))) {
 					maps_valid = false;
 					break;
 				}
@@ -1938,6 +1952,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					tex_width = al->width;
 					tex_height = al->height;
 					tex_depth = al->depth;
+					tex_format = al->format;
 				} else if (map_count == 6) {
 					/* Six cube faces: equal and square. */
 					if (al->width != tex_width ||
@@ -2030,14 +2045,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * extents.  2D/cube expose S/T; native 3D also exposes R.
 			 * All four vendor wrap selectors are valid, including border.
 			 */
+			/* ABI 1.92: and the format bits are the map's own
+			 * textureMemoryFormat, the same for every level and
+			 * face (checked as the addresses were resolved). */
 			configuration = wc_cmd_word(cmd, off + 18);
 			if (texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D) {
 				if ((configuration & ~0x00db0000u) !=
-				    (ilog2(tex_width) | (ilog2(tex_height) << 4) |
-				     (ilog2(tex_depth) << 8)))
+				    wc3d_tex_configuration_format(tex_width,
+								  tex_height,
+								  tex_depth,
+								  tex_format))
 					return -EINVAL;
 			} else if ((configuration & ~0x001b0000u) !=
-				   (ilog2(tex_width) | (ilog2(tex_height) << 4))) {
+				   wc3d_tex_configuration_format(tex_width,
+								 tex_height, 1,
+								 tex_format)) {
 				return -EINVAL;
 			}
 
@@ -2068,7 +2090,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				return -EINVAL;
 			if (unit1) {
 				const struct wc_tex_alloc *al;
-				u32 w1, h1, cfg1;
+				u32 w1, h1, f1, cfg1;
 
 				if (wc_cmd_word(cmd, off + 25) != WC_CG_LOAD_ROUTING_COUGAR(1) ||
 				    wc_cmd_word(cmd, off + 26) != WC_CG_TEX_SAMPLER_GROUP ||
@@ -2084,6 +2106,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 						 wc_cmd_word(cmd, off + 34));
 				w1 = al ? al->width : 0;
 				h1 = al ? al->height : 0;
+				f1 = al ? al->format : 0;
 				maps_valid = al && al->target ==
 					DRM_WILDCAT_TEX_TARGET_2D &&
 					al->depth == 1;
@@ -2091,7 +2114,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				cfg1 = wc_cmd_word(cmd, off + 28);
 				if (!maps_valid || !w1 || !h1 ||
 				    (cfg1 & ~0x001b0000u) !=
-					    (ilog2(w1) | (ilog2(h1) << 4)))
+					    wc3d_tex_configuration_format(w1, h1, 1,
+									  f1))
 					return -EINVAL;
 				texture_units = 2;
 			} else {
@@ -5268,10 +5292,11 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_texture *a = data;
+	const struct wc3d_tex_format *f;
 	struct wc_tex_alloc *al;
-	u64 expect;
+	u64 expect, row_bytes;
 	void *buffer;
-	u32 blocks, address, logical;
+	u32 blocks, address, logical, map_format;
 	int ret;
 
 	/* ABI 1.54: ALLOC carries the mip level (its bank preference); every
@@ -5283,7 +5308,18 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	     a->size != offsetofend(struct drm_wildcat_texture, rows) &&
 	     a->size != offsetofend(struct drm_wildcat_texture, depth)) ||
 	    (a->level && (a->op != DRM_WILDCAT_TEX_ALLOC || a->level > 12)) ||
-	    a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 || a->pad0)
+	    a->pad0)
+		return -EINVAL;
+	/*
+	 * ABI 1.92: ALLOC's format is the map's storage; UPLOAD and FREE must
+	 * name one that stores the same texture memory
+	 * (wc3d_tex_format_compatible).  READBACK may name any: the engine
+	 * converts from the map's storage to the requested host format, as the
+	 * vendor's glGetTexImage does (__TCReadTexels@0016c7e0).
+	 */
+	f = wc3d_tex_format(a->format);
+	if (!f || (a->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 &&
+		   !READ_ONCE(param_tex_formats)))
 		return -EINVAL;
 	if ((a->rows || a->y) &&
 	    (a->op != DRM_WILDCAT_TEX_UPLOAD || !a->rows ||
@@ -5297,8 +5333,9 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		    (a->cols && (a->x >= a->width ||
 				 a->cols > a->width - a->x)) ||
 		    (!a->cols && a->x) ||
-		    (a->stride && (a->stride & 3u ||
-				   a->stride < (a->cols ? a->cols : a->width) * 4u)))
+		    (a->stride && a->stride < (u64)(a->cols ? a->cols : a->width) *
+						    f->host_bytes) ||
+		    (a->stride && f->host_bytes == 4u && a->stride & 3u))
 			return -EINVAL;
 	}
 	if (!wc3d_tex_is_pot(a->width) || !wc3d_tex_is_pot(a->height) ||
@@ -5312,14 +5349,13 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	if (wc->raw_dma_blocked)
 		return -EOPNOTSUPP;
 
-	expect = (u64)(a->cols ? a->cols : a->width) *
-		 (a->rows ? a->rows : a->height) * a->depth * 4;
+	row_bytes = (u64)(a->cols ? a->cols : a->width) * f->host_bytes;
+	expect = row_bytes * (a->rows ? a->rows : a->height) * a->depth;
 	/* A strided band spans the gaps between its rows too. */
 	if (a->stride)
-		expect = (u64)a->stride * (a->rows - 1) +
-			 (u64)(a->cols ? a->cols : a->width) * 4;
-	blocks = wc3d_tex_rgba8_target_blocks(a->target, a->width, a->height,
-					       a->depth);
+		expect = (u64)a->stride * (a->rows - 1) + row_bytes;
+	blocks = wc3d_tex_format_blocks(a->format, a->target, a->width,
+					a->height, a->depth);
 
 	switch (a->op) {
 	case DRM_WILDCAT_TEX_ALLOC:
@@ -5358,6 +5394,7 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		al->width = a->width;
 		al->height = a->height;
 		al->depth = a->depth;
+		al->format = a->format;
 		al->owner = file;
 		list_add(&al->link, &wc->tex.allocs);
 		wc->tex.pby_block[logical / WC_TEX_BLOCK_ADDRS] = al;
@@ -5377,7 +5414,8 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		 * cannot name its own texture is confused about which one it
 		 * holds. */
 		if (!al || al->target != a->target || al->width != a->width ||
-		    al->height != a->height || al->depth != a->depth) {
+		    al->height != a->height || al->depth != a->depth ||
+		    !wc3d_tex_format_compatible(al->format, a->format)) {
 			wc_dma_unlock(wc);
 			return -EINVAL;
 		}
@@ -5404,10 +5442,13 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	mutex_lock(&wc->dma_mutex);
 	al = wc_tex_find(wc, file, a->address);
 	if (!al || al->target != a->target || al->width != a->width ||
-	    al->height != a->height || al->depth != a->depth) {
+	    al->height != a->height || al->depth != a->depth ||
+	    (a->op == DRM_WILDCAT_TEX_UPLOAD &&
+	     !wc3d_tex_format_compatible(al->format, a->format))) {
 		wc_dma_unlock(wc);
 		return -EINVAL;
 	}
+	map_format = al->format;
 	wc_dma_unlock(wc);
 
 	/* Straight from the caller's memory into the ring when it can. */
@@ -5423,8 +5464,8 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		};
 
 		ret = wc_tex_upload_user(wc, a->target, a->width, a->height,
-					 a->depth, a->address, &region, user,
-					 &handled);
+					 a->depth, a->address, map_format,
+					 a->format, &region, user, &handled);
 		if (ret)
 			return ret;
 		if (handled) {
@@ -5446,7 +5487,7 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 	}
 	ret = wc_tex_transfer(wc, a->op == DRM_WILDCAT_TEX_UPLOAD,
 			      a->target, a->width, a->height, a->depth,
-			      a->address, buffer);
+			      a->address, map_format, a->format, buffer);
 	if (ret)
 		goto out;
 	if (a->op == DRM_WILDCAT_TEX_UPLOAD)
@@ -5732,6 +5773,7 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	struct drm_file *src_owner = NULL;
 	struct drm_gem_object *obj;
 	struct wc_render_target *src;
+	struct wc_tex_alloc *dst;
 	u32 cookie;
 	int ret;
 
@@ -5764,9 +5806,16 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	 * useful to land and one client can never be handed another's texture.
 	 */
 	mutex_lock(&wc->dma_mutex);
-	if (!wc_tex_find(wc, file, a->dst_address)) {
+	dst = wc_tex_find(wc, file, a->dst_address);
+	if (!dst) {
 		wc_dma_unlock(wc);
 		ret = -EACCES;
+		goto out_unlock;
+	}
+	/* The copy writes RGBA8 texels (wildcat_texcopy_probe.h). */
+	if (dst->format != DRM_WILDCAT_TEX_FORMAT_RGBA8) {
+		wc_dma_unlock(wc);
+		ret = -EINVAL;
 		goto out_unlock;
 	}
 	wc_dma_unlock(wc);
@@ -5839,7 +5888,8 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 			ret = -EACCES;
 			goto out;
 		}
-		if (al->target != DRM_WILDCAT_TEX_TARGET_2D || al->depth != 1) {
+		if (al->target != DRM_WILDCAT_TEX_TARGET_2D || al->depth != 1 ||
+		    al->format != DRM_WILDCAT_TEX_FORMAT_RGBA8) {
 			ret = -EINVAL;
 			goto out;
 		}

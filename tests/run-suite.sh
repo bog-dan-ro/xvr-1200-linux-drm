@@ -216,6 +216,9 @@ group_drm() {
 	# corrupts a neighbour, silently), and that the readback of the same map is
 	# still refused.  Content is piglit's streaming-texture-leak.
 	reg wc3dtex_chunk 180 ./wc3dtex "$NODE" 32x32 chunk
+	# ABI 1.92: every native texel format round-trips at sizes whose rows
+	# are not whole words, at the vendor's 16x32 / 32x32 tile footprint.
+	reg wc3dtex_formats 120 ./wc3dtex "$NODE" 4x4 formats
 	# ABI 1.67: a load of a band of rows changes exactly those rows -- the
 	# load command's height word is rows << 16 | y.  A driver uploads what a
 	# client damaged through this instead of the whole padded map.

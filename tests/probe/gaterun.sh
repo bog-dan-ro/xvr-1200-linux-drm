@@ -747,6 +747,46 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcoffset is absent (make probe-deploy)"
 fi
 
+# ABI 1.92 native texel formats.  Every class must sample exactly as RGBA8
+# storage does: the probe's GL checks pass in both arms, its per-case hashes
+# are identical with WILDCAT_TEXEL_FORMATS=0 (all RGBA8) and by default, and the
+# default arm's census names every class while the reference arm uses none.
+if [ -x /root/wildcat/probe/glwctexfmt ]; then
+	echo
+	echo "### glwctexfmt (X up, native texel formats against RGBA8 storage)"
+	flog0=/tmp/gate_glwctexfmt_native_$TAG.log
+	flog1=/tmp/gate_glwctexfmt_rgba8_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwctexfmt >"$flog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		WILDCAT_TEXEL_FORMATS=0 DISPLAY=:1 \
+		/root/wildcat/probe/glwctexfmt >"$flog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$flog0" || ! grep -aq "^== PASS" "$flog1"; then
+		echo "### GATE FAILED: glwctexfmt -- see $flog0 and $flog1"
+		grep -aE "^  \[FAIL\]" "$flog0" "$flog1" | head -20
+		exit 1
+	fi
+	if ! grep -aqE 'native texel format \(RGB5_A1 [1-9][0-9]*, RGBA4 [1-9][0-9]*, LA8 [1-9][0-9]*, RGB8 [1-9][0-9]*, A8 [1-9][0-9]*, L8 [1-9][0-9]*, I8 [1-9][0-9]*\)' "$flog0" ||
+	   grep -aq 'native texel format' "$flog1" ||
+	   grep -aqE 'diverted to softpipe:.*texture-program=[1-9]' "$flog0" "$flog1"; then
+		echo "### GATE FAILED: glwctexfmt did not compare every native class with RGBA8"
+		grep -aE 'native texel format|diverted to softpipe' "$flog0" "$flog1" || true
+		exit 1
+	fi
+	grep -a '^CASE' "$flog0" >"$flog0.cases"
+	grep -a '^CASE' "$flog1" >"$flog1.cases"
+	if [ "$(wc -l <"$flog0.cases")" -lt 45 ] ||
+	   ! cmp -s "$flog0.cases" "$flog1.cases"; then
+		echo "### GATE FAILED: a native texel format samples differently from RGBA8"
+		diff "$flog0.cases" "$flog1.cases" || true
+		exit 1
+	fi
+	grep -a 'native texel format' "$flog0"
+	echo "== PASS: $(wc -l <"$flog0.cases") cases identical in every native texel format and in RGBA8 =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwctexfmt is absent (make probe-deploy)"
+fi
+
 # The vertex arrays and draw calls hardware T&L used to refuse or DROP: byte,
 # short, int and double arrays, vec4 positions, multi-draws (immediate mode's
 # glBegin groups too, and a fogged one, which lost its fog on the draw

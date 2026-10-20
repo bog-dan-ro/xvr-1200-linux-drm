@@ -1751,12 +1751,30 @@ int main(void)
 		/* 0x66 extents | CLAMP(1)<<16 | CLAMP_TO_EDGE(2)<<19. */
 		check(!stream.failed && words[start + 18] == 0x00110066,
 		      "wrap codes land at configuration shifts 16 and 19");
+
 		/* Neither axis is REPEAT, so the register-166 mask is empty and
 		 * packet C carries a zero nibble -- a different encoding from
 		 * the configuration word's. */
 		start = stream.entries[WC3C_STATE_ENTRIES + 1].offset_words;
 		check(words[start] == 0x1c453002 && words[start + 1] == 0,
 		      "non-REPEAT axes clear the register-166 repeat mask");
+
+		/* ABI 1.92: the map's textureMemoryFormat rides in bits
+		 * [30:28], beside the extents and the wrap codes. */
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "native texel format base builds");
+		tex.memory_format = WC3C_TEX_MEMORY_LA8;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		start = stream.entries[WC3C_STATE_ENTRIES].offset_words;
+		check(!stream.failed && words[start + 18] == 0x30110066,
+		      "a luminance-class map carries 0x30000000 in its configuration");
+		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
+		      "bad texel format base builds");
+		tex.memory_format = 0x50000000u;
+		wc3c_emit_texture_state(&stream, &tex, NULL);
+		check(stream.failed,
+		      "a textureMemoryFormat outside the vendor's five classes fails");
+		tex.memory_format = WC3C_TEX_MEMORY_RGBA8;
 
 		check(wc3c_emit_state_block(&stream, 1280, 1024) == 0,
 		      "alpha MODULATE base builds");

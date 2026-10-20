@@ -2575,6 +2575,68 @@ static inline int wc3d_build_copy(struct wc3d_writer *writer,
 /* RGBA8: __CGTexelFormatTable[0], restore bits 0x00f08000 / save 0x00f08000. */
 #define WC3D_TEX_RGBA8_UPLOAD_CMD	0x36f08000u
 #define WC3D_TEX_RGBA8_READBACK_CMD	0x42f08000u
+#define WC3D_TEX_UPLOAD_OP		0x36000000u
+#define WC3D_TEX_READBACK_OP		0x42000000u
+
+/*
+ * ABI 1.92: the eight native texel formats.  The index is the vendor's
+ * systemMemoryFormat, which is what DRM_WILDCAT_TEX_FORMAT_* number.
+ *
+ * host_bytes, restore and save are __CGTexelFormatTable@00048c60 in the RHEL3
+ * kernel verbatim (dwBytesPerTexel, dwRestoreFormatBits, dwSaveFormatBits;
+ * C3RestoreMap@0002699f ORs restore into 0x36000000, C3SaveMap@000266db save
+ * into 0x42000000).  They describe the HOST side of a transfer: the DRI's
+ * __TCDrawTexels@0016ba00 builds the same 0x36 word from __CGPixelFormatTable
+ * by GL format and type, so bits [23:20] are the components present (R=1, G=2,
+ * B=4, A=8) and [15:12] how they are packed (8 = one byte each, 9 = a luminance
+ * byte, 0xb = an intensity byte, 3 = GL_UNSIGNED_SHORT_4_4_4_4_REV, 6 =
+ * GL_UNSIGNED_SHORT_1_5_5_5_REV, both little-endian on the vendor's host).
+ *
+ * memory_format and memory_bytes describe texture MEMORY.  They come from the
+ * DRI's __CGTextureInternalFormatTable@0022cac0, whose entries pair each
+ * systemMemoryFormat with a dwHardwareFormat (the configuration word's
+ * textureMemoryFormat, bits [30:28]) and a bBlockFormat of 4 or 2 bytes; and
+ * __CGCreateTextureMap@0012d1f4 sizes a map with 16x32 tiles when
+ * textureMemoryFormat is 0 and 32x32 otherwise -- 2048 bytes either way.  So
+ * RGB8 is stored like RGBA8 (only the upload is narrower), and every other
+ * class takes half the memory of RGBA8.
+ */
+struct wc3d_tex_format {
+	wc3d_u32 host_bytes;
+	wc3d_u32 memory_bytes;
+	wc3d_u32 memory_format;
+	wc3d_u32 restore;
+	wc3d_u32 save;
+};
+
+#define WC3D_TEX_FORMATS		8u
+
+static const struct wc3d_tex_format wc3d_tex_formats[WC3D_TEX_FORMATS] = {
+	{ 4, 4, 0x00000000u, 0x00f08000u, 0x00f08000u },	/* RGBA8 */
+	{ 2, 2, 0x10000000u, 0x00f06000u, 0x00f06000u },	/* RGB5_A1 */
+	{ 2, 2, 0x20000000u, 0x00f03000u, 0x00f03000u },	/* RGBA4 */
+	{ 2, 2, 0x30000000u, 0x00809000u, 0x00908000u },	/* LA8 */
+	{ 3, 4, 0x00000000u, 0x00708000u, 0x00708000u },	/* RGB8 */
+	{ 1, 2, 0x30000000u, 0x00808000u, 0x00808000u },	/* A8 */
+	{ 1, 2, 0x30000000u, 0x00009000u, 0x00108000u },	/* L8 */
+	{ 1, 2, 0x40000000u, 0x0000b000u, 0x00108000u },	/* I8 */
+};
+
+static inline const struct wc3d_tex_format *wc3d_tex_format(wc3d_u32 format)
+{
+	return format < WC3D_TEX_FORMATS ? &wc3d_tex_formats[format] : 0;
+}
+
+/* Two formats can fill and read the same map when they store the same texture
+ * memory: RGBA8 and RGB8, or the three luminance/alpha classes. */
+static inline int wc3d_tex_format_compatible(wc3d_u32 a, wc3d_u32 b)
+{
+	const struct wc3d_tex_format *fa = wc3d_tex_format(a);
+	const struct wc3d_tex_format *fb = wc3d_tex_format(b);
+
+	return fa && fb && fa->memory_format == fb->memory_format &&
+	       fa->memory_bytes == fb->memory_bytes;
+}
 /* CGSetupControl[dimension] | 0x1000000. */
 #define WC3D_TEX_SETUP_CONTROL_2D	0x01001000u
 #define WC3D_TEX_SETUP_CONTROL_3D	0x01002000u
@@ -2686,15 +2748,49 @@ wc3d_tex_rgba8_target_blocks(wc3d_u32 target, wc3d_u32 width,
 }
 
 /*
+ * ABI 1.92: the footprint of any native format.  __CGCreateTextureMap@0012d1f4
+ * doubles the tile's first axis for a two-byte texture-memory format: 32x32 in
+ * 2D, 16x8x8 in 3D, still one 2048-byte block each.
+ */
+static inline wc3d_u32
+wc3d_tex_format_blocks(wc3d_u32 format, wc3d_u32 target, wc3d_u32 width,
+		       wc3d_u32 height, wc3d_u32 depth)
+{
+	const struct wc3d_tex_format *f = wc3d_tex_format(format);
+
+	if (!f)
+		return 0;
+	if (f->memory_bytes == 4u)
+		return wc3d_tex_rgba8_target_blocks(target, width, height, depth);
+	if (target == WC3D_TEX_TARGET_3D)
+		return ((width + 15u) / 16u) *
+		       ((height + WC3D_TEX_RGBA8_VOLUME_TILE_H - 1u) /
+			WC3D_TEX_RGBA8_VOLUME_TILE_H) *
+		       ((depth + WC3D_TEX_RGBA8_VOLUME_TILE_D - 1u) /
+			WC3D_TEX_RGBA8_VOLUME_TILE_D);
+	return ((width + 31u) / 32u) * ((height + 31u) / 32u);
+}
+
+/*
  * configuration register (0x62 group bit 1), load/restore form:
  *   border<<31 | log2(depth)<<8 | log2(width) | log2(height)<<4 | texMemFormat
- * Bounded case: border 0, depth 1, textureMemoryFormat 0 (RGBA8).
+ * Bounded case: border 0.  textureMemoryFormat is the format's memory_format
+ * (C3RestoreMap@0002699f ORs pTexture->map[lod].textureMemoryFormat in).
  */
+static inline wc3d_u32
+wc3d_tex_configuration_format(wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth,
+			      wc3d_u32 format)
+{
+	const struct wc3d_tex_format *f = wc3d_tex_format(format);
+
+	return wc3d_tex_log2(width) | (wc3d_tex_log2(height) << 4) |
+	       (wc3d_tex_log2(depth) << 8) | (f ? f->memory_format : 0u);
+}
+
 static inline wc3d_u32
 wc3d_tex_configuration(wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth)
 {
-	return wc3d_tex_log2(width) | (wc3d_tex_log2(height) << 4) |
-	       (wc3d_tex_log2(depth) << 8);
+	return wc3d_tex_configuration_format(width, height, depth, 0u);
 }
 
 static inline wc3d_u32 wc3d_tex_setup_control(wc3d_u32 target)
@@ -2759,18 +2855,34 @@ static inline int wc3d_tex_target_valid(wc3d_u32 target, wc3d_u32 depth)
  * odd offsets, the last column and full-height strips change exactly the
  * rectangle.
  */
+/*
+ * ABI 1.92: `map_format` and `host_format` are DRM_WILDCAT_TEX_FORMAT_*
+ * indices.  The configuration word carries the map's textureMemoryFormat and
+ * the 0x36 word the host format's restore bits -- the vendor composes them
+ * separately too, the configuration from the texture (C3RestoreMap@0002699f
+ * [8], __TCImageCreateTextureMemory) and the 0x36 word from the source pixels'
+ * GL format and type (__TCDrawTexels@0016ba00).  The payload is host_bytes per
+ * texel, packed with no row padding -- C3RestoreMap's dwByteCount is the map's
+ * size, (bytes * w * h * d + 3) & ~3, as __CGCreateTextureMap computes it -- so
+ * the last payload word may carry up to three bytes of padding.
+ */
 static inline int
-wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
-			  wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth,
-			  wc3d_u32 address,
-			  wc3d_u32 load_mask, wc3d_u32 route_mask,
-			  wc3d_u32 payload_words, wc3d_u32 y, wc3d_u32 rows,
-			  wc3d_u32 x, wc3d_u32 cols)
+wc3d_build_texture_upload_format(struct wc3d_writer *writer, wc3d_u32 target,
+				 wc3d_u32 width, wc3d_u32 height,
+				 wc3d_u32 depth, wc3d_u32 address,
+				 wc3d_u32 load_mask, wc3d_u32 route_mask,
+				 wc3d_u32 payload_words, wc3d_u32 y,
+				 wc3d_u32 rows, wc3d_u32 x, wc3d_u32 cols,
+				 wc3d_u32 map_format, wc3d_u32 host_format)
 {
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
 	wc3d_u32 start = writer->count;
-	wc3d_u64 payload64 = (wc3d_u64)(cols ? cols : width) *
-			     (rows ? rows : height) * depth;
+	wc3d_u64 payload64 = f ? ((wc3d_u64)(cols ? cols : width) *
+				  (rows ? rows : height) * depth *
+				  f->host_bytes + 3u) / 4u : 0u;
 
+	if (!f || !wc3d_tex_format(map_format))
+		return -1;
 	if (rows && (target != WC3D_TEX_TARGET_2D || y >= height ||
 		     rows > height - y))
 		return -1;
@@ -2798,19 +2910,34 @@ wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
 	    wc3d_put(writer, 0xff000000) ||
 	    wc3d_put(writer, 0x62100003) ||
 	    wc3d_put(writer, wc3d_tex_setup_control(target)) ||
-	    wc3d_put(writer, wc3d_tex_configuration(width, height, depth)) ||
+	    wc3d_put(writer, wc3d_tex_configuration_format(width, height,
+							   depth, map_format)) ||
 	    wc3d_put(writer, 0x00000000) ||	/* miscControl: SGIS colour mask */
 	    wc3d_put(writer, 0x5c000000u | route_mask) ||
 	    wc3d_put(writer, 0x62000008) ||
 	    wc3d_put(writer, address) ||
 	    wc3d_put(writer, 0x5c000000u | load_mask) ||
-	    wc3d_put(writer, WC3D_TEX_RGBA8_UPLOAD_CMD) ||
+	    wc3d_put(writer, WC3D_TEX_UPLOAD_OP | f->restore) ||
 	    wc3d_put(writer, cols ? (cols << 16) | x : width << 16) ||
 	    wc3d_put(writer, rows ? (rows << 16) | y : height << 16) ||
 	    wc3d_put(writer, depth << 16) ||
 	    writer->count - start != WC3D_TEX_UPLOAD_HDR_WORDS)
 		return -1;
 	return 0;
+}
+
+static inline int
+wc3d_build_texture_upload(struct wc3d_writer *writer, wc3d_u32 target,
+			  wc3d_u32 width, wc3d_u32 height, wc3d_u32 depth,
+			  wc3d_u32 address,
+			  wc3d_u32 load_mask, wc3d_u32 route_mask,
+			  wc3d_u32 payload_words, wc3d_u32 y, wc3d_u32 rows,
+			  wc3d_u32 x, wc3d_u32 cols)
+{
+	return wc3d_build_texture_upload_format(writer, target, width, height,
+						depth, address, load_mask,
+						route_mask, payload_words, y,
+						rows, x, cols, 0u, 0u);
 }
 
 /*
@@ -2839,15 +2966,22 @@ wc3d_build_texture_upload_continue(struct wc3d_writer *writer,
  * The caller follows this with a device-to-host read descriptor of
  * width*height*4 bytes; no data words belong to this block.
  */
+/* ABI 1.92: the configuration carries the map's format and the 0x42 word the
+ * host format's save bits -- __TCReadTexels@0016c7e0 takes the latter from
+ * __CGPixelFormatTable by the caller's GL format and type, which is how the
+ * vendor's glGetTexImage returns a map in any format.  The device-to-host read
+ * is (host_bytes * w * h * d + 3) & ~3 bytes, C3SaveMap's map size. */
 static inline int
-wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 target,
-			    wc3d_u32 width, wc3d_u32 height,
-			    wc3d_u32 depth, wc3d_u32 address,
-			    wc3d_u32 cougar)
+wc3d_build_texture_readback_format(struct wc3d_writer *writer, wc3d_u32 target,
+				   wc3d_u32 width, wc3d_u32 height,
+				   wc3d_u32 depth, wc3d_u32 address,
+				   wc3d_u32 cougar, wc3d_u32 map_format,
+				   wc3d_u32 host_format)
 {
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
 	wc3d_u32 start = writer->count;
 
-	if (!wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
+	if (!f || !wc3d_tex_format(map_format) || !wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
 	    width > 2048u || height > 2048u ||
 	    !wc3d_tex_target_valid(target, depth) || cougar > 7u)
 		return -1;
@@ -2858,9 +2992,10 @@ wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 target,
 	    wc3d_put(writer, 0x00000000) ||	/* GCR */
 	    wc3d_put(writer, 0x6200000b) ||
 	    wc3d_put(writer, wc3d_tex_setup_control(target)) ||
-	    wc3d_put(writer, wc3d_tex_configuration(width, height, depth)) ||
+	    wc3d_put(writer, wc3d_tex_configuration_format(width, height,
+							   depth, map_format)) ||
 	    wc3d_put(writer, address) ||
-	    wc3d_put(writer, WC3D_TEX_RGBA8_READBACK_CMD) ||
+	    wc3d_put(writer, WC3D_TEX_READBACK_OP | f->save) ||
 	    wc3d_put(writer, width << 16) ||
 	    wc3d_put(writer, height << 16) ||
 	    wc3d_put(writer, depth << 16) ||
@@ -2871,6 +3006,17 @@ wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 target,
 	    writer->count - start != WC3D_TEX_READBACK_WORDS)
 		return -1;
 	return 0;
+}
+
+static inline int
+wc3d_build_texture_readback(struct wc3d_writer *writer, wc3d_u32 target,
+			    wc3d_u32 width, wc3d_u32 height,
+			    wc3d_u32 depth, wc3d_u32 address,
+			    wc3d_u32 cougar)
+{
+	return wc3d_build_texture_readback_format(writer, target, width,
+						  height, depth, address,
+						  cougar, 0u, 0u);
 }
 
 #endif /* _WILDCAT_3D_BOOTSTRAP_H_ */

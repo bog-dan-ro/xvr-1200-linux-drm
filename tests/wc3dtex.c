@@ -46,6 +46,10 @@
  *                  both neighbours are byte-intact afterwards, and that the
  *                  READBACK of the same map is still refused with EINVAL.  It
  *                  cannot check the big map's contents -- see run_chunk.
+ *   mode "formats" -- the ABI 1.92 native texel formats.  Ignores WxH.  Every
+ *                  format round-trips at awkward sizes, then maps are read
+ *                  back in other formats to show what each stores; see
+ *                  run_formats.
  *   mode "multi" -- the ABI 1.15 multi-slot allocator.  Ignores WxH.  Holds
  *                  several textures of mixed sizes at once, proves their
  *                  address ranges do not overlap, and proves each one's texels
@@ -846,6 +850,227 @@ out:
 	return rc;
 }
 
+/* ---- ABI 1.92: the native texel formats ----------------------------------- *
+ *
+ * Mode "formats" ignores WxH.  Part 1 round-trips every format through UPLOAD
+ * and READBACK at sizes whose rows are not whole words (1x1, 2x1, 1x2, 3-byte
+ * texels), and checks the block footprint against the vendor's tiles: 16x32
+ * for a four-byte texture-memory texel, 32x32 for a two-byte one.  Part 2
+ * reads maps back in OTHER formats, which READBACK converts to: what an L8
+ * upload leaves in alpha, what an A8 upload leaves in luminance, how the
+ * 16-bit classes lay out their bits.  Part 2 is a measurement and prints;
+ * only part 1 decides PASS.
+ */
+static const struct {
+	const char *name;
+	unsigned bytes;		/* host bytes per texel */
+	unsigned memory_bytes;	/* texture-memory bytes per texel */
+} fmt_info[8] = {
+	{ "RGBA8", 4, 4 }, { "RGB5_A1", 2, 2 }, { "RGBA4", 2, 2 },
+	{ "LA8", 2, 2 }, { "RGB8", 3, 4 }, { "A8", 1, 2 }, { "L8", 1, 2 },
+	{ "I8", 1, 2 },
+};
+
+static int fmt_ioctl(int fd, uint32_t op, unsigned format, unsigned w,
+		     unsigned h, uint32_t *address, uint32_t *blocks,
+		     void *data)
+{
+	struct drm_wildcat_texture tex = { 0 };
+
+	tex.size = sizeof(tex);
+	tex.op = op;
+	tex.format = format;
+	tex.width = w;
+	tex.height = h;
+	tex.target = DRM_WILDCAT_TEX_TARGET_2D;
+	tex.depth = 1;
+	if (op != DRM_WILDCAT_TEX_ALLOC)
+		tex.address = *address;
+	if (data) {
+		tex.data = (uintptr_t)data;
+		tex.data_size = (uint64_t)w * h * fmt_info[format].bytes;
+	}
+	if (tex_ioctl(fd, &tex))
+		return -1;
+	if (op == DRM_WILDCAT_TEX_ALLOC) {
+		*address = tex.address;
+		if (blocks)
+			*blocks = tex.blocks;
+	}
+	return 0;
+}
+
+static void dump_bytes(const char *what, const uint8_t *p, unsigned n)
+{
+	unsigned i;
+
+	printf("    %-28s", what);
+	for (i = 0; i < n; i++)
+		printf(" %02x", p[i]);
+	printf("\n");
+}
+
+/* Upload `src` (n texels of `format`) into a fresh 4x1 or larger map of that
+ * format, then read it back as each format in `as`. */
+static void cross_read(int fd, unsigned format, unsigned w, unsigned h,
+		       const uint8_t *src, const unsigned *as, unsigned n_as)
+{
+	uint8_t back[64 * 4];
+	uint32_t address = 0;
+	char label[64];
+	unsigned i;
+
+	if (fmt_ioctl(fd, DRM_WILDCAT_TEX_ALLOC, format, w, h, &address,
+		      NULL, NULL)) {
+		printf("  %s alloc failed: %s\n", fmt_info[format].name,
+		       strerror(errno));
+		return;
+	}
+	printf("  %s map %ux%u:\n", fmt_info[format].name, w, h);
+	dump_bytes("uploaded", src, w * h * fmt_info[format].bytes);
+	if (fmt_ioctl(fd, DRM_WILDCAT_TEX_UPLOAD, format, w, h, &address,
+		      NULL, (void *)src)) {
+		printf("    upload failed: %s\n", strerror(errno));
+		goto out;
+	}
+	for (i = 0; i < n_as; i++) {
+		memset(back, 0x5a, sizeof(back));
+		snprintf(label, sizeof(label), "read as %s",
+			 fmt_info[as[i]].name);
+		if (fmt_ioctl(fd, DRM_WILDCAT_TEX_READBACK, as[i], w, h,
+			      &address, NULL, back)) {
+			printf("    %s: %s\n", label, strerror(errno));
+			continue;
+		}
+		dump_bytes(label, back, w * h * fmt_info[as[i]].bytes);
+	}
+out:
+	fmt_ioctl(fd, DRM_WILDCAT_TEX_FREE, format, w, h, &address, NULL,
+		  NULL);
+}
+
+static int run_formats(int fd, const struct drm_wildcat_get_info *info)
+{
+	static const unsigned sizes[][2] = {
+		{ 64, 64 }, { 32, 32 }, { 16, 16 }, { 8, 8 }, { 4, 4 },
+		{ 2, 2 }, { 1, 1 }, { 2, 1 }, { 1, 2 }, { 8, 2 }, { 64, 1 },
+		{ 1, 64 }, { 128, 32 },
+	};
+	uint8_t *src = malloc(128 * 64 * 4), *back = malloc(128 * 64 * 4);
+	unsigned f, s, fails = 0, runs = 0;
+
+	if (!src || !back)
+		return 1;
+	if (!(info->features2 & DRM_WILDCAT_FEATURE2_TEXEL_FORMATS)) {
+		fprintf(stderr, "FAIL: FEATURE2_TEXEL_FORMATS absent\n");
+		return 1;
+	}
+	printf("part 1: same-format round trips\n");
+	for (f = 0; f < 8; f++) {
+		for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+			const unsigned w = sizes[s][0], h = sizes[s][1];
+			const size_t n = (size_t)w * h * fmt_info[f].bytes;
+			const unsigned tile_w = fmt_info[f].memory_bytes == 4 ?
+						16u : 32u;
+			const uint32_t want_blocks =
+				((w + tile_w - 1) / tile_w) * ((h + 31) / 32);
+			uint32_t address = 0, blocks = 0;
+			size_t i, bad = 0;
+
+			for (i = 0; i < n; i++)
+				src[i] = (uint8_t)(i * 7u + (i >> 8) * 13u +
+						   f * 29u + 1u);
+			memset(back, 0x5a, n);
+			runs++;
+			if (fmt_ioctl(fd, DRM_WILDCAT_TEX_ALLOC, f, w, h,
+				      &address, &blocks, NULL)) {
+				printf("FAIL %s %ux%u: alloc %s\n",
+				       fmt_info[f].name, w, h, strerror(errno));
+				fails++;
+				continue;
+			}
+			if (fmt_ioctl(fd, DRM_WILDCAT_TEX_UPLOAD, f, w, h,
+				      &address, NULL, src) ||
+			    fmt_ioctl(fd, DRM_WILDCAT_TEX_READBACK, f, w, h,
+				      &address, NULL, back)) {
+				printf("FAIL %s %ux%u: transfer %s\n",
+				       fmt_info[f].name, w, h, strerror(errno));
+				fails++;
+			} else {
+				for (i = 0; i < n; i++)
+					bad += src[i] != back[i];
+				if (bad || blocks != want_blocks) {
+					printf("FAIL %s %ux%u: %zu/%zu bytes differ, "
+					       "%u blocks (want %u)\n",
+					       fmt_info[f].name, w, h, bad, n,
+					       blocks, want_blocks);
+					dump_bytes("src", src, n < 16 ? n : 16);
+					dump_bytes("back", back, n < 16 ? n : 16);
+					fails++;
+				}
+			}
+			if (fmt_ioctl(fd, DRM_WILDCAT_TEX_FREE, f, w, h,
+				      &address, NULL, NULL)) {
+				printf("FAIL %s %ux%u: free %s\n",
+				       fmt_info[f].name, w, h, strerror(errno));
+				fails++;
+			}
+		}
+	}
+	printf("part 1: %u of %u round trips failed\n", fails, runs);
+
+	printf("part 2: reads in other formats (a measurement)\n");
+	{
+		static const uint8_t l8[4] = { 0x00, 0x40, 0x80, 0xff };
+		static const uint8_t a8[4] = { 0x11, 0x55, 0x99, 0xee };
+		static const uint8_t la8[8] = { 0x10, 0x20, 0x30, 0x40,
+						0x50, 0x60, 0x70, 0x80 };
+		static const uint8_t rgb8[12] = { 0x11, 0x22, 0x33,
+						  0x44, 0x55, 0x66,
+						  0x77, 0x88, 0x99,
+						  0xaa, 0xbb, 0xcc };
+		static const uint8_t rgba8[16] = {
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			0x99, 0xaa, 0xbb, 0xcc, 0xff, 0x00, 0x80, 0x01 };
+		/* One channel at full scale per texel, written as the
+		 * little-endian 16-bit words the ABI defines. */
+		static const uint8_t rgb5a1[8] = { 0x1f, 0x00, 0xe0, 0x03,
+						   0x00, 0x7c, 0x00, 0x80 };
+		static const uint8_t rgba4[8] = { 0x0f, 0x00, 0xf0, 0x00,
+						  0x00, 0x0f, 0x00, 0xf0 };
+		/* A ramp, to see how a 5-bit and a 4-bit value expand. */
+		static const uint8_t rgb5a1_ramp[8] = { 0x01, 0x00, 0x10, 0x00,
+							0x1e, 0x00, 0x21, 0x84 };
+		static const uint8_t rgba4_ramp[8] = { 0x01, 0x00, 0x08, 0x00,
+						       0x0e, 0x00, 0x21, 0x43 };
+		static const unsigned all[] = { 0, 3, 4, 5, 6, 7, 1, 2 };
+
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_L8, 4, 1, l8, all, 8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_A8, 4, 1, a8, all, 8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_LA8, 4, 1, la8, all, 8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_I8, 4, 1, l8, all, 8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_RGB8, 4, 1, rgb8, all, 8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_RGBA8, 4, 1, rgba8, all,
+			   8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_RGB5_A1, 4, 1, rgb5a1,
+			   all, 8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_RGB5_A1, 4, 1,
+			   rgb5a1_ramp, all, 1);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_RGBA4, 4, 1, rgba4, all,
+			   8);
+		cross_read(fd, DRM_WILDCAT_TEX_FORMAT_RGBA4, 4, 1, rgba4_ramp,
+			   all, 1);
+	}
+	free(src);
+	free(back);
+	if (fails) {
+		printf("FAIL: %u native-format round trips failed\n", fails);
+		return 1;
+	}
+	printf("PASS: every native format round-trips byte-exact at every size\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *node = argc > 1 ? argv[1] : "/dev/dri/card0";
@@ -878,10 +1103,11 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(mode, "rb") && strcmp(mode, "full") &&
 	    strcmp(mode, "multi") && strcmp(mode, "fill") &&
-	    strcmp(mode, "capacity") && strcmp(mode, "chunk")) {
+	    strcmp(mode, "capacity") && strcmp(mode, "chunk") &&
+	    strcmp(mode, "formats")) {
 		fprintf(stderr,
 			"mode must be \"rb\", \"full\", \"multi\", \"fill\", "
-			"\"capacity\" or \"chunk\"\n");
+			"\"capacity\", \"chunk\" or \"formats\"\n");
 		return 2;
 	}
 	if (volume && strcmp(mode, "rb") && strcmp(mode, "full")) {
@@ -912,6 +1138,10 @@ int main(int argc, char **argv)
 
 	if (!strcmp(mode, "multi")) {
 		rc = run_multi(fd, &info);
+		goto out_fd;
+	}
+	if (!strcmp(mode, "formats")) {
+		rc = run_formats(fd, &info);
 		goto out_fd;
 	}
 	/* "chunk" ignores WxH: the split is a property of the bounce buffer, so

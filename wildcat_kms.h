@@ -300,6 +300,9 @@ struct wc_tex_alloc {
 	u32 blocks;		/* 2048-byte allocator blocks */
 	u32 target;
 	u32 width, height, depth;
+	/* ABI 1.92: DRM_WILDCAT_TEX_FORMAT_* the map was allocated for; the
+	 * sampler's configuration word must carry its memory_format. */
+	u32 format;
 	/* File that allocated it: postclose frees every one it owns, or a
 	 * crashed client would leak texture memory until module unload.  NULL
 	 * for an orphaned snapshot (below). */
@@ -1237,7 +1240,8 @@ int wc_3d_settle_buffering(struct wildcat_device *wc);
 int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		     bool offscreen, u32 width, u32 height);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
-		    u32 width, u32 height, u32 depth, u32 address, void *buffer);
+		    u32 width, u32 height, u32 depth, u32 address,
+		    u32 map_format, u32 host_format, void *buffer);
 /* The part of a 2D map a TEX_UPLOAD loads: a band of rows (ABI 1.67),
  * narrowed to a window of columns (ABI 1.70), read from rows `stride` bytes
  * apart in the caller's memory.  All zero: the whole map, packed. */
@@ -1245,8 +1249,8 @@ struct wc_tex_region {
 	u32 x, y, cols, rows, stride;
 };
 int wc_tex_upload_user(struct wildcat_device *wc, u32 target, u32 width,
-		       u32 height, u32 depth, u32 address,
-		       const struct wc_tex_region *region,
+		       u32 height, u32 depth, u32 address, u32 map_format,
+		       u32 host_format, const struct wc_tex_region *region,
 		       const void __user *texels, bool *handled);
 int wc_fbmem_transfer(struct wildcat_device *wc, bool upload, u32 cougar,
 		      u32 region, u32 word_offset, u32 word_count,
@@ -1391,12 +1395,13 @@ void wc_3d_state_queued_locked(struct wildcat_device *wc, bool first_use,
 int wc_3d_build_tex_upload(__le32 *dst, u32 capacity_words, u32 target,
 			   u32 width, u32 height, u32 depth, u32 address, u32 load_mask,
 			   u32 route_mask, u32 payload_words, u32 y, u32 rows,
-			   u32 x, u32 cols, u32 *out_words);
+			   u32 x, u32 cols, u32 map_format, u32 host_format,
+			   u32 *out_words);
 int wc_3d_build_tex_upload_continue(__le32 *dst, u32 capacity_words,
 				    u32 payload_words, u32 *out_words);
 int wc_3d_build_tex_readback(__le32 *dst, u32 capacity_words, u32 target,
 			     u32 width, u32 height, u32 depth, u32 address, u32 cougar,
-			     u32 *out_words);
+			     u32 map_format, u32 host_format, u32 *out_words);
 int wc_3d_build_tex_close(__le32 *dst, u32 capacity_words, u32 *out_words);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */
