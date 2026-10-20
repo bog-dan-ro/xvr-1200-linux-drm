@@ -652,7 +652,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TEXGEN_MSAA |
 					   DRM_WILDCAT_FEATURE2_TEXGEN_CLIP |
 					   DRM_WILDCAT_FEATURE2_LIT_NGON |
-					   DRM_WILDCAT_FEATURE2_TEXGEN_NGON;
+					   DRM_WILDCAT_FEATURE2_TEXGEN_NGON |
+					   DRM_WILDCAT_FEATURE2_TARGET_NGON;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (wc->context3d.display_target.valid &&
@@ -3091,8 +3092,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     (validation->msaa_visual &&
 		      validation->multisample_enabled) ||
 		     validation->texture_units == 2 ||
+		     /* ABI 1.86: a 3D/cube target beside filled quads (the
+		      * triangles' STR routine 0x20 / 0x22) */
 		     (validation->texture_bound &&
-		      validation->texture_vertex_mode != 0x00060000u) ||
+		      validation->texture_vertex_mode != 0x00060000u &&
+		      !filled_quads) ||
 		     (e->type == DRM_WILDCAT_CMD_PRIM_POLYGON &&
 		      validation->polygon_front != validation->polygon_back)))
 			return -EINVAL;

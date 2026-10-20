@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	85	/* ABI 1.85: texgen beside filled quads
+#define DRM_WILDCAT_ABI_MINOR	86	/* ABI 1.86: a 3D/cube target beside
+					 * filled quads (FEATURE2_TARGET_NGON).
+					 * 1.85: texgen beside filled quads
 					 * and quad strips (FEATURE2_TEXGEN_NGON).
 					 * 1.84: lit filled quads and quad
 					 * strips (FEATURE2_LIT_NGON).
@@ -846,6 +848,12 @@
  * normal-carrying layout under the class's own begin header.
  */
 #define DRM_WILDCAT_FEATURE2_TEXGEN_NGON		(1ULL << 4)
+/*
+ * ABI 1.86: a filled quad list or quad strip may sample a 3D or cube target:
+ * the triangles' STR routine 0x20 / 0x22 and the STR layout under the class's
+ * own begin header.
+ */
+#define DRM_WILDCAT_FEATURE2_TARGET_NGON		(1ULL << 5)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

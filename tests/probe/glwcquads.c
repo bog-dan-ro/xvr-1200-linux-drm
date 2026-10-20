@@ -36,6 +36,9 @@
  *            checker (affine coordinates, either split samples alike)
  *   texnormal (ABI 1.85) GL_QUADS with a normal map, one normal per quad (one
  *            coordinate per quad)
+ *   tex3d    (ABI 1.86) its left half GL_QUADS over a 4x4x2 3D texture with
+ *            affine (s, t) and a constant r, its right half GL_QUADS over a
+ *            cube map with one direction per quad
  *
  * PASS here means only that every comparable region drew something and
  * the culled quads did not; the hashes are compared across the two runs.
@@ -182,6 +185,7 @@ int main(void)
 		{ "litstrip", 10, 550, 240, 160, 1 },
 		{ "texgen", 260, 550, 240, 160, 1 },
 		{ "texnormal", 510, 550, 240, 160, 1 },
+		{ "tex3d", 760, 550, 240, 160, 1 },
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -451,6 +455,73 @@ int main(void)
 		glDisable(GL_TEXTURE_GEN_S);
 		glDisable(GL_TEXTURE_GEN_T);
 		glDisable(GL_TEXTURE_2D);
+	}
+	/* tex3d: a 3D map and a cube map, one quad grid each */
+	{
+		static unsigned char t3[4 * 4 * 2 * 4], face[2 * 2 * 4];
+		float tc[4096 * 3];
+		GLuint t3d, tcube;
+		int k, f;
+
+		for (k = 0; k < 4 * 4 * 2; k++) {
+			t3[k * 4] = (unsigned char)(40 + 50 * (k % 4));
+			t3[k * 4 + 1] = (unsigned char)(40 + 50 * ((k / 4) % 4));
+			t3[k * 4 + 2] = (unsigned char)(k < 16 ? 60 : 220);
+			t3[k * 4 + 3] = 255;
+		}
+		glGenTextures(1, &t3d);
+		glBindTexture(GL_TEXTURE_3D, t3d);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA, 4, 4, 2, 0, GL_RGBA,
+			     GL_UNSIGNED_BYTE, t3);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glEnable(GL_TEXTURE_3D);
+		n = quad_grid(v, c, 760, 550, 120, 160, 3, 4);
+		for (k = 0; k < n; k++) {
+			tc[k * 3] = (v[k * 3] - 760.0f) / 120.0f;
+			tc[k * 3 + 1] = (v[k * 3 + 1] - 550.0f) / 160.0f;
+			tc[k * 3 + 2] = 0.75f;
+		}
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glTexCoordPointer(3, GL_FLOAT, 0, tc);
+		draw_arrays(GL_QUADS, v, c, n);
+		glDisable(GL_TEXTURE_3D);
+		glGenTextures(1, &tcube);
+		glBindTexture(GL_TEXTURE_CUBE_MAP, tcube);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER,
+				GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER,
+				GL_NEAREST);
+		for (f = 0; f < 6; f++) {
+			for (k = 0; k < 4; k++) {
+				face[k * 4] = (unsigned char)(30 + 40 * f);
+				face[k * 4 + 1] = (unsigned char)(230 - 35 * f);
+				face[k * 4 + 2] = (unsigned char)(f & 1 ? 200 : 90);
+				face[k * 4 + 3] = 255;
+			}
+			glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA,
+				     2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, face);
+		}
+		glEnable(GL_TEXTURE_CUBE_MAP);
+		n = quad_grid(v, c, 880, 550, 120, 160, 3, 4);
+		for (k = 0; k < n; k++) {
+			static const float dir[6][3] = {
+				{ 1, 0.1f, 0.2f }, { -1, 0.2f, 0.1f },
+				{ 0.1f, 1, 0.2f }, { 0.2f, -1, 0.1f },
+				{ 0.1f, 0.2f, 1 }, { 0.2f, 0.1f, -1 }
+			};
+			const int q = (k / 4) % 6;
+
+			tc[k * 3] = dir[q][0];
+			tc[k * 3 + 1] = dir[q][1];
+			tc[k * 3 + 2] = dir[q][2];
+		}
+		glTexCoordPointer(3, GL_FLOAT, 0, tc);
+		draw_arrays(GL_QUADS, v, c, n);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisable(GL_TEXTURE_CUBE_MAP);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 	}
 	glFinish();
 
