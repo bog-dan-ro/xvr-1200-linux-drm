@@ -389,6 +389,14 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
 	[ -n "$fcsaved" ] && echo "$fcsaved" > "$fcparam"
+	# A draw-module batch the stream layer refused was not drawn at all; a
+	# probe's pixels may still pass (it reads a clear colour it expected), so
+	# the census line fails the gate on its own.
+	if grep -aq 'draw-module batches NOT DRAWN' "$log"; then
+		echo "### GATE FAILED: $probe lost draws the stream layer refused -- see $log"
+		grep -a 'NOT DRAWN' "$log"
+		exit 1
+	fi
 	if grep -aq "^== PASS" "$log"; then
 		# This extends glwcfog with a single-2D-texture arm.  Correct pixels
 		# alone could still be softpipe; require submitted geometry draws and
