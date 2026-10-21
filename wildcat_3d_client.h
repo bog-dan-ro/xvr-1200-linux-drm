@@ -3445,7 +3445,7 @@ wc3c_emit_texture_state_units(
 	uint32_t target_mode;
 	uint32_t combine, rgb_operand, alpha_operand;
 	uint32_t combine1 = 0, rgb_operand1 = 0, alpha_operand1 = 0;
-	uint32_t target_mode1 = 0;
+	uint32_t target_mode1 = 0, levels1 = 0;
 	uint32_t depth;
 	uint32_t map_count;
 	uint32_t units;
@@ -3582,8 +3582,11 @@ wc3c_emit_texture_state_units(
 		return;
 	}
 	if (tex1) {
-		if (tex1->min_filter > WC3C_TEXFILTER_LINEAR ||
+		/* ABI 1.94: unit 1 carries a mip chain of its own, built the
+		 * way unit 0's is. */
+		if (tex1->min_filter > WC3C_TEXFILTER_LAST ||
 		    tex1->mag_filter > WC3C_TEXFILTER_LINEAR ||
+		    tex1->levels > WC3C_TEX_MAX_LEVELS ||
 		    tex1->wrap_s > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_t > WC3C_TEXWRAP_CLAMP_TO_BORDER ||
 		    tex1->wrap_r != WC3C_TEXWRAP_REPEAT ||
@@ -3601,9 +3604,19 @@ wc3c_emit_texture_state_units(
 			s->failed = 1;
 			return;
 		}
+		/* No address past unit 1's count either (see unit 0's). */
+		for (i = tex1->levels > 1u ? tex1->levels : 1u;
+		     i < WC3C_TEX_MAX_LEVELS; i++) {
+			if (tex1->level_address[i]) {
+				s->failed = 1;
+				return;
+			}
+		}
+		levels1 = tex1->levels > 1u ? tex1->levels : 1u;
 		target_mode1 = wc3c_tex_target_mode(WC3C_TEX_TARGET_2D) |
-			(tex1->min_filter == WC3C_TEXFILTER_LINEAR ? 0x100u : 0u) |
-			(tex1->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u);
+			wc3c_tex_min_filter_bits(tex1->min_filter) |
+			(tex1->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
+			((levels1 - 1u) << 4);
 	}
 
 	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,
@@ -3654,10 +3667,10 @@ wc3c_emit_texture_state_units(
 		 * 38-word entry is exactly how this first failed, and the
 		 * kernel rejected the whole submission for it.
 		 */
-		wc3c_put(s, tex1 ? WC_CG_PACKET_HEADER(37) :
-			 WC_CG_PACKET_HEADER(26u + (map_count == 6 ? 6u :
+		wc3c_put(s, WC_CG_PACKET_HEADER(26u + (map_count == 6 ? 6u :
 					       (tex->levels > 1u ?
-						tex->levels : 1u))));
+						tex->levels : 1u)) +
+					 (tex1 ? 9u + levels1 : 0u)));
 		wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
 		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
 		wc3c_put(s, WC_CG_WAIT);
@@ -3782,12 +3795,24 @@ wc3c_emit_texture_state_units(
 							   tex1->wrap_s,
 							   tex1->wrap_t, 0) |
 				    tex1->memory_format);
-			wc3c_put(s, 0x7c008400);
+			wc3c_put(s, levels1 > 1u ?
+				 wc3c_tex_lod_clamp(tex1->min_lod,
+						    tex1->max_lod) :
+				 WC3C_TEX_LOD_OPEN);
 			wc3c_put(s, 0x00000000);
 			wc3c_put(s, 0x00000000);
 			wc3c_put(s, tex1->border_color);
-			wc3c_put(s, WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD));
+			{
+				uint32_t header = WC_CG_OPCODE(0x62);
+
+				for (i = 0; i < levels1; i++)
+					header |= WC_CG_LOAD(0x62,
+							     CG_TXTMAP0BASEADD + i);
+				wc3c_put(s, header);
+			}
 			wc3c_put(s, tex1->address);
+			for (i = 1; i < levels1; i++)
+				wc3c_put(s, tex1->level_address[i]);
 		}
 		wc3c_put(s, WC_CG_LOAD_ROUTING_ALL);
 		wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));

@@ -813,6 +813,81 @@ int main(void)
 		check(ok, "each unit's sampler group is routed to its own Cougar");
 
 		/*
+		 * ABI 1.94: a chain on each unit.  Unit 1's group follows unit
+		 * 0's last address and carries its own top level, filters, LOD
+		 * clamp, header and addresses (C3FillTextureFrame@00026220
+		 * builds one frame per unit, each with its texture's chain).
+		 */
+		{
+			struct wc3c_texture_state mip0 = tex0, mip1 = tex1;
+			uint32_t want[44];
+
+			mip0.levels = 3;
+			mip0.level_address[1] = 0x400;
+			mip0.level_address[2] = 0x800;
+			mip0.min_filter = 2;	/* NEAREST_MIPMAP_NEAREST */
+			mip0.min_lod = 0.0f;
+			mip0.max_lod = 2.0f;
+			mip1.levels = 2;
+			mip1.level_address[1] = 0x1400;
+			mip1.min_filter = 3;	/* LINEAR_MIPMAP_NEAREST */
+			mip1.mag_filter = WC3C_TEXFILTER_LINEAR;
+			mip1.min_lod = 0.0f;
+			mip1.max_lod = 1.0f;
+			memcpy(want, bind2, 23 * sizeof(want[0]));
+			want[0] = 0x00400028;		/* 44 words */
+			want[17] = 0x20001420;		/* top level 2, min 0x400 */
+			want[19] = wc3c_tex_lod_clamp(0.0f, 2.0f);
+			want[23] = 0x62000038;		/* slots 0..2 */
+			want[24] = 0x00000000;
+			want[25] = 0x00000400;
+			want[26] = 0x00000800;
+			memcpy(&want[27], &bind2[25], 8 * sizeof(want[0]));
+			want[29] = 0x20001d10;		/* top 1, min 0x500, mag */
+			want[31] = wc3c_tex_lod_clamp(0.0f, 1.0f);
+			want[35] = 0x62000018;		/* slots 0..1 */
+			want[36] = 0x00001000;
+			want[37] = 0x00001400;
+			memcpy(&want[38], &bind2[35], 6 * sizeof(want[0]));
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			first = stream.entry_count;
+			wc3c_emit_texture_state_units(&stream, &mip0, &mip1, NULL,
+						      NULL);
+			check(!stream.failed, "two units with a chain each build");
+			start = stream.entries[first].offset_words;
+			check(stream.entries[first].words == 44,
+			      "two chains of 3 and 2 levels make a 44-word entry");
+			ok = want[19] != WC3C_TEX_LOD_OPEN &&
+			     want[31] != WC3C_TEX_LOD_OPEN;
+			for (i = 0; i < 44 && stream.entries[first].words == 44; i++) {
+				if (words[start + i] != want[i]) {
+					printf("  two-chain bind word %u: %08x != %08x\n",
+					       i, words[start + i], want[i]);
+					ok = 0;
+				}
+			}
+			check(ok, "unit 1's chain follows unit 0's last address");
+			mip1.level_address[2] = 0x1800;
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_texture_state_units(&stream, &mip0, &mip1, NULL,
+						      NULL);
+			check(stream.failed,
+			      "an address past unit 1's level count is refused");
+			/* The checks below read the single-level stream. */
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			first = stream.entry_count;
+			wc3c_emit_texture_state_units(&stream, &tex0, &tex1, NULL,
+						      NULL);
+			start = stream.entries[first].offset_words;
+		}
+
+		/*
 		 * ABI 1.68: the whole two-unit state with GL_ADD on unit 1, as
 		 * Quake III builds it -- unit 0 MODULATE over RGBA, unit 1 ADD
 		 * over RGB.  Each stage record must carry its unit's triple.

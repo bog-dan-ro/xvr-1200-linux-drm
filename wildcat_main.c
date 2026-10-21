@@ -675,7 +675,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_CLIP_NGON |
 					   DRM_WILDCAT_FEATURE2_NGON_FACES |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON |
-					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN;
+					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN |
+					   DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -1569,7 +1570,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	u32 texture_target = 0, texture_vertex_mode = 0;
 	u32 map_count = 0, tail = 0, texcoords = 0;
 	u32 addr_header = 0, addr_words = 0, mode_word = 0, last_level = 0;
-	u32 texture_units = 0, unit1 = 0;
+	u32 texture_units = 0, unit1 = 0, unit1_off = 0, addr_words1 = 0;
 	bool blend = false, scissor = false, destination_alpha = false;
 	bool alpha_buffer = false;
 	bool scissor_leading = false;
@@ -1894,19 +1895,21 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * A 2D target may also carry a MIP CHAIN -- consecutive level
 		 * slots from 0, one address per level -- so the enabled length is
 		 * 30 + addresses and no longer a three-value whitelist.  13 levels
-		 * is the client's cap (WC3C_TEX_MAX_LEVELS), hence 43.
+		 * is the client's cap (WC3C_TEX_MAX_LEVELS), hence 43; with two
+		 * units (ABI 1.94) each carries its own chain, 39 + both counts,
+		 * hence 65.  The exact length is checked once the address headers
+		 * have been read.
 		 */
-		if (n != 10 && n != 20 && (n < 31 || n > 43))
+		if (n != 10 && n != 20 && (n < 31 || n > 65))
 			return -EINVAL;
 		texture = n >= 31;
 		/*
-		 * Two units and an 11-level chain are both 41 words.  The word
-		 * that opens unit 1's sampler group is the discriminator: a chain
-		 * carries a texture address at that offset instead, and
-		 * 0x5c000002 is far outside anything the allocator can return.
+		 * Two units are named by dwTcStateWord00's multitexture route
+		 * (checked against the entry below); a single unit's chain of
+		 * any length never carries it.
 		 */
-		unit1 = n == 41 &&
-			wc_cmd_word(cmd, off + 25) == WC_CG_LOAD_ROUTING_COUGAR(1);
+		unit1 = n >= 41 &&
+			wc_cmd_word(cmd, off + 4) == WC_CG_ROUTING_TWO_UNITS;
 		/*
 		 * 20 words is the enabled->disabled teardown: both 0x6d records
 		 * re-sent zeroed, which is what actually stops the unit sampling
@@ -2007,10 +2010,14 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * the addresses are six equal extents rather than a
 			 * halving chain.
 			 *
-			 * A chain is refused alongside a second unit.  Unit 1
-			 * appends its own ten-word group after unit 0's addresses,
-			 * so both would move `tail`, and no reference stream
-			 * combines them -- there is nothing to validate against.
+			 * With two units (ABI 1.94) each unit's group carries its
+			 * own chain: C3FillTextureFrame@00026220 builds one frame
+			 * per unit on the multitexture arm (loadMask = 1 << unit),
+			 * each with that texture's header and one address per
+			 * required level, and __CGLoadTextureFrames@0010218e then
+			 * reloads each Cougar's register 0 with its own texture's
+			 * dwTargetModeWord.  Unit 1's group therefore starts right
+			 * after unit 0's last address.
 			 */
 			addr_header = 0;
 			if (n >= 31)
@@ -2028,12 +2035,28 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				addr_words = hweight32(slots);
 				if (!addr_words ||
 				    addr_words > WC_TEX_MAX_LEVELS ||
-				    slots != (((1u << addr_words) - 1u) << 3) ||
-				    (unit1 && addr_words != 1))
+				    slots != (((1u << addr_words) - 1u) << 3))
 					return -EINVAL;
 			}
 			if (!unit1 && n != 30 + addr_words)
 				return -EINVAL;
+			if (unit1) {
+				u32 header1, slots1;
+
+				/* route, sampler group, six registers, header */
+				unit1_off = 24 + addr_words;
+				if (unit1_off + 9 > n)
+					return -EINVAL;
+				header1 = wc_cmd_word(cmd, off + unit1_off + 8);
+				slots1 = header1 & 0x00fffff8u;
+				addr_words1 = hweight32(slots1);
+				if ((header1 & ~0x00fffff8u) != WC_CG_OPCODE(0x62) ||
+				    !addr_words1 ||
+				    addr_words1 > WC_TEX_MAX_LEVELS ||
+				    slots1 != (((1u << addr_words1) - 1u) << 3) ||
+				    n != 39 + addr_words + addr_words1)
+					return -EINVAL;
+			}
 			/*
 			 * The top-level nibble has to agree with the number of
 			 * addresses actually supplied, or the sampler would be
@@ -2188,11 +2211,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			}
 
 			/*
-			 * Two units append a second ten-word sampler group after
-			 * unit 0's level-0 address, so the shared tail moves from
-			 * 24 + map_count (= 25 for 2D) to 35.
+			 * Two units append a second sampler group -- nine words
+			 * and unit 1's addresses -- after unit 0's addresses, so
+			 * the shared tail moves from 24 + unit 0's count to there
+			 * (35 when both are single-level).
 			 */
-			tail = unit1 ? 35 : 24 + addr_words;
+			tail = unit1 ? unit1_off + 9 + addr_words1 : 24 + addr_words;
 			/*
 			 * The sampler group's route word.  One unit broadcasts to
 			 * both Cougars; two units route each unit's six registers
@@ -2213,29 +2237,50 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			    wc_cmd_word(cmd, off + tail + 1) != WC_CG_LOAD(0x61, CG_GCR))
 				return -EINVAL;
 			if (unit1) {
-				const struct wc_tex_alloc *al;
-				u32 w1, h1, f1, cfg1;
+				const u32 g = off + unit1_off;
+				const u32 mode1 = wc_cmd_word(cmd, g + 2);
+				u32 w1 = 0, h1 = 0, f1 = 0, cfg1;
 
-				if (wc_cmd_word(cmd, off + 25) != WC_CG_LOAD_ROUTING_COUGAR(1) ||
-				    wc_cmd_word(cmd, off + 26) != WC_CG_TEX_SAMPLER_GROUP ||
-				    (wc_cmd_word(cmd, off + 27) & ~0x900u) !=
-					    0x20001000 ||
-				    wc_cmd_word(cmd, off + 29) != WC_CG_TEX_LOD_OPEN ||
-				    wc_cmd_word(cmd, off + 30) != 0x00000000 ||
-				    wc_cmd_word(cmd, off + 31) != 0x00000000 ||
-				    wc_cmd_word(cmd, off + 33) != WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD))
+				/*
+				 * Unit 1's group: route, sampler group,
+				 * dwTargetModeWord (2D; filters [11:8] and the
+				 * top level [7:4] free, as unit 0's, the top
+				 * level matching its addresses), configuration,
+				 * LOD clamp, colour key and misc zero, border,
+				 * the address header, one address per level.
+				 */
+				if (wc_cmd_word(cmd, g) != WC_CG_LOAD_ROUTING_COUGAR(1) ||
+				    wc_cmd_word(cmd, g + 1) != WC_CG_TEX_SAMPLER_GROUP ||
+				    (mode1 & ~0xff0u) != 0x20001000 ||
+				    ((mode1 >> 4) & 0xfu) != addr_words1 - 1u ||
+				    !wc_tex_lod_clamp_valid(wc_cmd_word(cmd, g + 4)) ||
+				    wc_cmd_word(cmd, g + 5) != 0x00000000 ||
+				    wc_cmd_word(cmd, g + 6) != 0x00000000)
 					return -EINVAL;
+				maps_valid = true;
 				mutex_lock(&wc->dma_mutex);
-				al = wc_tex_find_sampled(wc, file,
-						 wc_cmd_word(cmd, off + 34));
-				w1 = al ? al->width : 0;
-				h1 = al ? al->height : 0;
-				f1 = al ? al->format : 0;
-				maps_valid = al && al->target ==
-					DRM_WILDCAT_TEX_TARGET_2D &&
-					al->depth == 1;
+				for (i = 0; i < addr_words1; i++) {
+					const struct wc_tex_alloc *al =
+						wc_tex_find_sampled(wc, file,
+							wc_cmd_word(cmd, g + 9 + i));
+
+					if (!al ||
+					    al->target != DRM_WILDCAT_TEX_TARGET_2D ||
+					    al->depth != 1 ||
+					    (i && (!wc3d_tex_format_compatible(al->format, f1) ||
+						   al->width != wc_mip_extent(w1, i) ||
+						   al->height != wc_mip_extent(h1, i)))) {
+						maps_valid = false;
+						break;
+					}
+					if (!i) {
+						w1 = al->width;
+						h1 = al->height;
+						f1 = al->format;
+					}
+				}
 				wc_dma_unlock(wc);
-				cfg1 = wc_cmd_word(cmd, off + 28);
+				cfg1 = wc_cmd_word(cmd, g + 3);
 				if (!maps_valid || !w1 || !h1 ||
 				    (cfg1 & ~0x001b0000u) !=
 					    wc3d_tex_configuration_format(w1, h1, 1,

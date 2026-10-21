@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	93	/* ABI 1.93: GL_COMBINE texture
+#define DRM_WILDCAT_ABI_MINOR	94	/* ABI 1.94: a mip chain on each of
+					 * two texture units
+					 * (FEATURE2_TWO_UNIT_MIPMAP).
+					 * 1.93: GL_COMBINE texture
 					 * environments (FEATURE2_TEXENV_COMBINE).
 					 * 1.92: the native texel formats
 					 * in TEX_ALLOC/UPLOAD/READBACK
@@ -923,6 +926,14 @@
  * and 4.  docs/11-textures.md section 11.10.7.
  */
 #define DRM_WILDCAT_FEATURE2_TEXENV_COMBINE		(1ULL << 12)
+/*
+ * ABI 1.94: a two-unit CMD_STATE_TEXTURE entry may name a mip chain on either
+ * unit or both -- unit 1's sampler group follows unit 0's last address and
+ * carries its own header, top level, LOD clamp and one address per level, as
+ * the vendor's per-unit texture frames do (C3FillTextureFrame@00026220).
+ * docs/11-textures.md section 11.11.5.
+ */
+#define DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP		(1ULL << 13)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
