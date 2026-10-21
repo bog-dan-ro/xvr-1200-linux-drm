@@ -18,6 +18,10 @@
  *    `mipmap` arm requires BOTH the GL-correct pixels and the cube-mipmap
  *    divert counter, so a driver that quietly samples level 0 natively fails
  *    the counter check even when its pixels happen to match.
+ *  - a mirrored wrap on a cube is emulated nowhere -- the mirror is a
+ *    reflected copy plus a coordinate scale, which a direction vector cannot
+ *    take -- so the `mirror` arm must divert (cube-mirror counter) and still
+ *    read every face; it used to be drawn untextured.
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwccube glwccube.c -lGL -lX11 -lm
@@ -209,6 +213,15 @@ int main(void)
 			GL_LINEAR_MIPMAP_LINEAR);
 	draw_face_quads();
 	check_face_quads("mipmapped");
+
+	printf("\n-- mirror arm (must divert, cube-mirror counter) --\n");
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S,
+			GL_MIRRORED_REPEAT);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T,
+			GL_MIRRORED_REPEAT);
+	draw_face_quads();
+	check_face_quads("mirrored");
 
 	glXSwapBuffers(dpy, win);
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
