@@ -219,6 +219,8 @@ int main(void)
 	copy_case("up (0x2)", 48,64, 48,48, 128,112, before,after,model);
 	copy_case("left (0x2)", 64,48, 48,48, 112,128, before,after,model);
 	copy_case("right (0x7)", 48,48, 64,48, 112,128, before,after,model);
+	copy_case("odd up (0x2)", 48,64, 48,48, 111,109, before,after,model);
+	copy_case("odd right (0x7)", 48,48, 64,48, 111,109, before,after,model);
 	target(BIG_W, BIG_H);
 	clear(DRM_WILDCAT_CLEAR_COLOR | DRM_WILDCAT_CLEAR_DEPTH,
 	      0x003957b2, 0x80000000);
