@@ -865,8 +865,8 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcmip is absent (make probe-deploy)"
 fi
 
-# glCopyTexSubImage: the copied texels must be the framebuffer's in both
-# arms, and the unscaled colour copy by format translation must beat
+# glCopyTex[Sub]Image: the copied texels must be the framebuffer's in both
+# visual arms. The unscaled colour copy by format translation must beat
 # softpipe's blitter (WILDCAT_COPY_TRANSLATE=0).
 if [ -x /root/wildcat/probe/glwccopytex ]; then
 	echo
@@ -874,6 +874,8 @@ if [ -x /root/wildcat/probe/glwccopytex ]; then
 	xlog0=/tmp/gate_glwccopytex_native_$TAG.log
 	xlog1=/tmp/gate_glwccopytex_blitter_$TAG.log
 	xlog2=/tmp/gate_glwccopytex_alpha_$TAG.log
+	xlog3=/tmp/gate_glwccopytex_new_alpha_$TAG.log
+	xlog4=/tmp/gate_glwccopytex_new_rgb_$TAG.log
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
 		/root/wildcat/probe/glwccopytex >"$xlog0" 2>&1 || true
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
@@ -882,12 +884,22 @@ if [ -x /root/wildcat/probe/glwccopytex ]; then
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
 		GLWCCOPYTEX_ALPHA=1 DISPLAY=:1 \
 		/root/wildcat/probe/glwccopytex >"$xlog2" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		GLWCCOPYTEX_ALPHA=1 GLWCCOPYTEX_NEW=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwccopytex >"$xlog3" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		GLWCCOPYTEX_NEW=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwccopytex >"$xlog4" 2>&1 || true
 	if ! grep -aq "^== PASS" "$xlog0" ||
 	   ! grep -aq "^== PASS" "$xlog1" ||
 	   ! grep -aq "^== PASS" "$xlog2" ||
-	   ! grep -aq 'copies into a texture on the engine, 1 read back for the CPU (0 failed)' "$xlog2"; then
-		echo "### GATE FAILED: glwccopytex -- see $xlog0, $xlog1 and $xlog2"
-		grep -aE "^  \[FAIL\]" "$xlog0" "$xlog1" "$xlog2" | head -20
+	   ! grep -aq "^== PASS" "$xlog3" ||
+	   ! grep -aq "^== PASS" "$xlog4" ||
+	   ! grep -aq 'copies into a texture on the engine, 1 read back for the CPU (0 failed)' "$xlog2" ||
+	   ! grep -aq '1 copies into a texture on the engine, 1 read back for the CPU (0 failed)' "$xlog3" ||
+	   grep -aq 'copies into a texture on the engine' "$xlog4"; then
+		echo "### GATE FAILED: glwccopytex -- see $xlog0, $xlog1, $xlog2, $xlog3 and $xlog4"
+		grep -aE "^  \[FAIL\]" "$xlog0" "$xlog1" "$xlog2" "$xlog3" "$xlog4" | head -20
 		exit 1
 	fi
 	xms0=$(grep -aoE 'glCopyTexSubImage: [0-9]+' "$xlog0" | head -1 | grep -oE '[0-9]+$')
@@ -896,7 +908,7 @@ if [ -x /root/wildcat/probe/glwccopytex ]; then
 		echo "### GATE FAILED: glwccopytex: the translated copy (${xms0:-?} ms) is not faster than the blitter (${xms1:-?} ms)"
 		exit 1
 	fi
-	grep -a 'glCopyTexSubImage:' "$xlog0" "$xlog1" "$xlog2"
+	grep -aE 'glCopyTex(Sub)?Image:' "$xlog0" "$xlog1" "$xlog2" "$xlog3" "$xlog4"
 	echo "== PASS: copied texels exact; ${xms0} ms per 256x256 copy against ${xms1} ms through the blitter =="
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwccopytex is absent (make probe-deploy)"

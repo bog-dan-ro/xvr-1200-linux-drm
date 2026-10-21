@@ -21,6 +21,7 @@
  *   GLWCCOPYTEX_SIZE (default 256), GLWCCOPYTEX_N (default 50),
  *   GLWCCOPYTEX_ALPHA (default 0: an RGB visual),
  *   GLWCCOPYTEX_PBUFFER (default 0; a pbuffer cannot exceed the scanout)
+ *   GLWCCOPYTEX_NEW (default 0; define the texture with glCopyTexImage2D)
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwccopytex glwccopytex.c -lGL -lX11
@@ -143,8 +144,10 @@ int main(void)
 	const char *p_env = getenv("GLWCCOPYTEX_PBUFFER");
 	const char *s_env = getenv("GLWCCOPYTEX_SIZE");
 	const char *n_env = getenv("GLWCCOPYTEX_N");
+	const char *new_env = getenv("GLWCCOPYTEX_NEW");
 	const int w = s_env ? atoi(s_env) : 256;
 	const int n = n_env ? atoi(n_env) : 50;
+	const int use_new = new_env && atoi(new_env);
 	XSetWindowAttributes swa;
 	Display *dpy;
 	XVisualInfo *vi;
@@ -251,13 +254,26 @@ int main(void)
 	glBindTexture(GL_TEXTURE_2D, tex);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, w, 0, GL_RGBA,
-		     GL_UNSIGNED_BYTE, NULL);
+	if (!use_new)
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, w, 0, GL_RGBA,
+			     GL_UNSIGNED_BYTE, NULL);
 
 	glClearColor(0, 0, 0, 0);
 	glClear(GL_COLOR_BUFFER_BIT);
 	draw_pattern(w);
 	glFinish();
+	if (use_new) {
+		t0 = now_ms();
+		glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, w, w, 0);
+		glFinish();
+		copy_ms = now_ms() - t0;
+		draw_texture(tex, w + 16, draw_w);
+		glFinish();
+		check_copy(w + 16, draw_w);
+		check_texels(tex, w);
+		printf("glCopyTexImage: %.2f ms (%dx%d)\n", copy_ms, w, w);
+		goto report;
+	}
 
 	/* Warm both paths once. */
 	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, w);
@@ -285,6 +301,7 @@ int main(void)
 	printf("draw only        : %.2f ms per iteration\n", base_ms);
 	printf("copy + draw      : %.2f ms per iteration\n", copy_ms);
 	printf("glCopyTexSubImage: %.2f ms (%dx%d)\n", copy_ms - base_ms, w, w);
+report:
 	if (win)
 		glXSwapBuffers(dpy, win);
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
