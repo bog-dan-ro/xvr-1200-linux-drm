@@ -84,6 +84,33 @@ int main(int argc, char **argv)
 			goto out;
 		}
 	}
+	for (unsigned y = 0; y < 4; y++)
+		for (unsigned x = 0; x < 4; x++) {
+			uint8_t *p = src + (y * 4 + x) * 4;
+			p[0] = 20 * x;
+			p[1] = 20 * y;
+			p[2] = 20 * (x + y);
+			p[3] = 200;
+		}
+	if (transfer(fd, &t[0], DRM_WILDCAT_TEX_UPLOAD, src) ||
+	    ioctl(fd, DRM_IOCTL_WILDCAT_MIPMAP, &m) ||
+	    transfer(fd, &t[1], DRM_WILDCAT_TEX_READBACK, dst)) {
+		perror("pattern mipmap");
+		goto out;
+	}
+	for (i = 0; i < 4; i++) {
+		const uint8_t *p = dst + i * 4;
+		const uint8_t want[4] = {
+			10 + 40 * (i & 1), 10 + 40 * (i >> 1),
+			20 + 40 * ((i & 1) + (i >> 1)), 200
+		};
+		printf("mip %u: %u %u %u %u\n", i,
+		       p[0], p[1], p[2], p[3]);
+		if (memcmp(p, want, sizeof(want))) {
+			fprintf(stderr, "box-filter mismatch at texel %u\n", i);
+			goto out;
+		}
+	}
 	memset(src, 0, sizeof(src));
 	if (transfer(fd, &t[2], DRM_WILDCAT_TEX_READBACK, src) ||
 	    memcmp(src, guard, sizeof(guard))) {

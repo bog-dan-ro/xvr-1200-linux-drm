@@ -5516,7 +5516,7 @@ int wc_3d_generate_mipmap(struct wildcat_device *wc, struct drm_file *file,
 		if (!al || al->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
 		    al->target != DRM_WILDCAT_TEX_TARGET_2D || al->depth != 1 ||
 		    al->width != w || al->height != h ||
-		    (i && w == 1 && h == 1)) {
+		    (w == 1 && h == 1 && i + 1 < levels)) {
 			ret = -EINVAL;
 			goto out;
 		}
