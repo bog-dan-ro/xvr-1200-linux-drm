@@ -676,7 +676,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_NGON_FACES |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN |
-					   DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP;
+					   DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP |
+					   DRM_WILDCAT_FEATURE2_MIPMAP_3D;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -2100,13 +2101,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 					}
 				} else if (al->width != wc_mip_extent(tex_width, i) ||
 					   al->height != wc_mip_extent(tex_height, i) ||
-					   al->depth != tex_depth) {
+					   al->depth != (texture_vertex_mode ==
+							 WC_TC_VERTEX_MODE_TARGET_3D ?
+							 wc_mip_extent(tex_depth, i) :
+							 tex_depth)) {
 					/*
 					 * A mip level is exactly half its
 					 * predecessor, floored at one.  Checking
 					 * it is what stops a chain from naming
 					 * unrelated allocations and having the
-					 * sampler read them as levels.
+					 * sampler read them as levels.  A 3D
+					 * level halves its depth too (ABI 1.95):
+					 * __CGValidateTexture@001005f8's
+					 * completeness walk halves all three
+					 * extents for every non-cube target.
 					 */
 					maps_valid = false;
 					break;

@@ -16,6 +16,10 @@
  *     each unit's chain and LOD are its own (C3FillTextureFrame@00026220 builds
  *     one frame per unit, each with its texture's chain).
  *
+ *   - a 3D texture (ABI 1.95): 32x32x32, each level half in all three
+ *     extents, r held at 0.5, quads of 32, 16, 8 and 4 pixels -> levels 0..3
+ *     (__CGValidateTexture@001005f8 halves the depth of every level too).
+ *
  * Every check is exact.  A trilinear row (GL_LINEAR_MIPMAP_LINEAR halfway
  * between two levels) is printed for information only: the engine's LOD
  * arithmetic is not GL's to the last bit.  The census line says how many
@@ -67,6 +71,31 @@ static GLuint make_tex(unsigned size, unsigned chan)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
 			GL_NEAREST_MIPMAP_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	free(texels);
+	return tex;
+}
+
+/* The same for a size^3 3D texture, every level in the red channel. */
+static GLuint make_tex3d(unsigned size)
+{
+	unsigned char *texels = malloc((size_t)size * size * size * 4u);
+	GLuint tex;
+	unsigned level, s, i;
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_3D, tex);
+	for (level = 0, s = size; s; level++, s >>= 1) {
+		for (i = 0; i < s * s * s; i++) {
+			memset(texels + i * 4u, 0xff, 4);
+			texels[i * 4u] = level_value(level);
+		}
+		glTexImage3D(GL_TEXTURE_3D, (GLint)level, GL_RGBA8, (GLsizei)s,
+			     (GLsizei)s, (GLsizei)s, 0, GL_RGBA,
+			     GL_UNSIGNED_BYTE, texels);
+	}
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER,
+			GL_NEAREST_MIPMAP_NEAREST);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	free(texels);
 	return tex;
 }
@@ -185,6 +214,50 @@ static void run_two(GLuint tex0, unsigned size0, GLuint tex1, unsigned size1)
 	glActiveTexture(GL_TEXTURE0);
 }
 
+static void run_3d(GLuint tex)
+{
+	static const unsigned sizes[4] = { 32, 16, 8, 4 };
+	float x = 8.0f;
+	unsigned i, k;
+
+	glActiveTexture(GL_TEXTURE1);
+	glDisable(GL_TEXTURE_2D);
+	glActiveTexture(GL_TEXTURE0);
+	glDisable(GL_TEXTURE_2D);
+	glEnable(GL_TEXTURE_3D);
+	glBindTexture(GL_TEXTURE_3D, tex);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	glClear(GL_COLOR_BUFFER_BIT);
+	for (i = 0; i < 4; i++) {
+		const float w = (float)sizes[i];
+		const float vx[4] = { x, x + w, x + w, x };
+		const float vy[4] = { 8.0f, 8.0f, 8.0f + w, 8.0f + w };
+		const float s[4] = { 0, 1, 1, 0 };
+		const float t[4] = { 0, 0, 1, 1 };
+
+		glBegin(GL_QUADS);
+		for (k = 0; k < 4; k++) {
+			glTexCoord3f(s[k], t[k], 0.5f);
+			glVertex2f(vx[k], vy[k]);
+		}
+		glEnd();
+		x += w + 8.0f;
+	}
+	glFinish();
+	printf("3D, 32x32x32, GL_NEAREST_MIPMAP_NEAREST:\n");
+	for (i = 0, x = 8.0f; i < 4; i++) {
+		const unsigned char want[3] = { level_value(i), 0xff, 0xff };
+		char what[64];
+
+		snprintf(what, sizeof(what), "%2ux%-2u quad -> level %u",
+			 sizes[i], sizes[i], i);
+		check(what, (int)x + (int)sizes[i] / 2, 8 + (int)sizes[i] / 2,
+		      want);
+		x += (float)sizes[i] + 8.0f;
+	}
+	glDisable(GL_TEXTURE_3D);
+}
+
 /* Halfway between levels 1 and 2 of unit 0 and 2 and 3 of unit 1: shown, not
  * checked. */
 static void show_trilinear(GLuint tex0, GLuint tex1)
@@ -224,7 +297,7 @@ int main(void)
 	Window win;
 	const char *renderer;
 	unsigned W, H;
-	GLuint a64, a128, b64, b128;
+	GLuint a64, a128, b64, b128, c32;
 
 	dpy = XOpenDisplay(NULL);
 	if (!dpy) {
@@ -274,6 +347,7 @@ int main(void)
 	a128 = make_tex(128, 0);
 	b64 = make_tex(64, 1);
 	b128 = make_tex(128, 1);
+	c32 = make_tex3d(32);
 
 	run_one(a64);
 	glXSwapBuffers(dpy, win);
@@ -282,6 +356,8 @@ int main(void)
 	run_two(a128, 128, b64, 64);
 	glXSwapBuffers(dpy, win);
 	show_trilinear(a64, b128);
+	glXSwapBuffers(dpy, win);
+	run_3d(c32);
 
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
 			: "== PASS: %d failure(s) ==\n", failures);

@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	94	/* ABI 1.94: a mip chain on each of
+#define DRM_WILDCAT_ABI_MINOR	95	/* ABI 1.95: a mip chain on a 3D
+					 * texture (FEATURE2_MIPMAP_3D).
+					 * 1.94: a mip chain on each of
 					 * two texture units
 					 * (FEATURE2_TWO_UNIT_MIPMAP).
 					 * 1.93: GL_COMBINE texture
@@ -934,6 +936,13 @@
  * docs/11-textures.md section 11.11.5.
  */
 #define DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP		(1ULL << 13)
+/*
+ * ABI 1.95: a 3D CMD_STATE_TEXTURE unit may name a mip chain, each level a 3D
+ * allocation half its predecessor in all three extents, floored at one --
+ * the vendor's own completeness rule (__CGValidateTexture@001005f8).
+ * docs/11-textures.md section 11.8.2.
+ */
+#define DRM_WILDCAT_FEATURE2_MIPMAP_3D			(1ULL << 14)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

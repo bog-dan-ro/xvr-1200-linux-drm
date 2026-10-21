@@ -823,10 +823,10 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwccombine is absent (make probe-deploy)"
 fi
 
-# ABI 1.94 two-unit mip chains.  Each pixel names the level each unit sampled;
-# both arms must be exact, the default arm must bind chains on two units and
-# divert none of those draws, and WILDCAT_TWO_UNIT_MIPMAP=0 must divert them
-# rather than sample level 0.
+# ABI 1.94 two-unit and 1.95 3D mip chains.  Each pixel names the level each
+# unit sampled; both arms must be exact, the default arm must bind chains on
+# two units and divert none of those draws or the 3D ones, and with both chains
+# off the reference arm must divert them rather than sample level 0.
 if [ -x /root/wildcat/probe/glwcmip ]; then
 	echo
 	echo "### glwcmip (X up, a mip chain on each of two units)"
@@ -835,7 +835,7 @@ if [ -x /root/wildcat/probe/glwcmip ]; then
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
 		/root/wildcat/probe/glwcmip >"$mlog0" 2>&1 || true
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
-		WILDCAT_TWO_UNIT_MIPMAP=0 DISPLAY=:1 \
+		WILDCAT_TWO_UNIT_MIPMAP=0 WILDCAT_MIPMAP_3D=0 DISPLAY=:1 \
 		/root/wildcat/probe/glwcmip >"$mlog1" 2>&1 || true
 	if ! grep -aq "^== PASS" "$mlog0" || ! grep -aq "^== PASS" "$mlog1"; then
 		echo "### GATE FAILED: glwcmip -- see $mlog0 and $mlog1"
@@ -844,14 +844,17 @@ if [ -x /root/wildcat/probe/glwcmip ]; then
 	fi
 	mdiv0=$(grep -aoE 'two-unit-mipmap=[0-9]+' "$mlog0" | head -1 | cut -d= -f2)
 	mdiv1=$(grep -aoE 'two-unit-mipmap=[0-9]+' "$mlog1" | head -1 | cut -d= -f2)
+	vdiv0=$(grep -aoE '3d-mipmap=[0-9]+' "$mlog0" | head -1 | cut -d= -f2)
+	vdiv1=$(grep -aoE '3d-mipmap=[0-9]+' "$mlog1" | head -1 | cut -d= -f2)
 	if ! grep -aqE '[1-9][0-9]* two-unit texture binds with a mip chain' "$mlog0" ||
-	   [ "${mdiv0:-0}" -ne 0 ] || [ "${mdiv1:-0}" -eq 0 ]; then
+	   [ "${mdiv0:-0}" -ne 0 ] || [ "${mdiv1:-0}" -eq 0 ] ||
+	   [ "${vdiv0:-0}" -ne 0 ] || [ "${vdiv1:-0}" -eq 0 ]; then
 		echo "### GATE FAILED: glwcmip did not put two chains on the engine"
 		grep -aE 'mip chain|diverted to softpipe' "$mlog0" "$mlog1" || true
 		exit 1
 	fi
 	grep -a 'mip chain' "$mlog0"
-	echo "== PASS: every level exact on one and two units; ${mdiv1:-0} draws diverted without ABI 1.94 =="
+	echo "== PASS: every level exact on one unit, two units and 3D; ${mdiv1:-0} + ${vdiv1:-0} draws diverted without the chains =="
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcmip is absent (make probe-deploy)"
 fi
