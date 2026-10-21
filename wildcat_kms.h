@@ -88,6 +88,7 @@
 #include "wildcat_drm.h"
 #include "wildcat_3d_bootstrap.h"
 #include "wildcat_texcopy_probe.h"
+#include "wildcat_mipmap_probe.h"
 #include "wildcat_zs_write.h"
 #include "wildcat_scanout.h"
 
@@ -1224,6 +1225,9 @@ struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,
 			 u32 address, u32 tex_w, u32 tex_h, u32 src_x,
 			 u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h);
+int wc_3d_generate_mipmap(struct wildcat_device *wc, struct drm_file *file,
+			   u32 width, u32 height, u32 levels,
+			   const u32 *address);
 int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		  struct drm_file *src_owner, struct drm_gem_object *src_obj,
 		  u32 address, u32 tex_w, u32 tex_h,

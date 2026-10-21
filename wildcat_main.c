@@ -5688,6 +5688,25 @@ out:
 	return ret;
 }
 
+static int wildcat_mipmap_ioctl(struct drm_device *dev, void *data,
+				struct drm_file *file)
+{
+	struct drm_wildcat_mipmap *a = data;
+	u32 i;
+
+	if (a->size != sizeof(*a) || a->levels < 2 ||
+	    a->levels > DRM_WILDCAT_MIPMAP_MAX_LEVELS)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(a->reserved); i++)
+		if (a->reserved[i])
+			return -EINVAL;
+	for (i = a->levels; i < ARRAY_SIZE(a->address); i++)
+		if (a->address[i])
+			return -EINVAL;
+	return wc_3d_generate_mipmap(to_wildcat(dev), file, a->width,
+				     a->height, a->levels, a->address);
+}
+
 static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 				struct drm_file *file)
 {
@@ -6864,6 +6883,8 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_CLEAR, wildcat_clear_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_TEXTURE, wildcat_texture_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT_MIPMAP, wildcat_mipmap_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_READBACK, wildcat_readback_ioctl,
 			  DRM_AUTH | DRM_RENDER_ALLOW),

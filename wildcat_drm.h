@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	98	/* ABI 1.98: full-size TEX_READBACK through
+#define DRM_WILDCAT_ABI_MINOR	99	/* ABI 1.99: hardware RGBA8 mipmap generation.
+					 * 1.98: full-size TEX_READBACK through
 					 * chained receive buffers.
 					 * 1.97: TEXCOPY from the caller's
 					 * own target
@@ -2097,6 +2098,24 @@ struct drm_wildcat_texture {
 #define DRM_IOCTL_WILDCAT_TEXTURE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXTURE, \
 		 struct drm_wildcat_texture)
+
+/* ABI 1.99: generate a complete 2D RGBA8 chain from level 0 on the card.
+ * Every address must name the caller's own map with the expected extent.
+ * An unsupported shape returns EINVAL before any engine submission. */
+#define DRM_WILDCAT_MIPMAP_MAX_LEVELS 12
+struct drm_wildcat_mipmap {
+	__u32 size;
+	__u32 width;
+	__u32 height;
+	__u32 levels;
+	__u32 address[DRM_WILDCAT_MIPMAP_MAX_LEVELS];
+	__u32 reserved[4];
+};
+
+#define DRM_WILDCAT_MIPMAP 0x15
+#define DRM_IOCTL_WILDCAT_MIPMAP \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_MIPMAP, \
+		struct drm_wildcat_mipmap)
 
 /*
  * ABI 1.17: master-only framebuffer-memory PM-engine transfer.

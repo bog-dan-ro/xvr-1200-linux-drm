@@ -5471,6 +5471,101 @@ out:
 	return ret;
 }
 
+/* ABI 1.99: a synchronous mipmap writer.  The caller owns dma_mutex; all
+ * addresses were checked against live per-file allocations there.  Keep the
+ * Cougar leaf IRQ masked until the render finish has witnessed opcode 0x57,
+ * just as the engine framebuffer-to-texture copy does. */
+int wc_3d_generate_mipmap(struct wildcat_device *wc, struct drm_file *file,
+			   u32 width, u32 height, u32 levels,
+			   const u32 *address)
+{
+	struct wc_texcopy_emit emit = { .dst = wc->dmabuf };
+	struct wc3d_writer writer = {
+		.emit_word = wc_texcopy_emit_le,
+		.opaque = &emit,
+		.capacity = WC_DMABUF_SIZE / sizeof(__le32),
+	};
+	struct wc_tex_alloc *al;
+	unsigned long flags;
+	bool newly_wedged;
+	u32 w = width, h = height, i;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY ||
+	    wc->num_cougars != 2)
+		return -EOPNOTSUPP;
+	if (!address || levels < 2 || levels > DRM_WILDCAT_MIPMAP_MAX_LEVELS ||
+	    !wc3d_tex_is_pot(width) || !wc3d_tex_is_pot(height) ||
+	    width > 2048 || height > 2048)
+		return -EINVAL;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < levels; i++) {
+		al = wc_tex_find(wc, file, address[i]);
+		if (!al || al->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
+		    al->target != DRM_WILDCAT_TEX_TARGET_2D || al->depth != 1 ||
+		    al->width != w || al->height != h ||
+		    (i && w == 1 && h == 1)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		w = max(w >> 1, 1u);
+		h = max(h >> 1, 1u);
+	}
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out;
+	ret = wc3d_build_mipmap_probe(&writer, width, height, levels, address);
+	if (ret || writer.count != emit.index) {
+		ret = -EINVAL;
+		goto out;
+	}
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		ret = -EIO;
+		goto out;
+	}
+	wc->texcopy_irq_masked = true;
+	wc->texcopy_masked_at = ktime_get();
+	wc_intr_rearm(wc);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+				  emit.index * sizeof(__le32), WC_TBUS_FIFO, 0);
+	if (!ret)
+		ret = wc_3d_render_finish_locked(wc);
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_texcopy_irq_unmask_locked(wc, &newly_wedged)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc_engine_wedge_finish(wc, "deferred Cougar mipmap update",
+				       newly_wedged);
+		ret = -EIO;
+		goto out;
+	}
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+out:
+	wc_dma_unlock(wc);
+	return ret;
+}
+
 /*
  * The copy as a RING job, chained behind the producer's draws exactly as CLEAR
  * and DRAW are -- and so behind an asynchronous swap's held FILL, without
