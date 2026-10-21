@@ -599,10 +599,10 @@ def copy_words(
         0 if display else target["pixel_pitch_base"],
         0 if display else target["pixel_pitch_base"],
         0x33F01300 | direction,
-        # The viewport origin already places the destination; adding the
-        # extent shifts reverse walks by precisely that extent on silicon.
-        f32(2048.0),
-        f32(2048.0),
+        # Direct offscreen COPY measurements bracketed the reverse-walk
+        # destination between 2048 and 2048+extent, at half the extent.
+        f32(2048.0 + width / 2 if direction & 0x1 else 2048.0),
+        f32(2048.0 + height / 2 if direction & 0x2 else 2048.0),
         (height << 16) | width,
         sx | (sy << 16),
         # the viewport-origin restore (-0.5 * 2048 both axes)
