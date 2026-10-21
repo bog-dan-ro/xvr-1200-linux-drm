@@ -320,7 +320,7 @@ test: test-host test-deploy
 #
 #   make probe-deploy                    just the default list
 #   make probe-deploy PROBES="wcclear"    one probe
-PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold wczswrite
+PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold wczswrite wc3dmipmap
 # Probes that are real GL clients, so they link EGL/GL and cannot share the
 # plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
 # two-unit path through the state tracker, its compiled fragment program and the
@@ -382,7 +382,7 @@ GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcscene glwcoffdepth \
 	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat glwcoffset \
-	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex
+	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \

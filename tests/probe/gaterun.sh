@@ -865,6 +865,37 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcmip is absent (make probe-deploy)"
 fi
 
+# ABI 1.99: prove that GL actually submits 0x57 rather than passing only by
+# taking st_generate_mipmap's software fallback.  The direct probe checks a
+# neighbouring allocation, and both GL arms check every generated texel.
+if [ -x /root/wildcat/probe/wc3dmipmap ] &&
+   [ -x /root/wildcat/probe/glwcmipmapgen ]; then
+	echo
+	echo "### mipmap generation (X up, hardware and CPU reference)"
+	mg_direct=/tmp/gate_wc3dmipmap_$TAG.log
+	mg_native=/tmp/gate_glwcmipmapgen_native_$TAG.log
+	mg_cpu=/tmp/gate_glwcmipmapgen_cpu_$TAG.log
+	mg_trace=/tmp/gate_glwcmipmapgen_native_$TAG.strace
+	sync
+	/root/wildcat/probe/wc3dmipmap /dev/dri/renderD128 >"$mg_direct" 2>&1 || true
+	strace -f -e ioctl -o "$mg_trace" /root/wildcat/bench/mesa-run.sh \
+		env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwcmipmapgen >"$mg_native" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=0 DISPLAY=:1 \
+		/root/wildcat/probe/glwcmipmapgen >"$mg_cpu" 2>&1 || true
+	if ! grep -aq '^PASS: 4x4 RGBA8' "$mg_direct" ||
+	   ! grep -aq '^PASS: 0 mismatches' "$mg_native" ||
+	   ! grep -aq '^PASS: 0 mismatches' "$mg_cpu" ||
+	   ! grep -aqE '_IOC\(_IOC_WRITE, 0x64, 0x55, 0x50\).* = 0$' "$mg_trace"; then
+		echo "### GATE FAILED: hardware mipmap -- see $mg_direct $mg_native $mg_cpu $mg_trace"
+		cat "$mg_direct" "$mg_native" "$mg_cpu"
+		exit 1
+	fi
+	echo "== PASS: opcode 0x57 reached GL, all mip texels exact, neighbour intact =="
+else
+	echo "### GATE SKIPPED: mipmap probes absent (make probe-deploy)"
+fi
+
 # glCopyTex[Sub]Image: the copied texels must be the framebuffer's in both
 # visual arms. The unscaled colour copy by format translation must beat
 # softpipe's blitter (WILDCAT_COPY_TRANSLATE=0).
