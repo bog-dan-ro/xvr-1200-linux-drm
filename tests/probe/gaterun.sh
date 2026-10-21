@@ -787,10 +787,11 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwctexfmt is absent (make probe-deploy)"
 fi
 
-# ABI 1.93 GL_COMBINE.  Every combiner function, source, operand and scale
-# must be GL-exact natively and on the CPU reference arm, the default arm must
-# read programs as GL_COMBINE and divert fewer draws than the reference, and
-# the reference arm must read none.
+# ABI 1.93 GL_COMBINE.  Every combiner function, source, operand and scale,
+# alone and as unit 1 beside a fixed unit 0, must be GL-exact natively and on
+# the CPU reference arm, the default arm must read single- and two-unit
+# programs and divert fewer draws than the reference, and the reference arm
+# must read none.
 if [ -x /root/wildcat/probe/glwccombine ]; then
 	echo
 	echo "### glwccombine (X up, GL_COMBINE on the engine)"
@@ -809,6 +810,7 @@ if [ -x /root/wildcat/probe/glwccombine ]; then
 	cdiv0=$(grep -aoE 'texture-program=[0-9]+' "$clog0" | head -1 | cut -d= -f2)
 	cdiv1=$(grep -aoE 'texture-program=[0-9]+' "$clog1" | head -1 | cut -d= -f2)
 	if ! grep -aqE '[1-9][0-9]* fragment programs read as GL_COMBINE' "$clog0" ||
+	   ! grep -aqE '[1-9][0-9]* two-unit programs read by what they compute' "$clog0" ||
 	   grep -aq 'read as GL_COMBINE' "$clog1" ||
 	   [ "${cdiv0:-0}" -ge "${cdiv1:-0}" ]; then
 		echo "### GATE FAILED: glwccombine did not run GL_COMBINE on the engine"
