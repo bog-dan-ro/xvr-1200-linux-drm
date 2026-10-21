@@ -599,8 +599,10 @@ def copy_words(
         0 if display else target["pixel_pitch_base"],
         0 if display else target["pixel_pitch_base"],
         0x33F01300 | direction,
-        f32(2048.0 + width if direction & 0x1 else 2048.0),
-        f32(2048.0 + height if direction & 0x2 else 2048.0),
+        # The viewport origin already places the destination; adding the
+        # extent shifts reverse walks by precisely that extent on silicon.
+        f32(2048.0),
+        f32(2048.0),
         (height << 16) | width,
         sx | (sy << 16),
         # the viewport-origin restore (-0.5 * 2048 both axes)

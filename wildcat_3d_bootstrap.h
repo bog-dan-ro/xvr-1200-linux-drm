@@ -2499,10 +2499,12 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	    wc3d_put(writer, dst_base) ||
 	    wc3d_put(writer, src_base) ||
 	    wc3d_put(writer, 0x33f01300u | dir) ||
-	    wc3d_put(writer, wc3d_f32_bits_uint((dir & 0x1u) ?
-						2048u + width : 2048u)) ||
-	    wc3d_put(writer, wc3d_f32_bits_uint((dir & 0x2u) ?
-						2048u + height : 2048u)) ||
+	    /* The viewport origin already positions the destination.  Adding
+	     * width/height for reverse walks shifts the write by exactly those
+	     * dimensions on this board (direct COPY ioctl, offscreen target).
+	     * Direction bits and source anchors alone select the safe walk. */
+	    wc3d_put(writer, wc3d_f32_bits_uint(2048u)) ||
+	    wc3d_put(writer, wc3d_f32_bits_uint(2048u)) ||
 	    wc3d_put(writer, (height << 16) | width) ||
 	    wc3d_put(writer, sx | (sy << 16)) ||
 	    /* Restore the viewport origin the copy repositioned: the ordinary
