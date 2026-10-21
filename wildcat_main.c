@@ -677,7 +677,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP |
-					   DRM_WILDCAT_FEATURE2_MIPMAP_3D;
+					   DRM_WILDCAT_FEATURE2_MIPMAP_3D |
+					   DRM_WILDCAT_FEATURE2_LOD_BIAS;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -1546,6 +1547,9 @@ static u32 wc_mip_extent(u32 base, u32 level)
  * the vendor produces.  The register cannot point the engine at memory in any
  * case -- the addresses above are what this function exists to police.
  */
+/* The target-mode register's LOD-bias field, bits [23:15] (ABI 1.96). */
+#define WC_TEX_MODE_LOD_BIAS_MASK	0x00ff8000u
+
 static bool wc_tex_lod_clamp_valid(u32 word)
 {
 	s16 max_lod = (s16)(word >> 16);
@@ -1968,9 +1972,16 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * level slots.  That is why the nibble is compared against
 			 * the address count below rather than required to be zero.
 			 */
+			/*
+			 * ABI 1.96: bits [23:15] are the LOD bias, a signed
+			 * S4.4 (__CG3ComputeLODBias@000f7082 builds
+			 * dwLodBiasControlBits there and __CGValidateTexturing
+			 * ORs it into this register beside dwTargetModeWord).
+			 * Any value is a bias; none names memory.
+			 */
 			mode_word = wc_cmd_word(cmd, off + 17);
 			last_level = (mode_word >> 4) & 0xfu;
-			top = mode_word & ~0xff0u;
+			top = mode_word & ~(0xff0u | WC_TEX_MODE_LOD_BIAS_MASK);
 			switch (top) {
 			case 0x20001000:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
@@ -2259,7 +2270,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 */
 				if (wc_cmd_word(cmd, g) != WC_CG_LOAD_ROUTING_COUGAR(1) ||
 				    wc_cmd_word(cmd, g + 1) != WC_CG_TEX_SAMPLER_GROUP ||
-				    (mode1 & ~0xff0u) != 0x20001000 ||
+				    (mode1 & ~(0xff0u | WC_TEX_MODE_LOD_BIAS_MASK)) !=
+					    0x20001000 ||
 				    ((mode1 >> 4) & 0xfu) != addr_words1 - 1u ||
 				    !wc_tex_lod_clamp_valid(wc_cmd_word(cmd, g + 4)) ||
 				    wc_cmd_word(cmd, g + 5) != 0x00000000 ||

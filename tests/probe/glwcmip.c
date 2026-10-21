@@ -20,6 +20,12 @@
  *     extents, r held at 0.5, quads of 32, 16, 8 and 4 pixels -> levels 0..3
  *     (__CGValidateTexture@001005f8 halves the depth of every level too).
  *
+ *   - the LOD bias (ABI 1.96, GL_TEXTURE_LOD_BIAS_EXT per unit): a 64x64
+ *     texture, quads whose own LOD is 1, 2 and 3, biases of +-1, +2, +-0.75
+ *     and -2.25 moving the level GL picks; and two units at the same LOD
+ *     with opposite biases.  The vendor packs the bias as an S4.4 into the
+ *     target-mode word (__CG3ComputeLODBias@000f7082).
+ *
  * Every check is exact.  A trilinear row (GL_LINEAR_MIPMAP_LINEAR halfway
  * between two levels) is printed for information only: the engine's LOD
  * arithmetic is not GL's to the last bit.  The census line says how many
@@ -258,6 +264,84 @@ static void run_3d(GLuint tex)
 	glDisable(GL_TEXTURE_3D);
 }
 
+static void set_bias(GLenum unit, float bias)
+{
+	glActiveTexture(unit);
+	glTexEnvf(GL_TEXTURE_FILTER_CONTROL_EXT, GL_TEXTURE_LOD_BIAS_EXT, bias);
+}
+
+/* GL 1.3 table 3.17's NEAREST_MIPMAP_NEAREST level for lambda > 0. */
+static unsigned nearest_level(float lambda)
+{
+	return lambda <= 0.5f ? 0u : (unsigned)ceilf(lambda + 0.5f) - 1u;
+}
+
+static void run_bias(GLuint a64, GLuint b64)
+{
+	static const struct {
+		unsigned size;
+		float bias;
+	} cases[6] = {
+		{ 32, 1.0f }, { 32, -1.0f }, { 16, 2.0f },
+		{ 32, 0.75f }, { 32, -0.75f }, { 8, -2.25f },
+	};
+	float x = 8.0f;
+	unsigned i;
+
+	glActiveTexture(GL_TEXTURE1);
+	glDisable(GL_TEXTURE_2D);
+	glActiveTexture(GL_TEXTURE0);
+	glEnable(GL_TEXTURE_2D);
+	glBindTexture(GL_TEXTURE_2D, a64);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	glClear(GL_COLOR_BUFFER_BIT);
+	for (i = 0; i < 6; i++) {
+		set_bias(GL_TEXTURE0, cases[i].bias);
+		quad(x, 8.0f, (float)cases[i].size, 1.0f, 1);
+		x += (float)cases[i].size + 8.0f;
+	}
+	glFinish();
+	printf("LOD bias, one unit, 64x64:\n");
+	for (i = 0, x = 8.0f; i < 6; i++) {
+		const float lambda = log2f(64.0f / (float)cases[i].size) +
+				     cases[i].bias;
+		const unsigned level = nearest_level(lambda);
+		const unsigned char want[3] = { level_value(level), 0xff, 0xff };
+		char what[80];
+
+		snprintf(what, sizeof(what),
+			 "%2ux%-2u quad, bias %+.2f -> level %u", cases[i].size,
+			 cases[i].size, cases[i].bias, level);
+		check(what, (int)x + (int)cases[i].size / 2,
+		      8 + (int)cases[i].size / 2, want);
+		x += (float)cases[i].size + 8.0f;
+	}
+	set_bias(GL_TEXTURE0, 0.0f);
+
+	/* Two units at the same LOD, opposite biases. */
+	glActiveTexture(GL_TEXTURE1);
+	glEnable(GL_TEXTURE_2D);
+	glBindTexture(GL_TEXTURE_2D, b64);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	set_bias(GL_TEXTURE0, 1.0f);
+	set_bias(GL_TEXTURE1, -1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	quad(8.0f, 8.0f, 32.0f, 1.0f, 2);
+	glFinish();
+	{
+		const unsigned char want[3] = {
+			level_value(2), level_value(0), 0xff,
+		};
+
+		printf("LOD bias, two units:\n");
+		check("32x32 quad, unit 0 bias +1 -> level 2, unit 1 bias -1 -> level 0",
+		      24, 24, want);
+	}
+	set_bias(GL_TEXTURE1, 0.0f);
+	glDisable(GL_TEXTURE_2D);
+	set_bias(GL_TEXTURE0, 0.0f);
+}
+
 /* Halfway between levels 1 and 2 of unit 0 and 2 and 3 of unit 1: shown, not
  * checked. */
 static void show_trilinear(GLuint tex0, GLuint tex1)
@@ -358,6 +442,8 @@ int main(void)
 	show_trilinear(a64, b128);
 	glXSwapBuffers(dpy, win);
 	run_3d(c32);
+	glXSwapBuffers(dpy, win);
+	run_bias(a64, b64);
 
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
 			: "== PASS: %d failure(s) ==\n", failures);

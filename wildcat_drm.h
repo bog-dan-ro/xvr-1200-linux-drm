@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	95	/* ABI 1.95: a mip chain on a 3D
+#define DRM_WILDCAT_ABI_MINOR	96	/* ABI 1.96: the LOD bias in the
+					 * target-mode word
+					 * (FEATURE2_LOD_BIAS).
+					 * 1.95: a mip chain on a 3D
 					 * texture (FEATURE2_MIPMAP_3D).
 					 * 1.94: a mip chain on each of
 					 * two texture units
@@ -943,6 +946,13 @@
  * docs/11-textures.md section 11.8.2.
  */
 #define DRM_WILDCAT_FEATURE2_MIPMAP_3D			(1ULL << 14)
+/*
+ * ABI 1.96: a CMD_STATE_TEXTURE unit's target-mode word may carry the LOD bias
+ * in bits [23:15], a signed S4.4 (GL_TEXTURE_LOD_BIAS_EXT clamped to
+ * +-15.9375 and truncated toward zero, __CG3ComputeLODBias@000f7082).
+ * docs/11-textures.md section 11.8.5.
+ */
+#define DRM_WILDCAT_FEATURE2_LOD_BIAS			(1ULL << 15)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

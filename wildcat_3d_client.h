@@ -1199,6 +1199,12 @@ struct wc3c_texture_state {
 	float min_lod;
 	float max_lod;
 	/*
+	 * ABI 1.96: GL_TEXTURE_LOD_BIAS_EXT (the unit's and the object's, as
+	 * the state tracker sums them), packed by wc3c_tex_lod_bias_bits into
+	 * the target-mode word.  Zero adds no bits.
+	 */
+	float lod_bias;
+	/*
 	 * ABI 1.50: texture-coordinate generation on the geometry engine, unit 0
 	 * only.  `texgen_codes` packs the four per-coordinate function codes for
 	 * registers 110..113 (S in bits [7:0] .. Q in bits [31:24]), each
@@ -1301,6 +1307,27 @@ static inline uint32_t wc3c_tex_lod_fixed(float lod)
 	if (lod > 31.0f)
 		return 0x7c00u;
 	return (uint32_t)(int32_t)(lod * 1024.0f + (lod < 0.0f ? -0.5f : 0.5f));
+}
+
+/*
+ * The LOD bias field of the target-mode word, exactly as __CG3ComputeLODBias
+ * @000f7082 builds dwLodBiasControlBits: the bias clamped to +-15.9375, times
+ * 16 truncated toward zero, as a signed nine-bit S4.4 in bits [23:15].
+ * __CGAddUsingTextureFrame@00101da6 ORs it into setupControl beside
+ * dwTargetModeWord.  NaN contributes nothing.
+ */
+static inline uint32_t wc3c_tex_lod_bias_bits(float bias)
+{
+	int sixteenths;
+
+	if (!(bias == bias))
+		return 0;
+	if (bias > 15.9375f)
+		bias = 15.9375f;
+	if (bias < -15.9375f)
+		bias = -15.9375f;
+	sixteenths = (int)(bias * 16.0f);	/* C truncates toward zero */
+	return ((uint32_t)sixteenths & 0x1ffu) << 15;
 }
 
 static inline uint32_t wc3c_tex_lod_clamp(float min_lod, float max_lod)
@@ -3575,7 +3602,8 @@ wc3c_emit_texture_state_units(
 	target_mode = wc3c_tex_target_mode(tex->target) |
 		      wc3c_tex_min_filter_bits(tex->min_filter) |
 		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
-		      ((tex->levels > 1u ? tex->levels - 1u : 0u) << 4);
+		      ((tex->levels > 1u ? tex->levels - 1u : 0u) << 4) |
+		      wc3c_tex_lod_bias_bits(tex->lod_bias);
 	if (!wc3c_tex_unit_env_words(tex, 0, units, &combine, &rgb_operand,
 				     &alpha_operand)) {
 		s->failed = 1;
@@ -3616,7 +3644,8 @@ wc3c_emit_texture_state_units(
 		target_mode1 = wc3c_tex_target_mode(WC3C_TEX_TARGET_2D) |
 			wc3c_tex_min_filter_bits(tex1->min_filter) |
 			(tex1->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
-			((levels1 - 1u) << 4);
+			((levels1 - 1u) << 4) |
+			wc3c_tex_lod_bias_bits(tex1->lod_bias);
 	}
 
 	geometry_mode = wc3c_geometry_mode(frag && frag->depth_test,

@@ -877,6 +877,19 @@ int main(void)
 						      NULL);
 			check(stream.failed,
 			      "an address past unit 1's level count is refused");
+			/*
+			 * ABI 1.96: the LOD bias in bits [23:15] of each unit's
+			 * target-mode word, S4.4 truncated toward zero
+			 * (__CG3ComputeLODBias@000f7082).
+			 */
+			check(wc3c_tex_lod_bias_bits(0.0f) == 0 &&
+			      wc3c_tex_lod_bias_bits(1.0f) == 0x10u << 15 &&
+			      wc3c_tex_lod_bias_bits(-1.0f) == 0x1f0u << 15 &&
+			      wc3c_tex_lod_bias_bits(0.99f) == 0x0fu << 15 &&
+			      wc3c_tex_lod_bias_bits(-0.99f) == 0x1f1u << 15 &&
+			      wc3c_tex_lod_bias_bits(100.0f) == 0xffu << 15 &&
+			      wc3c_tex_lod_bias_bits(-100.0f) == 0x101u << 15,
+			      "the LOD bias is a truncated, clamped S4.4 at bits 23:15");
 			/* The checks below read the single-level stream. */
 			stream.count = 0;
 			stream.entry_count = 0;
