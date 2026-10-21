@@ -865,6 +865,36 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcmip is absent (make probe-deploy)"
 fi
 
+# glCopyTexSubImage: the copied texels must be the framebuffer's in both
+# arms, and the unscaled colour copy by format translation must beat
+# softpipe's blitter (WILDCAT_COPY_TRANSLATE=0).
+if [ -x /root/wildcat/probe/glwccopytex ]; then
+	echo
+	echo "### glwccopytex (X up, glCopyTexSubImage)"
+	xlog0=/tmp/gate_glwccopytex_native_$TAG.log
+	xlog1=/tmp/gate_glwccopytex_blitter_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwccopytex >"$xlog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		WILDCAT_COPY_TRANSLATE=0 GLWCCOPYTEX_N=10 DISPLAY=:1 \
+		/root/wildcat/probe/glwccopytex >"$xlog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$xlog0" || ! grep -aq "^== PASS" "$xlog1"; then
+		echo "### GATE FAILED: glwccopytex -- see $xlog0 and $xlog1"
+		grep -aE "^  \[FAIL\]" "$xlog0" "$xlog1" | head -20
+		exit 1
+	fi
+	xms0=$(grep -aoE 'glCopyTexSubImage: [0-9]+' "$xlog0" | head -1 | grep -oE '[0-9]+$')
+	xms1=$(grep -aoE 'glCopyTexSubImage: [0-9]+' "$xlog1" | head -1 | grep -oE '[0-9]+$')
+	if [ "${xms0:-999999}" -ge "${xms1:-0}" ]; then
+		echo "### GATE FAILED: glwccopytex: the translated copy (${xms0:-?} ms) is not faster than the blitter (${xms1:-?} ms)"
+		exit 1
+	fi
+	grep -a 'glCopyTexSubImage:' "$xlog0" "$xlog1"
+	echo "== PASS: copied texels exact; ${xms0} ms per 256x256 copy against ${xms1} ms through the blitter =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwccopytex is absent (make probe-deploy)"
+fi
+
 # The vertex arrays and draw calls hardware T&L used to refuse or DROP: byte,
 # short, int and double arrays, vec4 positions, multi-draws (immediate mode's
 # glBegin groups too, and a fogged one, which lost its fog on the draw
