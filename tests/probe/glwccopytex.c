@@ -4,15 +4,23 @@
  * the copied texels the framebuffer's?
  *
  * The vendor copies framebuffer to texture on the engine (__TCCopyTexels
- * @0016cc1a, ICDCopyTexels@0001ee41); this stack reads the framebuffer back,
- * blits in softpipe and uploads the texture again (docs/11-textures.md
- * section 11.14.3).  The probe draws a 4-colour pattern into a W x W corner,
+ * @0016cc1a, ICDCopyTexels@0001ee41). This stack copies directly into a
+ * resident texture from an alpha visual, and translates on the CPU from an
+ * RGB visual (docs/11-textures.md section 11.14.3). The probe draws a
+ * 4-colour pattern into a W x W corner,
  * then, N times: copies it into a W x W texture and draws the texture beside
  * it, glFinish after each.  The same loop without the copy is the baseline;
- * the difference is the copy.  The copied quad's texels are checked against
- * the pattern each run.
+ * the difference is the copy.  The drawn quad is sampled after each loop,
+ * then every glGetTexImage texel must match the pattern with
+ * alpha 1.0: a copy the engine made into a resident texture is only in
+ * texture memory until the driver reads it back (ABI 1.97).  The engine copy
+ * runs only from a framebuffer that stores alpha (GLWCCOPYTEX_ALPHA=1 asks
+ * for one); without, the copy is the CPU's, and GL's alpha of 1.0 is the
+ * driver's to supply.
  *
- *   GLWCCOPYTEX_SIZE (default 256), GLWCCOPYTEX_N (default 50)
+ *   GLWCCOPYTEX_SIZE (default 256), GLWCCOPYTEX_N (default 50),
+ *   GLWCCOPYTEX_ALPHA (default 0: an RGB visual),
+ *   GLWCCOPYTEX_PBUFFER (default 0; a pbuffer cannot exceed the scanout)
  *
  * Build and run on the blade (X must be UP):
  *   gcc -O2 -Wall -Wextra -std=c99 -o glwccopytex glwccopytex.c -lGL -lX11
@@ -75,6 +83,37 @@ static void draw_texture(GLuint tex, int x0, int w)
 	glDisable(GL_TEXTURE_2D);
 }
 
+/* The texture's own texels: row 0 is the copy's bottom row. */
+static void check_texels(GLuint tex, int w)
+{
+	unsigned char *texels = malloc((size_t)w * w * 4);
+	int x, y;
+
+	if (!texels) {
+		fprintf(stderr, "cannot allocate texture read-back buffer\n");
+		failures++;
+		return;
+	}
+
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+	for (y = 0; y < w; y++)
+		for (x = 0; x < w; x++) {
+			const unsigned q = (x >= w / 2) + 2 * (y >= w / 2);
+			const unsigned char *t = texels + ((size_t)y * w + x) * 4;
+
+			if (memcmp(t, quadrant[q], 3) || t[3] != 0xff) {
+				failures++;
+				printf("  [FAIL] glGetTexImage texel %d,%d: %02x %02x %02x %02x, want %02x %02x %02x ff\n",
+				       x, y, t[0], t[1], t[2], t[3],
+				       quadrant[q][0], quadrant[q][1], quadrant[q][2]);
+				goto done;
+			}
+		}
+done:
+	free(texels);
+}
+
 static void check_copy(int x0, int w)
 {
 	unsigned q;
@@ -98,8 +137,10 @@ int main(void)
 {
 	static int attribs[] = {
 		GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8,
-		GLX_BLUE_SIZE, 8, None
+		GLX_BLUE_SIZE, 8, None, 0, None
 	};
+	const char *a_env = getenv("GLWCCOPYTEX_ALPHA");
+	const char *p_env = getenv("GLWCCOPYTEX_PBUFFER");
 	const char *s_env = getenv("GLWCCOPYTEX_SIZE");
 	const char *n_env = getenv("GLWCCOPYTEX_N");
 	const int w = s_env ? atoi(s_env) : 256;
@@ -107,37 +148,92 @@ int main(void)
 	XSetWindowAttributes swa;
 	Display *dpy;
 	XVisualInfo *vi;
+	GLXFBConfig *configs;
 	GLXContext ctx;
-	Window win;
+	GLXPbuffer pbuffer = 0;
+	Window win = 0;
 	const char *renderer;
 	unsigned W, H;
+	int use_pbuffer, draw_w, count;
 	GLuint tex;
 	double t0, base_ms, copy_ms;
 	int i;
 
+	if (a_env && atoi(a_env)) {
+		attribs[8] = GLX_ALPHA_SIZE;
+		attribs[9] = 8;
+	}
 	dpy = XOpenDisplay(NULL);
 	if (!dpy)
 		return 1;
 	W = (unsigned)DisplayWidth(dpy, DefaultScreen(dpy));
 	H = (unsigned)DisplayHeight(dpy, DefaultScreen(dpy));
-	vi = glXChooseVisual(dpy, DefaultScreen(dpy), attribs);
-	if (!vi)
+	if (w <= 0 || w > 2048 || n <= 0)
 		return 1;
-	ctx = glXCreateContext(dpy, vi, NULL, True);
-	memset(&swa, 0, sizeof(swa));
-	swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen),
-				       vi->visual, AllocNone);
-	win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 0, 0, W, H, 0,
-			    vi->depth, InputOutput, vi->visual, CWColormap,
-			    &swa);
-	XStoreName(dpy, win, "glwccopytex");
-	XMapWindow(dpy, win);
-	XSync(dpy, False);
-	if (!ctx || !glXMakeCurrent(dpy, win, ctx))
+	use_pbuffer = p_env && atoi(p_env);
+	if (w > (int)H || w + 80 > (int)W) {
+		fprintf(stderr, "copy %dx%d needs a scanout at least %dx%d; "
+			"offscreen targets cannot exceed it\n", w, w, w + 80, w);
 		return 1;
+	}
+	vi = NULL;
+	if (use_pbuffer) {
+		int fb_attribs[] = {
+			GLX_DRAWABLE_TYPE, GLX_PBUFFER_BIT,
+			GLX_RENDER_TYPE, GLX_RGBA_BIT,
+			GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8,
+			GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE,
+			a_env && atoi(a_env) ? 8 : 0,
+			GLX_DOUBLEBUFFER, False, None
+		};
+		int pb_attribs[] = {
+			GLX_PBUFFER_WIDTH, w + 80,
+			GLX_PBUFFER_HEIGHT, w,
+			None
+		};
+
+		configs = glXChooseFBConfig(dpy, DefaultScreen(dpy),
+					    fb_attribs, &count);
+		if (!configs || !count)
+			return 1;
+		ctx = glXCreateNewContext(dpy, configs[0], GLX_RGBA_TYPE,
+					  NULL, True);
+		pbuffer = glXCreatePbuffer(dpy, configs[0], pb_attribs);
+		XFree(configs);
+		if (!ctx || !pbuffer ||
+		    !glXMakeContextCurrent(dpy, pbuffer, pbuffer, ctx))
+			return 1;
+		W = (unsigned)w + 80;
+		H = (unsigned)w;
+	} else {
+		vi = glXChooseVisual(dpy, DefaultScreen(dpy), attribs);
+		if (!vi)
+			return 1;
+		ctx = glXCreateContext(dpy, vi, NULL, True);
+		memset(&swa, 0, sizeof(swa));
+		swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen),
+					       vi->visual, AllocNone);
+		win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 0, 0,
+				    W, H, 0, vi->depth, InputOutput,
+				    vi->visual, CWColormap, &swa);
+		XStoreName(dpy, win, "glwccopytex");
+		XMapWindow(dpy, win);
+		XSync(dpy, False);
+		if (!ctx || !glXMakeCurrent(dpy, win, ctx))
+			return 1;
+	}
+	draw_w = use_pbuffer ? 64 :
+			(w < (int)W - w - 16 ? w : (int)W - w - 16);
 	renderer = (const char *)glGetString(GL_RENDERER);
-	printf("GL_RENDERER: %s\nwindow     : %ux%u, copy %dx%d, %d iterations\n",
-	       renderer ? renderer : "(null)", W, H, w, w, n);
+	{
+		GLint alpha_bits = 0;
+
+		glGetIntegerv(GL_ALPHA_BITS, &alpha_bits);
+		printf("GL_RENDERER: %s\n%s: %ux%u, %d alpha bits, copy %dx%d, %d iterations\n",
+		       renderer ? renderer : "(null)",
+		       use_pbuffer ? "pbuffer" : "window ", W, H,
+		       alpha_bits, w, w, n);
+	}
 	if (!renderer || !strstr(renderer, "native draw submission")) {
 		printf("== FAIL: not the native path ==\n");
 		return 1;
@@ -165,13 +261,13 @@ int main(void)
 
 	/* Warm both paths once. */
 	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, w);
-	draw_texture(tex, w + 16, w);
+	draw_texture(tex, w + 16, draw_w);
 	glFinish();
-	check_copy(w + 16, w);
+	check_copy(w + 16, draw_w);
 
 	t0 = now_ms();
 	for (i = 0; i < n; i++) {
-		draw_texture(tex, w + 16, w);
+		draw_texture(tex, w + 16, draw_w);
 		glFinish();
 	}
 	base_ms = (now_ms() - t0) / n;
@@ -179,22 +275,28 @@ int main(void)
 	t0 = now_ms();
 	for (i = 0; i < n; i++) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, w);
-		draw_texture(tex, w + 16, w);
+		draw_texture(tex, w + 16, draw_w);
 		glFinish();
 	}
 	copy_ms = (now_ms() - t0) / n;
-	check_copy(w + 16, w);
+	check_copy(w + 16, draw_w);
+	check_texels(tex, w);
 
 	printf("draw only        : %.2f ms per iteration\n", base_ms);
 	printf("copy + draw      : %.2f ms per iteration\n", copy_ms);
 	printf("glCopyTexSubImage: %.2f ms (%dx%d)\n", copy_ms - base_ms, w, w);
-	glXSwapBuffers(dpy, win);
+	if (win)
+		glXSwapBuffers(dpy, win);
 	printf(failures ? "== FAIL: %d failure(s) ==\n"
 			: "== PASS: %d failure(s) ==\n", failures);
-	glXMakeCurrent(dpy, None, NULL);
+	glXMakeContextCurrent(dpy, None, None, NULL);
 	glXDestroyContext(dpy, ctx);
-	XDestroyWindow(dpy, win);
-	XFree(vi);
+	if (win)
+		XDestroyWindow(dpy, win);
+	if (pbuffer)
+		glXDestroyPbuffer(dpy, pbuffer);
+	if (vi)
+		XFree(vi);
 	XCloseDisplay(dpy);
 	return failures ? 1 : 0;
 }

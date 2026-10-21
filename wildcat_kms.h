@@ -145,15 +145,12 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
  */
 #define WC_DMABUF_SIZE	SZ_2M
 
-/* Largest texel payload ONE DMA kick can carry: the bounce minus its 0x100
- * command header and the 0x200 close-block tail.  A TEX_READBACK is exactly
- * this, because the device-to-host descriptor lands in the bounce in one go
- * (C3SaveMap@000266db issues a single transfer of the whole map).  A TEX_UPLOAD
- * streams a larger map as several segments instead -- see
- * wc3d_build_texture_upload() for the vendor's split -- so its ceiling is the
- * hardware's, below. */
+/* Largest texel payload in the shared DMA bounce, after its command header
+ * and close block.  Larger TEX_READBACK maps use a chain of bounded coherent
+ * receive buffers; the 0x42 command itself still saves the whole map.
+ * TEX_UPLOAD streams larger maps as PassThrough segments. */
 #define WC_TEX_CHUNK_TEXEL_BYTES	(WC_DMABUF_SIZE - 0x100 - 0x200)
-#define WC_TEX_MAX_READBACK_BYTES	WC_TEX_CHUNK_TEXEL_BYTES
+#define WC_TEX_MAX_READBACK_BYTES	WC_TEX_MAX_TEXEL_BYTES
 /*
  * Largest texel payload a TEX_UPLOAD can carry, and what
  * drm_wildcat_get_info.max_texture_bytes reports: the sampler's configuration
@@ -1222,6 +1219,11 @@ unsigned int wc_engine_copy_max_width(void);
 
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			struct drm_gem_object *obj, u32 *out_grants);
+struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
+				 struct drm_file *file, u32 address);
+int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,
+			 u32 address, u32 tex_w, u32 tex_h, u32 src_x,
+			 u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h);
 int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		  struct drm_file *src_owner, struct drm_gem_object *src_obj,
 		  u32 address, u32 tex_w, u32 tex_h,

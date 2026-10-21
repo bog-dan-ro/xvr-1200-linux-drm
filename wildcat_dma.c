@@ -5684,6 +5684,102 @@ out:
 }
 
 /*
+ * ABI 1.97: the caller's own current target -- the one its DRAWs go to, as
+ * wc_3d_select_target_locked picks it -- into one of its textures: the engine
+ * copy behind glCopyTexSubImage, the vendor's ICDCopyTexels@0001ee41 in its
+ * own context.  Synchronous behind a drain and a render finish, so it follows
+ * every draw the caller queued.  The rule for the source is the colour
+ * readback's: a render node copies only an explicit target it bound, and an
+ * explicit target only by its owner.  `src_y` is the top-origin row of the
+ * rectangle's top; texture row dst_y + k takes source row
+ * src_y + h - 1 - k (wildcat_texcopy_probe.h).
+ */
+int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,
+			 u32 address, u32 tex_w, u32 tex_h, u32 src_x,
+			 u32 src_y, u32 dst_x, u32 dst_y, u32 w, u32 h)
+{
+	const struct wc3d_target *source;
+	const struct wc_tex_alloc *dst;
+	int ret;
+
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->raw_dma_blocked ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
+		return -EOPNOTSUPP;
+	if (!w || !h || !tex_w || !tex_h)
+		return -EINVAL;
+	if (dst_x + w < w || dst_y + h < h || src_x + w < w || src_y + h < h)
+		return -EINVAL;
+	if (dst_x + w > tex_w || dst_y + h > tex_h)
+		return -EINVAL;
+	if (tex_w > wc_engine_copy_max_width())
+		return -E2BIG;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
+	    wc->context3d.target_owner != file) {
+		ret = -EACCES;
+		goto out;
+	}
+	/* The multisample store re-points the resolver (see wc_3d_texcopy). */
+	if (wc->context3d.msaa_active) {
+		ret = -EBUSY;
+		goto out;
+	}
+	dst = wc_tex_find(wc, file, address);
+	if (!dst) {
+		ret = -EACCES;
+		goto out;
+	}
+	if (dst->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
+	    dst->target != DRM_WILDCAT_TEX_TARGET_2D || dst->depth != 1 ||
+	    dst->width != tex_w || dst->height != tex_h) {
+		ret = -EINVAL;
+		goto out;
+	}
+	wc_engine_lock(wc);
+	ret = wc_3d_select_target_locked(wc, file);
+	if (ret)
+		goto out;
+	source = &wc->context3d.target;
+	if (!source->valid ||
+	    (source->explicit_base && wc->context3d.target_owner != file)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (src_x + w > source->width || src_y + h > source->height) {
+		ret = -EINVAL;
+		goto out;
+	}
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_render_finish_locked(wc);
+	if (ret)
+		goto out;
+	wc_3d_fastclear_retire_locked(wc);
+	ret = wc_tex_copy_locked(wc, source, address, tex_w, tex_h, src_x, src_y,
+				 dst_x, dst_y, w, h);
+out:
+	wc_dma_unlock(wc);
+	return ret;
+}
+
+/*
  * ABI 1.66 snapshot COPY: the calling producer's own bound target into the
  * snapshot texture of the buffer it is about to commit.  The same engine copy as
  * wc_3d_texcopy(), but in the producer's own context: its target is the one
@@ -6223,6 +6319,93 @@ static int wc_tex_readback_locked(struct wildcat_device *wc, u32 target,
 	return 0;
 }
 
+/* The 0x42 save has no row origin: it produces the entire map.  For a map
+ * larger than the shared bounce, receive that one stream through successive
+ * bounded device-to-host descriptors.  The descriptor page holds even the
+ * maximum 2048x2048 RGBA8 map at 256 KiB per descriptor. */
+#define WC_TEX_READBACK_CHUNK_BYTES	SZ_256K
+#define WC_TEX_READBACK_MAX_CHUNKS	DIV_ROUND_UP(WC_TEX_MAX_READBACK_BYTES, \
+						 WC_TEX_READBACK_CHUNK_BYTES)
+
+static int wc_tex_readback_large_locked(struct wildcat_device *wc, u32 target,
+					       u32 width, u32 height, u32 depth,
+					       u32 address, u32 cougar,
+					       u32 map_format, u32 host_format,
+					       void *out)
+{
+	struct wc_tex_readback_chunk {
+		void *cpu;
+		dma_addr_t bus;
+		u32 bytes;
+	};
+	const struct wc3d_tex_format *f = wc3d_tex_format(host_format);
+	struct wc_tex_readback_chunk *chunks;
+	__le32 *cmd = wc->dmabuf;
+	__le32 *close = (__le32 *)((u8 *)wc->dmabuf + WC_TEX_READ_DATA_OFFSET);
+	u32 texel_bytes, read_bytes, cmd_words, close_words, count, i;
+	int ret = -ENOMEM;
+
+	BUILD_BUG_ON((WC_TEX_READBACK_MAX_CHUNKS + 2) * WC_CB_BYTES > PAGE_SIZE);
+	BUILD_BUG_ON((WC3D_TEX_OPEN_WORDS + WC3D_TEX_READBACK_WORDS) *
+		     sizeof(__le32) > WC_TEX_READ_DATA_OFFSET);
+	texel_bytes = width * height * depth * f->host_bytes;
+	read_bytes = ALIGN(texel_bytes, sizeof(__le32));
+	count = DIV_ROUND_UP(read_bytes, WC_TEX_READBACK_CHUNK_BYTES);
+	if (!count || count > WC_TEX_READBACK_MAX_CHUNKS)
+		return -E2BIG;
+	chunks = kcalloc(count, sizeof(*chunks), GFP_KERNEL);
+	if (!chunks)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		chunks[i].bytes = min_t(u32, WC_TEX_READBACK_CHUNK_BYTES,
+					read_bytes - i * WC_TEX_READBACK_CHUNK_BYTES);
+		chunks[i].cpu = dma_alloc_coherent(wc->drm.dev, chunks[i].bytes,
+						 &chunks[i].bus, GFP_KERNEL);
+		if (!chunks[i].cpu)
+			goto out;
+	}
+	ret = wc_3d_build_tex_readback(cmd,
+				       WC_TEX_READ_DATA_OFFSET / sizeof(__le32),
+				       target, width, height, depth, address,
+				       cougar, map_format, host_format, &cmd_words);
+	if (ret)
+		goto out;
+	ret = wc_3d_build_tex_close(close, WC3D_TEX_CLOSE_WORDS, &close_words);
+	if (ret)
+		goto out;
+	wc_dma_build_cb(wc->cb, wc->dmabuf_bus + WC_TEX_CMD_OFFSET,
+			cmd_words * sizeof(__le32), WC_TBUS_FIFO, 0,
+			wc->cb_bus + WC_CB_BYTES);
+	for (i = 0; i < count; i++)
+		wc_dma_build_cb(wc->cb + (i + 1) * WC_CB_WORDS,
+				chunks[i].bus, chunks[i].bytes, WC_TBUS_DB_READ,
+				WC_CB_READ, wc->cb_bus + (i + 2) * WC_CB_BYTES);
+	wc_dma_build_cb(wc->cb + (count + 1) * WC_CB_WORDS,
+			wc->dmabuf_bus + WC_TEX_READ_DATA_OFFSET,
+			close_words * sizeof(__le32), WC_TBUS_FIFO,
+			WC_CB_INT_EN, 0);
+	ret = __wc_dma_kick_wait_locked(wc, wc->cb_bus,
+					"large texture readback timeout");
+	if (ret) {
+		drm_err(&wc->drm, "large tex readback: DMA chain failed (%d)\n", ret);
+		goto out;
+	}
+	dma_rmb();
+	for (i = 0; i < count; i++)
+		memcpy((u8 *)out + i * WC_TEX_READBACK_CHUNK_BYTES,
+		       chunks[i].cpu,
+		       min_t(u32, chunks[i].bytes,
+			     texel_bytes - i * WC_TEX_READBACK_CHUNK_BYTES));
+out:
+	for (i = 0; i < count; i++)
+		if (chunks[i].cpu)
+			dma_free_coherent(wc->drm.dev, chunks[i].bytes,
+					  chunks[i].cpu, chunks[i].bus);
+	kfree(chunks);
+	return ret;
+}
+
 /* Shared entry: serialize against every other engine producer, drain the
  * asynchronous ring, reassert the known-good route, then run one block. */
 /*
@@ -6396,18 +6579,12 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		return -EIO;
 	if (wc->raw_dma_blocked)
 		return -EOPNOTSUPP;
-	/*
-	 * The two directions have different ceilings.  A readback lands the
-	 * whole map in the bounce in one device-to-host transfer, so it is
-	 * bounded by the bounce; an upload streams the map as several segments,
-	 * so it is bounded only by what the sampler can describe.
-	 */
+	/* Both directions can handle the sampler's full map.  Uploads stream
+	 * PassThrough segments; large readbacks chain receive descriptors. */
 	if (upload) {
 		if (texel_bytes > WC_TEX_MAX_TEXEL_BYTES)
 			return -E2BIG;
-	} else if (texel_bytes > WC_TEX_MAX_READBACK_BYTES ||
-		   WC_TEX_READ_DATA_OFFSET + texel_bytes + 0x200 >
-		   WC_DMABUF_SIZE) {
+	} else if (texel_bytes > WC_TEX_MAX_READBACK_BYTES) {
 		return -E2BIG;
 	}
 
@@ -6435,12 +6612,20 @@ int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		goto out;
 	}
 	wc_write_gsr(wc, wc->gsr_main);
-	ret = upload ?
-		wc_tex_upload_locked(wc, target, width, height, depth, address,
-				     wc_tex_cougar_mask(wc), map_format,
-				     host_format, buffer) :
-		wc_tex_readback_locked(wc, target, width, height, depth, address, 0,
-				       map_format, host_format, buffer);
+	if (upload)
+		ret = wc_tex_upload_locked(wc, target, width, height, depth,
+					   address, wc_tex_cougar_mask(wc),
+					   map_format, host_format, buffer);
+	else if (WC_TEX_READ_DATA_OFFSET + texel_bytes + 0x200 <=
+		 WC_DMABUF_SIZE)
+		ret = wc_tex_readback_locked(wc, target, width, height, depth,
+					     address, 0, map_format,
+					     host_format, buffer);
+	else
+		ret = wc_tex_readback_large_locked(wc, target, width, height,
+						   depth, address, 0,
+						   map_format, host_format,
+						   buffer);
 out:
 	wc_dma_unlock(wc);
 	return ret;

@@ -9,7 +9,12 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	96	/* ABI 1.96: the LOD bias in the
+#define DRM_WILDCAT_ABI_MINOR	98	/* ABI 1.98: full-size TEX_READBACK through
+					 * chained receive buffers.
+					 * 1.97: TEXCOPY from the caller's
+					 * own target
+					 * (FEATURE2_TEXCOPY_TARGET).
+					 * 1.96: the LOD bias in the
 					 * target-mode word
 					 * (FEATURE2_LOD_BIAS).
 					 * 1.95: a mip chain on a 3D
@@ -954,6 +959,12 @@
  */
 #define DRM_WILDCAT_FEATURE2_LOD_BIAS			(1ULL << 15)
 /*
+ * ABI 1.97: DRM_WILDCAT_TEXCOPY_FROM_TARGET -- copy a rectangle of the
+ * caller's own current target into one of its textures (glCopyTexSubImage on
+ * the engine).  See struct drm_wildcat_texcopy.
+ */
+#define DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET		(1ULL << 16)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -989,9 +1000,9 @@
  * the vendor's own split (C3RestoreMap@0002699f, quoted in
  * wc3d_build_texture_upload); the header and address are sent once and further
  * segments carry only an envelope word and more texels.  TEX_READBACK keeps the
- * bounce-sized ceiling, because its device-to-host transfer lands the whole map
- * at once (C3SaveMap@000266db does the same), so max_texture_bytes is now an
- * upload limit only.
+ * bounce-sized ceiling until ABI 1.98.  C3SaveMap@000266db emits a single
+ * whole-map command; 1.98 receives it through chained device-to-host DMA
+ * descriptors, up to the sampler's 2048x2048 RGBA8 size.
  *
  * A client needs no new check: it already sizes its uploads from
  * max_texture_bytes.  On an older kernel it simply sees the smaller number.
@@ -1021,9 +1032,9 @@ struct drm_wildcat_get_info {
 
 	__u32 max_command_bytes;
 	/*
-	 * Largest DRM_WILDCAT_TEX_UPLOAD/READBACK texel payload, in bytes.
-	 * Bounded by the kernel's DMA bounce buffer, so userspace must not
-	 * hardcode it -- it changed once already.  Zero from a pre-1.13
+	 * Largest TEX_UPLOAD texel payload, in bytes.  TEX_READBACK shares this
+	 * limit from ABI 1.98; before that it was bounce-sized.  Userspace must
+	 * check the ABI minor too.  Zero from a pre-1.13
 	 * kernel, where the effective limit was 1 MiB minus 0x300.
 	 */
 	__u32 max_texture_bytes;
@@ -1165,9 +1176,20 @@ struct drm_wildcat_render_target {
  * can only ever sample its own -- so the copy always lands in the consumer's
  * own allocation and never exposes one client's texture to another.
  */
+/*
+ * ABI 1.97, DRM_WILDCAT_TEXCOPY_FROM_TARGET: the source is the caller's own
+ * current target -- the one its DRAWs go to -- and src_gem_handle must be 0.
+ * It runs behind everything the caller queued.  src_y is the TOP-ORIGIN row
+ * of the rectangle's top edge, and texture row dst_y + k receives source row
+ * src_y + height - 1 - k, i.e. the rectangle lands bottom row first, as
+ * glCopyTexSubImage wants it.  A render node may copy only an explicit target
+ * it bound itself.
+ */
+#define DRM_WILDCAT_TEXCOPY_FROM_TARGET		(1u << 0)
+
 struct drm_wildcat_texcopy {
 	__u32 size;		/* = sizeof(struct drm_wildcat_texcopy) */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* 0, or DRM_WILDCAT_TEXCOPY_FROM_TARGET */
 	__u32 src_gem_handle;	/* names the producer's render target */
 	__u32 dst_address;	/* a texture allocation owned by this file */
 	__u32 tex_width;	/* the destination texture's dimensions */

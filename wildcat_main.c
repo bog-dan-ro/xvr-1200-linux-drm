@@ -678,7 +678,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN |
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP |
 					   DRM_WILDCAT_FEATURE2_MIPMAP_3D |
-					   DRM_WILDCAT_FEATURE2_LOD_BIAS;
+					   DRM_WILDCAT_FEATURE2_LOD_BIAS |
+					   DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -1506,9 +1507,8 @@ static bool wc_positive_float_le(u32 bits, u32 maximum)
 }
 
 /* Texture-memory allocator, defined with the TEXTURE ioctl below; the
- * CMD_STATE_TEXTURE validator resolves a bind address through it. */
-static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
-					struct drm_file *file, u32 address);
+ * CMD_STATE_TEXTURE validator resolves a bind address through it, and
+ * wc_3d_texcopy_target its destination (wildcat_kms.h). */
 static struct wc_tex_alloc *wc_tex_find_sampled(struct wildcat_device *wc,
 						struct drm_file *file,
 						u32 address);
@@ -5278,10 +5278,11 @@ static void wc_tex_pool_give(struct wildcat_device *wc, u32 address, u32 blocks)
  * from the base, so the block index IS the array index.  A misaligned or
  * out-of-range address simply finds nothing, which is the same answer an
  * unknown address gets.  `file` is the ownership requirement the validator
- * relies on; pass NULL to look up regardless of owner.
+ * relies on; pass NULL to look up regardless of owner.  Caller holds
+ * dma_mutex.
  */
-static struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
-					struct drm_file *file, u32 address)
+struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
+				 struct drm_file *file, u32 address)
 {
 	struct wc_tex_alloc *al;
 	u32 block, logical;
@@ -5620,10 +5621,8 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
-	/* An upload streams a large map as several segments; a readback lands it
-	 * in the bounce in one transfer.  wc_tex_transfer() enforces the same
-	 * split -- this is the early -EINVAL so a doomed request never allocates
-	 * the staging buffer. */
+	/* Uploads stream large maps; ABI 1.98 readbacks chain DMA receive buffers.
+	 * Reject oversized requests before allocating the staging buffer. */
 	if (!a->data || a->data_size != expect ||
 	    expect > (a->op == DRM_WILDCAT_TEX_UPLOAD ?
 		      WC_TEX_MAX_TEXEL_BYTES : WC_TEX_MAX_READBACK_BYTES))
@@ -5966,9 +5965,19 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	u32 cookie;
 	int ret;
 
-	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
+	if (a->size != sizeof(*a) ||
+	    (a->flags & ~DRM_WILDCAT_TEXCOPY_FROM_TARGET) || a->reserved[0] ||
 	    a->reserved[1] || a->reserved[2] || a->reserved[3])
 		return -EINVAL;
+	/* ABI 1.97: the caller's own target; no object names it. */
+	if (a->flags & DRM_WILDCAT_TEXCOPY_FROM_TARGET) {
+		if (a->src_gem_handle)
+			return -EINVAL;
+		return wc_3d_texcopy_target(wc, file, a->dst_address,
+					    a->tex_width, a->tex_height,
+					    a->src_x, a->src_y, a->dst_x,
+					    a->dst_y, a->width, a->height);
+	}
 
 	/*
 	 * The handle is looked up in the CALLER's table, so possession is the

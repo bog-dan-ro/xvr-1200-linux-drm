@@ -637,14 +637,9 @@ out:
  * the command header and the map address sent once and each further segment
  * carrying only an envelope word and more texels.
  *
- * WHAT THIS GATE CAN AND CANNOT PROVE.  It cannot check the big map's CONTENT,
- * because verifying an upload here means reading it back and a map that needs
- * chunking is by definition past the readback ceiling (the readback lands the
- * whole map in the bounce in one device-to-host transfer, which is what
- * C3SaveMap@000266db does too, so there is no vendor evidence for chunking that
- * direction).  Content is covered end to end by piglit
- * `spec@!opengl 1.1@streaming-texture-leak`, which samples a 1024x1024 texture
- * and probes the result.
+ * ABI 1.98 verifies the big map's contents directly: C3SaveMap@000266db
+ * still emits one whole-map save, received through multiple bounded DMA
+ * descriptors.  On older kernels, streaming-texture-leak samples the map.
  *
  * What it does prove, and what nothing else here covers:
  *
@@ -654,9 +649,8 @@ out:
  *      the chunk arithmetic did not walk off either end of the map.  An
  *      off-by-one in the per-chunk offset or count is exactly the bug that would
  *      otherwise show up as someone else's texture quietly corrupted;
- *   3. the readback of such a map is refused with EINVAL rather than silently
- *      truncated, which is the documented asymmetry and would otherwise be an
- *      undetected behaviour change.
+ *   3. ABI 1.98 reads the large map back exactly through chained receive
+ *      descriptors; older kernels refuse it with EINVAL.
  *
  * The guards are only meaningful if they really are adjacent to the big map, so
  * their addresses are checked and the verdict says which side it actually
@@ -808,20 +802,29 @@ static int run_chunk(int fd, const struct drm_wildcat_get_info *info,
 		printf("NOTE: neither guard ended up adjacent to the map, so "
 		       "this run did not actually cover an overrun\n");
 
-	/* (3) the readback of the same map is refused, not truncated */
+	/* (3) large readback from ABI 1.98, or the older refusal */
 	{
 		uint8_t *sink = malloc(big_bytes);
+		int read_ret;
 
 		if (!sink) {
 			fprintf(stderr, "out of memory\n");
 			goto out;
 		}
 		errno = 0;
-		if (!slot_xfer(fd, &big, DRM_WILDCAT_TEX_READBACK, sink)) {
+		read_ret = slot_xfer(fd, &big, DRM_WILDCAT_TEX_READBACK, sink);
+		if (info->abi_minor >= 98 && !read_ret &&
+		    !memcmp(sink, big.texels, big_bytes)) {
+			printf("PASS: %llu-byte READBACK exact across DMA chunks\n",
+			       (unsigned long long)big_bytes);
+		} else if (info->abi_minor >= 98) {
+			fprintf(stderr, "FAIL: large READBACK %s\n",
+				read_ret ? strerror(errno) : "data mismatch");
+			fails++;
+		} else if (!read_ret) {
 			fprintf(stderr,
-				"FAIL: READBACK of a %llu-byte map was ACCEPTED; "
-				"it cannot be, the bounce holds %u\n",
-				(unsigned long long)big_bytes, chunk_bytes);
+				"FAIL: pre-1.98 READBACK of a %llu-byte map was accepted\n",
+				(unsigned long long)big_bytes);
 			fails++;
 		} else if (errno != EINVAL) {
 			fprintf(stderr,
