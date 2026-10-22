@@ -8656,8 +8656,9 @@ static int wc_zs_write_submit_locked(struct wildcat_device *wc,
 	return 0;
 }
 
-int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
-		       u32 height, const u32 *depth, u32 stride)
+static int wc_zs_write_plane_locked(struct wildcat_device *wc, u32 x, u32 y,
+				    u32 width, u32 height,
+				    const u32 *depth, u32 stride, bool stencil)
 {
 	const struct wc3d_target *t = &wc->context3d.target;
 	struct wc_texcopy_emit emit = { 0 };
@@ -8667,6 +8668,9 @@ int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 	int ret, restore;
 
 	BUILD_BUG_ON(wc3d_zs_write_words(WC3D_ZS_WRITE_MAX_WIDTH,
+					 WC_ZSW_BAND_ROWS) >
+		     WC_ZSW_CLIENT_WORDS);
+	BUILD_BUG_ON(wc3d_stencil_write_words(WC3D_ZS_WRITE_MAX_WIDTH,
 					 WC_ZSW_BAND_ROWS) >
 		     WC_ZSW_CLIENT_WORDS);
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
@@ -8696,7 +8700,9 @@ int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 		     column += WC3D_ZS_WRITE_MAX_WIDTH) {
 			u32 cols = min(width - column,
 				       WC3D_ZS_WRITE_MAX_WIDTH);
-			u32 need = wc3d_zs_write_words(cols, rows);
+			u32 need = stencil ?
+				wc3d_stencil_write_words(cols, rows) :
+				wc3d_zs_write_words(cols, rows);
 
 			if (used + need > WC_ZSW_CLIENT_WORDS) {
 				ret = wc_zs_write_submit_locked(wc, client,
@@ -8710,10 +8716,11 @@ int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 			writer.opaque = &emit;
 			writer.count = 0;
 			writer.capacity = need;
-			if (wc3d_build_zs_write(&writer, t, x + column,
+			if (wc3d_build_zs_write_plane(&writer, t, x + column,
 						y + band, cols, rows,
 						depth + (size_t)band * stride +
-						column, stride, 0, 0) ||
+						column, stride, 0, 0,
+						stencil) ||
 			    writer.count != need || emit.index != need) {
 				ret = -EINVAL;
 				break;
@@ -8741,6 +8748,21 @@ int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 out:
 	kvfree(client);
 	return ret;
+}
+
+int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
+		       u32 height, const u32 *depth, u32 stride)
+{
+	return wc_zs_write_plane_locked(wc, x, y, width, height, depth,
+					stride, false);
+}
+
+int wc_stencil_write_locked(struct wildcat_device *wc, u32 x, u32 y,
+			    u32 width, u32 height, const u32 *stencil,
+			    u32 stride)
+{
+	return wc_zs_write_plane_locked(wc, x, y, width, height, stencil,
+					stride, true);
 }
 
 /*

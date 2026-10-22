@@ -61,6 +61,60 @@ static int read_depth(int fd, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 	return drmIoctl(fd, DRM_IOCTL_WILDCAT_READBACK, &a) ? -errno : 0;
 }
 
+static int read_stencil(int fd, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+			uint32_t *out)
+{
+	struct drm_wildcat_readback a = {
+		.size = sizeof(a), .flags = DRM_WILDCAT_READBACK_STENCIL,
+		.x = x, .y = y, .width = w, .height = h,
+		.data = (uintptr_t)out, .data_size = (uint64_t)w * h * 4,
+	};
+
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_READBACK, &a) ? -errno : 0;
+}
+
+static void stencil_write_and_check(int fd)
+{
+	uint32_t src[32], before[60], after[60], z_before[60], z_after[60];
+	unsigned x, y, bad_inside = 0, bad_outside = 0, bad_depth = 0;
+	int ret;
+
+	for (y = 0; y < 4; y++)
+		for (x = 0; x < 8; x++)
+			src[y * 8 + x] = (x * 17 + y * 29 + 3) & 0xff;
+	ret = read_stencil(fd, 99, 99, 10, 6, before);
+	if (!ret)
+		ret = read_depth(fd, 99, 99, 10, 6, z_before);
+	if (!ret)
+		ret = zs_write(fd, DRM_WILDCAT_ZS_WRITE_STENCIL,
+			       100, 100, 8, 4, 0, src, sizeof(src));
+	if (!ret)
+		ret = read_stencil(fd, 99, 99, 10, 6, after);
+	if (!ret)
+		ret = read_depth(fd, 99, 99, 10, 6, z_after);
+	check(!ret, "stencil write/read ioctls complete");
+	if (ret)
+		return;
+	for (y = 0; y < 6; y++) {
+		for (x = 0; x < 10; x++) {
+			unsigned i = y * 10 + x;
+
+			if (x && x < 9 && y && y < 5) {
+				if (after[i] != src[(y - 1) * 8 + x - 1])
+					bad_inside++;
+			} else if (after[i] != before[i]) {
+				bad_outside++;
+			}
+			if (z_after[i] != z_before[i])
+				bad_depth++;
+		}
+	}
+	printf("  stencil mismatches: inside %u outside %u depth %u; first %08x expected %08x\n",
+	       bad_inside, bad_outside, bad_depth, after[11], src[0]);
+	check(!bad_inside && !bad_outside && !bad_depth,
+	      "stencil values, outside guard, and depth preservation");
+}
+
 static int target(int fd, int offscreen, uint32_t w, uint32_t h)
 {
 	struct drm_wildcat_target a = {
@@ -170,6 +224,11 @@ int main(int argc, char **argv)
 	      "DRM_WILDCAT_FEATURE_ZS_WRITE advertised");
 	if (!(info.features & DRM_WILDCAT_FEATURE_ZS_WRITE))
 		return 1;
+	if (getenv("WC_STENCIL_WRITE_TEST")) {
+		check(info.abi_minor >= 101, "ABI 1.101 stencil write");
+		stencil_write_and_check(fd);
+		return failures ? 1 : 0;
+	}
 
 	/* 1. The display target. */
 	write_and_check(fd, "display", w, h, 123, 77, 300, 150, 5, 16, 1);
@@ -194,7 +253,7 @@ int main(int argc, char **argv)
 	/* 4. The refusals, on the display target. */
 	check(zs_write(fd, 0, 0, 0, 1, 1, 0, &one, 4) == -EINVAL,
 	      "flags 0 refused (EINVAL)");
-	check(zs_write(fd, DRM_WILDCAT_ZS_WRITE_DEPTH | 2, 0, 0, 1, 1, 0,
+	check(zs_write(fd, DRM_WILDCAT_ZS_WRITE_DEPTH | 4, 0, 0, 1, 1, 0,
 		       &one, 4) == -EINVAL, "unknown flag refused (EINVAL)");
 	check(zs_write(fd, DRM_WILDCAT_ZS_WRITE_DEPTH, w - 1, 0, 2, 1, 0,
 		       a, 8) == -EINVAL, "right edge overrun refused (EINVAL)");

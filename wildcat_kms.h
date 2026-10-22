@@ -1362,6 +1362,9 @@ int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc);
 bool wc_zs_write_available(const struct wildcat_device *wc);
 int wc_zs_write_locked(struct wildcat_device *wc, u32 x, u32 y, u32 width,
 		       u32 height, const u32 *depth, u32 stride);
+int wc_stencil_write_locked(struct wildcat_device *wc, u32 x, u32 y,
+			    u32 width, u32 height, const u32 *stencil,
+			    u32 stride);
 /* ABI 1.45: one in-framebuffer rectangle copy through the ordered engine
  * FIFO (the ICDCopyPixels frame); coordinates are top-origin device rows.
  * Caller holds dma_mutex, has retired any fast-clear tag and drained the

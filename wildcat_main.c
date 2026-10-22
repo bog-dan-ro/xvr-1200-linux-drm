@@ -6801,7 +6801,9 @@ static int wildcat_zs_write_ioctl(struct drm_device *dev, void *data,
 	u32 *depth;
 	int ret;
 
-	if (a->size != sizeof(*a) || a->flags != DRM_WILDCAT_ZS_WRITE_DEPTH ||
+	if (a->size != sizeof(*a) ||
+	    (a->flags != DRM_WILDCAT_ZS_WRITE_DEPTH &&
+	     a->flags != DRM_WILDCAT_ZS_WRITE_STENCIL) ||
 	    a->pad0)
 		return -EINVAL;
 	if (!a->width || !a->height || a->width > 0x10000 ||
@@ -6863,8 +6865,12 @@ static int wildcat_zs_write_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 	wc_write_gsr(wc, wc->gsr_main);
-	ret = wc_zs_write_locked(wc, a->x, a->y, a->width, a->height, depth,
-				 a->width);
+	if (a->flags == DRM_WILDCAT_ZS_WRITE_STENCIL)
+		ret = wc_stencil_write_locked(wc, a->x, a->y, a->width,
+					      a->height, depth, a->width);
+	else
+		ret = wc_zs_write_locked(wc, a->x, a->y, a->width,
+					 a->height, depth, a->width);
 out:
 	wc_dma_unlock(wc);
 	kvfree(depth);

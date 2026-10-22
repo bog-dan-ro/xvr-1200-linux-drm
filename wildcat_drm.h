@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	100	/* ABI 1.100: fullscreen front-image readback.
+#define DRM_WILDCAT_ABI_MINOR	101	/* ABI 1.101: host stencil write.
+					 * 1.100: fullscreen front-image readback.
 					 * 1.99: hardware RGBA8 mipmap generation.
 					 * 1.98: full-size TEX_READBACK through
 					 * chained receive buffers.
@@ -2231,16 +2232,18 @@ struct drm_wildcat_readback {
  * `data` holds height rows of width native-endian __u32 samples, packed at
  * `stride` bytes per row (0 = width*4), top row first; each sample is the raw
  * 24-significant-bit depth word (the maximum is 0xffffff00; the low byte is
- * ignored by the plane).  x/y is the rectangle's top-left corner in the same
- * top-origin coordinates READBACK takes.  Ordered strictly behind every queued
- * draw, and complete when the ioctl returns.  Stencil is not written, and
- * flags must be DRM_WILDCAT_ZS_WRITE_DEPTH.
+ * ignored by the plane).  ABI 1.101 also accepts STENCIL: each native-endian
+ * word holds one 8-bit stencil value in its low byte, and depth is untouched.
+ * x/y is the rectangle's top-left corner in the same top-origin coordinates
+ * READBACK takes.  Ordered strictly behind every queued draw, and complete
+ * when the ioctl returns.  Exactly one plane flag is required.
  */
 #define DRM_WILDCAT_ZS_WRITE_DEPTH	(1u << 0)
+#define DRM_WILDCAT_ZS_WRITE_STENCIL	(1u << 1)
 
 struct drm_wildcat_zs_write {
 	__u32 size;		/* = sizeof(struct drm_wildcat_zs_write) */
-	__u32 flags;		/* DRM_WILDCAT_ZS_WRITE_DEPTH */
+	__u32 flags;		/* DEPTH or STENCIL, exactly one */
 	__u32 x;		/* destination rectangle, in pixels */
 	__u32 y;
 	__u32 width;
