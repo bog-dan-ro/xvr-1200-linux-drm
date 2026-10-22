@@ -8610,8 +8610,8 @@ static int wc_ucode_swap_segment_locked(struct wildcat_device *wc, u32 id,
 }
 
 /*
- * ABI 1.69 ZS_WRITE: host depth words into the selected target's depth plane
- * through the vendor's depth DrawPixels (wildcat_zs_write.h,
+ * ABI 1.69/1.101 ZS_WRITE: host depth or stencil words into the selected
+ * target plane through the vendor's DrawPixels (wildcat_zs_write.h,
  * docs/10-fragment-pipeline.md section 10.5.4).  `depth` holds height rows of
  * width samples, `stride` samples apart, top row first -- the readback's
  * layout and encoding.

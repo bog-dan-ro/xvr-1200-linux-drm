@@ -376,7 +376,7 @@ MODULE_PARM_DESC(texcopy_probe,
 static bool param_zs_write = true;
 module_param_named(zs_write, param_zs_write, bool, 0644);
 MODULE_PARM_DESC(zs_write,
-	"1=serve DRM_IOCTL_WILDCAT_ZS_WRITE, the host depth write (default); 0=refuse it and withdraw DRM_WILDCAT_FEATURE_ZS_WRITE");
+	"1=serve DRM_IOCTL_WILDCAT_ZS_WRITE, host depth/stencil write (default); 0=refuse it and withdraw DRM_WILDCAT_FEATURE_ZS_WRITE");
 
 /*
  * ABI 1.72 packed vertices.  On by default; 0 refuses the four packed layouts
@@ -6787,7 +6787,7 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 }
 
 /*
- * ABI 1.69.  Write host depth words into the selected target's depth plane:
+ * ABI 1.69/1.101.  Write host depth or stencil words into the selected plane:
  * READBACK_DEPTH's inverse, in its encoding and coordinates, and gated like
  * the other writes into a target (COPY): the caller must be allowed to draw
  * into the target it selects, and a render node only into its own.

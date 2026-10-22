@@ -19,7 +19,13 @@
  * replace with the ordinary group-B segment afterwards
  * (docs/10-fragment-pipeline.md section 10.5.4).
  *
- * Depth only.  The colour arm of the same path (__TCDrawPixelsColor, render
+ * ABI 1.101 adds the stencil variant: __TCDrawPixels@001606e4 chooses
+ * render 0x3a001300 for direct unsigned-int stencil with zero index shift
+ * and offset, and __TCDrawPixelsStencil@00162c3c loads those shift/offset
+ * words through 0x1c9f8003.  The kernel uses an ALWAYS stencil test with a
+ * full write mask, and disables depth writes.  A direct 8x4 ioctl/readback
+ * probe verifies the stencil values, outside guard, and depth preservation.
+ * The colour arm of the same path (__TCDrawPixelsColor, render
  * 0x3100f380) wedges this board -- the Cougar raises a request error on the
  * render word it is handed -- so colour goes back through the texture path.
  *
@@ -60,12 +66,12 @@
 #define WC3D_ZS_WRITE_RENDER_DEPTH	0x38001300u
 #define WC3D_ZS_WRITE_RENDER_STENCIL	0x3a001300u
 #define WC3D_ZS_WRITE_ANCHOR		0x45800000u	/* 4096.0f */
-/* CG_GCR for the frame: the ordinary base plus the depth test. */
+/* CG_GCR for the frame: the ordinary base plus one target plane. */
 #define WC3D_ZS_WRITE_GCR		0x82201000u
 #define WC3D_ZS_WRITE_GCR_STENCIL	0x81201000u
 #define WC3D_ZS_WRITE_GCR_RESTORE	0x80201000u
 
-/* Words besides the payload: the fragment state frame (12), the pixel
+/* Words besides the payload: the fragment state frame (12, or 16 for stencil), the pixel
  * setup (14), the conversion load (4), packet A (8), packet B's header (2),
  * the vendor close (11) and the write-mask restore (7). */
 #define WC3D_ZS_WRITE_FIXED_WORDS	58u
@@ -104,11 +110,10 @@ wc3d_build_zs_write_plane(struct wc3d_writer *writer,
 	gl_y = target->height - y - height;
 
 	/*
-	 * Fragment state for the image: depth written unconditionally
-	 * (CG_ADTSTCTRL = write | ALWAYS << 16, the wc3c_emit_depth_state
-	 * encoding) and the colour planes masked by CG_IMGWRTMASK.  A depth
-	 * DrawPixels fragment carries the raster colour, so without the mask it
-	 * would paint the rectangle.
+	 * Fragment state for the image: one ZS plane written unconditionally,
+	 * and the colour planes masked by CG_IMGWRTMASK.  A depth DrawPixels
+	 * fragment carries the raster colour, so without the mask it would paint
+	 * the rectangle.  Stencil adds CG_STENCTRL=ALWAYS and CG_STEN=full mask.
 	 */
 	if (wc3d_put(writer, stencil ? 0x0040000c : 0x00400008) ||
 	    wc3d_put(writer, 0x5b000002) ||

@@ -1355,8 +1355,8 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
  * swapped in and out, checked against a full depth readback.  Behind
  * zswrite_probe=1 and a named debugfs read; caller holds dma_mutex. */
 int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc);
-/* ABI 1.69: host depth words into the selected target's depth plane, in the
- * depth readback's layout and encoding.  Caller holds dma_mutex, has retired
+/* ABI 1.69/1.101: host depth or stencil words into the selected plane, in the
+ * matching readback layout and encoding.  Caller holds dma_mutex, has retired
  * any fast-clear tag and drained the ring; complete when it returns. */
 /* Whether DRM_IOCTL_WILDCAT_ZS_WRITE can be served at all. */
 bool wc_zs_write_available(const struct wildcat_device *wc);
