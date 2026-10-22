@@ -8007,7 +8007,7 @@ static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 		ret = wc_3d_build_readback_locked(
 			wc, setup, WC3D_READBACK_SETUP_WORDS,
 			close, WC3D_READBACK_CLOSE_WORDS,
-			x, gl_y, width, rows, render_command,
+			x, gl_y, width, rows, render_command, false,
 			&setup_words, &close_words);
 		if (ret)
 			return ret;
@@ -8114,7 +8114,8 @@ int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
  * Caller holds dma_mutex and has drained the asynchronous ring.
  */
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
-			     u32 width, u32 height, u32 *out)
+			     u32 width, u32 height, u32 *out,
+			     bool opposite_image)
 {
 	enum {
 		WC_COLOR_READBACK_SETUP_OFFSET = 0,
@@ -8169,6 +8170,7 @@ int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			wc, setup, WC3D_READBACK_SETUP_WORDS,
 			close, WC3D_READBACK_CLOSE_WORDS,
 			x, gl_y, width, rows, WC3D_READBACK_RENDER_COLOR,
+			opposite_image,
 			&setup_words, &close_words);
 		if (ret)
 			return ret;
@@ -8357,7 +8359,7 @@ int wc_texcopy_probe_run(struct seq_file *m, struct wildcat_device *wc,
 	}
 
 	/* What the engine itself says is in the source rectangle right now. */
-	ret = wc_color_readback_locked(wc, src_x, src_y, w, h, fb);
+	ret = wc_color_readback_locked(wc, src_x, src_y, w, h, fb, false);
 	if (ret) {
 		seq_printf(m, "source colour readback failed (%d)\n", ret);
 		goto out;
@@ -8904,7 +8906,7 @@ int wc_zswrite_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	seq_printf(m, "control: after a clear to %08x, %u of %zu samples differ%s\n",
 		   d0, not_d0, samples,
 		   not_d0 ? " -- THE BASELINE IS NOT CLEAN" : "");
-	ret = wc_color_readback_locked(wc, cx, cy, cw, ch, cb);
+	ret = wc_color_readback_locked(wc, cx, cy, cw, ch, cb, false);
 	if (ret) {
 		seq_printf(m, "colour readback (before) failed (%d)\n", ret);
 		goto out;
@@ -9013,7 +9015,7 @@ restore:
 		   zb[(size_t)(y + h - 1) * t->width + x],
 		   zb[(size_t)(y + h - 1) * t->width + x + w - 1]);
 
-	ret = wc_color_readback_locked(wc, cx, cy, cw, ch, ca);
+	ret = wc_color_readback_locked(wc, cx, cy, cw, ch, ca, false);
 	if (ret) {
 		seq_printf(m, "colour readback (after) failed (%d)\n", ret);
 		goto out;
@@ -9274,7 +9276,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 	ret = wc_3d_build_readback_locked(
 		wc, setup, WC3D_READBACK_SETUP_WORDS,
 		close, WC3D_READBACK_CLOSE_WORDS,
-		x, y, width, height, WC3D_READBACK_RENDER_COLOR,
+		x, y, width, height, WC3D_READBACK_RENDER_COLOR, false,
 		&setup_words, &close_words);
 	if (ret) {
 		drm_err(&wc->drm,

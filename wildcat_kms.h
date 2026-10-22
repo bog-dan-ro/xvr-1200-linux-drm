@@ -1328,7 +1328,7 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
-				u32 render_command,
+				u32 render_command, bool opposite_image,
 				u32 *setup_words, u32 *close_words);
 /*
  * One bounded engine-readback chunk.  The width limit is the widest run the
@@ -1344,7 +1344,8 @@ int wc_depth_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 int wc_stencil_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 			       u32 width, u32 height, u32 *out);
 int wc_color_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
-			     u32 width, u32 height, u32 *out);
+			     u32 width, u32 height, u32 *out,
+			     bool opposite_image);
 /* The texcopy lab probe: run the engine-side framebuffer-to-texture copy and report
  * whether it moved the right pixels.  Behind texcopy_probe=1 and a named
  * debugfs read; caller holds dma_mutex and owns the texture allocation. */

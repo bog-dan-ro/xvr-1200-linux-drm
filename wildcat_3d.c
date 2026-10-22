@@ -833,7 +833,7 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 				__le32 *setup, u32 setup_capacity,
 				__le32 *close, u32 close_capacity,
 				u32 x, u32 y, u32 width, u32 height,
-				u32 render_command,
+				u32 render_command, bool opposite_image,
 				u32 *setup_words, u32 *close_words)
 {
 	struct wc_3d_emit_state setup_emit = {
@@ -853,6 +853,7 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 		.capacity = close_capacity,
 	};
 	const struct wc3d_target *target = &wc->context3d.target;
+	struct wc3d_target other;
 
 	*setup_words = 0;
 	*close_words = 0;
@@ -866,6 +867,17 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
 	if (setup_capacity < WC3D_READBACK_SETUP_WORDS ||
 	    close_capacity < WC3D_READBACK_CLOSE_WORDS)
 		return -E2BIG;
+	if (opposite_image) {
+		/* The vendor's 0x100/0x200 read selector is relative to the
+		 * drawable's IMAGE1 polarity (bit 24).  Keep the draw selector and
+		 * polarity, and read the other physical image. */
+		if ((target->color_mode & 0x700u) != 0x100u &&
+		    (target->color_mode & 0x700u) != 0x200u)
+			return -EOPNOTSUPP;
+		other = *target;
+		other.color_mode ^= 0x300u;
+		target = &other;
+	}
 	if (wc3d_build_readback_rect_setup_render(&setup_writer, target, x, y,
 						  width, height,
 						  render_command) ||

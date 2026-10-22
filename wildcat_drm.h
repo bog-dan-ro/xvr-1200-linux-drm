@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	99	/* ABI 1.99: hardware RGBA8 mipmap generation.
+#define DRM_WILDCAT_ABI_MINOR	100	/* ABI 1.100: fullscreen front-image readback.
+					 * 1.99: hardware RGBA8 mipmap generation.
 					 * 1.98: full-size TEX_READBACK through
 					 * chained receive buffers.
 					 * 1.97: TEXCOPY from the caller's
@@ -2195,6 +2196,7 @@ struct drm_wildcat_fb_transfer {
  */
 #define DRM_WILDCAT_READBACK_DEPTH	(1u << 0)
 #define DRM_WILDCAT_READBACK_STENCIL	(1u << 1)
+#define DRM_WILDCAT_READBACK_FRONT	(1u << 2) /* colour, fullscreen owner only */
 
 struct drm_wildcat_readback {
 	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */

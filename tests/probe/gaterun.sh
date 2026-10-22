@@ -364,7 +364,7 @@ x_up || { echo "### GATE FAILED: X did not come up"; exit 1; }
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
 	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \
-	     glwcpushback glwcpacked glwcclamp glwcbitmap; do
+	     glwcpushback glwcpacked glwcclamp glwcbitmap glwcfrontread; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -398,6 +398,11 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		exit 1
 	fi
 	if grep -aq "^== PASS" "$log"; then
+		if [ "$probe" = glwcfrontread ] &&
+		   ! grep -aqE 'front-readbacks=[1-9]' "$log"; then
+			echo "### GATE FAILED: glwcfrontread passed without a hardware front read -- see $log"
+			exit 1
+		fi
 		if [ "$probe" = glwcbitmap ] &&
 		   { ! grep -aqE 'diverted to softpipe:.*bitmap-fragment=[1-9]' "$log" ||
 		     grep -aqE 'DROPPED .*fragment=[1-9]' "$log"; }; then

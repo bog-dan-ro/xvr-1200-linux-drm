@@ -6492,6 +6492,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	struct drm_wildcat_readback *a = data;
 	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
 	bool stencil = a->flags & DRM_WILDCAT_READBACK_STENCIL;
+	bool front = a->flags & DRM_WILDCAT_READBACK_FRONT;
 	u32 stride, row_bytes, y, base;
 	bool engine;
 	u32 *row;
@@ -6499,10 +6500,11 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	if (a->size != sizeof(*a) ||
 	    (a->flags & ~(DRM_WILDCAT_READBACK_DEPTH |
-			  DRM_WILDCAT_READBACK_STENCIL)) || a->pad0)
+			  DRM_WILDCAT_READBACK_STENCIL |
+			  DRM_WILDCAT_READBACK_FRONT)) || a->pad0)
 		return -EINVAL;
 	/* Two buffers, two reads.  The render command selects exactly one. */
-	if (depth && stencil)
+	if ((depth && stencil) || (front && (depth || stencil)))
 		return -EINVAL;
 	if (!a->width || !a->height)
 		return -EINVAL;
@@ -6539,6 +6541,15 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		wc_dma_unlock(wc);
 		return -EOPNOTSUPP;
 	}
+	/* A front image has meaning only for the fullscreen double-buffer
+	 * owner.  The selector is relative to its current draw image, so a
+	 * competing file cannot name that other image. */
+	if (front && (wc->context3d.target.explicit_base ||
+		      !wc->context3d.double_buffered ||
+		      wc->context3d.double_buffer_owner != file)) {
+		wc_dma_unlock(wc);
+		return -EOPNOTSUPP;
+	}
 	if (wc->context3d.target.explicit_base &&
 	    (wc->context3d.target_owner != file ||
 	     ((depth || stencil) && !READ_ONCE(param_zs_readback_explicit)))) {
@@ -6560,6 +6571,10 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	engine = !depth && !stencil && READ_ONCE(param_readback_engine) &&
 		 a->width <= WC_READBACK_MAX_WIDTH;
+	if (front && !engine) {
+		wc_dma_unlock(wc);
+		return -EOPNOTSUPP;
+	}
 	/* Only colour has a CPU-aperture fallback. ZS always uses the engine
 	 * read path and has already passed its owner/diagnostic gate. */
 	if (wc->context3d.target.explicit_base && !depth && !stencil && !engine) {
@@ -6605,7 +6620,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 */
 	if (engine) {
 		ret = wc_color_readback_locked(wc, a->x, a->y, a->width,
-					       a->height, row);
+				       a->height, row, front);
 		if (ret)
 			goto out;
 		for (y = 0; y < a->height; y++) {
