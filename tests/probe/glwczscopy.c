@@ -92,6 +92,11 @@ main(void)
 	expect_depth("source", 116, 116, 0.25f);
 	expect_depth("copied destination", 316, 216, 0.25f);
 	expect_depth("outside destination", 350, 216, 0.75f);
+	glRasterPos2i(116, 100);
+	glCopyPixels(100, 100, 32, 32, GL_DEPTH);
+	glFinish();
+	expect_depth("overlap source snapshot", 140, 116, 0.25f);
+	expect_depth("overlap outside guard", 160, 116, 0.75f);
 	printf("== %s: depth CopyPixels (%d failures) ==\n",
 	       failures ? "FAIL" : "PASS", failures);
 	glXMakeCurrent(display, None, NULL);
