@@ -82,6 +82,10 @@ main(void)
 	glClearDepth(0.25);
 	glClear(GL_DEPTH_BUFFER_BIT);
 	glDisable(GL_SCISSOR_TEST);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_ALWAYS);
+	glDepthMask(GL_TRUE);
 	glRasterPos2i(300, 200);
 	glCopyPixels(100, 100, 32, 32, GL_DEPTH);
 	glFinish();
