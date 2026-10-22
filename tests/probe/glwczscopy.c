@@ -97,7 +97,21 @@ main(void)
 	glFinish();
 	expect_depth("overlap source snapshot", 140, 116, 0.25f);
 	expect_depth("overlap outside guard", 160, 116, 0.75f);
-	printf("== %s: depth CopyPixels (%d failures) ==\n",
+	{
+		unsigned int image[8 * 8];
+
+		for (int row = 0; row < 8; row++)
+			for (int col = 0; col < 8; col++)
+				image[row * 8 + col] =
+					row < 4 ? 0x20000000u : 0x60000000u;
+		glRasterPos2i(500, 300);
+		glDrawPixels(8, 8, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, image);
+		glFinish();
+		expect_depth("DrawPixels bottom row", 504, 301, 0.125f);
+		expect_depth("DrawPixels top row", 504, 306, 0.375f);
+		expect_depth("DrawPixels outside guard", 510, 304, 0.75f);
+	}
+	printf("== %s: depth DrawPixels and CopyPixels (%d failures) ==\n",
 	       failures ? "FAIL" : "PASS", failures);
 	glXMakeCurrent(display, None, NULL);
 	glXDestroyContext(display, context);
