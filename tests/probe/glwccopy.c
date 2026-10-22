@@ -26,14 +26,17 @@
  *              regions, so these two arms run st's textured-quad copy path
  *              (also load-bearing: it is the XOR path and the source-sync
  *              consumer); the kernel's overlap direction bits (0x2/0x7) are
- *              oracle-pinned but unreachable from GL and stay unproven on
- *              silicon.  A wrong copy still fails the pixels either way.
+ *              now measured directly by wcpixelpaths, but remain unreachable
+ *              from GL.  A wrong copy still fails the pixels either way.
  *   right      green-beside-yellow 64x64 copied 16 right onto itself: the
  *              rightward overlap, same GL rule, same textured-quad path
  *   edge       a red column at x=900 and blue at x=901, copied two wide: one
  *              pixel of placement error in the fixed-point destination or the
  *              2048 anchor swaps or shifts the pair (the B3 corner/centre
  *              question, measured at last)
+ *   zoomneg    negative X and Y zoom reverse all four source quadrants
+ *   zoomoverlap 2x X zoom onto the right half of the source must snapshot
+ *              both colour halves before the destination overwrites one
  *   xor        (opt-in) glLogicOp(GL_XOR) copy onto itself must erase to 0 --
  *              this arm goes through st's textured-quad path, not the native
  *              frame, and is the gl-1.1-xor-copypixels witness
@@ -122,7 +125,8 @@ int main(void)
 		GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None
 	};
 	static const char *const names[] = {
-		"disjoint", "up", "right", "edge", "zoom2", "zoomhalf", "xor"
+		"disjoint", "up", "right", "edge", "zoom2", "zoomhalf",
+		"zoomneg", "zoomoverlap", "xor"
 	};
 	Display *dpy;
 	XVisualInfo *vi;
@@ -130,19 +134,20 @@ int main(void)
 	XSetWindowAttributes swa;
 	Window win;
 	const char *renderer, *arm;
-	unsigned arm_index, arm_first = 0, arm_end = 6;	/* xor is opt-in */
+	unsigned arm_index, arm_first = 0, arm_end = 8;	/* xor is opt-in */
 	int native;
 
 	arm = getenv("GLWCCOPY_ARM");
 	if (arm && *arm) {
 		unsigned k;
 
-		for (k = 0; k < 7; k++)
+		for (k = 0; k < 9; k++)
 			if (!strcmp(arm, names[k]))
 				break;
-		if (k == 7) {
+		if (k == 9) {
 			fprintf(stderr, "GLWCCOPY_ARM must be disjoint, up, "
-					"right, edge, zoom2, zoomhalf or "
+					"right, edge, zoom2, zoomhalf, "
+					"zoomneg, zoomoverlap or "
 					"xor\n");
 			return 2;
 		}
@@ -291,7 +296,38 @@ int main(void)
 			expect_rgb(407, 407, 255, 255, 0, "zoomhalf upper-right");
 			expect_rgb(408, 400, 0, 0, 0, "right of the half copy");
 			break;
-		case 6:	/* xor: opt-in -- st's textured-quad path, the
+		case 6:	/* Negative zoom reverses both source axes. */
+			rect(100, 500, 4, 4, 0.0f, 1.0f, 0.0f);
+			rect(104, 500, 4, 4, 0.0f, 0.0f, 1.0f);
+			rect(100, 504, 4, 4, 1.0f, 1.0f, 0.0f);
+			rect(104, 504, 4, 4, 1.0f, 0.0f, 0.0f);
+			glRasterPos2i(300, 500);
+			glPixelZoom(-2.0f, -2.0f);
+			glCopyPixels(100, 500, 8, 8, GL_COLOR);
+			glPixelZoom(1.0f, 1.0f);
+			glFinish();
+			expect_rgb(285, 485, 255, 0, 0, "negative zoom lower-left red");
+			expect_rgb(297, 485, 255, 255, 0, "negative zoom lower-right yellow");
+			expect_rgb(285, 497, 0, 0, 255, "negative zoom upper-left blue");
+			expect_rgb(297, 497, 0, 255, 0, "negative zoom upper-right green");
+			expect_rgb(283, 490, 0, 0, 0, "left of negative zoom");
+			expect_rgb(300, 490, 0, 0, 0, "right of negative zoom");
+			break;
+		case 7:	/* The destination overwrites half the source before a
+			 * naive left-to-right walk could read the yellow half. */
+			rect(100, 300, 8, 8, 0.0f, 1.0f, 0.0f);
+			rect(108, 300, 8, 8, 1.0f, 1.0f, 0.0f);
+			glRasterPos2i(108, 300);
+			glPixelZoom(2.0f, 1.0f);
+			glCopyPixels(100, 300, 16, 8, GL_COLOR);
+			glPixelZoom(1.0f, 1.0f);
+			glFinish();
+			expect_rgb(101, 304, 0, 255, 0, "overlap source green");
+			expect_rgb(110, 304, 0, 255, 0, "zoom overlap green half");
+			expect_rgb(130, 304, 255, 255, 0, "zoom overlap yellow half");
+			expect_rgb(140, 304, 0, 0, 0, "right of zoom overlap");
+			break;
+		case 8:	/* xor: opt-in -- st's textured-quad path, the
 			 * gl-1.1-xor-copypixels witness */
 			rect(200, 400, 64, 64, 0.0f, 1.0f, 0.0f);
 			glFinish();
