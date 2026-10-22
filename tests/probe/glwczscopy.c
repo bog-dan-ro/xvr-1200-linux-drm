@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* A same-target depth CopyPixels witness for the READBACK -> ZS_WRITE path. */
+/* Same-target depth and stencil pixel writes/copies, with hardware counters. */
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <X11/Xlib.h>
@@ -24,12 +24,26 @@ expect_depth(const char *name, int x, int y, float expected)
 		failures++;
 }
 
+static void
+expect_stencil(const char *name, int x, int y, unsigned expected)
+{
+	unsigned char value = 0;
+	int ok;
+
+	glReadPixels(x, y, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &value);
+	ok = value == expected;
+	printf("[%s] %s: got %u expected %u\n",
+	       ok ? "PASS" : "FAIL", name, value, expected);
+	if (!ok)
+		failures++;
+}
+
 int
 main(void)
 {
 	int attrs[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8,
 			GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8,
-			GLX_DEPTH_SIZE, 24, None };
+			GLX_DEPTH_SIZE, 24, GLX_STENCIL_SIZE, 8, None };
 	Display *display = XOpenDisplay(NULL);
 	XVisualInfo *info;
 	GLXContext context;
@@ -111,7 +125,40 @@ main(void)
 		expect_depth("DrawPixels top row", 504, 306, 0.375f);
 		expect_depth("DrawPixels outside guard", 510, 304, 0.75f);
 	}
-	printf("== %s: depth DrawPixels and CopyPixels (%d failures) ==\n",
+	glDisable(GL_DEPTH_TEST);
+	glClearStencil(0x55);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(100, 400, 16, 16);
+	glClearStencil(0x33);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	glRasterPos2i(300, 400);
+	glCopyPixels(100, 400, 16, 16, GL_STENCIL);
+	glFinish();
+	expect_stencil("stencil source", 108, 408, 0x33);
+	expect_stencil("stencil copied destination", 308, 408, 0x33);
+	expect_stencil("stencil outside destination", 320, 408, 0x55);
+	glRasterPos2i(108, 400);
+	glCopyPixels(100, 400, 16, 16, GL_STENCIL);
+	glFinish();
+	expect_stencil("stencil overlap source snapshot", 120, 408, 0x33);
+	expect_stencil("stencil overlap outside guard", 130, 408, 0x55);
+	{
+		unsigned char image[8 * 8];
+
+		for (int row = 0; row < 8; row++)
+			for (int col = 0; col < 8; col++)
+				image[row * 8 + col] = row < 4 ? 0x12 : 0x78;
+		glRasterPos2i(500, 500);
+		glDrawPixels(8, 8, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, image);
+		glFinish();
+		expect_stencil("stencil DrawPixels bottom row", 504, 501, 0x12);
+		expect_stencil("stencil DrawPixels top row", 504, 506, 0x78);
+		expect_stencil("stencil DrawPixels outside guard", 510, 504, 0x55);
+		expect_depth("stencil write preserves depth", 504, 501, 0.75f);
+	}
+	printf("== %s: depth/stencil DrawPixels and CopyPixels (%d failures) ==\n",
 	       failures ? "FAIL" : "PASS", failures);
 	glXMakeCurrent(display, None, NULL);
 	glXDestroyContext(display, context);

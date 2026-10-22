@@ -401,8 +401,10 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	if grep -aq "^== PASS" "$log"; then
 		if [ "$probe" = glwczscopy ] &&
 		   { ! grep -aqE 'hw-depth-copies=[1-9]' "$log" ||
-		     ! grep -aqE 'hw-depth-drawpixels=[1-9]' "$log"; }; then
-			echo "### GATE FAILED: glwczscopy passed without both hardware Z paths -- see $log"
+		     ! grep -aqE 'hw-depth-drawpixels=[1-9]' "$log" ||
+		     ! grep -aqE 'hw-stencil-copies=[1-9]' "$log" ||
+		     ! grep -aqE 'hw-stencil-drawpixels=[1-9]' "$log"; }; then
+			echo "### GATE FAILED: glwczscopy passed without hardware Z and S paths -- see $log"
 			exit 1
 		fi
 		if [ "$probe" = glwcfrontread ] &&
