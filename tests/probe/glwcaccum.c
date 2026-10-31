@@ -2,13 +2,9 @@
 /*
  * glwcaccum -- native-window legacy accumulation-buffer gate.
  *
- * The state tracker deliberately keeps Mesa's signed-16 software accumulation
- * buffer authoritative and mirrors each completed operation to Wildcat.  Pixel
- * correctness alone therefore cannot distinguish the typed ABI from fallback.
- * This probe brackets the kernel's per-operation counters as well as checking
- * the returned pixels.  It covers all six operations, signed clear conversion,
- * chained arithmetic, bottom-origin scissor placement, RETURN colour masking,
- * and the three GL no-ops that must not enter the kernel.
+ * Native operations leave a deferred signed-16 journal in Mesa.  This probe
+ * brackets kernel counters and returned pixels, including replay when a
+ * negative operand forces software fallback.
  *
  * Run as root with X up:
  *   cd /root/mesa && meson devenv -C b-wildcat \
@@ -290,7 +286,7 @@ int main(void)
 	struct accum_counts before, no_op_before, no_op_after, after;
 	GLint accum_bits[4] = {0, 0, 0, 0};
 	unsigned sx, sy, sw, sh;
-	unsigned expected_delta[6] = {5, 2, 1, 7, 1, 3};
+	unsigned expected_delta[6] = {9, 3, 1, 7, 1, 6};
 	unsigned actual_delta[6];
 	char label[192];
 	int native;
@@ -526,6 +522,67 @@ int main(void)
 		glXMakeContextCurrent(dpy, window, window, context);
 		XDestroyWindow(dpy, sub);
 	}
+
+	printf("\n-- H. deferred shadow replay on native-path exit --\n");
+	glClearAccum(0.25f, 0.25f, 0.25f, 1.0f);
+	glClear(GL_ACCUM_BUFFER_BIT);
+	glAccum(GL_ADD, 0.25f);
+	glAccum(GL_ADD, -0.125f);
+	glAccum(GL_RETURN, 1.0f);
+	check_gl_error("negative ADD fallback");
+	check_pixel(width / 2, height / 2, 0.375f, 0.375f, 0.375f, 4,
+		    "negative ADD starts from replayed CLEAR and positive ADD");
+
+	clear_color(0.6f, 0.4f, 0.2f);
+	glAccum(GL_LOAD, 1.0f);
+	clear_color(0.0f, 0.0f, 0.0f);
+	glAccum(GL_MULT, -0.5f);
+	glAccum(GL_ADD, 0.4f);
+	glAccum(GL_RETURN, 1.0f);
+	check_gl_error("negative MULT fallback");
+	check_pixel(width / 2, height / 2, 0.1f, 0.2f, 0.3f, 4,
+		    "negative MULT uses LOAD's captured colour after a clear");
+
+	printf("\n-- I. scissored native journal replay --\n");
+	glClearAccum(0.1f, 0.1f, 0.1f, 1.0f);
+	glClear(GL_ACCUM_BUFFER_BIT);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor((GLint)sx, (GLint)sy, (GLsizei)sw, (GLsizei)sh);
+	glAccum(GL_ADD, 0.2f);
+	glAccum(GL_ADD, -0.05f);
+	clear_color(0.0f, 0.0f, 0.0f);
+	glAccum(GL_RETURN, 1.0f);
+	check_gl_error("scissored replay");
+	check_pixel(sx + sw / 2, sy + sh / 2, 0.25f, 0.25f, 0.25f, 4,
+		    "scissored replay updates the interior");
+	check_pixel(width * 7 / 8, height / 2, 0.1f, 0.1f, 0.1f, 4,
+		    "scissored replay keeps pixels outside the rectangle");
+
+	printf("\n-- J. software RETURN preserves native destination colour --\n");
+	clear_color(0.7f, 0.6f, 0.5f);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor((GLint)sx, (GLint)sy, (GLsizei)sw, (GLsizei)sh);
+	glClearColor(0.9f, 0.2f, 0.1f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	glClearAccum(0.2f, 0.3f, 0.4f, 1.0f);
+	glClear(GL_ACCUM_BUFFER_BIT);
+	glAccum(GL_ADD, 0.1f);
+	glAccum(GL_ADD, -0.05f);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor((GLint)sx, (GLint)sy, (GLsizei)sw, (GLsizei)sh);
+	glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_FALSE);
+	glAccum(GL_RETURN, 1.0f);
+	glDisable(GL_SCISSOR_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	check_gl_error("partial masked software RETURN");
+	check_pixel(sx + sw / 2, sy + sh / 2, 0.25f, 0.2f, 0.45f, 4,
+		    "RETURN preserves masked green from native colour");
+	check_pixel(width * 7 / 8, height / 2, 0.7f, 0.6f, 0.5f, 4,
+		    "RETURN preserves native colour outside its rectangle");
+
+	glClearAccum(0.0f, 0.0f, 0.0f, 0.0f);
+	glClear(GL_ACCUM_BUFFER_BIT);
 
 	glFinish();
 	check(read_accum_counts(&after) == 0,

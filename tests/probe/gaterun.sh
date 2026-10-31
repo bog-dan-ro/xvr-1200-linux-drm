@@ -635,13 +635,12 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 				exit 1
 			fi
 		fi
-		# The accumulation software shadow is deliberately authoritative, so correct
-		# pixels alone do not prove hardware execution.  The focused probe
-		# brackets the kernel's typed-operation counters and requires context
-		# teardown to release the persistent accumulation owner.
+		# Native accumulation is authoritative until a fallback replays its
+		# journal.  Correct pixels alone do not prove hardware execution, so
+		# require the expanded probe's typed counters and owner release.
 		if [ "$probe" = glwcaccum ]; then
-			counter_line='counter delta  : clear 5, load 2, accum 1, return 7,'
-			counter_line="$counter_line mult 1, add 3; failures 0"
+			counter_line='counter delta  : clear 9, load 3, accum 1, return 7,'
+			counter_line="$counter_line mult 1, add 6; failures 0"
 			owner_line='destroying the GL context releases accumulation ownership'
 			if ! grep -aq "$counter_line" "$log" ||
 			   ! grep -aq "$owner_line" "$log" ||
