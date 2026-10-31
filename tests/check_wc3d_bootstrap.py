@@ -926,6 +926,9 @@ def main() -> int:
     actual_copy_16, _ = run_dump(executable, "copy-16x16")
     actual_copy_up_16, _ = run_dump(executable, "copy-up-16x16")
     actual_copy_right_16, _ = run_dump(executable, "copy-right-16x16")
+    actual_copy_zoom_overlap_16, _ = run_dump(
+        executable, "copy-zoom-overlap-16x16"
+    )
     actual_display_copy_16, _ = run_dump(executable, "display-copy-16x16")
     actual_present_copy_16, _ = run_dump(executable, "present-copy-16x16")
     actual_present_copy_image1_16, _ = run_dump(
@@ -977,6 +980,13 @@ def main() -> int:
     compare("copy-16x16", actual_copy_16, expected_copy_16)
     compare("copy-up-16x16", actual_copy_up_16, expected_copy_up_16)
     compare("copy-right-16x16", actual_copy_right_16, expected_copy_right_16)
+    expected_zoom_overlap = expected_copy_right_16.copy()
+    expected_zoom_overlap[27] = struct.unpack("<I", struct.pack("<f", 2064.0))[0]
+    expected_zoom_overlap[11] = 0x00201800
+    expected_zoom_overlap[9:9] = [0x00400003, 0x61000C00, 0x00100000, 0x00080000]
+    expected_zoom_overlap[39:39] = [0x00400003, 0x61000C00, 0x00080000, 0x00080000]
+    compare("copy-zoom-overlap-16x16", actual_copy_zoom_overlap_16,
+            expected_zoom_overlap)
     compare(
         "display-copy-16x16", actual_display_copy_16, expected_display_copy_16
     )

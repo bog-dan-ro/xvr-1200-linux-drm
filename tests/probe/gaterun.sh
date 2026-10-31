@@ -659,6 +659,24 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	fi
 done
 
+# The default glwccopy run contains other native copies.  Isolate the measured
+# 2x rightward overlap so its own counter proves the engine handled this arm.
+if [ -x /root/wildcat/probe/glwccopy ]; then
+	echo
+	echo "### glwccopy zoomoverlap (X up, native 2x overlap)"
+	zlog=/tmp/gate_glwccopy_zoomoverlap_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		GLWCCOPY_ARM=zoomoverlap DISPLAY=:1 /root/wildcat/probe/glwccopy \
+		>"$zlog" 2>&1 || true
+	if ! grep -aq '^== PASS' "$zlog" ||
+	   ! grep -aqE 'hw-copies=[1-9]' "$zlog"; then
+		echo "### GATE FAILED: zoomoverlap needs correct pixels and a native copy -- see $zlog"
+		grep -aE '^  \[FAIL\]|^== |hw-copies' "$zlog" | head -20 || true
+		exit 1
+	fi
+	grep -a '^== PASS' "$zlog"
+fi
+
 # Filled GL_QUADS / GL_QUAD_STRIP under their own begin headers.  The
 # reference is the same scene decomposed into triangle lists
 # (WILDCAT_NATIVE_QUADS=0): every compared region must hash identically, and

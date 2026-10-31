@@ -6762,16 +6762,17 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 	/*
-	 * A zoomed copy walks the vendor's disjoint arm only: the overlap
-	 * directions were derived for unit zoom (wc3d_copy_direction), so a
-	 * scaled copy that touches its own source is refused.  Mesa's
-	 * blit_copy_pixels never produces one.
+	 * The 2x rightward, same-row overlap was measured against a full-frame
+	 * snapshot on the Blade.  Every other scaled overlap stays refused.
 	 */
 	if ((zx != 0x00080000u || zy != 0x00080000u) &&
 	    a->src_x < a->dst_x + dst_w && a->dst_x < a->src_x + a->width &&
 	    a->src_y < a->dst_y + dst_h && a->dst_y < a->src_y + a->height) {
-		wc_dma_unlock(wc);
-		return -EINVAL;
+		if (zx != 0x00100000u || zy != 0x00080000u ||
+		    a->dst_y != a->src_y || a->dst_x <= a->src_x) {
+			wc_dma_unlock(wc);
+			return -EINVAL;
+		}
 	}
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc)) {

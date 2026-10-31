@@ -2392,8 +2392,8 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	/*
 	 * ABI 1.49: positive s12.19 zoom (1.0 = 0x00080000).  The scaled
 	 * destination extents drive the bounds and the frame's GL-origin
-	 * arithmetic; the caller has already refused source overlap, so the
-	 * walk stays the plain disjoint arm.
+	 * arithmetic.  The caller admits only the measured rightward 2x
+	 * overlap; all other scaled overlaps stay on the disjoint arm.
 	 */
 	const int zoomed = zoom_x != 0x00080000u || zoom_y != 0x00080000u;
 	wc3d_u32 dst_w = (wc3d_u32)(((wc3d_u64)width * zoom_x +
@@ -2437,7 +2437,12 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 		mode ^= 0x300u;
 	src_gl_y = source->height - src_y - height;
 	dst_gl_y = target->height - dst_y - dst_h;
-	dir = (zoomed || separate) ? 0x8u :
+	/* The only measured scaled overlap: 2x X, unit Y, same row, moving
+	 * right.  Reverse walking preserves unread source pixels. */
+	dir = zoomed && !separate && zoom_x == 0x00100000u &&
+	      zoom_y == 0x00080000u && dst_y == src_y &&
+	      dst_x > src_x && dst_x < src_x + width ? 0x7u :
+	      (zoomed || separate) ? 0x8u :
 	      wc3d_copy_direction((int)src_x - (int)dst_x,
 				  (int)src_gl_y - (int)dst_gl_y,
 				  width, height);
@@ -2499,15 +2504,15 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	    wc3d_put(writer, dst_base) ||
 	    wc3d_put(writer, src_base) ||
 	    wc3d_put(writer, 0x33f01300u | dir) ||
-	    /* On reverse walks, 2048+extent lands one extent too far back,
-	     * while 2048 lands one extent too far forward.  Half the extent
-	     * positions the destination.  Compute 2048+extent/2 exactly,
-	     * including odd extents, by halving the float 4096+extent. */
+	    /* On reverse walks, 2048+destination extent lands one extent too
+	     * far back, while 2048 lands one extent too far forward.  Half the
+	     * scaled destination extent positions the result.  Compute it
+	     * exactly, including odd extents, by halving 4096+extent. */
 	    wc3d_put(writer, (dir & 0x1u) ?
-		     wc3d_f32_bits_uint(4096u + width) - 0x00800000u :
+		     wc3d_f32_bits_uint(4096u + dst_w) - 0x00800000u :
 		     wc3d_f32_bits_uint(2048u)) ||
 	    wc3d_put(writer, (dir & 0x2u) ?
-		     wc3d_f32_bits_uint(4096u + height) - 0x00800000u :
+		     wc3d_f32_bits_uint(4096u + dst_h) - 0x00800000u :
 		     wc3d_f32_bits_uint(2048u)) ||
 	    wc3d_put(writer, (height << 16) | width) ||
 	    wc3d_put(writer, sx | (sy << 16)) ||

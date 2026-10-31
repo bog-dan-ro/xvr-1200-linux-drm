@@ -31,6 +31,8 @@ static struct wc3c_stream stream = {
 	.entries = entries, .entry_capacity = WC3C_MAX_ENTRIES,
 };
 
+static void draw_pattern(void);
+
 static void fail(const char *step)
 {
 	fprintf(stderr, "STOP: %s: %s (%d); inspect engine before retry\n",
@@ -74,6 +76,42 @@ static void copy_rect(unsigned sx, unsigned sy, unsigned dx, unsigned dy,
 		.dst_x = dx, .dst_y = dy, .width = w, .height = h,
 	};
 	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_COPY, &c)) fail("COPY");
+}
+
+static void copy_zoom_2x_right(void)
+{
+	uint32_t *before = malloc(SMALL * SMALL * 4);
+	uint32_t *after = malloc(SMALL * SMALL * 4);
+	unsigned x, y, mismatches = 0;
+	struct drm_wildcat_copy c = {
+		.size = sizeof(c), .src_x = 48, .src_y = 48,
+		.dst_x = 64, .dst_y = 48, .width = 64, .height = 64,
+		.zoom_x = 0x00100000u, .zoom_y = 0x00080000u,
+	};
+
+	if (!before || !after) fail("alloc zoom");
+	draw_pattern();
+	readback(SMALL, SMALL, 0, before);
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_COPY, &c)) fail("COPY zoom overlap");
+	readback(SMALL, SMALL, 0, after);
+	for (y = 0; y < SMALL; y++)
+		for (x = 0; x < SMALL; x++) {
+			uint32_t want = before[y * SMALL + x];
+			if (x >= 64 && x < 192 && y >= 48 && y < 112)
+				want = before[y * SMALL + 48 + (x - 64) / 2];
+			if ((after[y * SMALL + x] & 0xffffff) !=
+			    (want & 0xffffff)) {
+				if (mismatches < 8)
+					printf("  zoom mismatch (%u,%u): got %06x want %06x\n",
+					       x, y, after[y * SMALL + x] & 0xffffff,
+					       want & 0xffffff);
+				mismatches++;
+			}
+		}
+	printf("zoom overlap 2x right: %s, %u mismatches\n",
+	       mismatches ? "FAIL" : "PASS", mismatches);
+	free(before); free(after);
+	if (mismatches) failures++;
 }
 
 static void quad(unsigned x0, unsigned y0, unsigned x1, unsigned y1,
@@ -214,6 +252,10 @@ int main(void)
 	large = malloc(BIG_W*BIG_H*4);
 	if (!before || !after || !model || !large) fail("alloc");
 	target(SMALL, SMALL);
+	if (getenv("WC_ZOOM_PROBE")) {
+		copy_zoom_2x_right();
+		return failures ? 1 : 0;
+	}
 	copy_case("disjoint", 48,48, 184,184, 48,48, before,after,model);
 	copy_case("down (0x8)", 48,48, 48,64, 128,112, before,after,model);
 	copy_case("up (0x2)", 48,64, 48,48, 128,112, before,after,model);

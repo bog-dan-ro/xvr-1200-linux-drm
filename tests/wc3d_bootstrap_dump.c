@@ -85,6 +85,7 @@ int main(int argc, char **argv)
 		DUMP_COPY_16X16,
 		DUMP_COPY_UP_16X16,
 		DUMP_COPY_RIGHT_16X16,
+		DUMP_COPY_ZOOM_OVERLAP_16X16,
 		DUMP_DISPLAY_COPY_16X16,
 		DUMP_PRESENT_COPY_16X16,
 		DUMP_PRESENT_COPY_IMAGE1_16X16,
@@ -171,6 +172,8 @@ int main(int argc, char **argv)
 			mode = DUMP_COPY_UP_16X16;
 		else if (!strcmp(argv[1], "copy-right-16x16"))
 			mode = DUMP_COPY_RIGHT_16X16;
+		else if (!strcmp(argv[1], "copy-zoom-overlap-16x16"))
+			mode = DUMP_COPY_ZOOM_OVERLAP_16X16;
 		else if (!strcmp(argv[1], "display-copy-16x16"))
 			mode = DUMP_DISPLAY_COPY_16X16;
 		else if (!strcmp(argv[1], "present-copy-16x16"))
@@ -285,6 +288,10 @@ int main(int argc, char **argv)
 	} else if (mode == DUMP_COPY_RIGHT_16X16) {
 		if (wc3d_build_copy(&writer, &target, 100, 100, 108, 100, 16, 16,
 				    0x00080000, 0x00080000))
+			return 3;
+	} else if (mode == DUMP_COPY_ZOOM_OVERLAP_16X16) {
+		if (wc3d_build_copy(&writer, &target, 100, 100, 108, 100, 16, 16,
+				    0x00100000, 0x00080000))
 			return 3;
 	} else if (mode == DUMP_SMALL_READBACK_32X32) {
 		if (wc3d_build_readback_rect_setup(&writer, &target,

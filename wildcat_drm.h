@@ -2284,8 +2284,9 @@ struct drm_wildcat_copy {
 	 * ABI 1.49 (DRM_WILDCAT_FEATURE_COPY_ZOOM): signed 12.19 fixed-point
 	 * zoom factors, 1.0 = 0x00080000; 0 means 1.0 so an older client's
 	 * zero-filled tail keeps the old behaviour.  Positive only in this
-	 * ABI, and a zoomed copy must be disjoint from its source with the
-	 * scaled destination inside the target.
+	 * ABI.  The scaled destination must be inside the target.  Scaled
+	 * overlap is supported only for 2x X, unit Y, same-row rightward copies;
+	 * every other overlap is rejected.
 	 */
 	__u32 zoom_x;
 	__u32 zoom_y;

@@ -36,7 +36,8 @@
  *              question, measured at last)
  *   zoomneg    negative X and Y zoom reverse all four source quadrants
  *   zoomoverlap 2x X zoom onto the right half of the source must snapshot
- *              both colour halves before the destination overwrites one
+ *              both colour halves before the destination overwrites one;
+ *              the dedicated gate run requires this arm's own hw-copies count
  *   xor        (opt-in) glLogicOp(GL_XOR) copy onto itself must erase to 0 --
  *              this arm goes through st's textured-quad path, not the native
  *              frame, and is the gl-1.1-xor-copypixels witness
