@@ -2951,10 +2951,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * {0x67000000, 32 words} when the mask is live.  43 words with a
 		 * mask, 10 without.
 		 *
-		 * The mode word is restricted to the two fields this ABI drives:
+		 * The mode word is restricted to the fields this ABI drives:
 		 * the stipple field 0x400ffc00 (bit 30 enable, 5-bit X and Y
-		 * index masks, both 31) and polygon offset's armed bit, which
-		 * shares the register and must survive a stipple write.  The
+		 * index masks, both 31), polygon offset's armed bit, and the
+		 * paired polygon-smooth bits 0x90000000.  These fields share the
+		 * register and must survive each other's writes.  The
 		 * live form must carry the stipple field and the disable form
 		 * must not -- a frame that carries a mask the enable bit does
 		 * not arm is dead state, and one that arms the unit with no mask
@@ -2976,7 +2977,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + n - 1) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		top = wc_cmd_word(cmd, off + 6);
-		if ((top & ~0x00800000u) !=
+		if ((top & WC_CG_PLYGNCTRL_POLYGON_SMOOTH) != 0 &&
+		    (top & WC_CG_PLYGNCTRL_POLYGON_SMOOTH) !=
+		    WC_CG_PLYGNCTRL_POLYGON_SMOOTH)
+			return -EINVAL;
+		if ((top & ~(WC_CG_PLYGNCTRL_POLYGON_OFFSET |
+			    WC_CG_PLYGNCTRL_POLYGON_SMOOTH)) !=
 		    (n == 43 ? (WC_CG_PLYGNCTRL_STIPPLE_ENABLE |
 				WC_CG_PLYGNCTRL_STIPPLE_XMASK(32) |
 				WC_CG_PLYGNCTRL_STIPPLE_YMASK(32)) : 0u))

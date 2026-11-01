@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	102	/* ABI 1.102: measured negative COPY zoom.
+#define DRM_WILDCAT_ABI_MINOR	103	/* ABI 1.103: polygon smooth in the
+					 * polygon raster-mode frame.
+					 * 1.102: measured negative COPY zoom.
 					 * 1.101: host stencil write.
 					 * 1.100: fullscreen front-image readback.
 					 * 1.99: hardware RGBA8 mipmap generation.

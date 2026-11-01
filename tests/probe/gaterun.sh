@@ -365,7 +365,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
 	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \
 	     glwcpushback glwcpacked glwcclamp glwcbitmap glwcfrontread \
-	     glwczscopy glwcdrawtex; do
+	     glwczscopy glwcdrawtex glwcpolysmooth; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"

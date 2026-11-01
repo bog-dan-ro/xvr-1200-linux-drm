@@ -1001,6 +1001,8 @@ static inline int wc3c_polygon_offset_armed(
 struct wc3c_polygon_stipple_state {
 	int enabled;
 	int prev_enabled;
+	int smooth;
+	int prev_smooth;
 	uint32_t mask[32];
 };
 
@@ -1046,15 +1048,16 @@ static inline int wc3c_polygon_stipple_live(
 /*
  * The Cougar polygon raster-mode register (7, CG_PLYGNCTRL), composed the way
  * __C3ValidateRasterizationRegisters@001032c4 composes it: the stipple field
- * and the polygon-offset armed bit are two fields of ONE word, and every write
- * carries both.  Polygon smoothing (0x90000000) is the vendor's third field and
- * this driver never asks for it.
+ * and the polygon-offset armed bit are fields of ONE word. RHEL3 and Solaris
+ * both compose polygon smoothing as 0x90000000 into the same register.
  */
 static inline uint32_t wc3c_polygon_raster_mode(int stipple_live,
-						int offset_armed)
+						int offset_armed,
+						int smooth)
 {
 	return (stipple_live ? WC_CG_PLYGNCTRL_STIPPLE : 0u) |
-	       (offset_armed ? WC_CG_PLYGNCTRL_POLYGON_OFFSET : 0u);
+	       (offset_armed ? WC_CG_PLYGNCTRL_POLYGON_OFFSET : 0u) |
+	       (smooth ? WC_CG_PLYGNCTRL_POLYGON_SMOOTH : 0u);
 }
 
 /* Zero remains the historical 2D target so old zero-initialised state is safe. */
@@ -4316,10 +4319,9 @@ static inline void wc3c_emit_polygon_offset_state(
  *
  * ORDERING: this must come AFTER wc3c_emit_polygon_offset_state_units, because
  * both write register 7 and that one composes only its own field.  Emitting
- * offset first and stipple second leaves the composed word in the register --
- * `po` is read here for exactly that reason.  With the stipple dead and never
- * live the block emits nothing at all, so every stream this driver produced
- * before ABI 1.33 is byte-identical.
+ * offset first and this state leaves the composed word in the register --
+ * `po` is read here for exactly that reason.  With stipple and smoothing both
+ * dead and never live the block emits nothing at all.
  *
  * The Cougar records travel PassThrough-bracketed with routing, like every
  * other Cougar block: under geometry microcode a naked 0x61/0x67 load is
@@ -4331,10 +4333,12 @@ static inline void wc3c_emit_polygon_stipple_state_units(
 {
 	int live = wc3c_polygon_stipple_live(stip);
 	int armed = po ? wc3c_polygon_offset_armed(po) : 0;
-	uint32_t mode = wc3c_polygon_raster_mode(live, armed);
+	int smooth = stip && stip->smooth;
+	uint32_t mode = wc3c_polygon_raster_mode(live, armed, smooth);
 	unsigned i;
 
-	if (!live && !(stip && stip->prev_enabled))
+	if (!live && !smooth &&
+	    !(stip && (stip->prev_enabled || stip->prev_smooth)))
 		return;
 
 	wc3c_begin(s, WC3C_CMD_STATE_POLYSTIPPLE);

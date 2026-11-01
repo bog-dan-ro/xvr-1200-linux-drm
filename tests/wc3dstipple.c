@@ -557,6 +557,9 @@ static int run_negative(void)
 	if (expect_refused("a stipple frame with an unknown raster-mode bit is refused",
 			   DRM_WILDCAT_CMD_STATE_POLYSTIPPLE, 6, 0x400ffc01))
 		return 1;
+	if (expect_refused("polygon smooth needs both vendor bits",
+			   DRM_WILDCAT_CMD_STATE_POLYSTIPPLE, 6, 0xc00ffc00))
+		return 1;
 	/* Word 7 is the bulk opcode. */
 	if (expect_refused("a stipple frame whose bulk opcode is not 0x67 is refused",
 			   DRM_WILDCAT_CMD_STATE_POLYSTIPPLE, 7, 0x68000000))

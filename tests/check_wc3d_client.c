@@ -1649,6 +1649,24 @@ int main(void)
 		      words[start + 12] == 0x00800000,
 		      "the disable transition clears only the stipple field");
 
+		/* ABI 1.103: smoothing shares the same persistent word.  It
+		 * needs an emitter even when no stipple mask is live. */
+		stip.prev_enabled = 0;
+		stip.smooth = 1;
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, NULL);
+		check(!stream.failed && stream.count == start + 10 + 3 &&
+		      words[start + 6] == 0x90000000 &&
+		      words[start + 12] == 0x90000000,
+		      "polygon smooth sets both vendor bits without a mask");
+		stip.prev_smooth = 1;
+		stip.smooth = 0;
+		start = stream.count;
+		wc3c_emit_polygon_stipple_state(&stream, &stip, &po);
+		check(!stream.failed && words[start + 6] == 0x00800000 &&
+		      words[start + 12] == 0x00800000,
+		      "smooth disable preserves polygon offset");
+
 		/* The wire word: bit b is x = b, from an MSB-first row. */
 		check(wc3c_polygon_stipple_wire_word(0x80000000u) == 0x00000001u &&
 		      wc3c_polygon_stipple_wire_word(0x00000001u) == 0x80000000u &&
