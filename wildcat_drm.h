@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	106	/* ABI 1.106: native-window MSAA with destination alpha.
+#define DRM_WILDCAT_ABI_MINOR	107	/* ABI 1.107: native-window 4x MSAA with stencil.
+					 * 1.106: native-window MSAA with destination alpha.
 					 * 1.105: native-window 16x MSAA.
 					 * 1.104: native-window 8x MSAA.
 					 * 1.103: polygon smooth in the
@@ -979,6 +980,8 @@
 #define DRM_WILDCAT_FEATURE2_MSAA16			(1ULL << 18)
 /* ABI 1.106: 4x native-window MSAA with an RGBA8 destination. */
 #define DRM_WILDCAT_FEATURE2_MSAA_ALPHA		(1ULL << 19)
+/* ABI 1.107: 4x native-window MSAA with a packed 8-bit stencil plane. */
+#define DRM_WILDCAT_FEATURE2_MSAA_STENCIL		(1ULL << 20)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1861,8 +1864,9 @@ struct drm_wildcat_target {
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_TARGET, struct drm_wildcat_target)
 
 /*
- * Own or release the native-window four-sample store/resolver (ABI 1.39).
- * samples is 4 to enable and 0 to disable.  All other fields are fixed-zero;
+ * Own or release the native-window multisample store/resolver (ABI 1.39).
+ * samples is 4, 8 or 16 to enable and 0 to disable. ABI 1.107 permits the
+ * STENCIL flag with four samples. The remaining fields are fixed-zero;
  * the kernel derives every address and restores all saved routing on release
  * or file close.
  */
@@ -1870,11 +1874,12 @@ struct drm_wildcat_target {
 #define DRM_WILDCAT_MSAA_SAMPLES_4	4
 #define DRM_WILDCAT_MSAA_SAMPLES_8	8
 #define DRM_WILDCAT_MSAA_SAMPLES_16	16
+#define DRM_WILDCAT_MSAA_FLAG_STENCIL	(1u << 0)
 
 struct drm_wildcat_msaa {
 	__u32 size;		/* = sizeof(struct drm_wildcat_msaa) */
 	__u32 samples;		/* DRM_WILDCAT_MSAA_SAMPLES_* */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* DRM_WILDCAT_MSAA_FLAG_STENCIL or 0 */
 	__u32 reserved;		/* must be 0 */
 };
 

@@ -427,6 +427,7 @@ struct wc_3d_context {
 	bool machine_3d;	/* fragment work selected 3D shared machine state */
 	bool double_buffered;
 	bool msaa_active;
+	bool msaa_stencil;
 	/* Client that asked for the current buffering mode via
 	 * DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER; NULL means the module-parameter
 	 * default is in force.  Reverted in wildcat_postclose(). */
@@ -1194,7 +1195,7 @@ int wc_3d_frame_finish(struct wildcat_device *wc, struct drm_file *file,
 		       u64 *out_seq);
 int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc);
 int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
-		   u32 samples);
+		   u32 samples, bool stencil);
 int wc_3d_force_msaa_off(struct wildcat_device *wc);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
