@@ -399,6 +399,13 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		exit 1
 	fi
 	if grep -aq "^== PASS" "$log"; then
+		if [ "$probe" = glwcmsaastencil ] &&
+		   { grep -aq 'typed CLEAR failed' "$log" ||
+		     grep -aqE 'diverted to softpipe:.* stencil=[1-9]' "$log" ||
+		     ! grep -aqE 'hardware T.L: [4-9] draws' "$log"; }; then
+			echo "### GATE FAILED: stencil pixels passed without four native MSAA draws -- see $log"
+			exit 1
+		fi
 		if [ "$probe" = glwcdrawtex ] &&
 		   { ! grep -aqE 'wildcat: [2-9][0-9]* batches submitted' "$log" ||
 		     grep -aqE 'diverted to softpipe:.*texture-program=[1-9]' "$log"; }; then

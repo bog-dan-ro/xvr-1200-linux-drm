@@ -359,7 +359,7 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 		    wc3d_build_msaa_clear(
 			    &writer, target, WC3D_MSAA_COLOR_ROUTE,
 			    WC3D_MSAA_ALPHA_ROUTE, buffers, clear_color,
-			    clear_depth, color_write_mask, 0,
+			    clear_depth, color_write_mask, stencil_word,
 			    wc3d_msaa_mode_visual(
 				    wc->context3d.msaa_layout.samples,
 				    wc->context3d.msaa_stencil) | 2u, 0, 0,
