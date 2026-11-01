@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	105	/* ABI 1.105: native-window 16x MSAA.
+#define DRM_WILDCAT_ABI_MINOR	106	/* ABI 1.106: native-window MSAA with destination alpha.
+					 * 1.105: native-window 16x MSAA.
 					 * 1.104: native-window 8x MSAA.
 					 * 1.103: polygon smooth in the
 					 * polygon raster-mode frame.
@@ -976,6 +977,8 @@
 #define DRM_WILDCAT_FEATURE2_MSAA8			(1ULL << 17)
 /* ABI 1.105: 16x native-window MSAA, bounded by the live BAR0 planner. */
 #define DRM_WILDCAT_FEATURE2_MSAA16			(1ULL << 18)
+/* ABI 1.106: 4x native-window MSAA with an RGBA8 destination. */
+#define DRM_WILDCAT_FEATURE2_MSAA_ALPHA		(1ULL << 19)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

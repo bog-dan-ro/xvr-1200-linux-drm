@@ -716,6 +716,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA8;
 		if (size == sizeof(*info) && wildcat_msaa16_supported(wc))
 			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA16;
+		if (size == sizeof(*info) && wildcat_msaa_supported(wc))
+			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA_ALPHA;
 		if (wc->context3d.display_target.valid &&
 		    wc->context3d.private_target.valid) {
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
@@ -2902,7 +2904,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		       validation->texture_vertex_mode != 0x00070000u &&
 		       validation->texture_vertex_mode != 0x00030000u))))
 			return -EINVAL;
-		if (validation->msaa_visual && (stencil || destination_alpha))
+		if (validation->msaa_visual && stencil)
 			return -EOPNOTSUPP;
 		validation->fog = fog;
 
