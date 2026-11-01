@@ -355,6 +355,14 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 		if ((buffers & WC3D_CLEAR_STENCIL) &&
 		    !wc->context3d.msaa_stencil)
 			return -EOPNOTSUPP;
+		/* ICDClear@00010dd4 reaches CGClearMS with stencil only for a
+		 * complete colour+depth clear and a full stencil write mask.
+		 * Its other stencil shapes use a different clear producer. */
+		if ((buffers & WC3D_CLEAR_STENCIL) &&
+		    (((buffers & (WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)) !=
+		      (WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH)) ||
+		     (stencil_word & 0xff00u) != 0xff00u))
+			return -EOPNOTSUPP;
 		if (wc3d_build_preamble(&writer, target, first_use) ||
 		    wc3d_build_msaa_clear(
 			    &writer, target, WC3D_MSAA_COLOR_ROUTE,
