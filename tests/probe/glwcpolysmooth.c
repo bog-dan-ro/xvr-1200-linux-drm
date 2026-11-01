@@ -114,6 +114,9 @@ int main(void)
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_STENCIL_TEST);
 	glDisable(GL_DITHER);
+	/* Mesa's rasterizer atom suppresses smooth when GL_MULTISAMPLE is
+	 * enabled, even on a visual without sample buffers. */
+	glDisable(GL_MULTISAMPLE);
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	glReadBuffer(GL_BACK);
