@@ -114,6 +114,58 @@ static void copy_zoom_2x_right(void)
 	if (mismatches) failures++;
 }
 
+static void copy_zoom_negative(int both)
+{
+	uint32_t *before = malloc(SMALL * SMALL * 4);
+	uint32_t *after = malloc(SMALL * SMALL * 4);
+	unsigned x, y, h = both ? 64 : 32, mismatches = 0, changed = 0;
+	unsigned cminx = SMALL, cminy = SMALL, cmaxx = 0, cmaxy = 0;
+	struct drm_wildcat_copy c = {
+		.size = sizeof(c), .src_x = 64, .src_y = 64,
+		.dst_x = 150, .dst_y = 150, .width = 32, .height = 32,
+		.zoom_x = (uint32_t)-0x00100000,
+		.zoom_y = both ? (uint32_t)-0x00100000 : 0x00080000u,
+	};
+
+	if (!before || !after) fail("alloc negative zoom");
+	draw_pattern();
+	readback(SMALL, SMALL, 0, before);
+	if (drmIoctl(fd, DRM_IOCTL_WILDCAT_COPY, &c)) fail("COPY negative zoom");
+	readback(SMALL, SMALL, 0, after);
+	for (y = 0; y < SMALL; y++)
+		for (x = 0; x < SMALL; x++) {
+			uint32_t want = before[y * SMALL + x];
+			if (x >= 150 && x < 214 && y >= 150 && y < 150 + h) {
+				unsigned sx = 64 + 31 - (x - 150) / 2;
+				unsigned sy = both ? 64 + 31 - (y - 150) / 2 :
+						     64 + y - 150;
+				want = before[sy * SMALL + sx];
+			}
+			if ((after[y * SMALL + x] & 0xffffff) !=
+			    (want & 0xffffff)) {
+				if (mismatches < 8)
+					printf("  negative zoom mismatch (%u,%u): got %06x want %06x\n",
+					       x, y, after[y * SMALL + x] & 0xffffff,
+					       want & 0xffffff);
+				mismatches++;
+			}
+			if ((after[y * SMALL + x] & 0xffffff) !=
+			    (before[y * SMALL + x] & 0xffffff)) {
+				changed++;
+				if (x < cminx) cminx = x;
+				if (y < cminy) cminy = y;
+				if (x > cmaxx) cmaxx = x;
+				if (y > cmaxy) cmaxy = y;
+			}
+		}
+	printf("negative zoom %s: %s, %u mismatches\n",
+	       both ? "XY" : "X", mismatches ? "FAIL" : "PASS", mismatches);
+	printf("  changed %u pixels, bbox (%u,%u)-(%u,%u)\n",
+	       changed, cminx, cminy, cmaxx, cmaxy);
+	free(before); free(after);
+	if (mismatches) failures++;
+}
+
 static void quad(unsigned x0, unsigned y0, unsigned x1, unsigned y1,
 		 float r, float g, float b)
 {
@@ -157,6 +209,11 @@ static void draw_pattern(void)
 		quad(48, 48 + 32*i, 176, 80 + 32*i,
 		     0.0f, i & 1 ? 1.0f : 0.0f, i & 2 ? 1.0f : 0.0f);
 	}
+	/* Four independently coloured quadrants for negative-axis checks. */
+	quad(64, 64, 80, 80, 1.0f, 0.0f, 0.0f);
+	quad(80, 64, 96, 80, 0.0f, 1.0f, 0.0f);
+	quad(64, 80, 80, 96, 0.0f, 0.0f, 1.0f);
+	quad(80, 80, 96, 96, 1.0f, 1.0f, 0.0f);
 	wc3c_emit_flush_trailer(&stream);
 	if (stream.failed) { errno = EINVAL; fail("build pattern"); }
 	for (i = 0; i < stream.count; i++) command_le[i] = htole32(command[i]);
@@ -253,7 +310,12 @@ int main(void)
 	if (!before || !after || !model || !large) fail("alloc");
 	target(SMALL, SMALL);
 	if (getenv("WC_ZOOM_PROBE")) {
-		copy_zoom_2x_right();
+		if (!strcmp(getenv("WC_ZOOM_PROBE"), "negx"))
+			copy_zoom_negative(0);
+		else if (!strcmp(getenv("WC_ZOOM_PROBE"), "negboth"))
+			copy_zoom_negative(1);
+		else
+			copy_zoom_2x_right();
 		return failures ? 1 : 0;
 	}
 	copy_case("disjoint", 48,48, 184,184, 48,48, before,after,model);

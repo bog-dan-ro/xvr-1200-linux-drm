@@ -6705,7 +6705,7 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_copy *a = data;
-	u32 zx, zy, dst_w, dst_h;
+	u32 zx, zy, abs_zx, abs_zy, dst_w, dst_h;
 	int ret;
 
 	/* The pre-1.49 struct ends at height; DRM zero-fills the tail. */
@@ -6715,16 +6715,24 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	if (!a->width || !a->height)
 		return -EINVAL;
 	/*
-	 * ABI 1.49: signed 12.19 zoom, 0 = the legacy 1.0.  Positive only,
-	 * and bounded so the scaled extents below cannot overflow.
+	 * Signed 12.19 zoom, 0 = the legacy 1.0.  Bound both magnitudes
+	 * before computing scaled extents or taking a signed absolute value.
 	 */
 	zx = a->zoom_x ? a->zoom_x : 0x00080000u;
 	zy = a->zoom_y ? a->zoom_y : 0x00080000u;
-	if ((s32)zx <= 0 || (s32)zy <= 0 ||
-	    zx > (0xfffu << 19) || zy > (0xfffu << 19))
+	if (!zx || !zy || (s32)zx < -(0xfff << 19) ||
+	    (s32)zy < -(0xfff << 19) ||
+	    (s32)zx > (0xfff << 19) || (s32)zy > (0xfff << 19))
 		return -EINVAL;
-	dst_w = (u32)(((u64)a->width * zx + (1u << 19) - 1) >> 19);
-	dst_h = (u32)(((u64)a->height * zy + (1u << 19) - 1) >> 19);
+	/* Only these negative factors have a full-frame hardware oracle. */
+	if (((s32)zx < 0 || (s32)zy < 0) &&
+	    (zx != (u32)-0x00100000 ||
+	     (zy != 0x00080000u && zy != (u32)-0x00100000)))
+		return -EINVAL;
+	abs_zx = (s32)zx < 0 ? -(s32)zx : zx;
+	abs_zy = (s32)zy < 0 ? -(s32)zy : zy;
+	dst_w = (u32)(((u64)a->width * abs_zx + (1u << 19) - 1) >> 19);
+	dst_h = (u32)(((u64)a->height * abs_zy + (1u << 19) - 1) >> 19);
 	if (!dst_w || !dst_h)
 		return -EINVAL;
 	mutex_lock(&wc->dma_mutex);

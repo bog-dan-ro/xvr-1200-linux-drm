@@ -34,7 +34,8 @@
  *              pixel of placement error in the fixed-point destination or the
  *              2048 anchor swaps or shifts the pair (the B3 corner/centre
  *              question, measured at last)
- *   zoomneg    negative X and Y zoom reverse all four source quadrants
+ *   zoomneg    native negative X and Y zoom reverse all four source quadrants;
+ *              the dedicated gate run requires this arm's hw-copies count
  *   zoomoverlap 2x X zoom onto the right half of the source must snapshot
  *              both colour halves before the destination overwrites one;
  *              the dedicated gate run requires this arm's own hw-copies count

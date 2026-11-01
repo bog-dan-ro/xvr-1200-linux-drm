@@ -929,6 +929,7 @@ def main() -> int:
     actual_copy_zoom_overlap_16, _ = run_dump(
         executable, "copy-zoom-overlap-16x16"
     )
+    actual_copy_neg_both_16, _ = run_dump(executable, "copy-neg-both-16x16")
     actual_display_copy_16, _ = run_dump(executable, "display-copy-16x16")
     actual_present_copy_16, _ = run_dump(executable, "present-copy-16x16")
     actual_present_copy_image1_16, _ = run_dump(
@@ -987,6 +988,19 @@ def main() -> int:
     expected_zoom_overlap[39:39] = [0x00400003, 0x61000C00, 0x00080000, 0x00080000]
     compare("copy-zoom-overlap-16x16", actual_copy_zoom_overlap_16,
             expected_zoom_overlap)
+    expected_neg_both = copy_words(target, 100, 100, 300, 200, 16, 16)
+    expected_neg_both[8] = ((target["height"] - 200 - 32) * 2048 - 1024) & 0xffffffff
+    expected_neg_both[26] = 0x33F0130B
+    expected_neg_both[27:29] = [
+        struct.unpack("<I", struct.pack("<f", 2064.0))[0]
+    ] * 2
+    expected_neg_both[11] = 0x00201800
+    expected_neg_both[9:9] = [0x00400003, 0x61000C00,
+                               0x00100000, 0x00100000]
+    expected_neg_both[39:39] = [0x00400003, 0x61000C00,
+                                 0x00080000, 0x00080000]
+    compare("copy-neg-both-16x16", actual_copy_neg_both_16,
+            expected_neg_both)
     compare(
         "display-copy-16x16", actual_display_copy_16, expected_display_copy_16
     )

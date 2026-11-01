@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	101	/* ABI 1.101: host stencil write.
+#define DRM_WILDCAT_ABI_MINOR	102	/* ABI 1.102: measured negative COPY zoom.
+					 * 1.101: host stencil write.
 					 * 1.100: fullscreen front-image readback.
 					 * 1.99: hardware RGBA8 mipmap generation.
 					 * 1.98: full-size TEX_READBACK through
@@ -2283,10 +2284,11 @@ struct drm_wildcat_copy {
 	/*
 	 * ABI 1.49 (DRM_WILDCAT_FEATURE_COPY_ZOOM): signed 12.19 fixed-point
 	 * zoom factors, 1.0 = 0x00080000; 0 means 1.0 so an older client's
-	 * zero-filled tail keeps the old behaviour.  Positive only in this
-	 * ABI.  The scaled destination must be inside the target.  Scaled
-	 * overlap is supported only for 2x X, unit Y, same-row rightward copies;
-	 * every other overlap is rejected.
+	 * zero-filled tail keeps the old behaviour.  ABI 1.102 accepts the
+	 * measured negative X=-2/Y=1 and X=-2/Y=-2 disjoint shapes.  The
+	 * scaled destination must be inside the target.  Scaled overlap is
+	 * supported only for 2x X, unit Y, same-row rightward copies; every
+	 * other overlap is rejected.
 	 */
 	__u32 zoom_x;
 	__u32 zoom_y;

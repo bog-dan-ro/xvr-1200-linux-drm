@@ -2388,21 +2388,30 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 {
 	wc3d_u32 start = writer->count;
 	wc3d_u32 route, src_base, dst_base, mode, dir, sx, sy, src_gl_y, dst_gl_y;
+	wc3d_u32 abs_zx, abs_zy;
 	const int separate = source != target;
 	/*
-	 * ABI 1.49: positive s12.19 zoom (1.0 = 0x00080000).  The scaled
-	 * destination extents drive the bounds and the frame's GL-origin
-	 * arithmetic.  The caller admits only the measured rightward 2x
-	 * overlap; all other scaled overlaps stay on the disjoint arm.
+	 * Signed s12.19 zoom (1.0 = 0x00080000).  The scaled destination
+	 * extents drive bounds and GL-origin arithmetic.  The caller admits
+	 * only measured negative shapes and the rightward 2x overlap.
 	 */
 	const int zoomed = zoom_x != 0x00080000u || zoom_y != 0x00080000u;
-	wc3d_u32 dst_w = (wc3d_u32)(((wc3d_u64)width * zoom_x +
-				     (1u << 19) - 1) >> 19);
-	wc3d_u32 dst_h = (wc3d_u32)(((wc3d_u64)height * zoom_y +
-				     (1u << 19) - 1) >> 19);
+	wc3d_u32 dst_w, dst_h;
 
-	if ((wc3d_s32)zoom_x <= 0 || (wc3d_s32)zoom_y <= 0 ||
-	    !dst_w || !dst_h)
+	/* The ioctl bounds both signed magnitudes before calling the builder.
+	 * Reject INT_MIN here as well so the absolute-value conversion is safe. */
+	if (!zoom_x || !zoom_y || zoom_x == 0x80000000u ||
+	    zoom_y == 0x80000000u)
+		return -1;
+	abs_zx = (wc3d_s32)zoom_x < 0 ?
+		 (wc3d_u32)(-(wc3d_s32)zoom_x) : zoom_x;
+	abs_zy = (wc3d_s32)zoom_y < 0 ?
+		 (wc3d_u32)(-(wc3d_s32)zoom_y) : zoom_y;
+	dst_w = (wc3d_u32)(((wc3d_u64)width * abs_zx +
+				     (1u << 19) - 1) >> 19);
+	dst_h = (wc3d_u32)(((wc3d_u64)height * abs_zy +
+				     (1u << 19) - 1) >> 19);
+	if (!dst_w || !dst_h)
 		return -1;
 	if (!source->valid || source->num_cougars != 2 ||
 	    !target->valid || target->num_cougars != 2 ||
@@ -2437,9 +2446,13 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 		mode ^= 0x300u;
 	src_gl_y = source->height - src_y - height;
 	dst_gl_y = target->height - dst_y - dst_h;
-	/* The only measured scaled overlap: 2x X, unit Y, same row, moving
+	/* Disjoint negative zoom uses X/Y reverse walk bits from ICDCopyPixels.
+	 * The only measured scaled overlap is 2x X, unit Y, same row, moving
 	 * right.  Reverse walking preserves unread source pixels. */
-	dir = zoomed && !separate && zoom_x == 0x00100000u &&
+	dir = (wc3d_s32)zoom_x < 0 || (wc3d_s32)zoom_y < 0 ?
+	      0x8u | ((wc3d_s32)zoom_x < 0 ? 0x1u : 0u) |
+	      ((wc3d_s32)zoom_y < 0 ? 0x2u : 0u) :
+	      zoomed && !separate && zoom_x == 0x00100000u &&
 	      zoom_y == 0x00080000u && dst_y == src_y &&
 	      dst_x > src_x && dst_x < src_x + width ? 0x7u :
 	      (zoomed || separate) ? 0x8u :
@@ -2474,13 +2487,14 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	     */
 	    wc3d_put(writer, (wc3d_u32)((int)dst_x * 2048 - 1024)) ||
 	    wc3d_put(writer, (wc3d_u32)((int)dst_gl_y * 2048 - 1024)) ||
-	    /* ABI 1.49: CG_ZOOMX/CG_ZOOMY, the vendor's
-	     * __CGSetupZoomRegisters pair, only when zoomed. */
+	    /* CG_ZOOMX/CG_ZOOMY.  The XVR-1200 COPY consumer treats the
+	     * negative s12.19 word as a huge unsigned scale; supply its positive
+	     * magnitude and use render-command direction bits to reverse it. */
 	    (zoomed &&
 	     (wc3d_put(writer, 0x00400003) ||
 	      wc3d_put(writer, 0x61000c00) ||
-	      wc3d_put(writer, zoom_x) ||
-	      wc3d_put(writer, zoom_y))) ||
+	      wc3d_put(writer, abs_zx) ||
+	      wc3d_put(writer, abs_zy))) ||
 	    wc3d_put(writer, 0x00400003) ||
 	    wc3d_put(writer, 0x61080001) ||
 	    /* The READ frame's geometry control, bit 1 clear like the rest of
