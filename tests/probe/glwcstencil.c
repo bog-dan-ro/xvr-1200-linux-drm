@@ -125,6 +125,16 @@ static void full_quad(void)
 	glEnd();
 }
 
+static void full_quad_at_z(float z)
+{
+	glBegin(GL_QUADS);
+	glVertex3f(-1.0f, -1.0f, z);
+	glVertex3f( 1.0f, -1.0f, z);
+	glVertex3f( 1.0f,  1.0f, z);
+	glVertex3f(-1.0f,  1.0f, z);
+	glEnd();
+}
+
 static unsigned read_stencil_centre(void)
 {
 	GLubyte s = 0;
@@ -378,6 +388,28 @@ int main(void)
 	check(read_red_centre() <= 0x7f,
 	      "the same comparison under value mask 0xff does not match");
 
+	/* A clear to 0.75 must compare EQUAL to a fragment at window z=0.75.
+	 * The old exact clear word differed from the float32 geometry word by
+	 * 0x40 and forced this combined stencil/depth draw to software. */
+	printf("\n-- D. depth EQUAL after a depth/stencil clear --\n");
+	glDepthMask(GL_TRUE);
+	glClearDepth(0.75);
+	glClearStencil(0x5a);
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
+		GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_STENCIL_TEST);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_EQUAL);
+	glStencilMask(0xff);
+	glStencilFunc(GL_EQUAL, 0x5a, 0xff);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+	glColor3f(1.0f, 0.0f, 0.0f);
+	full_quad_at_z(0.5f);
+	glFinish();
+	check(read_red_centre() > 0x7f,
+	      "0.75 depth EQUAL with stencil passes after a 0.75 clear");
+	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_STENCIL_TEST);
 	printf(failures ? "\n== FAIL: %d failure(s) ==\n"
 			: "\n== PASS: %d failure(s) ==\n", failures);
