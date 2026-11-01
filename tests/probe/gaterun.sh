@@ -365,7 +365,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
 	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \
 	     glwcpushback glwcpacked glwcclamp glwcbitmap glwcfrontread \
-	     glwczscopy; do
+	     glwczscopy glwcdrawtex; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -399,6 +399,12 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		exit 1
 	fi
 	if grep -aq "^== PASS" "$log"; then
+		if [ "$probe" = glwcdrawtex ] &&
+		   { ! grep -aqE 'wildcat: [2-9][0-9]* batches submitted' "$log" ||
+		     grep -aqE 'diverted to softpipe:.*texture-program=[1-9]' "$log"; }; then
+			echo "### GATE FAILED: textured/zoomed DrawPixels did not use two native batches -- see $log"
+			exit 1
+		fi
 		if [ "$probe" = glwczscopy ] &&
 		   { ! grep -aqE 'hw-depth-copies=[1-9]' "$log" ||
 		     ! grep -aqE 'hw-depth-drawpixels=[1-9]' "$log" ||
