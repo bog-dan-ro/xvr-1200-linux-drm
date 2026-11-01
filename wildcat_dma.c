@@ -2175,6 +2175,84 @@ static const u32 wc_msaa_link_reg[4] = {
 	WC_CG_MSLINK0, WC_CG_MSLINK1, WC_CG_MSLINK2, WC_CG_MSLINK3,
 };
 
+/* Exact CGJitterOffset8Table@00048400. */
+static const u32 wc_msaa_jitter8_packet[134] = {
+	0x00400085u, 0x5b000002u, 0x5a000000u, 0x6a020000u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x53fbb11fu, 0x997d37d5u, 0x53fbb11fu, 0x997d37d5u,
+	0x5a000001u, 0x5b000001u,
+};
+
+
+/* Exact CGJitterOffset16Table@000481e0. */
+static const u32 wc_msaa_jitter16_packet[134] = {
+	0x00400085u, 0x5b000002u, 0x5a000000u, 0x6a020000u,
+	0x7d893296u, 0x277f3890u, 0xcb6512e8u, 0x2d72e44fu,
+	0xc894973du, 0xde8ae113u, 0xc59228dcu, 0x3f95c29bu,
+	0xcc9283d7u, 0x9539ba4cu, 0x98347782u, 0x319f6ec9u,
+	0x2bd16dcbu, 0x42e6346cu, 0xe74311b4u, 0xca9d2cdau,
+	0x798816e6u, 0xdc2d2373u, 0x21748ad3u, 0xbc4ed789u,
+	0xdd2a963fu, 0x1be0c095u, 0x983611bdu, 0x97c84eb3u,
+	0x81dbc890u, 0x1eb6877du, 0x963d7c82u, 0xe14b1be4u,
+	0xbe1ac495u, 0x21dc8bd3u, 0x22707b26u, 0xbd4f44e9u,
+	0x47e9dc22u, 0xc1646a3fu, 0xe74d9dc2u, 0xd28bc894u,
+	0xcb9b12b4u, 0x14b1bd4eu, 0x1fe929d7u, 0x643212bcu,
+	0x44b8d126u, 0x6b3dce93u, 0xe74719e0u, 0x9ec9d02eu,
+	0xc89c4fb5u, 0x25db9232u, 0xb64dec4bu, 0xdb866130u,
+	0x8bdb40e2u, 0x46e4cd6du, 0xed18973fu, 0x2ad6d081u,
+	0x369c3d63u, 0x10e51beau, 0xe248e913u, 0xd4252f7eu,
+	0x227be840u, 0x2fde15b5u, 0x20dc4fb6u, 0x85d9ca63u,
+	0x8cd59b32u, 0x8178963fu, 0xbf1f3a94u, 0x95cac061u,
+	0xd329e51cu, 0x68329e37u, 0xed4cb246u, 0xb411eb4bu,
+	0x752d6c38u, 0x82779b32u, 0xc190e849u, 0xbe1fb746u,
+	0xb3122a74u, 0x25dfdc29u, 0x9ac7b512u, 0x43ed9cc8u,
+	0x748db114u, 0xdf223a9bu, 0x792694cdu, 0x923b2f70u,
+	0xe21d3c96u, 0xc560bb1bu, 0x60394ab0u, 0x6737ed4eu,
+	0x1dba60cdu, 0x36938bd4u, 0x40e69a3cu, 0x9dc1c76bu,
+	0x4cef69c5u, 0xc760e21au, 0x88d042efu, 0xc5667f29u,
+	0xb2481bedu, 0xb4438dd6u, 0x68ce12e8u, 0x45e37f25u,
+	0x6acd633bu, 0x45e01ce6u, 0x25d23e6cu, 0x43bb7885u,
+	0x73846c3au, 0x7581da8fu, 0x3b9bbe40u, 0x95c5d02eu,
+	0x12ba24d4u, 0x4fbf89d1u, 0x4ce1d986u, 0x379fb248u,
+	0x7081dd87u, 0xbb48d68eu, 0x8a734db9u, 0x376e9034u,
+	0x3c65bb4bu, 0x257c22d2u, 0x6cc6cb6cu, 0x86db41e1u,
+	0xbc12eb14u, 0x21dd768bu, 0x22737b24u, 0x6c3d15bau,
+	0x9b32bc48u, 0xe11d3667u, 0x1bb9e043u, 0x6e3c6536u,
+	0x287de347u, 0xdd82b648u, 0x66332f7eu, 0x782811b5u,
+	0x5a000001u, 0x5b000001u,
+};
+
+
 /* Exact CGJitterOffset4Table@00048620, including its PassThrough envelope. */
 static const u32 wc_msaa_jitter4_packet[134] = {
 	WC_CG_PACKET_HEADER(133), WC_CG_ENVELOPE_OPEN_TOKEN, WC_CG_ENVELOPE_OPEN, 0x6a020000u,
@@ -2302,9 +2380,10 @@ static int wc_msaa_submit_words_locked(struct wildcat_device *wc,
 }
 
 static int wc_msaa_init_store_locked(struct wildcat_device *wc, u32 base_tile,
-				     u32 pitch, u32 blocks)
+				     u32 pitch, u32 blocks, u32 samples)
 {
 	__le32 *dst = wc->dmabuf;
+	const u32 *jitter;
 	const u32 capacity = WC_DMABUF_SIZE / sizeof(*dst);
 	u32 msbase = 0x80000000u | (pitch << 16) | base_tile;
 	u32 tile, i = 0, n, j;
@@ -2354,8 +2433,21 @@ static int wc_msaa_init_store_locked(struct wildcat_device *wc, u32 base_tile,
 	if (ret)
 		return ret;
 
-	/* TCProcessRequestBuffer's exact index-2 (four-sample) upload. */
-	return wc_msaa_submit_words_locked(wc, wc_msaa_jitter4_packet,
+	/* TCProcessRequestBuffer's exact sample-indexed offset upload. */
+	switch (samples) {
+	case WC3D_MSAA_SAMPLES_4:
+		jitter = wc_msaa_jitter4_packet;
+		break;
+	case WC3D_MSAA_SAMPLES_8:
+		jitter = wc_msaa_jitter8_packet;
+		break;
+	case WC3D_MSAA_SAMPLES_16:
+		jitter = wc_msaa_jitter16_packet;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return wc_msaa_submit_words_locked(wc, jitter,
 					   ARRAY_SIZE(wc_msaa_jitter4_packet));
 }
 
@@ -2955,7 +3047,8 @@ static int wc_msaa_probe_phase1_run(struct seq_file *m,
 				       sample_before);
 
 	wc_msaa_stage(wc, 1, "store-init");
-	ret = wc_msaa_init_store_locked(wc, base_tile, pitch, blocks);
+	ret = wc_msaa_init_store_locked(wc, base_tile, pitch, blocks,
+					WC3D_MSAA_SAMPLES_4);
 	if (ret)
 		goto out_restore;
 	ret = wc_3d_render_finish_locked(wc);
@@ -3275,7 +3368,8 @@ int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	}
 
 	wc_msaa_stage(wc, mode, "store-init");
-	ret = wc_msaa_init_store_locked(wc, base_tile, pitch, blocks);
+	ret = wc_msaa_init_store_locked(wc, base_tile, pitch, blocks,
+					WC3D_MSAA_SAMPLES_4);
 	if (ret)
 		goto out_restore;
 	ret = wc_3d_render_finish_locked(wc);
@@ -3548,7 +3642,7 @@ static u64 wc_msaa_target_end(const struct wc3d_target *target)
 }
 
 static int wc_msaa_plan_locked(struct wildcat_device *wc,
-			       struct wc3d_msaa_layout *layout)
+			       struct wc3d_msaa_layout *layout, u32 samples)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
 	u64 reserved_end;
@@ -3570,7 +3664,7 @@ static int wc_msaa_plan_locked(struct wildcat_device *wc,
 	reserved_end = max(wc_msaa_target_end(&wc->context3d.display_target),
 			   wc_msaa_target_end(&wc->context3d.private_target));
 	if (wc3d_plan_msaa_store(layout, wc->width, wc->height,
-				 wc->num_cougars, WC3D_MSAA_SAMPLES_4,
+				 wc->num_cougars, samples,
 				 pci_resource_len(pdev, 0), reserved_end))
 		return -ENOSPC;
 	return 0;
@@ -3633,7 +3727,7 @@ static void wc_msaa_clear_context_locked(struct wildcat_device *wc)
 }
 
 static int wc_msaa_enable_locked(struct wildcat_device *wc,
-				 struct drm_file *file)
+				 struct drm_file *file, u32 samples)
 {
 	struct wc3d_msaa_layout layout;
 	u32 active_link[4] = { 0 }, active_resolver = 0;
@@ -3641,7 +3735,8 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 	int ret, restore_ret = 0;
 
 	if (wc->context3d.msaa_active)
-		return wc->context3d.msaa_owner == file ? 0 : -EBUSY;
+		return wc->context3d.msaa_owner == file &&
+			wc->context3d.msaa_layout.samples == samples ? 0 : -EBUSY;
 	/*
 	 * Both facilities own persistent device-global fragment storage.  A
 	 * different GL context cannot silently invalidate an accumulation mirror.
@@ -3653,7 +3748,7 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 	 * client could swap or release underneath another client's store. */
 	if (wc->context3d.double_buffer_owner != file)
 		return -EBUSY;
-	ret = wc_msaa_plan_locked(wc, &layout);
+	ret = wc_msaa_plan_locked(wc, &layout, samples);
 	if (ret)
 		return ret;
 
@@ -3681,7 +3776,7 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 	}
 
 	ret = wc_msaa_init_store_locked(wc, layout.base_tile, layout.pitch,
-					layout.blocks_per_cougar);
+				layout.blocks_per_cougar, layout.samples);
 	if (ret)
 		goto fail;
 	ret = wc_3d_render_finish_locked(wc);
@@ -3708,17 +3803,18 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 	}
 
 	/* Storage/resolver lifetime is live, but GL_MULTISAMPLE starts disabled. */
-	ret = wc_msaa_submit_state_locked(wc, WC_MSAA_MODE_DISABLED);
+	ret = wc_msaa_submit_state_locked(wc,
+					wc3d_msaa_mode_disabled(samples));
 	if (ret)
 		goto fail;
 
 	wc->context3d.msaa_layout = layout;
-	wc->context3d.msaa_msctrl = WC_MSAA_MODE_DISABLED;
+	wc->context3d.msaa_msctrl = wc3d_msaa_mode_disabled(samples);
 	wc->context3d.msaa_owner = file;
 	wc->context3d.msaa_active = true;
 	drm_info(&wc->drm,
-		 "native 4x MSAA: %ux%u store +%08x..+%08x, base %08x, owner acquired\n",
-		 wc->width, wc->height, layout.global_byte_offset,
+		 "native %ux MSAA: %ux%u store +%08x..+%08x, base %08x, owner acquired\n",
+		 samples, wc->width, wc->height, layout.global_byte_offset,
 		 layout.global_byte_offset + layout.total_bytes,
 		 layout.base_word);
 	return 0;
@@ -3738,6 +3834,7 @@ fail:
 static int wc_msaa_disable_locked(struct wildcat_device *wc)
 {
 	u32 cleanup_words;
+	u32 samples = wc->context3d.msaa_layout.samples;
 	int ret = 0, cleanup_ret = 0, table_ret = 0, restore_ret = 0;
 	bool routing_restored = false;
 
@@ -3790,7 +3887,8 @@ static int wc_msaa_disable_locked(struct wildcat_device *wc)
 	if (routing_restored && !restore_ret) {
 		wc_msaa_clear_context_locked(wc);
 		drm_info(&wc->drm,
-			 "native 4x MSAA: store/resolver released%s\n",
+			 "native %ux MSAA: store/resolver released%s\n",
+			 samples,
 			 ret ? " after recovered teardown error" : "");
 	}
 	return ret;
@@ -3809,7 +3907,8 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 	    wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY)
 		return -EOPNOTSUPP;
 	if (samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
-	    samples != DRM_WILDCAT_MSAA_SAMPLES_4)
+	    samples != DRM_WILDCAT_MSAA_SAMPLES_4 &&
+	    samples != DRM_WILDCAT_MSAA_SAMPLES_8)
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);
@@ -3837,8 +3936,8 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
-	ret = samples == DRM_WILDCAT_MSAA_SAMPLES_4 ?
-		wc_msaa_enable_locked(wc, file) : wc_msaa_disable_locked(wc);
+	ret = samples ? wc_msaa_enable_locked(wc, file, samples) :
+		wc_msaa_disable_locked(wc);
 out:
 	wc_dma_unlock(wc);
 	return ret;

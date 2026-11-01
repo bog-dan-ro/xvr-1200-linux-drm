@@ -94,8 +94,28 @@ typedef int32_t wc3d_s32;
 #define WC3D_ACCUM_STAGE2_NORMAL	0x00000000u	/* [0x29b] */
 #define WC3D_MSAA_TILE_BYTES		0x4000u
 #define WC3D_MSAA_SAMPLES_4		4u
+#define WC3D_MSAA_SAMPLES_8		8u
+#define WC3D_MSAA_SAMPLES_16		16u
 #define WC3D_MSAA_MODE_4X		0x800021efu
 #define WC3D_MSAA_MODE_DISABLED		0x800021edu
+#define WC3D_MSAA_MODE_8X		0x000011dfu
+#define WC3D_MSAA_MODE_8X_DISABLED	0x000011ddu
+#define WC3D_MSAA_MODE_16X		0x000001cfu
+#define WC3D_MSAA_MODE_16X_DISABLED	0x000001cdu
+
+static inline wc3d_u32 wc3d_msaa_mode_disabled(wc3d_u32 samples)
+{
+	switch (samples) {
+	case WC3D_MSAA_SAMPLES_4:
+		return WC3D_MSAA_MODE_DISABLED;
+	case WC3D_MSAA_SAMPLES_8:
+		return WC3D_MSAA_MODE_8X_DISABLED;
+	case WC3D_MSAA_SAMPLES_16:
+		return WC3D_MSAA_MODE_16X_DISABLED;
+	default:
+		return 0;
+	}
+}
 #define WC3D_MSAA_COLOR_ROUTE		0x54ff03ffu
 #define WC3D_MSAA_ALPHA_ROUTE		0x54ff0303u
 #define WC3D_DEPTHVIS_RESET_WORDS	7u
@@ -263,7 +283,9 @@ wc3d_plan_msaa_store(struct wc3d_msaa_layout *layout, wc3d_u32 width,
 
 	*layout = (struct wc3d_msaa_layout) { 0 };
 	if (!width || !height || num_cougars != 2 ||
-	    samples != WC3D_MSAA_SAMPLES_4 ||
+	    (samples != WC3D_MSAA_SAMPLES_4 &&
+	     samples != WC3D_MSAA_SAMPLES_8 &&
+	     samples != WC3D_MSAA_SAMPLES_16) ||
 	    !vram_bytes || vram_bytes % num_cougars)
 		return -1;
 
@@ -447,19 +469,19 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 #define WC3D_MSAA_FEATURE_HEIGHT	768u
 
 static inline int
-wc3d_plan_msaa_feature_store(struct wc3d_msaa_layout *layout,
-			      wc3d_u32 num_cougars, wc3d_u64 vram_bytes)
+wc3d_plan_msaa_feature_store_at(struct wc3d_msaa_layout *layout,
+			      wc3d_u32 width, wc3d_u32 height,
+			      wc3d_u32 samples, wc3d_u32 num_cougars,
+			      wc3d_u64 vram_bytes)
 {
 	struct wc3d_target display_target, private_target;
 	wc3d_u64 display_end, private_end, reserved_end;
 
-	if (wc3d_plan_target(&display_target, WC3D_MSAA_FEATURE_WIDTH,
-			     WC3D_MSAA_FEATURE_HEIGHT,
-			     WC3D_MSAA_FEATURE_WIDTH, num_cougars,
+	if (wc3d_plan_target(&display_target, width, height,
+			     width, num_cougars,
 			     vram_bytes, 1) ||
-	    wc3d_plan_target(&private_target, WC3D_MSAA_FEATURE_WIDTH,
-			     WC3D_MSAA_FEATURE_HEIGHT,
-			     WC3D_MSAA_FEATURE_WIDTH, num_cougars,
+	    wc3d_plan_target(&private_target, width, height,
+			     width, num_cougars,
 			     vram_bytes, 0))
 		return -1;
 	display_end = (wc3d_u64)display_target.global_byte_offset +
@@ -467,10 +489,18 @@ wc3d_plan_msaa_feature_store(struct wc3d_msaa_layout *layout,
 	private_end = (wc3d_u64)private_target.global_byte_offset +
 		private_target.total_bytes;
 	reserved_end = display_end > private_end ? display_end : private_end;
-	return wc3d_plan_msaa_store(layout, WC3D_MSAA_FEATURE_WIDTH,
-				    WC3D_MSAA_FEATURE_HEIGHT, num_cougars,
-				    WC3D_MSAA_SAMPLES_4, vram_bytes,
+	return wc3d_plan_msaa_store(layout, width, height, num_cougars,
+				    samples, vram_bytes,
 				    reserved_end);
+}
+
+static inline int
+wc3d_plan_msaa_feature_store(struct wc3d_msaa_layout *layout,
+			      wc3d_u32 num_cougars, wc3d_u64 vram_bytes)
+{
+	return wc3d_plan_msaa_feature_store_at(layout,
+			WC3D_MSAA_FEATURE_WIDTH, WC3D_MSAA_FEATURE_HEIGHT,
+			WC3D_MSAA_SAMPLES_4, num_cougars, vram_bytes);
 }
 
 /*

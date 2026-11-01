@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	103	/* ABI 1.103: polygon smooth in the
+#define DRM_WILDCAT_ABI_MINOR	104	/* ABI 1.104: native-window 8x MSAA.
+					 * 1.103: polygon smooth in the
 					 * polygon raster-mode frame.
 					 * 1.102: measured negative COPY zoom.
 					 * 1.101: host stencil write.
@@ -970,6 +971,8 @@
  * the engine).  See struct drm_wildcat_texcopy.
  */
 #define DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET		(1ULL << 16)
+/* ABI 1.104: 8x native-window MSAA, bounded by the live BAR0 planner. */
+#define DRM_WILDCAT_FEATURE2_MSAA8			(1ULL << 17)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
@@ -1859,6 +1862,7 @@ struct drm_wildcat_target {
  */
 #define DRM_WILDCAT_MSAA_SAMPLES_NONE	0
 #define DRM_WILDCAT_MSAA_SAMPLES_4	4
+#define DRM_WILDCAT_MSAA_SAMPLES_8	8
 
 struct drm_wildcat_msaa {
 	__u32 size;		/* = sizeof(struct drm_wildcat_msaa) */

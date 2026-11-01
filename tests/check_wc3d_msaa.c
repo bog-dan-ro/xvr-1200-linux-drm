@@ -184,6 +184,30 @@ int main(void)
 		return 1;
 	}
 	printf("PASS: mode-independent feature fails closed on undersized BAR0\n");
+	if (wc3d_plan_msaa_feature_store_at(&layout, 640, 480, 8, 2,
+					0x08000000) ||
+	    layout.global_byte_offset != 0x04d60000 ||
+	    layout.total_bytes != 0x032a0000 ||
+	    layout.samples != 8) {
+		fprintf(stderr, "FAIL: bounded 640x480 8x layout\n");
+		return 1;
+	}
+	printf("PASS: 640x480 8x layout fits above the target reservation\n");
+	if (wc3d_plan_msaa_feature_store_at(&layout, 640, 480, 16, 2,
+					0x08000000) ||
+	    layout.global_byte_offset != 0x01ac0000 ||
+	    layout.total_bytes != 0x06540000 ||
+	    layout.samples != 16) {
+		fprintf(stderr, "FAIL: bounded 640x480 16x layout\n");
+		return 1;
+	}
+	printf("PASS: 640x480 16x layout fits above the target reservation\n");
+	if (!wc3d_plan_msaa_feature_store_at(&layout, 1024, 768, 8, 2,
+					 0x08000000)) {
+		fprintf(stderr, "FAIL: impossible 1024x768 8x layout accepted\n");
+		return 1;
+	}
+	printf("PASS: 1024x768 8x fails closed on 128-MiB BAR0\n");
 
 	if (wc3d_plan_target(&target1280, 1280, 1024, 2048, 2,
 			     0x08000000, 0)) {

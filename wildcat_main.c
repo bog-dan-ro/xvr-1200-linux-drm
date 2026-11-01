@@ -530,7 +530,7 @@ MODULE_PARM_DESC(ucode, "Tomcat microcode at probe: 0=none, 1=pass-through wildc
 #define WC_SUBMIT_MAX_WORDS	((WC_RING_SLOT_BYTES / 4) - \
 				 WC3D_MAX_DRAW_PREFIX_WORDS)
 
-static bool wildcat_msaa_capable(struct wildcat_device *wc)
+static bool wildcat_msaa_capable(struct wildcat_device *wc, u32 samples)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
 	struct wc3d_msaa_layout layout;
@@ -550,7 +550,7 @@ static bool wildcat_msaa_capable(struct wildcat_device *wc)
 		wc->context3d.private_target.total_bytes;
 	reserved_end = max(display_end, private_end);
 	return !wc3d_plan_msaa_store(&layout, wc->width, wc->height,
-				     wc->num_cougars, WC3D_MSAA_SAMPLES_4,
+				     wc->num_cougars, samples,
 				     pci_resource_len(pdev, 0), reserved_end);
 }
 
@@ -567,6 +567,19 @@ static bool wildcat_msaa_supported(struct wildcat_device *wc)
 		return false;
 	return !wc3d_plan_msaa_feature_store(&layout, wc->num_cougars,
 					      pci_resource_len(pdev, 0));
+}
+
+static bool wildcat_msaa8_supported(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_msaa_layout layout;
+
+	if (!wc->truecolor || wc->num_cougars != 2 ||
+	    !wc->indirect_exec_enabled)
+		return false;
+	return !wc3d_plan_msaa_feature_store_at(&layout, 640, 480,
+			WC3D_MSAA_SAMPLES_8, wc->num_cougars,
+			pci_resource_len(pdev, 0));
 }
 
 static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
@@ -686,6 +699,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXENV_COMBINE;
 		if (wildcat_msaa_supported(wc))
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
+		if (size == sizeof(*info) && wildcat_msaa8_supported(wc))
+			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA8;
 		if (wc->context3d.display_target.valid &&
 		    wc->context3d.private_target.valid) {
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
@@ -1013,6 +1028,7 @@ struct wc_cmd_validation {
 	bool raster_output_seen;
 	bool clip_output_seen;
 	bool msaa_visual;
+	u32 msaa_samples;
 	bool msaa_state_seen;
 	bool multisample_enabled;
 	bool fragment_state_seen;
@@ -3017,7 +3033,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 42) != WC_CG_ENVELOPE_CLOSE_TOKEN)
 			return -EINVAL;
 		msctrl = wc_cmd_word(cmd, off + 6);
-		if ((msctrl & ~variable) != WC3D_MSAA_MODE_DISABLED)
+		if ((msctrl & ~variable) !=
+		    wc3d_msaa_mode_disabled(validation->msaa_samples))
 			return -EINVAL;
 		for (i = 0; i < WC3D_MSAA_DITHER_WORDS; i++)
 			if (wc_cmd_word(cmd, off + 8 + i))
@@ -4225,6 +4242,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	target_generation = wc->context3d.target_generation;
 	validation.msaa_visual =
 		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
+	validation.msaa_samples = validation.msaa_visual ?
+		wc->context3d.msaa_layout.samples : 0;
 	wc_dma_unlock(wc);
 
 	if (a->clear_color)
@@ -6303,10 +6322,10 @@ static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
 
 	if (a->size != sizeof(*a) || a->flags || a->reserved ||
 	    (a->samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
-	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_4))
+	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_4 &&
+	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_8))
 		return -EINVAL;
-	if (a->samples == DRM_WILDCAT_MSAA_SAMPLES_4 &&
-	    !wildcat_msaa_capable(wc))
+	if (a->samples && !wildcat_msaa_capable(wc, a->samples))
 		return -EOPNOTSUPP;
 	return wc_3d_set_msaa(wc, file, a->samples);
 }
