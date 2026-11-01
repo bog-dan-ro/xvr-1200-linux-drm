@@ -718,8 +718,6 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA16;
 		if (size == sizeof(*info) && wildcat_msaa_supported(wc))
 			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA_ALPHA;
-		if (size == sizeof(*info) && wildcat_msaa_supported(wc))
-			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA_STENCIL;
 		if (wc->context3d.display_target.valid &&
 		    wc->context3d.private_target.valid) {
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
@@ -1047,7 +1045,6 @@ struct wc_cmd_validation {
 	bool raster_output_seen;
 	bool clip_output_seen;
 	bool msaa_visual;
-	bool msaa_stencil;
 	u32 msaa_samples;
 	bool msaa_state_seen;
 	bool multisample_enabled;
@@ -2907,8 +2904,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		       validation->texture_vertex_mode != 0x00070000u &&
 		       validation->texture_vertex_mode != 0x00030000u))))
 			return -EINVAL;
-		if (validation->msaa_visual && stencil &&
-		    !validation->msaa_stencil)
+		if (validation->msaa_visual && stencil)
 			return -EOPNOTSUPP;
 		validation->fog = fog;
 
@@ -3055,8 +3051,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			return -EINVAL;
 		msctrl = wc_cmd_word(cmd, off + 6);
 		if ((msctrl & ~variable) !=
-		    wc3d_msaa_mode_visual(validation->msaa_samples,
-					   validation->msaa_stencil))
+		    wc3d_msaa_mode_disabled(validation->msaa_samples))
 			return -EINVAL;
 		for (i = 0; i < WC3D_MSAA_DITHER_WORDS; i++)
 			if (wc_cmd_word(cmd, off + 8 + i))
@@ -4266,8 +4261,6 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
 	validation.msaa_samples = validation.msaa_visual ?
 		wc->context3d.msaa_layout.samples : 0;
-	validation.msaa_stencil = validation.msaa_visual &&
-		wc->context3d.msaa_stencil;
 	wc_dma_unlock(wc);
 
 	if (a->clear_color)
@@ -6344,20 +6337,15 @@ static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_msaa *a = data;
 
-	if (a->size != sizeof(*a) ||
-	    (a->flags & ~DRM_WILDCAT_MSAA_FLAG_STENCIL) || a->reserved ||
+	if (a->size != sizeof(*a) || a->flags || a->reserved ||
 	    (a->samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
 	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_4 &&
 	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_8 &&
 	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_16))
 		return -EINVAL;
-	if ((a->flags & DRM_WILDCAT_MSAA_FLAG_STENCIL) &&
-	    a->samples != DRM_WILDCAT_MSAA_SAMPLES_4)
-		return -EINVAL;
 	if (a->samples && !wildcat_msaa_capable(wc, a->samples))
 		return -EOPNOTSUPP;
-	return wc_3d_set_msaa(wc, file, a->samples,
-			      a->flags & DRM_WILDCAT_MSAA_FLAG_STENCIL);
+	return wc_3d_set_msaa(wc, file, a->samples);
 }
 
 /* Master-only diagnostic access to jfb's four framebuffer engine regions per

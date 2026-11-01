@@ -116,17 +116,6 @@ static inline wc3d_u32 wc3d_msaa_mode_disabled(wc3d_u32 samples)
 		return 0;
 	}
 }
-
-static inline wc3d_u32 wc3d_msaa_mode_visual(wc3d_u32 samples,
-					     wc3d_u32 stencil)
-{
-	wc3d_u32 mode = wc3d_msaa_mode_disabled(samples);
-
-	/* WCRendInitializeContext sets bit 31 only for a four-sample visual
-	 * without stencil.  The 8x and 16x bases already have that bit clear. */
-	return samples == WC3D_MSAA_SAMPLES_4 && stencil ?
-		mode & ~0x80000000u : mode;
-}
 #define WC3D_MSAA_COLOR_ROUTE		0x54ff03ffu
 #define WC3D_MSAA_ALPHA_ROUTE		0x54ff0303u
 #define WC3D_DEPTHVIS_RESET_WORDS	7u

@@ -3715,7 +3715,6 @@ static int wc_msaa_restore_registers_locked(struct wildcat_device *wc)
 static void wc_msaa_clear_context_locked(struct wildcat_device *wc)
 {
 	wc->context3d.msaa_active = false;
-	wc->context3d.msaa_stencil = false;
 	wc->context3d.msaa_owner = NULL;
 	wc->context3d.msaa_layout = (struct wc3d_msaa_layout) { 0 };
 	wc->context3d.msaa_msctrl = 0;
@@ -3728,8 +3727,7 @@ static void wc_msaa_clear_context_locked(struct wildcat_device *wc)
 }
 
 static int wc_msaa_enable_locked(struct wildcat_device *wc,
-				 struct drm_file *file, u32 samples,
-				 bool stencil)
+				 struct drm_file *file, u32 samples)
 {
 	struct wc3d_msaa_layout layout;
 	u32 active_link[4] = { 0 }, active_resolver = 0;
@@ -3738,8 +3736,7 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 
 	if (wc->context3d.msaa_active)
 		return wc->context3d.msaa_owner == file &&
-			wc->context3d.msaa_layout.samples == samples &&
-			wc->context3d.msaa_stencil == stencil ? 0 : -EBUSY;
+			wc->context3d.msaa_layout.samples == samples ? 0 : -EBUSY;
 	/*
 	 * Both facilities own persistent device-global fragment storage.  A
 	 * different GL context cannot silently invalidate an accumulation mirror.
@@ -3807,13 +3804,12 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 
 	/* Storage/resolver lifetime is live, but GL_MULTISAMPLE starts disabled. */
 	ret = wc_msaa_submit_state_locked(wc,
-					wc3d_msaa_mode_visual(samples, stencil));
+					wc3d_msaa_mode_disabled(samples));
 	if (ret)
 		goto fail;
 
 	wc->context3d.msaa_layout = layout;
-	wc->context3d.msaa_msctrl = wc3d_msaa_mode_visual(samples, stencil);
-	wc->context3d.msaa_stencil = stencil;
+	wc->context3d.msaa_msctrl = wc3d_msaa_mode_disabled(samples);
 	wc->context3d.msaa_owner = file;
 	wc->context3d.msaa_active = true;
 	drm_info(&wc->drm,
@@ -3899,7 +3895,7 @@ static int wc_msaa_disable_locked(struct wildcat_device *wc)
 }
 
 int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
-		   u32 samples, bool stencil)
+		   u32 samples)
 {
 	int ret;
 
@@ -3941,7 +3937,7 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EBUSY;
 		goto out;
 	}
-	ret = samples ? wc_msaa_enable_locked(wc, file, samples, stencil) :
+	ret = samples ? wc_msaa_enable_locked(wc, file, samples) :
 		wc_msaa_disable_locked(wc);
 out:
 	wc_dma_unlock(wc);

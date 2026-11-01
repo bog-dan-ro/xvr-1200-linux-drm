@@ -352,17 +352,14 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 		/* Clearing a multisample drawable follows ICDClear's CGClearMS arm
 		 * even while the live GL_MULTISAMPLE rasterization enable is off.
 		 * The target's alpha bit and byte mask carry the RGBA visual. */
-		if ((buffers & WC3D_CLEAR_STENCIL) &&
-		    !wc->context3d.msaa_stencil)
+		if ((buffers & WC3D_CLEAR_STENCIL) || stencil_word)
 			return -EOPNOTSUPP;
 		if (wc3d_build_preamble(&writer, target, first_use) ||
 		    wc3d_build_msaa_clear(
 			    &writer, target, WC3D_MSAA_COLOR_ROUTE,
 			    WC3D_MSAA_ALPHA_ROUTE, buffers, clear_color,
 			    clear_depth, color_write_mask, 0,
-			    wc3d_msaa_mode_visual(
-				    wc->context3d.msaa_layout.samples,
-				    wc->context3d.msaa_stencil) | 2u, 0, 0,
+			    WC3D_MSAA_MODE_4X, 0, 0,
 			    target->width, target->height) ||
 		    wc3d_build_preamble(&writer, target, false))
 			return -E2BIG;
