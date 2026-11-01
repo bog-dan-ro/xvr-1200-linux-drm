@@ -320,6 +320,15 @@ int main(void)
 		fprintf(stderr, "glwcfog: no double-buffered RGBA visual\n");
 		return 1;
 	}
+	{
+		int sample_buffers = -1, samples = -1, alpha_bits = -1;
+
+		glXGetConfig(dpy, vi, GLX_SAMPLE_BUFFERS, &sample_buffers);
+		glXGetConfig(dpy, vi, GLX_SAMPLES, &samples);
+		glXGetConfig(dpy, vi, GLX_ALPHA_SIZE, &alpha_bits);
+		printf("glwcfog visual: sample_buffers=%d samples=%d alpha_bits=%d\n",
+		       sample_buffers, samples, alpha_bits);
+	}
 	ctx = glXCreateContext(dpy, vi, NULL, True);
 	if (!ctx) {
 		fprintf(stderr, "glwcfog: glXCreateContext failed\n");
