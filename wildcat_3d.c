@@ -349,10 +349,10 @@ int wc_3d_build_clear_locked(struct wildcat_device *wc, __le32 *dst,
 	    target->num_cougars != wc->num_cougars)
 		return -EOPNOTSUPP;
 	if (wc->context3d.msaa_active) {
-		/* The ABI exposes XRGB/no-stencil MS visuals.  Clearing a multisample
-		 * drawable follows ICDClear's CGClearMS arm even while the live
-		 * GL_MULTISAMPLE rasterization enable is off. */
-		if (alpha_buffer || (buffers & WC3D_CLEAR_STENCIL) || stencil_word)
+		/* Clearing a multisample drawable follows ICDClear's CGClearMS arm
+		 * even while the live GL_MULTISAMPLE rasterization enable is off.
+		 * The target's alpha bit and byte mask carry the RGBA visual. */
+		if ((buffers & WC3D_CLEAR_STENCIL) || stencil_word)
 			return -EOPNOTSUPP;
 		if (wc3d_build_preamble(&writer, target, first_use) ||
 		    wc3d_build_msaa_clear(
