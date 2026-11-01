@@ -3908,7 +3908,8 @@ int wc_3d_set_msaa(struct wildcat_device *wc, struct drm_file *file,
 		return -EOPNOTSUPP;
 	if (samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
 	    samples != DRM_WILDCAT_MSAA_SAMPLES_4 &&
-	    samples != DRM_WILDCAT_MSAA_SAMPLES_8)
+	    samples != DRM_WILDCAT_MSAA_SAMPLES_8 &&
+	    samples != DRM_WILDCAT_MSAA_SAMPLES_16)
 		return -EINVAL;
 
 	mutex_lock(&wc->dma_mutex);

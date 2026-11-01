@@ -582,6 +582,19 @@ static bool wildcat_msaa8_supported(struct wildcat_device *wc)
 			pci_resource_len(pdev, 0));
 }
 
+static bool wildcat_msaa16_supported(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc3d_msaa_layout layout;
+
+	if (!wc->truecolor || wc->num_cougars != 2 ||
+	    !wc->indirect_exec_enabled)
+		return false;
+	return !wc3d_plan_msaa_feature_store_at(&layout, 640, 480,
+			WC3D_MSAA_SAMPLES_16, wc->num_cougars,
+			pci_resource_len(pdev, 0));
+}
+
 static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
@@ -701,6 +714,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 			info->features |= DRM_WILDCAT_FEATURE_MSAA4;
 		if (size == sizeof(*info) && wildcat_msaa8_supported(wc))
 			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA8;
+		if (size == sizeof(*info) && wildcat_msaa16_supported(wc))
+			info->features2 |= DRM_WILDCAT_FEATURE2_MSAA16;
 		if (wc->context3d.display_target.valid &&
 		    wc->context3d.private_target.valid) {
 			info->features |= DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET |
@@ -6323,7 +6338,8 @@ static int wildcat_msaa_ioctl(struct drm_device *dev, void *data,
 	if (a->size != sizeof(*a) || a->flags || a->reserved ||
 	    (a->samples != DRM_WILDCAT_MSAA_SAMPLES_NONE &&
 	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_4 &&
-	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_8))
+	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_8 &&
+	     a->samples != DRM_WILDCAT_MSAA_SAMPLES_16))
 		return -EINVAL;
 	if (a->samples && !wildcat_msaa_capable(wc, a->samples))
 		return -EOPNOTSUPP;
