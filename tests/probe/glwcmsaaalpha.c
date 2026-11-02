@@ -107,7 +107,7 @@ static unsigned draw_triangle(unsigned char *pixels, int multisample)
 
 /* Probe the GLX multisample window -> ordinary FBO -> same window lifetime.
  * The returned window must retain its previous samples outside a later draw. */
-static void fbo_excursion(void)
+static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 {
 	gen_framebuffers_fn gen = (gen_framebuffers_fn)
 		glXGetProcAddressARB((const GLubyte *)"glGenFramebuffersEXT");
@@ -180,6 +180,11 @@ static void fbo_excursion(void)
 	check(glGetError() == GL_NO_ERROR, "FBO excursion has no GL error");
 	del(1, &fbo);
 	glDeleteTextures(1, &texture);
+	glXSwapBuffers(dpy, win);
+	check(draw_triangle(pixels, 1) > 100,
+	      "next back buffer has fractional MSAA coverage");
+	check(state_has("msaa_active       1"),
+	      "native MSAA store is reacquired at the frame boundary");
 }
 
 int main(void)
@@ -285,7 +290,7 @@ int main(void)
 	      state_has("msaa_store        base_tile"),
 	      "kernel owns the 4x RGBA store and selected the exact MSCTRL word");
 	if (getenv("GLWCMSAA_FBO"))
-		fbo_excursion();
+		fbo_excursion(dpy, win, pixels);
 done:
 	free(pixels);
 	if (dpy && ctx) {
