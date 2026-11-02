@@ -22,9 +22,15 @@
 
 #define WIDTH 640
 #define HEIGHT 480
+#ifndef GL_FRAMEBUFFER_EXT
 #define GL_FRAMEBUFFER_EXT 0x8d40
+#endif
+#ifndef GL_COLOR_ATTACHMENT0_EXT
 #define GL_COLOR_ATTACHMENT0_EXT 0x8ce0
+#endif
+#ifndef GL_FRAMEBUFFER_COMPLETE_EXT
 #define GL_FRAMEBUFFER_COMPLETE_EXT 0x8cd5
+#endif
 
 typedef void (*gen_framebuffers_fn)(GLsizei, GLuint *);
 typedef void (*bind_framebuffer_fn)(GLenum, GLuint);
@@ -151,10 +157,10 @@ static void fbo_excursion(void)
 	check(abs((int)after[0] - (int)before[0]) <= 2 &&
 	      abs((int)after[3] - (int)before[3]) <= 2,
 	      "window colour and alpha survive the FBO excursion");
-	check(state_has("msaa_active       1"),
-	      "MSAA store is reacquired on the window");
-	/* Draw into only a corner. A reinitialised store must not erase the
-	 * previous samples in the untouched interior. */
+	check(state_has("msaa_active       0"),
+	      "window stays software-owned until a new frame");
+	/* Draw into only a corner. The resolved shadow must retain the old
+	 * window pixels while softpipe handles the rest of this frame. */
 	glColor4f(0, 0, 1, 1);
 	glBegin(GL_TRIANGLES);
 	glVertex2f(8, 8);
@@ -163,6 +169,11 @@ static void fbo_excursion(void)
 	glEnd();
 	glFinish();
 	glReadPixels(200, 200, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
+	printf("FBO excursion RGBA before=%u,%u,%u,%u after=%u,%u,%u,%u "
+	       "outside=%u,%u,%u,%u\n",
+	       before[0], before[1], before[2], before[3],
+	       after[0], after[1], after[2], after[3],
+	       outside[0], outside[1], outside[2], outside[3]);
 	check(abs((int)outside[0] - (int)before[0]) <= 2 &&
 	      abs((int)outside[3] - (int)before[3]) <= 2,
 	      "old window samples survive a new draw after the FBO");
