@@ -22,6 +22,15 @@
 
 #define WIDTH 640
 #define HEIGHT 480
+#define GL_FRAMEBUFFER_EXT 0x8d40
+#define GL_COLOR_ATTACHMENT0_EXT 0x8ce0
+#define GL_FRAMEBUFFER_COMPLETE_EXT 0x8cd5
+
+typedef void (*gen_framebuffers_fn)(GLsizei, GLuint *);
+typedef void (*bind_framebuffer_fn)(GLenum, GLuint);
+typedef void (*framebuffer_texture_fn)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef GLenum (*check_framebuffer_fn)(GLenum);
+typedef void (*delete_framebuffers_fn)(GLsizei, const GLuint *);
 
 static int failures;
 
@@ -88,6 +97,78 @@ static unsigned draw_triangle(unsigned char *pixels, int multisample)
 	glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE,
 		     pixels);
 	return count_partial(pixels);
+}
+
+/* Probe the GLX multisample window -> ordinary FBO -> same window lifetime.
+ * The returned window must retain its previous samples outside a later draw. */
+static void fbo_excursion(void)
+{
+	gen_framebuffers_fn gen = (gen_framebuffers_fn)
+		glXGetProcAddressARB((const GLubyte *)"glGenFramebuffersEXT");
+	bind_framebuffer_fn bind = (bind_framebuffer_fn)
+		glXGetProcAddressARB((const GLubyte *)"glBindFramebufferEXT");
+	framebuffer_texture_fn attach = (framebuffer_texture_fn)
+		glXGetProcAddressARB((const GLubyte *)"glFramebufferTexture2DEXT");
+	check_framebuffer_fn status = (check_framebuffer_fn)
+		glXGetProcAddressARB((const GLubyte *)"glCheckFramebufferStatusEXT");
+	delete_framebuffers_fn del = (delete_framebuffers_fn)
+		glXGetProcAddressARB((const GLubyte *)"glDeleteFramebuffersEXT");
+	GLuint fbo = 0, texture = 0;
+	unsigned char before[4], during[4], after[4], outside[4];
+
+	check(gen && bind && attach && status && del,
+	      "FBO extension entry points exist");
+	if (!gen || !bind || !attach || !status || !del)
+		return;
+	glReadBuffer(GL_BACK);
+	glReadPixels(200, 200, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, before);
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0,
+		     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	gen(1, &fbo);
+	bind(GL_FRAMEBUFFER_EXT, fbo);
+	attach(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+	       GL_TEXTURE_2D, texture, 0);
+	check(status(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT,
+	      "ordinary 64x64 FBO is complete under the MSAA context");
+	glViewport(0, 0, 64, 64);
+	glClearColor(0, 1, 0, 0.5f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFinish();
+	glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, during);
+	check(during[0] < 12 && during[1] > 240 && during[2] < 12,
+	      "FBO has its own green colour");
+	check(state_has("msaa_active       0"),
+	      "MSAA store is released while the FBO is bound");
+	bind(GL_FRAMEBUFFER_EXT, 0);
+	glViewport(0, 0, WIDTH, HEIGHT);
+	glReadBuffer(GL_BACK);
+	glFinish();
+	glReadPixels(200, 200, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, after);
+	check(abs((int)after[0] - (int)before[0]) <= 2 &&
+	      abs((int)after[3] - (int)before[3]) <= 2,
+	      "window colour and alpha survive the FBO excursion");
+	check(state_has("msaa_active       1"),
+	      "MSAA store is reacquired on the window");
+	/* Draw into only a corner. A reinitialised store must not erase the
+	 * previous samples in the untouched interior. */
+	glColor4f(0, 0, 1, 1);
+	glBegin(GL_TRIANGLES);
+	glVertex2f(8, 8);
+	glVertex2f(40, 8);
+	glVertex2f(8, 40);
+	glEnd();
+	glFinish();
+	glReadPixels(200, 200, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
+	check(abs((int)outside[0] - (int)before[0]) <= 2 &&
+	      abs((int)outside[3] - (int)before[3]) <= 2,
+	      "old window samples survive a new draw after the FBO");
+	check(glGetError() == GL_NO_ERROR, "FBO excursion has no GL error");
+	del(1, &fbo);
+	glDeleteTextures(1, &texture);
 }
 
 int main(void)
@@ -192,6 +273,8 @@ int main(void)
 	      state_has("msaa_msctrl       0x800021ef") &&
 	      state_has("msaa_store        base_tile"),
 	      "kernel owns the 4x RGBA store and selected the exact MSCTRL word");
+	if (getenv("GLWCMSAA_FBO"))
+		fbo_excursion();
 done:
 	free(pixels);
 	if (dpy && ctx) {
