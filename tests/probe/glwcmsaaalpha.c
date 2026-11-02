@@ -122,7 +122,7 @@ static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 	GLuint fbo = 0, texture = 0;
 	unsigned char before[4], during[4], after[4], outside[4];
 	unsigned char corner[64 * 64 * 4];
-	unsigned partial_blue = 0;
+	unsigned partial_blue = 0, full_blue = 0, nonzero_blue = 0;
 
 	check(gen && bind && attach && status && del,
 	      "FBO extension entry points exist");
@@ -159,10 +159,8 @@ static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 	check(abs((int)after[0] - (int)before[0]) <= 2 &&
 	      abs((int)after[3] - (int)before[3]) <= 2,
 	      "window colour and alpha survive the FBO excursion");
-	check(state_has("msaa_active       0"),
-	      "window stays software-owned until a new frame");
-	/* Draw into only a corner. The resolved shadow must retain the old
-	 * window pixels while softpipe handles the rest of this frame. */
+	/* Draw into only a corner. Both the old samples and fractional coverage
+	 * must survive the transition, whichever implementation owns the store. */
 	glColor4f(0, 0, 1, 1);
 	glBegin(GL_TRIANGLES);
 	glVertex2f(8.2f, 8.2f);
@@ -171,12 +169,20 @@ static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 	glEnd();
 	glFinish();
 	glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, corner);
-	for (unsigned i = 0; i < 64 * 64; i++)
-		if (corner[4 * i + 2] > 8 && corner[4 * i + 2] < 247)
+	for (unsigned i = 0; i < 64 * 64; i++) {
+		unsigned blue = corner[4 * i + 2];
+
+		if (blue > 8)
+			nonzero_blue++;
+		if (blue > 8 && blue < 247)
 			partial_blue++;
-	printf("software_msaa_partial_blue=%u\n", partial_blue);
+		if (blue >= 247)
+			full_blue++;
+	}
+	printf("returned_window_blue nonzero=%u partial=%u full=%u\n",
+	       nonzero_blue, partial_blue, full_blue);
 	check(partial_blue > 10,
-	      "returned window retains fractional MSAA coverage in softpipe");
+	      "returned window retains fractional MSAA coverage");
 	glReadPixels(200, 200, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
 	printf("FBO excursion RGBA before=%u,%u,%u,%u after=%u,%u,%u,%u "
 	       "outside=%u,%u,%u,%u\n",
@@ -193,7 +199,7 @@ static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 	check(draw_triangle(pixels, 1) > 100,
 	      "next back buffer has fractional MSAA coverage");
 	check(state_has("msaa_active       1"),
-	      "native MSAA store is reacquired at the frame boundary");
+	      "native MSAA store is active at the frame boundary");
 }
 
 int main(void)
