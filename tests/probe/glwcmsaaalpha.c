@@ -121,6 +121,8 @@ static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 		glXGetProcAddressARB((const GLubyte *)"glDeleteFramebuffersEXT");
 	GLuint fbo = 0, texture = 0;
 	unsigned char before[4], during[4], after[4], outside[4];
+	unsigned char corner[64 * 64 * 4];
+	unsigned partial_blue = 0;
 
 	check(gen && bind && attach && status && del,
 	      "FBO extension entry points exist");
@@ -163,11 +165,18 @@ static void fbo_excursion(Display *dpy, Window win, unsigned char *pixels)
 	 * window pixels while softpipe handles the rest of this frame. */
 	glColor4f(0, 0, 1, 1);
 	glBegin(GL_TRIANGLES);
-	glVertex2f(8, 8);
-	glVertex2f(40, 8);
-	glVertex2f(8, 40);
+	glVertex2f(8.2f, 8.2f);
+	glVertex2f(40.2f, 8.2f);
+	glVertex2f(8.2f, 40.2f);
 	glEnd();
 	glFinish();
+	glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+	for (unsigned i = 0; i < 64 * 64; i++)
+		if (corner[4 * i + 2] > 8 && corner[4 * i + 2] < 247)
+			partial_blue++;
+	printf("software_msaa_partial_blue=%u\n", partial_blue);
+	check(partial_blue > 10,
+	      "returned window retains fractional MSAA coverage in softpipe");
 	glReadPixels(200, 200, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
 	printf("FBO excursion RGBA before=%u,%u,%u,%u after=%u,%u,%u,%u "
 	       "outside=%u,%u,%u,%u\n",
