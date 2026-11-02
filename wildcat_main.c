@@ -7860,9 +7860,10 @@ static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
  * swap_vblank wedge -- cost a bisect and a power cycle to attribute, because
  * nothing reported WHICH header the Cougar had last accepted.  This does.
  *
- * The default read touches no register: CG_CSR (== WC_STATUS, word 0x2011) and
- * LAST_VALID_HEADER (word 0x2012) are plain reads under whatever routing is
- * already programmed.  The two things that are NOT read-only are both off by
+ * The default read writes no register: CG_CSR (== WC_STATUS, word 0x2011) and
+ * LAST_VALID_HEADER (word 0x2012) are read under whatever routing is already
+ * programmed, but no BAR read is safe after a latched wedge.  The two things
+ * that are NOT read-only are both off by
  * default and say so in their MODULE_PARM_DESC:
  *
  *   reqfifo_peek  -- a read of word 0x2013 POPS the request FIFO.  That is how
@@ -7873,11 +7874,11 @@ static int wildcat_debugfs_msaa_probe(struct seq_file *m, void *unused)
  *                    scanout composition (two distinct stable MISR classes were
  *                    measured for 0x010f0103 vs 0x010f0202,
  *                    docs/04-display-and-modeset.md section 4.2), so the
- *                    walk is visible on screen for its duration.  Use it when
- *                    the engine is already wedged and a power cycle is coming.
+ *                    walk is visible on screen for its duration.  Use it only
+ *                    while the engine still answers and has not latched a wedge.
  *
- * Both are worth having anyway: when the machine is already lost, a destructive
- * read is free, and the alternative is another bisect.
+ * Both are for a responsive engine only.  A post-wedge BAR read can panic
+ * sparc64, as the MSAA stencil experiment demonstrated.
  */
 static int param_reqfifo_peek;
 module_param_named(reqfifo_peek, param_reqfifo_peek, int, 0644);
@@ -7887,7 +7888,7 @@ MODULE_PARM_DESC(reqfifo_peek,
 static int param_cougar_probe;
 module_param_named(cougar_probe, param_cougar_probe, int, 0644);
 MODULE_PARM_DESC(cougar_probe,
-		 "wildcat_engine: 1=re-route CG_GSR to each Cougar in turn and read its status, as WCReadProcStatus does. NOT read-only -- it writes the routing register and changes scanout composition while it runs. 0=read under the running routing (default)");
+		 "wildcat_engine: 1=re-route CG_GSR to each Cougar in turn while healthy, and read its status, as WCReadProcStatus does. NOT read-only -- it writes the routing register and changes scanout composition while it runs. 0=read under the running routing (default)");
 
 /*
  * Cougar command-opcode names, for decoding LAST_VALID_HEADER.  Straight out of
@@ -8016,14 +8017,31 @@ static void wc_decode_cmd_header(struct seq_file *m, u32 hdr)
  * separate because it pops.  Follows WCReadProcStatus's own reporting: the
  * error bit first, then idle, then the FIFO.
  */
-static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
+static int wc_debugfs_engine_read(struct wildcat_device *wc, u32 reg, u32 *value)
 {
-	u32 csr = readl(wc->regs + WC_STATUS);
-	u32 hdr = readl(wc->regs + WC_CG_LAST_VALID_HDR);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	if (sparc64_readl_guarded(wc->regs + reg, value)) {
+		wc_engine_wedge(wc, "wildcat_engine guarded register read");
+		return -EIO;
+	}
+#else
+	*value = readl(wc->regs + reg);
+#endif
+	return 0;
+}
+
+static int wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
+{
+	u32 csr, hdr;
 	u32 drawstat;
 	u32 frame_line;
 	int i;
 
+	if (wc_debugfs_engine_read(wc, WC_STATUS, &csr) ||
+	    wc_debugfs_engine_read(wc, WC_CG_LAST_VALID_HDR, &hdr))
+		return -EIO;
 	seq_printf(m, "cg_csr            0x%08x  %s, %s, %s\n", csr,
 		   (csr & WC_STATUS_DONE) ? "idle" : "NOT IDLE",
 		   (csr & WC_CSR_REQ_ERR) ? "REQUEST ERROR" : "no request error",
@@ -8042,12 +8060,14 @@ static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
 	/* B1 discharged R1's reconciliation on hardware: CG_FRMLN is the beam
 	 * position in half-lines; CG_MVDRAWSTAT remains an unarmed zero.
 	 */
-	drawstat = readl(wc->regs + WC_CG_DRAW_STAT);
+	if (wc_debugfs_engine_read(wc, WC_CG_DRAW_STAT, &drawstat))
+		return -EIO;
 	seq_printf(m, "drawstat          0x%08x  line %u, frame %u%s\n", drawstat,
 		   drawstat & WC_DRAWSTAT_LINE,
 		   (drawstat & WC_DRAWSTAT_FRAME) >> 16,
 		   (drawstat & WC_DRAWSTAT_MISSED) ? ", MISSED" : "");
-	frame_line = readl(wc->regs + WC_CG_FRAME_LINE);
+	if (wc_debugfs_engine_read(wc, WC_CG_FRAME_LINE, &frame_line))
+		return -EIO;
 	seq_printf(m, "frame_line        0x%08x  half %u line %u%s frame %u bit21 %u (unknown)\n",
 		   frame_line,
 		   frame_line & WC_FRMLN_HALF_LINE_MASK,
@@ -8064,13 +8084,13 @@ static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
 
 	if (!(csr & WC_CSR_REQ_DATA)) {
 		seq_puts(m, "reqfifo           empty (CG_CSR bit 0x10 clear)\n");
-		return;
+		return 0;
 	}
 	if (!param_reqfifo_peek) {
 		seq_puts(m, "reqfifo           DATA PRESENT, not read -- a read of word 0x2013\n"
 			 WC_DBG_PAD "pops the FIFO.  wildcat_kms.reqfifo_peek=1 drains up\n"
 			 WC_DBG_PAD "to ten words, as WCReadProcStatus does\n");
-		return;
+		return 0;
 	}
 	/* The vendor peeks only when the Cougar is also not idle; say so rather
 	 * than silently declining, since the knob was set deliberately. */
@@ -8078,12 +8098,17 @@ static void wc_dump_cougar_status(struct seq_file *m, struct wildcat_device *wc)
 		seq_puts(m, "reqfifo           (idle with data present -- the vendor does not peek here)\n");
 	seq_puts(m, "reqfifo           peek, each read POPS one word:\n");
 	for (i = 0; i < 10; i++) {
-		u32 w = readl(wc->regs + WC_CG_REQ_FIFO);
+		u32 w;
 
+		if (wc_debugfs_engine_read(wc, WC_CG_REQ_FIFO, &w))
+			return -EIO;
 		seq_printf(m, WC_DBG_PAD "[%d] 0x%08x\n", i, w);
-		if (!(readl(wc->regs + WC_STATUS) & WC_CSR_REQ_DATA))
+		if (wc_debugfs_engine_read(wc, WC_STATUS, &csr))
+			return -EIO;
+		if (!(csr & WC_CSR_REQ_DATA))
 			break;
 	}
+	return 0;
 }
 
 static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
@@ -8093,18 +8118,26 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 	unsigned int i;
 	u32 gsr;
 
+	/* A latched wedge can poison all BAR1 reads.  This file is often read
+	 * specifically after a failed draw, so check before its first MMIO. */
+	if (wc_engine_is_wedged(wc)) {
+		seq_puts(m, "wedged/recovering: register reads suppressed\n");
+		return 0;
+	}
 	/* No Cougar read while a texture copy may be executing. */
 	if (READ_ONCE(wc->texcopy_irq_masked)) {
 		seq_puts(m, "texture copy in flight: register reads deferred, read again\n");
 		return 0;
 	}
-	gsr = readl(wc->regs + WC_CG_GSR);
+	if (wc_debugfs_engine_read(wc, WC_CG_GSR, &gsr))
+		goto read_failed;
 	seq_printf(m, "gsr               0x%08x  cougar mask 0x%02x, [15:8] 0x%02x (%u cougar(s))\n",
 		   gsr, gsr & 0xff, (gsr >> 8) & 0xff, wc->num_cougars);
 	if (wc->num_cougars > 1 && !param_cougar_probe)
 		seq_puts(m, WC_DBG_PAD "read under the running routing, NOT attributed to one\n"
 			 WC_DBG_PAD "cougar; wildcat_kms.cougar_probe=1 walks them (writes GSR)\n");
-	wc_dump_cougar_status(m, wc);
+	if (wc_dump_cougar_status(m, wc))
+		goto read_failed;
 
 	if (!param_cougar_probe)
 		return 0;
@@ -8120,6 +8153,10 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 		seq_puts(m, "\ncougar_probe      skipped: the engine producer lock is held\n");
 		return 0;
 	}
+	if (wc_engine_is_wedged(wc)) {
+		wc_dma_unlock(wc);
+		goto read_failed;
+	}
 	for (i = 0; i < wc->num_cougars; i++) {
 		u32 route = WC_GSR_ROUTE_COUGAR(i) | WC_GSR_ROUTE_BASE;
 
@@ -8132,11 +8169,18 @@ static int wildcat_debugfs_engine(struct seq_file *m, void *unused)
 		else
 			wc_write_gsr(wc, route);
 		seq_printf(m, "\ncougar %u          routing 0x%08x\n", i, route);
-		wc_dump_cougar_status(m, wc);
+		if (wc_dump_cougar_status(m, wc))
+			break;
 	}
-	if (wc->num_cougars)
+	if (wc->num_cougars && !wc_engine_is_wedged(wc))
 		wc_gsr_unpark(wc);	/* restores the entry routing */
 	wc_dma_unlock(wc);
+	if (wc_engine_is_wedged(wc))
+		goto read_failed;
+	return 0;
+
+read_failed:
+	seq_puts(m, "wedged: register reads stopped\n");
 	return 0;
 }
 
