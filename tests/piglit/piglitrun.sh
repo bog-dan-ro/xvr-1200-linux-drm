@@ -138,7 +138,7 @@ fi
 	echo "date:    $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	echo "profile: $PROFILE"
 	echo "args:    $*"
-	echo "WILDCAT_NATIVE: $([ "$NATIVE" = 0 ] && echo '(unset -- softpipe control arm)' || echo "$NATIVE")"
+	echo "WILDCAT_NATIVE: $NATIVE"
 	if [ -d "$PIGLIT/.git" ]; then
 		echo "piglit:  $(cd "$PIGLIT" && git rev-parse HEAD)"
 		echo "piglit local changes:"
@@ -185,13 +185,10 @@ echo
 # the wildcat build rather than the system libglvnd stack.  The inner script
 # takes everything as positional parameters: extra piglit arguments are
 # regexes and must keep their quoting.
-# Deliberately unquoted below: this must word-split into "env" plus at most one
-# assignment.  "$@" still carries the extra piglit arguments.
-if [ "$NATIVE" = "0" ]; then
-	ENVPREFIX="env"			# control arm: no WILDCAT_NATIVE at all
-else
-	ENVPREFIX="env WILDCAT_NATIVE=$NATIVE"
-fi
+# Deliberately unquoted below: this must word-split into "env" plus one
+# assignment.  Wildcat's default when unset is native mode, so the software
+# control must pass WILDCAT_NATIVE=0 explicitly.
+ENVPREFIX="env WILDCAT_NATIVE=$NATIVE"
 "$MESA_RUN" $ENVPREFIX sh -c '
 	PIGLIT=$1; PIGLIT_CMD=$2; OUT=$3; TMOUT=$4; PROFILE=$5
 	shift 5
