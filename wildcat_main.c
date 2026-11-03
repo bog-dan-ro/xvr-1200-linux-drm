@@ -8450,6 +8450,13 @@ static int wildcat_debugfs_display(struct seq_file *m, void *unused)
 	for (i = 0; i < ARRAY_SIZE(offsets); i++)
 		seq_printf(m, "%04x %08x\n", offsets[i],
 			   readl(wc->regs + offsets[i]));
+	seq_printf(m, "cpu_window %u stride %u\n", wc->cpu_vram_bytes, wc->stride_px);
+	seq_printf(m, "private valid %u base %u bytes %u end %llu\n",
+		   wc->context3d.private_target.valid,
+		   wc->context3d.private_target.global_byte_offset,
+		   wc->context3d.private_target.total_bytes,
+		   (u64)wc->context3d.private_target.global_byte_offset +
+		   wc->context3d.private_target.total_bytes);
 	wc_dma_unlock(wc);
 	return 0;
 }

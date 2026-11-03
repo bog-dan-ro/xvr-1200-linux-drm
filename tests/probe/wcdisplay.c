@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -173,6 +174,19 @@ int main(int argc, char **argv)
 		mode.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
 		snprintf(mode.name, sizeof(mode.name), "1920x1600-lab");
 	}
+	if (argc > 1 && !strcmp(argv[1], "wide")) {
+		mode.hdisplay = 2304;
+		mode.hsync_start = 2392;
+		mode.hsync_end = 2436;
+		mode.htotal = 2600;
+		mode.vdisplay = 1024;
+		mode.vsync_start = 1028;
+		mode.vsync_end = 1033;
+		mode.vtotal = 1065;
+		mode.clock = 166140;
+		mode.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+		snprintf(mode.name, sizeof(mode.name), "2304x1024-lab");
+	}
 	width = cd.width = mode.hdisplay;
 	height = cd.height = mode.vdisplay;
 	printf("Testing %s %ux%u clock %u flags %x; max %ux%u\n", mode.name,
@@ -181,6 +195,7 @@ int main(int argc, char **argv)
 	dpms_id = property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "WILDCAT_DPMS");
 	check(gamma_id != 0, "GAMMA_LUT property");
 	check(saved->gamma_size == 256, "legacy gamma size 256");
+	check(dpms_id != 0, "four-state DPMS property");
 	if (!gamma_id || drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd))
 		goto out;
 	pitch = cd.pitch;
@@ -198,6 +213,36 @@ int main(int argc, char **argv)
 	if (drmModeSetCrtc(fd, crtc_id, fb_id, 0, 0, &connector_id, 1, &mode)) {
 		perror("set mode");
 		goto restore;
+	}
+	{
+		FILE *f = fopen("/sys/kernel/debug/dri/0/wildcat_display", "r");
+		char line[256];
+
+		if (f) {
+			while (fgets(line, sizeof(line), f))
+				fputs(line, stdout);
+			fclose(f);
+		}
+	}
+	if (mode.flags & DRM_MODE_FLAG_INTERLACE) {
+		struct timespec start, end;
+		drmVBlank vb = { .request = { .type = DRM_VBLANK_RELATIVE, .sequence = 1 } };
+		int ok = 1;
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		for (int i = 0; i < 60; i++) {
+			vb.request.type = DRM_VBLANK_RELATIVE;
+			vb.request.sequence = 1;
+			if (drmWaitVBlank(fd, &vb)) {
+				ok = 0;
+				break;
+			}
+		}
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		double elapsed = end.tv_sec - start.tv_sec + (end.tv_nsec - start.tv_nsec) * 1e-9;
+
+		printf("interlaced retrace rate %.3f Hz\n", 60 / elapsed);
+		check(ok, "60 interlaced vblank events");
 	}
 	check(!gamma_blob(NULL, 0, 0), "atomic gamma bypass");
 	paint(0);
@@ -251,6 +296,8 @@ int main(int argc, char **argv)
 		}
 	}
 	ret = failures != 0;
+	if (getenv("WC_DISPLAY_HOLD"))
+		sleep(atoi(getenv("WC_DISPLAY_HOLD")));
 restore:
 	if (dpms_id)
 		drmModeConnectorSetProperty(fd, connector_id, dpms_id, 0);
