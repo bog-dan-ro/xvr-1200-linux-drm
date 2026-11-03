@@ -8,6 +8,22 @@ hardware cursor, LM75 thermal + DDC/EDID, and Tomcat microcode upload. Reverse-
 engineered from the Solaris/RHEL3 vendor drivers — see `../docs/` for the
 RE trail.
 
+Truecolor exposes a 256-entry `GAMMA_LUT` and legacy `drmModeCrtcSetGamma`.
+Each 16-bit channel is converted to the DAC's 10-bit lane; a NULL LUT bypasses
+the table. The RGB332 fallback keeps its fixed palette and offers no gamma.
+
+`WILDCAT_DPMS` is an atomic connector enum: 0 On, 1 Standby, 2 Suspend, 3 Off.
+It retains the CRTC timing and framebuffer while selecting the hardware sync
+enables and VTG blank bit. The DDX uses this property because DRM's standard
+legacy DPMS property collapses all three non-On states into CRTC shutdown.
+
+The framebuffer dimension cap is 4096x4096. Mode admission separately checks
+the descriptor ladder and hidden/private 3D reservation against BAR0; the CPU
+window ends at the programmed FB_INVALID base. Generator/readback checks pass
+at 1920x1600 and 2304x1024. The test monitor does not advertise those modes.
+Interlace remains rejected after a 1080i trial produced a blank picture despite
+stable internal signatures. Stereo and composite sync are also rejected.
+
 ## Source layout
 
 The module is split by concern; `wildcat_kms.h` ties the units together.
@@ -44,6 +60,7 @@ module build):
 | `glxtriangle.c`    | `gcc -o glxtriangle glxtriangle.c -lGL -lX11` | GLX OpenGL triangle — Mesa GL-over-X smoke test. |
 | `eglgbmtriangle.c` | `gcc -o eglgbmtriangle eglgbmtriangle.c -lEGL -lGL -lgbm` | EGL + GBM headless OpenGL triangle (no X). |
 | `wcmode.c`         | `gcc -I/usr/include/libdrm -o wcmode wcmode.c -ldrm` | raw KMS modeset test: dumb XRGB8888 buffer + SMPTE bars + SetCrtc. |
+| `wcdisplay.c` | `gcc -O2 -Wall -Wextra -I/usr/include/libdrm -o wcdisplay wcdisplay.c -ldrm` | regression: atomic/legacy gamma, exact identity and inverse scanout signatures, malformed LUT rejection, persistence and all four DPMS states. X down; uses DRM and debugfs, no user BAR mapping. `large` and `wide` are explicit raster lab modes, outside the default regression. |
 | `wc2dtest.c`       | `gcc -O2 -I/usr/include/libdrm -o wc2dtest wc2dtest.c -ldrm` | 2D-accel validator (DRM master): SetCrtc a scanout, drive `DRM_IOCTL_WILDCAT_2D` FILL/COPY, verify via BAR0 guard-pattern readback (fills, every copy direction, overlap, boundary, negative, ordering). 33/0 on hardware. |
 | `wcreg.c`          | `gcc -o wcreg wcreg.c` | BAR1 register peek/poke/dump via sysfs `resource` mmap (LE↔BE swab). |
 | `wcconfig.c`       | `gcc -o wcconfig wcconfig.c` | `fbconfig -prconf`-style report (FRU/config; mmaps BARs + `/dev/mem`, root). |
