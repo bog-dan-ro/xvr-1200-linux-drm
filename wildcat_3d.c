@@ -19,9 +19,9 @@ struct wc_3d_emit_state {
 
 /* Handoff 10 lab arm: omit Solaris's seven-word CG_DSKTPCLPCTRL frame
  * before the ordinary display-select FILL. Other swap experiments are intact. */
-static bool param_swap_prefix;
+static bool param_swap_prefix = true;
 module_param_named(swap_prefix, param_swap_prefix, bool, 0644);
-MODULE_PARM_DESC(swap_prefix, "Lab: restore the redundant normal swap CG_DSKTPCLPCTRL prefix (default 0)");
+MODULE_PARM_DESC(swap_prefix, "Lab: retain the swap CG_DSKTPCLPCTRL prefix (default 1)");
 
 static void wc_3d_swap_prefix(__le32 *dst, u32 offset, u32 *words)
 {
