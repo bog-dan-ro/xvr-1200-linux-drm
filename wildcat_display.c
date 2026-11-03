@@ -446,8 +446,6 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			(u32)div_u64(1000000000ull * m->htotal * m->vtotal,
 				     (u64)m->clock * 1000ull) : 0u;
 
-		if (m->flags & DRM_MODE_FLAG_INTERLACE)
-			period_ns /= 2;
 		if (period_ns)
 			wc_vrt_arm(wc, period_ns);
 	}
