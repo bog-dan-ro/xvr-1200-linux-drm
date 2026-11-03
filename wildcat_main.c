@@ -202,7 +202,7 @@ module_param_named(copy_pos_scale, param_copy_pos_scale, int, 0644);
 MODULE_PARM_DESC(copy_pos_scale, "debug: override the copy raster-position scale (0 = built-in 2048)");
 int param_zs_readback_explicit = 1;
 int param_target_trace;
-static int param_present_copy;
+static int param_present_copy = 1;
 module_param_named(present_copy, param_present_copy, int, 0644);
 MODULE_PARM_DESC(present_copy, "Enable experimental master-only full-frame presentation copy (default 0)");
 module_param_named(target_trace, param_target_trace, int, 0644);
