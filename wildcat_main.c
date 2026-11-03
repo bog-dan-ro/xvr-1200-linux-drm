@@ -6984,6 +6984,7 @@ static int wildcat_x11_ioctl(struct drm_device *dev, void *data,
 	struct file *client_filp = NULL;
 	struct drm_file *client;
 	bool released = false;
+	bool release_msaa = false;
 	int ret = 0;
 
 	if (a->size != sizeof(*a) || a->flags ||
@@ -7101,6 +7102,8 @@ query_out:
 		goto unlock;
 	}
 	priv->x11_granted = a->op == DRM_WILDCAT_X11_GRANT;
+	if (!priv->x11_granted && wc->context3d.msaa_owner == priv->file)
+		release_msaa = true;
 	if (!priv->x11_granted &&
 	    wc->context3d.double_buffer_owner == priv->file) {
 		wc->context3d.double_buffer_owner = NULL;
@@ -7108,7 +7111,9 @@ query_out:
 	}
 unlock:
 	wc_dma_unlock(wc);
-	if (released) {
+	if (release_msaa)
+		ret = wc_3d_force_msaa_off(wc);
+	if (released && !ret) {
 		ret = wc_3d_settle_buffering(wc);
 		if (!ret)
 			wildcat_restore_scanout(wc);
@@ -7323,15 +7328,20 @@ static void wildcat_master_drop(struct drm_device *dev,
 				struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
+	bool released, release_msaa;
 
 	(void)file;
 	mutex_lock(&wc->render_target_mutex);
 	mutex_lock(&wc->dma_mutex);
 	/* The sole DRM master owns every grant and every fallback snapshot. */
 	wc_scanout_lease_drop_locked(wc);
-	bool released = wildcat_x11_drop_locked(wc, file);
+	release_msaa = wc->context3d.msaa_owner &&
+		((struct wildcat_file *)wc->context3d.msaa_owner->driver_priv)->x11_master == file;
+	released = wildcat_x11_drop_locked(wc, file);
 	wc_dma_unlock(wc);
 	mutex_unlock(&wc->render_target_mutex);
+	if (release_msaa)
+		wc_3d_force_msaa_off(wc);
 	if (released)
 		wc_3d_settle_buffering(wc);
 }

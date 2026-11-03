@@ -6,7 +6,8 @@ pgrep -x Xorg >/dev/null && exit 0
 n=0
 while pgrep -x bqs >/dev/null; do n=$((n + 1)); [ $n -gt 40 ] && { echo "B.QS still running"; exit 1; }; sleep 0.5; done
 sleep 3
-XCMD='Xorg :1 -modulepath /usr/lib/xorg/modules -logfile /var/log/Xorg.1.log -noreset vt7'
+XMODULES=${WILDCAT_XORG_MODULE_PATH:-/usr/lib/xorg/modules}
+XCMD="Xorg :1 -modulepath $XMODULES -logfile /var/log/Xorg.1.log -noreset vt7"
 B=/root/mesa/b-wildcat
 GBM_BACKENDS_PATH=$B/src/gbm/backends/dri \
 LD_LIBRARY_PATH=$B/src/gbm:$B/src/gallium/targets/dri:$B/src/glx:$B/src/egl \
