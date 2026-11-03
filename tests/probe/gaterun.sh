@@ -1188,8 +1188,9 @@ for samples in 0 8 16; do
 		exit 1
 	fi
 	if [ "$samples" = 0 ]; then
-		if ! grep -aq 'pushed back after a divert: colour 2 (0 failed)' "$log"; then
-			echo "### GATE FAILED: glwcpresent 0 needs two proved software frames -- see $log"
+		if ! grep -aq 'pushed back after a divert: colour 2 (0 failed)' "$log" ||
+		   ! grep -aq 'hardware T&L: 4 draws ' "$log"; then
+			echo "### GATE FAILED: glwcpresent 0 needs four native and two software frames -- see $log"
 			exit 1
 		fi
 	elif grep -aqE 'diverted to softpipe:.*=[1-9]' "$log"; then
