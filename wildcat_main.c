@@ -7542,6 +7542,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->thermal_irqs, wc->thermal_irq_spurious,
 		   wc->thermal_irq_rearms,
 		   wc->thermal_irq_pending ? "yes" : "no");
+	seq_printf(m, "flatpanel_irq     %u passes with leaf set, last low byte %02x, storm latch %u\n",
+		   wc->flatpanel_irqs, wc->flatpanel_status, wc->thermal_irq_stormed);
 	seq_printf(m, "vblank_irq        %s\n",
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",

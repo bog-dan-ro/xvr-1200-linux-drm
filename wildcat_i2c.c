@@ -292,6 +292,13 @@ bool wc_thermal_irq(struct wildcat_device *wc)
 	if (!wc->thermal_irq_armed)
 		return false;
 	if (!(readl(wc->regs + WC_I2C_SENSOR) & WC_I2C_SENSOR_OS)) {
+		/* Python leaf already read by modeset/DDC, never a routed Cougar
+		 * access. Cache the low byte here so a later diagnostic need not
+		 * sample an event that may already have disappeared.
+		 */
+		wc->flatpanel_status = readl(wc->regs + WC_PY_CLKSRC) & 0xff;
+		if (wc->flatpanel_status & BIT(1))
+			wc->flatpanel_irqs++;
 		/* Some other member of the shared group is asserting.  We do not
 		 * own the vendor's second leaf (flat-panel connect, 0x31c0 bit
 		 * 1), and if the group is level-driven from it then acking

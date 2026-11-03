@@ -579,6 +579,8 @@ struct wildcat_device {
 	bool thermal_irq_pending;
 	u32 thermal_irqs;		/* WC_INTR_TOMCAT passes with the OS leaf set */
 	u32 thermal_irq_spurious;	/* ... with the OS leaf clear */
+	u32 flatpanel_irqs;		/* spurious group passes with 0x31c0 bit 1 */
+	u8 flatpanel_status;		/* last low byte, captured in that IRQ */
 	u32 thermal_irq_spurious_run;	/* ... consecutively, right now */
 	u32 thermal_irq_rearms;
 	/* Set when the group has asserted WC_THERMAL_IRQ_SPURIOUS_MAX times in a
