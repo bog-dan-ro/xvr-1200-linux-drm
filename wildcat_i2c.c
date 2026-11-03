@@ -289,7 +289,7 @@ static void wc_thermal_monitor_work(struct work_struct *work)
  */
 bool wc_thermal_irq(struct wildcat_device *wc)
 {
-	if (!wc->thermal_irq_armed)
+	if (!wc->thermal_irq_armed || wc->thermal_irq_stormed)
 		return false;
 	if (!(readl(wc->regs + WC_I2C_SENSOR) & WC_I2C_SENSOR_OS)) {
 		/* Python leaf already read by modeset/DDC, never a routed Cougar
