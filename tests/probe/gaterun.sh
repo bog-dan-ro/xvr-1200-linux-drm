@@ -405,6 +405,17 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
 	[ -n "$fcsaved" ] && echo "$fcsaved" > "$fcparam"
+	if [ "$probe" = glwcaccum ]; then
+		# The GL pixels can pass while teardown leaves X unable to paint.
+		# Exercise the 2D boundary before starting another GL client.
+		DISPLAY=:1 xsetroot -solid black
+		DISPLAY=:1 xset q >/dev/null
+	fi
+	if [ "$(awk '$1 == "engine_wedged" {print $2}' \
+		/sys/kernel/debug/dri/0/wildcat_state)" = 1 ]; then
+		echo "### GATE FAILED: $probe teardown wedged the engine; no further probes"
+		exit 1
+	fi
 	# A draw-module batch the stream layer refused was not drawn at all; a
 	# probe's pixels may still pass (it reads a clear colour it expected), so
 	# the census line fails the gate on its own.
