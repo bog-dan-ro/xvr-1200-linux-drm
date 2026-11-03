@@ -241,6 +241,20 @@ gate() {
 }
 
 if [ "${GATE:-1}" = "1" ]; then
+	# X's mode setup invalidates the first-use geometry image. MSAA must
+	# work as the first native client, as well as in the later warm probe.
+	x_down
+	x_up
+	echo "### glwcmsaa cold (first native client after X modeset)"
+	log=/tmp/gate_glwcmsaa_cold_$TAG.log
+	if ! /root/wildcat/bench/mesa-run.sh env DISPLAY=:1 WILDCAT_NATIVE=1 \
+		/root/wildcat/probe/glwcmsaa >"$log" 2>&1 ||
+	   ! grep -aq '^== PASS: 0 failure(s) ==' "$log"; then
+		echo "### GATE FAILED: cold MSAA -- see $log"
+		grep -a '\[FAIL\]' "$log" || true
+		exit 1
+	fi
+	tail -1 "$log"
 	x_down
 	gate regression /root/wildcat/tests/run-suite.sh regression
 	WILDCAT_MESA=1 gate mesa /root/wildcat/tests/run-suite.sh mesa

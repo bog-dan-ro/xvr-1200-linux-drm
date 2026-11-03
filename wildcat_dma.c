@@ -3757,6 +3757,26 @@ static int wc_msaa_enable_locked(struct wildcat_device *wc,
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 	wc_write_gsr(wc, wc->gsr_main);
+	if (!wc->context3d.bootstrap_emitted) {
+		u32 words, empty = 0;
+		bool first, exec;
+
+		/* The first-use SYSTEM image must precede MSAA's persistent
+		 * store/routing setup. A first DRAW otherwise loads that image
+		 * over live multisample state: cold quad/triangle comparisons
+		 * fail, whereas acquiring MSAA after an ordinary batch passes. */
+		ret = wc_3d_build_stream_locked(wc, wc->dmabuf,
+			WC_DMABUF_SIZE / sizeof(__le32), &empty, 0, 0,
+			false, false, WC_TC_EXEC_TRI, &words, &first, &exec);
+		if (ret)
+			return ret;
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
+					  words * sizeof(__le32), WC_TBUS_FIFO, 0);
+		if (ret)
+			return ret;
+		wc->context3d.machine_3d = true;
+		wc_3d_state_queued_locked(wc, first, exec, WC_TC_EXEC_TRI);
+	}
 	ret = wc_3d_render_finish_locked(wc);
 	if (ret)
 		return ret;
