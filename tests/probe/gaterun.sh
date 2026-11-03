@@ -1149,7 +1149,43 @@ for mode in table accum; do
 	tail -4 "$log"
 done
 
-	for mode in double late single windowed windowed-late; do
+# Resolve-buffer association must survive every supported MSAA swap, and a
+# software-diverted frame must replace the preceding native image. Read actual
+# X pixels on every frame, including the return to native drawing.
+DISPLAY=:1 xrandr --output DVI-I-1 --mode 640x480
+for samples in 0 8 16; do
+	echo
+	echo "### glwcpresent $samples (X up, swap pixels and native ownership)"
+	log=/tmp/gate_glwcpresent_${samples}_$TAG.log
+	if ! /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+	     /root/wildcat/probe/glwcpresent "$samples" >"$log" 2>&1; then
+		echo "### GATE FAILED: glwcpresent $samples -- see $log"
+		tail -20 "$log"
+		exit 1
+	fi
+	if [ "$(awk '$1 == "engine_wedged" {print $2}' \
+		/sys/kernel/debug/dri/0/wildcat_state)" != 0 ] ||
+	   ! grep -aq '^== PASS' "$log" ||
+	   ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted; DROPPED prim=0 framebuffer=0 depth=0 fragment=0 scissor=0' "$log" ||
+	   ! grep -aqE 'hardware T.L: [1-9][0-9]* draws .*geometry engine, 0 fell back to the draw module, 0 dropped' "$log" ||
+	   grep -aqE 'NOT DRAWN|SUBMIT/.*failed|sw-owned-color=[1-9]' "$log"; then
+		echo "### GATE FAILED: glwcpresent $samples needs clean native draws and teardown -- see $log"
+		exit 1
+	fi
+	if [ "$samples" = 0 ]; then
+		if ! grep -aq 'pushed back after a divert: colour 2 (0 failed)' "$log"; then
+			echo "### GATE FAILED: glwcpresent 0 needs two proved software frames -- see $log"
+			exit 1
+		fi
+	elif grep -aqE 'diverted to softpipe:.*=[1-9]' "$log"; then
+		echo "### GATE FAILED: glwcpresent $samples diverted from native MSAA -- see $log"
+		exit 1
+	fi
+	grep -aE '^frame |^== PASS' "$log"
+done
+DISPLAY=:1 xrandr --output DVI-I-1 --mode 1024x768
+
+for mode in double late single windowed windowed-late; do
 	echo
 	echo "### glwcocclude $mode (X up, visible IMAGE and X captures)"
 	log=/tmp/gate_glwcocclude_${mode}_$TAG.log
