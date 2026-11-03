@@ -1138,7 +1138,7 @@ for mode in table accum; do
 	tail -4 "$log"
 done
 
-for mode in double late single windowed; do
+	for mode in double late single windowed windowed-late; do
 	echo
 	echo "### glwcocclude $mode (X up, visible IMAGE and X captures)"
 	log=/tmp/gate_glwcocclude_${mode}_$TAG.log

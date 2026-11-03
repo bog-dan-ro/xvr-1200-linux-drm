@@ -92,8 +92,10 @@ int main(int argc, char **argv)
 			GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8,
 			GLX_BLUE_SIZE, 8, None };
 	int single = argc == 2 && !strcmp(argv[1], "--single");
-	int windowed = argc == 2 && !strcmp(argv[1], "--windowed");
-	int late = argc == 2 && !strcmp(argv[1], "--late-overlay");
+	int windowed = argc == 2 && (!strcmp(argv[1], "--windowed") ||
+				     !strcmp(argv[1], "--windowed-late"));
+	int late = argc == 2 && (!strcmp(argv[1], "--late-overlay") ||
+				 !strcmp(argv[1], "--windowed-late"));
 	int window_w = windowed ? SCREEN_W - 1 : SCREEN_W;
 	Display *dpy = XOpenDisplay(NULL);
 	XVisualInfo *vi;
@@ -107,7 +109,7 @@ int main(int argc, char **argv)
 
 	if (argc > 2 || (argc == 2 && !single && !windowed && !late)) {
 		fprintf(stderr,
-			"usage: %s [--single|--windowed|--late-overlay]\n",
+			"usage: %s [--single|--windowed|--late-overlay|--windowed-late]\n",
 			argv[0]);
 		return 2;
 	}

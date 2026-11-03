@@ -9,6 +9,7 @@ case "$mode" in
 	single) probe_arg=--single ;;
 	windowed) probe_arg=--windowed ;;
 	late) probe_arg=--late-overlay ;;
+	windowed-late) probe_arg=--windowed-late ;;
 	competitor) probe_arg= ;;
 	*) echo "invalid mode: $mode" >&2; exit 2 ;;
 esac
@@ -70,7 +71,7 @@ exec 3<>"$out/control.fifo"
 	/root/wildcat/probe/glwcocclude $probe_arg) \
 	<"$out/control.fifo" >"$out/probe.log" 2>&1 &
 probe_pid=$!
-if [ "$mode" = late ]; then
+if [ "$mode" = late ] || [ "$mode" = windowed-late ]; then
 	wait_for "$out/probe.log" 'READY initial GL window mapped'
 else
 	wait_for "$out/probe.log" 'READY overlay mapped'
@@ -94,7 +95,7 @@ grab \
 	"$out/before.ppm" 1024x768 "$before_image"
 
 printf x >&3
-if [ "$mode" = late ]; then
+if [ "$mode" = late ] || [ "$mode" = windowed-late ]; then
 	wait_for "$out/probe.log" 'READY overlay mapped after first swap'
 	sleep 0.3
 	cat "$state" >"$out/state-middle.txt"
@@ -133,7 +134,7 @@ print(f'overlay on displayed image: before={before} after={after}')
 print(f'GL quad on displayed image: {gl_after}')
 def near(a, b):
     return all(abs(x-y) <= 8 for x, y in zip(a, b))
-if sys.argv[3] == 'late':
+if sys.argv[3] in ('late', 'windowed-late'):
     middle = pixel(sys.argv[4], 350, 350)
     print(f'overlay after mapping during GL ownership: {middle}')
     if near(before, (220, 40, 40)):
@@ -151,7 +152,7 @@ if sys.argv[3] == 'competitor':
     sys.exit(0)
 if not near(gl_after, (30, 70, 230)):
     raise SystemExit('native GL quad did not reach displayed image')
-if not near(after, (220, 40, 40) if sys.argv[3] == 'late' else before):
+if not near(after, (220, 40, 40) if sys.argv[3] in ('late', 'windowed-late') else before):
     raise SystemExit('OCCLUSION VIOLATION: GL covered an X window above it')
 print('PASS: occluded X window retained on displayed image')
 PY
