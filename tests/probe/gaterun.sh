@@ -691,6 +691,21 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	fi
 done
 
+# The matching software control must also reach the actual X window after
+# draws and moves, without accidentally testing the native renderer again.
+echo
+echo "### glwcwindow software (X up, explicit control)"
+log=/tmp/gate_glwcwindow_software_$TAG.log
+if ! /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=0 DISPLAY=:1 \
+     /root/wildcat/probe/glwcwindow >"$log" 2>&1 ||
+   ! grep -aq '^== PASS' "$log" ||
+   ! grep -aq 'explicit software control' "$log"; then
+	echo "### GATE FAILED: glwcwindow software -- see $log"
+	tail -20 "$log"
+	exit 1
+fi
+grep -a '^== PASS' "$log"
+
 # The default glwccopy run contains other native copies.  Isolate the measured
 # overlap and negative-zoom arms so each own counter proves engine execution.
 if [ -x /root/wildcat/probe/glwccopy ]; then
