@@ -39,13 +39,18 @@ static void wc_cursor_build(u32 *shape, const void *src, unsigned int pitch,
 	}
 }
 
+static u32 wc_cursor_control(const struct wildcat_device *wc)
+{
+	return WC_CURSOR_ENABLE | (wc->interlaced ? 0x80000 : 0);
+}
+
 /* All three write the display-block cursor registers; caller holds irq_lock. */
 static void wc_cursor_load(struct wildcat_device *wc, const u32 *shape,
 			   u32 fg, u32 bg)
 {
 	int i;
 
-	writel(WC_CURSOR_ENABLE, wc->regs + WC_CG_CURSOR_CTRL);
+	writel(wc_cursor_control(wc), wc->regs + WC_CG_CURSOR_CTRL);
 	for (i = 0; i < WC_CURSOR_SHAPE_DWORDS; i++)
 		writel(shape[i], wc->regs + WC_CG_CURSOR_SHAPE);
 	writel(WC_CURSOR_PAL_RESET, wc->regs + WC_CG_CURSOR_PALETTE);
@@ -59,7 +64,7 @@ static void wc_cursor_move(struct wildcat_device *wc, int cx, int cy)
 
 	if (cx < 0) { clipx = min_t(int, -cx, WC_CURSOR_SIZE - 1); cx = 0; }
 	if (cy < 0) { clipy = min_t(int, -cy, WC_CURSOR_SIZE - 1); cy = 0; }
-	writel(WC_CURSOR_ENABLE | (clipy << 8) | clipx,
+	writel(wc_cursor_control(wc) | (clipy << 8) | clipx,
 	       wc->regs + WC_CG_CURSOR_CTRL);
 	writel((((u32)cy & 0xfff) << 16) | ((u32)cx & 0xfff),
 	       wc->regs + WC_CG_CURSOR_POS);

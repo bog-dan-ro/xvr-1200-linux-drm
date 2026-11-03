@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
 
+static bool param_interlace;
+module_param_named(interlace, param_interlace, bool, 0444);
+MODULE_PARM_DESC(interlace, "Lab: admit the vendor interlaced field-chain timing");
+
 /* ============================ real mode-set =================================
  *
  * Ported 1:1 from the Solaris 9 XVR-1200 kernel driver (/solaris9/jfb):
@@ -385,8 +389,13 @@ enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 		return MODE_BAD;
 	stride = 1u << order_base_2(mode->hdisplay);
 	bytes = stride * mode->vdisplay;
-	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+	if ((mode->flags & DRM_MODE_FLAG_INTERLACE) && !param_interlace)
 		return MODE_NO_INTERLACE;
+	if (mode->flags & DRM_MODE_FLAG_3D_MASK)
+		return MODE_NO_STEREO;
+	if (mode->flags & (DRM_MODE_FLAG_CSYNC | DRM_MODE_FLAG_PCSYNC |
+			   DRM_MODE_FLAG_NCSYNC))
+		return MODE_BAD;
 	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
 		return MODE_NO_DBLESCAN;
 	for (i = 0; i < ARRAY_SIZE(spans); i++)
@@ -427,6 +436,7 @@ int wc_modeset(struct wildcat_device *wc,
 	u32 vss = va + (mode->vsync_start - mode->vdisplay) * 2;
 	u32 vse = vss + (mode->vsync_end - mode->vsync_start) * 2;
 	u32 vtot = vse + (mode->vtotal - mode->vsync_end) * 2;
+	u32 p4sync = 0, p4blank = 0;
 	u32 vcc, vtg, vtg_full, vtg_final, resolver, ramdac, align, shift;
 	u32 t, pos, delta, thresh, ratio, fa, fb1, fb2, fc1, fc2;
 	u32 pll, achieved, logw, stride, bytes, imgspan;
@@ -434,6 +444,23 @@ int wc_modeset(struct wildcat_device *wc,
 	bool boost = false;
 	u32 clksrc, v;
 	int ret, i;
+
+	/* jfb_load_sync_regs@00120d04: interlace starts a field at H half-
+	 * lines and duplicates its chain into P4/P5. DRM supplies full-frame
+	 * porch differences, already the half-line counts of one field.
+	 */
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE) {
+		va = h;
+		vss = va + mode->vsync_start - h;
+		vse = vss + mode->vsync_end - mode->vsync_start;
+		vtot = vse + mode->vtotal - mode->vsync_end;
+		p4sync = vse << 16 | vss;
+		p4blank = vtot << 16 | va;
+		va += vtot;
+		vss += vtot;
+		vse += vtot;
+		vtot *= 2;
+	}
 
 	ret = wc_pll_calc(mode->clock, &achieved, &pll);
 	if (ret)
@@ -487,6 +514,8 @@ int wc_modeset(struct wildcat_device *wc,
 	t = ((w + n - 1) / n + 31) >> 5;
 	resolver = ((w - (t - 1) * n * 32 + n * 4 - 1) / (n * 4)) << 28 |
 		   (h - 1) << 16 | t << 8;
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+		resolver |= 2;
 
 	/* multiview pixel-align position: a V position just inside the
 	 * longest blank sub-region, in (half-lines/2) << 7 */
@@ -553,8 +582,11 @@ int wc_modeset(struct wildcat_device *wc,
 	writel(fb2 << 24 | 0x80000000 | fb1 << 16 | fc2 << 8 | fc1,
 	       regs + WC_CG_FIFO_DA_CTRL);
 	writel(0x39000000 | fb2 << 16 | 0x3900 | fc2, regs + WC_CG_FIFO_CTRL);
-	writel(readl(regs + WC_CG_CURSOR_CTRL) & ~0x80000,
-	       regs + WC_CG_CURSOR_CTRL);	/* clear doublewide bit */
+	wc->interlaced = !!(mode->flags & DRM_MODE_FLAG_INTERLACE);
+	v = readl(regs + WC_CG_CURSOR_CTRL) & ~0x80000;
+	if (wc->interlaced)
+		v |= 0x80000;
+	writel(v, regs + WC_CG_CURSOR_CTRL);
 	writel(hse << 16 | hss, regs + WC_CG_HSYNC);
 	writel(htot << 16 | (w >> 1), regs + WC_CG_HBLANK);
 	writel((DIV_ROUND_UP(w, n * 4) * n) << 17 | htot,
@@ -563,6 +595,8 @@ int wc_modeset(struct wildcat_device *wc,
 		writel(0, regs + WC_CG_VSYNC_P(i));
 		writel(0, regs + WC_CG_VBLANK_P(i));
 	}
+	writel(p4sync, regs + WC_CG_VSYNC_P(4));
+	writel(p4blank, regs + WC_CG_VBLANK_P(4));
 	writel(vse << 16 | vss, regs + WC_CG_VSYNC_P(5));
 	writel(vtot << 16 | va, regs + WC_CG_VBLANK_P(5));
 	writel(1, regs + WC_CG_TIMING_LATCH);
@@ -633,7 +667,7 @@ int wc_modeset(struct wildcat_device *wc,
 
 	/* ---- jfb_multiview_init, single-head tail ---- */
 	wc_write_gsr(wc, WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_ALL);
-	writel(0x20, regs + WC_PY_MVIEW_MODE);
+	writel(wc->interlaced ? 0x10 : 0x20, regs + WC_PY_MVIEW_MODE);
 	writel(0, regs + WC_CG_MVIEW_ALIGN);
 
 	/* adopt the new scanout geometry */

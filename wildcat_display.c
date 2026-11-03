@@ -287,6 +287,11 @@ static bool wildcat_get_scanout_position(struct drm_crtc *crtc,
 	u32 raw;
 
 	(void)in_vblank_irq;
+	/* The measured FRMLN decoder is progressive-only. Use DRM's software
+	 * timestamps until the field phase of the interlaced counter is proved.
+	 */
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+		return false;
 	if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping) ||
 	    !crtc->state || !crtc->state->active || !mode->crtc_vtotal ||
 	    !mode->crtc_htotal)
@@ -441,6 +446,8 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			(u32)div_u64(1000000000ull * m->htotal * m->vtotal,
 				     (u64)m->clock * 1000ull) : 0u;
 
+		if (m->flags & DRM_MODE_FLAG_INTERLACE)
+			period_ns /= 2;
 		if (period_ns)
 			wc_vrt_arm(wc, period_ns);
 	}

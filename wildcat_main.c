@@ -8766,6 +8766,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	ret = wc_display_properties_init(wc);
 	if (ret)
 		return ret;
+	wc->connector.interlace_allowed = true;
 
 	ret = drm_simple_display_pipe_init(dev, &wc->pipe, &wildcat_pipe_funcs,
 					   wildcat_formats,
