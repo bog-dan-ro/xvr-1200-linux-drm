@@ -308,6 +308,41 @@ void wc_install_scanout_position(struct wildcat_device *wc)
 	drm_crtc_helper_add(crtc, &wc->crtc_helper_funcs);
 }
 
+/* CGLoadGammaHardware@00013b2c: index 0, then 256 R/G/B 10-bit words.
+ * Serialise with every engine producer before touching the routed DAC port.
+ * The core translates legacy SETGAMMA into this same atomic GAMMA_LUT state.
+ */
+static void wildcat_load_gamma(struct wildcat_device *wc,
+			       const struct drm_crtc_state *state)
+{
+	const struct drm_color_lut *lut = state->gamma_lut ?
+		state->gamma_lut->data : NULL;
+	u32 cmc = WC_CMC_IMAGE32 | (lut ? 1 : 0);
+	int i;
+
+	if (!wc->truecolor)
+		return;
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		goto out;
+	wc_vblank_window_open(wc, false);
+	if (lut) {
+		writel(0, wc->regs + WC_CMAP_INDEX);
+		for (i = 0; i < WC_GAMMA_SIZE; i++)
+			writel(wc_clut_pack(lut[i].red >> 6,
+					    lut[i].green >> 6,
+					    lut[i].blue >> 6),
+			       wc->regs + WC_CMAP_DATA);
+	}
+	for (i = 0; i < 4; i++)
+		writel(cmc, wc->regs + WC_COLOR_MODE0 + i * 4);
+	wc_vblank_window_close(wc);
+out:
+	wc_dma_unlock(wc);
+}
+
 static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 				struct drm_crtc_state *crtc_state,
 				struct drm_plane_state *plane_state)
@@ -354,10 +389,6 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 	}
 
 	if (wc->truecolor) {
-		static const u32 cmc_image[4] = {
-			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
-			WC_CMC_IMAGE32, WC_CMC_IMAGE32,
-		};
 		size_t obytes = (size_t)wc->stride_px * wc->height;
 
 		/* The jfb modeset tail leaves GSR = 0x010f01ff. Restore the
@@ -395,7 +426,7 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 		/* All four CMC slots -> 32bpp IMAGE descriptor (per-pixel
 		 * WID becomes irrelevant), then both overlay buffers -> the
 		 * 0xFF transparency key so the IMAGE plane shows through. */
-		wc_write_cmc(wc, cmc_image);
+		wildcat_load_gamma(wc, crtc_state);
 		memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
 		memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
 	} else {
@@ -479,6 +510,9 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 
 	if (!crtc->state->active)
 		goto event;
+	if (crtc->state->color_mgmt_changed &&
+	    !drm_atomic_crtc_needs_modeset(crtc->state))
+		wildcat_load_gamma(wc, crtc->state);
 	/* A cursor-plane commit pulls the (unchanged) primary plane into the
 	 * same atomic state. With no damage clips, drm_atomic_helper_damage_merged
 	 * reports a FULL-frame update, so every mouse move would repaint the whole
@@ -699,8 +733,27 @@ wildcat_fb_create(struct drm_device *dev, struct drm_file *file,
 					    mode_cmd, &wildcat_fb_funcs);
 }
 
+static int wildcat_atomic_check(struct drm_device *dev,
+				struct drm_atomic_state *state)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *crtc_state;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		if (crtc_state->gamma_lut &&
+		    (!wc->truecolor || crtc_state->gamma_lut->length !=
+		     WC_GAMMA_SIZE * sizeof(struct drm_color_lut)))
+			return -EINVAL;
+		if (crtc_state->color_mgmt_changed && wc_engine_is_wedged(wc))
+			return -EIO;
+	}
+	return drm_atomic_helper_check(dev, state);
+}
+
 const struct drm_mode_config_funcs wildcat_mode_config_funcs = {
 	.fb_create	= wildcat_fb_create,
-	.atomic_check	= drm_atomic_helper_check,
+	.atomic_check	= wildcat_atomic_check,
 	.atomic_commit	= drm_atomic_helper_commit,
 };

@@ -55,6 +55,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
@@ -133,6 +134,7 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
 
 #define WC_UCODE_SEGMENT_COUNT	13
 #define WC_UCODE_TYPE_COUNT	3
+#define WC_GAMMA_SIZE		256
 
 /* Cross-file sizing constants. */
 /*

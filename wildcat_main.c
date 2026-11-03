@@ -8418,7 +8418,42 @@ static int wildcat_debugfs_thermal_probe(struct seq_file *m, void *unused)
 	return wc_thermal_probe_run(m, wc);
 }
 
+/* Stable display snapshot, under the same producer exclusion as gamma.
+ * Only already measured registers are read; no GSR routing is changed.
+ */
+static int wildcat_debugfs_display(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	static const u32 offsets[] = {
+		WC_DPMS_STATE, WC_CG_VTG_CTRL, WC_CG_RESOLVER,
+		WC_CG_HSYNC, WC_CG_HBLANK,
+		WC_CG_VSYNC_P(4), WC_CG_VSYNC_P(5),
+		WC_CG_VBLANK_P(4), WC_CG_VBLANK_P(5),
+		WC_COLOR_MODE0, WC_COLOR_MODE0 + 4,
+		WC_COLOR_MODE0 + 8, WC_COLOR_MODE0 + 12,
+		WC_CONFIG, WC_RESOLUTION, WC_FB32_ADDR0, WC_FB32_ADDR1,
+		WC_FB8_ADDR0, WC_FB8_ADDR1, WC_CG_DEPTH_ADDR,
+		WC_CG_STENCIL_ADDR, WC_CG_INVALID_ADDR,
+	};
+	unsigned int i;
+
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		wc_dma_unlock(wc);
+		return -EIO;
+	}
+	for (i = 0; i < ARRAY_SIZE(offsets); i++)
+		seq_printf(m, "%04x %08x\n", offsets[i],
+			   readl(wc->regs + offsets[i]));
+	wc_dma_unlock(wc);
+	return 0;
+}
+
 static const struct drm_debugfs_info wildcat_debugfs_list[] = {
+	{ "wildcat_display", wildcat_debugfs_display, 0 },
 	{ "wildcat_state", wildcat_debugfs_state, 0 },
 	{ "wildcat_misr", wildcat_debugfs_misr, 0 },
 	{ "wildcat_msaa_probe", wildcat_debugfs_msaa_probe, 0 },
@@ -8736,6 +8771,12 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 	wc_install_scanout_position(wc);
+	if (wc->truecolor) {
+		ret = drm_mode_crtc_set_gamma_size(&wc->pipe.crtc, WC_GAMMA_SIZE);
+		if (ret)
+			return ret;
+		drm_crtc_enable_color_mgmt(&wc->pipe.crtc, 0, false, WC_GAMMA_SIZE);
+	}
 	if (wc->irq_requested) {
 		ret = drm_vblank_init(dev, 1);
 		if (ret)
