@@ -50,6 +50,8 @@ main(void)
 	XSetWindowAttributes swa;
 	Window window;
 	const char *renderer;
+	const char *native = getenv("WILDCAT_NATIVE");
+	int software = native && !strcmp(native, "0");
 	int width, height;
 
 	if (!display)
@@ -79,7 +81,8 @@ main(void)
 		return 2;
 	renderer = (const char *)glGetString(GL_RENDERER);
 	printf("renderer: %s\n", renderer ? renderer : "(null)");
-	if (!renderer || !strstr(renderer, "native draw submission"))
+	if (!renderer || (software ? !!strstr(renderer, "native draw submission") :
+				    !strstr(renderer, "native draw submission")))
 		return 2;
 	glViewport(0, 0, width, height);
 	glMatrixMode(GL_PROJECTION);
