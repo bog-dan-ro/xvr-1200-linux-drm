@@ -1124,6 +1124,18 @@ for mode in table accum; do
 	tail -4 "$log"
 done
 
+for mode in double late single windowed; do
+	echo
+	echo "### glwcocclude $mode (X up, visible IMAGE and X captures)"
+	log=/tmp/gate_glwcocclude_${mode}_$TAG.log
+	if ! /root/wildcat/probe/run_glwcocclude.sh "$TAG-$mode" "$mode" >"$log" 2>&1; then
+		echo "### GATE FAILED: glwcocclude $mode -- see $log"
+		tail -20 "$log"
+		exit 1
+	fi
+	tail -4 "$log"
+done
+
 if [ "${SCENE:-1}" = "1" ]; then
 	echo
 	echo "### glwcscene (X up, through GL)"

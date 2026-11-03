@@ -8,12 +8,16 @@ mode=${2:-table}
 if [ "$mode" = table ]; then
 	# Membership is per-file now: all twelve must acquire and render natively.
 	log=/root/wildcat/hidden-$tag-windows.log
+	before=$(awk '$1 == "x11_front_draws" { print $2 }' /sys/kernel/debug/dri/0/wildcat_state)
 	sync
-	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+	timeout 90 /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
 		/root/wildcat/probe/glwcwindows >"$log" 2>&1
 	cat "$log"
 	[ "$(grep -cE 'wildcat: [1-9][0-9]* batches submitted' "$log")" = 12 ]
 	! grep -qE 'hidden-unavailable=[1-9]' "$log"
+	after=$(awk '$1 == "x11_front_draws" { print $2 }' /sys/kernel/debug/dri/0/wildcat_state)
+	[ -n "$before" ] && [ -n "$after" ] && [ "$((after - before))" -ge 23 ]
+	echo "PASS: $((after - before)) engine compositions for twelve windows and eleven repaints"
 	exit 0
 fi
 case "$mode" in

@@ -33,6 +33,7 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,9 @@
 #define WSZ	160
 
 static int failures;
+
+static void x_check(Display *dpy, Window win, XVisualInfo *vi,
+		    int x, int y, const unsigned char want[3]);
 
 static void check(int ok, const char *what)
 {
@@ -55,6 +59,35 @@ static int near3(const unsigned char *p, const unsigned char *w)
 	return abs((int)p[0] - w[0]) <= TOL &&
 	       abs((int)p[1] - w[1]) <= TOL &&
 	       abs((int)p[2] - w[2]) <= TOL;
+}
+
+static void x_check(Display *dpy, Window win, XVisualInfo *vi,
+		    int x, int y, const unsigned char want[3])
+{
+	XImage *image = XGetImage(dpy, win, x, y, 1, 1, AllPlanes, ZPixmap);
+	unsigned long masks[3] = {vi->red_mask, vi->green_mask, vi->blue_mask};
+	unsigned char got[3] = {0};
+	unsigned i;
+	char message[160];
+
+	if (image) {
+		unsigned long pixel = XGetPixel(image, 0, 0);
+
+		for (i = 0; i < 3; i++) {
+			unsigned shift = 0;
+			unsigned long mask = masks[i];
+
+			while (mask && !(mask & 1)) {
+				mask >>= 1;
+				shift++;
+			}
+			got[i] = mask ? ((pixel >> shift) & mask) * 255 / mask : 0;
+		}
+		XDestroyImage(image);
+	}
+	snprintf(message, sizeof(message), "X window pixel (%d,%d): %u/%u/%u want %u/%u/%u",
+		 x, y, got[0], got[1], got[2], want[0], want[1], want[2]);
+	check(image && near3(got, want), message);
 }
 
 static void read_check(const char *what, int x, int y,
@@ -122,6 +155,7 @@ static void run_position(Display *dpy, XVisualInfo *vi, int px, int py,
 	glFinish();
 	snprintf(what, sizeof(what), "A clear-only");
 	read_check(what, 80, 80, ca, 255);
+	x_check(dpy, win, vi, 80, WSZ - 1 - 80, ca);
 
 	/* Phase B: clear + engine quad. */
 	glClearColor(cb[0] / 255.0f, cb[1] / 255.0f, cb[2] / 255.0f, 1.0f);
@@ -131,6 +165,8 @@ static void run_position(Display *dpy, XVisualInfo *vi, int px, int py,
 	glFinish();
 	read_check("B quad", 40, 40, cq, -1);
 	read_check("B clear", 120, 120, cb, -1);
+	x_check(dpy, win, vi, 40, WSZ - 1 - 40, cq);
+	x_check(dpy, win, vi, 120, WSZ - 1 - 120, cb);
 
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);
