@@ -7736,47 +7736,36 @@ out:
 	return ret;
 }
 
-/* ABI 1.55 hidden-draw table (dma_mutex held by the caller). */
+/* Per-file hidden-draw membership (dma_mutex held by the caller). */
 bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 			   const struct drm_file *file)
 {
-	unsigned int i;
+	const struct wildcat_file *priv = file->driver_priv;
 
-	for (i = 0; i < WC3D_HIDDEN_DRAW_FILES; i++)
-		if (wc->context3d.hidden_draw_files[i] == file)
-			return true;
-	return false;
+	return priv && priv->hidden_draw;
 }
 
 int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file)
 {
-	unsigned int i;
+	struct wildcat_file *priv = file->driver_priv;
 
 	if (wc_3d_hidden_draw_has(wc, file))
 		return 0;
-	for (i = 0; i < WC3D_HIDDEN_DRAW_FILES; i++) {
-		if (!wc->context3d.hidden_draw_files[i]) {
-			wc->context3d.hidden_draw_files[i] = file;
-			wc->context3d.hidden_draw_count++;
-			return 0;
-		}
-	}
-	return -ENOSPC;
+	priv->hidden_draw = true;
+	wc->context3d.hidden_draw_count++;
+	return 0;
 }
 
 bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
 			      const struct drm_file *file)
 {
-	unsigned int i;
+	struct wildcat_file *priv = file->driver_priv;
 
-	for (i = 0; i < WC3D_HIDDEN_DRAW_FILES; i++) {
-		if (wc->context3d.hidden_draw_files[i] == file) {
-			wc->context3d.hidden_draw_files[i] = NULL;
-			wc->context3d.hidden_draw_count--;
-			return true;
-		}
-	}
-	return false;
+	if (!wc_3d_hidden_draw_has(wc, file))
+		return false;
+	priv->hidden_draw = false;
+	wc->context3d.hidden_draw_count--;
+	return true;
 }
 
 /*

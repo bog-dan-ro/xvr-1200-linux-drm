@@ -419,6 +419,11 @@ struct wc_scanout_lease {
 	u64 revoked;
 };
 
+/* Hidden IMAGE1 is shared scratch space, not an allocation per window. */
+struct wildcat_file {
+	bool hidden_draw;	/* protected by dma_mutex */
+};
+
 struct wc_3d_context {
 	bool bootstrap_emitted;
 	bool execute_table_emitted;
@@ -435,13 +440,10 @@ struct wc_3d_context {
 	 * ABI 1.55 hidden-draw files: windowed clients that asked to draw into
 	 * the hidden image without ever presenting.  They may coexist with each
 	 * other, but not with another file's exclusive owner; the device stays
-	 * double-buffered while any remain.  A fixed table because the driver
-	 * keeps no per-file private data; a ninth windowed GL client gets ENOSPC
-	 * and must use the software fallback.  See
+	 * double-buffered while any remain. Membership lives in driver_priv,
+	 * so the number of windows is bounded only by open DRM files. See
 	 * docs/12-buffers-and-presentation.md section 12.10.5.
 	 */
-#define WC3D_HIDDEN_DRAW_FILES	8
-	struct drm_file *hidden_draw_files[WC3D_HIDDEN_DRAW_FILES];
 	unsigned int hidden_draw_count;
 	/* ABI 1.39 native-window multisample store/resolver ownership. */
 	struct drm_file *msaa_owner;

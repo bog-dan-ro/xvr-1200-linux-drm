@@ -1,12 +1,22 @@
 #!/bin/sh
-# ABI 1.55: a ninth windowed client must survive exhaustion and release.
+# Hidden-image membership and accumulation refusal/lifecycle.
 # Use only on a dedicated 1024x768 X :1 desktop with no other GL clients.
 set -eu
 
 tag=${1:?usage: run_glwchidden.sh <tag> [table|accum]}
 mode=${2:-table}
+if [ "$mode" = table ]; then
+	# Membership is per-file now: all twelve must acquire and render natively.
+	log=/root/wildcat/hidden-$tag-windows.log
+	sync
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 DISPLAY=:1 \
+		/root/wildcat/probe/glwcwindows >"$log" 2>&1
+	cat "$log"
+	[ "$(grep -cE 'wildcat: [1-9][0-9]* batches submitted' "$log")" = 12 ]
+	! grep -qE 'hidden-unavailable=[1-9]' "$log"
+	exit 0
+fi
 case "$mode" in
-	table) holder_arg=8; ready='READY hidden holders=8'; wanted_count=8 ;;
 	accum) holder_arg=--accum; ready='READY accum owner=1'; wanted_count=0 ;;
 	*) echo "unknown mode: $mode" >&2; exit 2 ;;
 esac

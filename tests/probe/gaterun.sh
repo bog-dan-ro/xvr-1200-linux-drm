@@ -1108,10 +1108,8 @@ for zs in depth stencil; do
 	done
 done
 
-# The normal window probes above must stay native.  Under table
-# exhaustion and a separate accumulation owner, this client must instead
-# deliver its pixels through softpipe without touching IMAGE0 outside its
-# window.  The fixture also checks release, retry and two-context teardown.
+# Twelve independent window clients must all stay native. A separate
+# accumulation owner still exercises refusal, release, retry and teardown.
 for mode in table accum; do
 	echo
 	echo "### glwchidden $mode (X up, resource failure and lifecycle)"

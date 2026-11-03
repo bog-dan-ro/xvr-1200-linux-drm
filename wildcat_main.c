@@ -6998,6 +6998,12 @@ static void wc_render_targets_release_file(struct wildcat_device *wc,
  * every later TEX_ALLOC -EBUSY until module unload, so the slot is tied to
  * the allocating file and released with it.
  */
+static int wildcat_open(struct drm_device *dev, struct drm_file *file)
+{
+	file->driver_priv = kzalloc(sizeof(struct wildcat_file), GFP_KERNEL);
+	return file->driver_priv ? 0 : -ENOMEM;
+}
+
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	wc_scanout_lease_drop_file(to_wildcat(dev), file);
@@ -7096,6 +7102,8 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	if (release_double_buffer)
 		wildcat_restore_scanout(wc);
 	wc_recovery_queue(wc);
+	kfree(file->driver_priv);
+	file->driver_priv = NULL;
 }
 
 void wc_scanout_lease_drop_file(struct wildcat_device *wc,
@@ -7141,6 +7149,7 @@ static const struct drm_driver wildcat_drm_driver = {
 	 */
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC |
 				  DRIVER_RENDER,
+	.open			= wildcat_open,
 	.postclose		= wildcat_postclose,
 	.master_drop		= wildcat_master_drop,
 	.name			= "wildcat",

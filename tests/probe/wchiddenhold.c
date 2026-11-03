@@ -28,7 +28,7 @@
 
 #include "../../wildcat_drm.h"
 
-#define MAX_HOLDERS 8
+#define MAX_HOLDERS 64
 
 static int request(int fd, int enable, int hidden)
 {
@@ -81,7 +81,7 @@ int main(int argc, char **argv)
 	if (argc != 2 || (!accum_mode && !exclusive_mode && !target_mode &&
 	    (sscanf(argv[1], "%d", &count) != 1 ||
 	     count < 1 || count > MAX_HOLDERS))) {
-		fprintf(stderr, "usage: %s <1..8|--accum|--exclusive|--target>\n",
+		fprintf(stderr, "usage: %s <1..64|--accum|--exclusive|--target>\n",
 			argv[0]);
 		return 2;
 	}
