@@ -387,8 +387,17 @@ enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 	bytes = stride * mode->vdisplay;
 	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
 		return MODE_NO_INTERLACE;
+	if (mode->flags & DRM_MODE_FLAG_3D_MASK)
+		return MODE_NO_STEREO;
+	if (mode->flags & (DRM_MODE_FLAG_CSYNC | DRM_MODE_FLAG_PCSYNC |
+			   DRM_MODE_FLAG_NCSYNC))
+		return MODE_BAD;
 	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
 		return MODE_NO_DBLESCAN;
+	if (mode->vscan > 1)
+		return MODE_NO_VSCAN;
+	if (mode->vtotal > 0x7fff)
+		return MODE_V_ILLEGAL;
 	for (i = 0; i < ARRAY_SIZE(spans); i++)
 		end = ALIGN(end + (u64)spans[i] * bytes, SZ_4K);
 	if (end + bytes > vram)
