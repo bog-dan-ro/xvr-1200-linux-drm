@@ -489,11 +489,11 @@ MODULE_PARM_DESC(dma_irq, "1=IRQ-signalled DMA completion + poll fallback (defau
  * the displaced values are restored on unload.  Telemetry drops from 1 Hz to
  * 0.1 Hz, measured.
  *
- * Two things remain unproven and are the reason the reference arm stays:
- * whether INT_TOMCAT is level-driven or latched (the mask-and-defer design makes
- * the difference invisible by construction), and the flat-panel-connect leaf at
- * 0x31c0 bit 1, which shares the group, has never been exercised -- so the
- * storm latch that exists for it is untested on hardware. */
+ * Whether INT_TOMCAT is level-driven or latched remains unproven; the
+ * mask-and-defer design makes that distinction irrelevant. A monitor hot-plug
+ * on 2026-11-03 exercised the other leaf (0x31c0 bit 1) and the storm latch:
+ * the group was masked after 32 OS-clear passes and polling continued.
+ * Once latched, unrelated IRQs must not read that leaf again. */
 int param_thermal_irq = 1;
 module_param_named(thermal_irq, param_thermal_irq, int, 0444);
 MODULE_PARM_DESC(thermal_irq, "1=interrupt-driven overtemp trip (default), 0=1 Hz poll");
