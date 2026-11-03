@@ -7392,6 +7392,9 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 {
 	struct drm_debugfs_entry *ent = m->private;
 	struct wildcat_device *wc = to_wildcat(ent->dev);
+
+	/* Safe for lab-tool preflight: this reads software latches, never a BAR. */
+	seq_printf(m, "engine_wedged     %u\n", wc_engine_is_wedged(wc));
 	seq_printf(m,
 		   "fastclear      %s armed=%llu retired=%llu outstanding=%u owner=%p auto-skipped=%llu draw-retired=%u\n",
 		   param_fastclear == 2 ? "auto" : param_fastclear ? "on" : "off",
