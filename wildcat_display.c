@@ -1,6 +1,63 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
 
+struct wildcat_connector_state {
+	struct drm_connector_state base;
+	u32 dpms;
+};
+
+#define to_wc_conn_state(s) container_of(s, struct wildcat_connector_state, base)
+
+/* Atomic ACTIVE represents only On/Off. Keep all four hardware power states
+ * in explicit connector state, so property-only commits retain their timing.
+ */
+int wc_display_properties_init(struct wildcat_device *wc)
+{
+	static const struct drm_prop_enum_list states[] = {
+		{ DRM_MODE_DPMS_ON, "On" },
+		{ DRM_MODE_DPMS_STANDBY, "Standby" },
+		{ DRM_MODE_DPMS_SUSPEND, "Suspend" },
+		{ DRM_MODE_DPMS_OFF, "Off" },
+	};
+
+	wc->dpms_property = drm_property_create_enum(&wc->drm, 0,
+						   "WILDCAT_DPMS", states,
+						   ARRAY_SIZE(states));
+	if (!wc->dpms_property)
+		return -ENOMEM;
+	drm_object_attach_property(&wc->connector.base, wc->dpms_property,
+				   DRM_MODE_DPMS_ON);
+	return 0;
+}
+
+static void wildcat_set_dpms(struct wildcat_device *wc, u32 dpms)
+{
+	u32 vtg;
+
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		goto out;
+	/* jfb_set_dpms@00122234 uses Load2 == Load for this one-head board.
+	 * Do not broadcast the master's VTG word onto the slave Cougar.
+	 */
+	wc_gsr_park(wc, wc->gsr_load);
+	vtg = readl(wc->regs + WC_CG_VTG_CTRL);
+	if (dpms == DRM_MODE_DPMS_ON)
+		vtg &= ~WC_VTG_CTRL_BASE;
+	else
+		vtg |= WC_VTG_CTRL_BASE;
+	/* Hardware sync-enable bits: 3=On, 2=Standby, 1=Suspend, 0=Off. */
+	writel(DRM_MODE_DPMS_OFF - dpms, wc->regs + WC_DPMS_STATE);
+	writel(vtg, wc->regs + WC_CG_VTG_CTRL);
+	readl(wc->regs + WC_DMA_CTRL);
+	wc_gsr_unpark(wc);
+	wc->display_dpms = dpms;
+out:
+	wc_dma_unlock(wc);
+}
+
 static void wc_convert_rect(struct wildcat_device *wc, const void *src,
 			    unsigned int src_pitch, const struct drm_rect *rect)
 {
@@ -438,6 +495,9 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 		return -EIO;
 	drm_rect_init(&full, 0, 0, wc->width, wc->height);
 	wildcat_flush_rect(wc, plane_state, &full);
+	wc->display_dpms = DRM_MODE_DPMS_ON;
+	if (to_wc_conn_state(wc->connector.state)->dpms != DRM_MODE_DPMS_ON)
+		wildcat_set_dpms(wc, to_wc_conn_state(wc->connector.state)->dpms);
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_on(&pipe->crtc);
 	return 0;
@@ -486,9 +546,7 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	if (wc_engine_is_wedged(wc))
 		return;
 
-	/* DPMS off (0, per the e3d/WC_DPMS_STATE decode); re-enable runs the
-	 * full modeset, so blanking here is safe now that modeset is real. */
-	writel(0, wc->regs + WC_DPMS_STATE);
+	wildcat_set_dpms(wc, DRM_MODE_DPMS_OFF);
 
 	/* Put the console/OBP descriptor set back so whatever scans out next
 	 * (8bpp fbdev module, OBP) sees the overlay again. The overlay bytes
@@ -513,6 +571,8 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (crtc->state->color_mgmt_changed &&
 	    !drm_atomic_crtc_needs_modeset(crtc->state))
 		wildcat_load_gamma(wc, crtc->state);
+	if (wc->display_dpms != to_wc_conn_state(wc->connector.state)->dpms)
+		wildcat_set_dpms(wc, to_wc_conn_state(wc->connector.state)->dpms);
 	/* A cursor-plane commit pulls the (unchanged) primary plane into the
 	 * same atomic state. With no damage clips, drm_atomic_helper_damage_merged
 	 * reports a FULL-frame update, so every mouse move would repaint the whole
@@ -626,12 +686,70 @@ const struct drm_connector_helper_funcs wildcat_conn_helper_funcs = {
 	.mode_valid = wildcat_conn_mode_valid,
 };
 
+static void wildcat_conn_destroy_state(struct drm_connector *connector,
+				       struct drm_connector_state *state)
+{
+	__drm_atomic_helper_connector_destroy_state(state);
+	kfree(to_wc_conn_state(state));
+}
+
+static void wildcat_conn_reset(struct drm_connector *connector)
+{
+	struct wildcat_connector_state *state;
+
+	if (connector->state)
+		wildcat_conn_destroy_state(connector, connector->state);
+	connector->state = NULL;
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (state)
+		__drm_atomic_helper_connector_reset(connector, &state->base);
+}
+
+static struct drm_connector_state *
+wildcat_conn_duplicate_state(struct drm_connector *connector)
+{
+	struct wildcat_connector_state *state;
+
+	if (!connector->state)
+		return NULL;
+	state = kmemdup(to_wc_conn_state(connector->state), sizeof(*state),
+			GFP_KERNEL);
+	if (!state)
+		return NULL;
+	__drm_atomic_helper_connector_duplicate_state(connector, &state->base);
+	return &state->base;
+}
+
+static int wildcat_conn_set_property(struct drm_connector *connector,
+				     struct drm_connector_state *state,
+				     struct drm_property *property, u64 value)
+{
+	struct wildcat_device *wc = to_wildcat(connector->dev);
+
+	if (property != wc->dpms_property || value > DRM_MODE_DPMS_OFF)
+		return -EINVAL;
+	to_wc_conn_state(state)->dpms = value;
+	return 0;
+}
+
+static int wildcat_conn_get_property(struct drm_connector *connector,
+				     const struct drm_connector_state *state,
+				     struct drm_property *property, u64 *value)
+{
+	if (property != to_wildcat(connector->dev)->dpms_property)
+		return -EINVAL;
+	*value = to_wc_conn_state(state)->dpms;
+	return 0;
+}
+
 const struct drm_connector_funcs wildcat_conn_funcs = {
 	.fill_modes		= drm_helper_probe_single_connector_modes,
 	.destroy		= drm_connector_cleanup,
-	.reset			= drm_atomic_helper_connector_reset,
-	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
-	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+	.reset			= wildcat_conn_reset,
+	.atomic_duplicate_state	= wildcat_conn_duplicate_state,
+	.atomic_destroy_state	= wildcat_conn_destroy_state,
+	.atomic_set_property	= wildcat_conn_set_property,
+	.atomic_get_property	= wildcat_conn_get_property,
 };
 
 /*
@@ -739,8 +857,23 @@ static int wildcat_atomic_check(struct drm_device *dev,
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *crtc_state;
+	struct drm_connector *connector;
+	struct drm_connector_state *old_conn, *new_conn;
 	int i;
 
+	for_each_oldnew_connector_in_state(state, connector, old_conn, new_conn, i) {
+		if (!new_conn->crtc || to_wc_conn_state(old_conn)->dpms ==
+		    to_wc_conn_state(new_conn)->dpms)
+			continue;
+		if (wc_engine_is_wedged(wc))
+			return -EIO;
+		crtc_state = drm_atomic_get_crtc_state(state, new_conn->crtc);
+		if (IS_ERR(crtc_state))
+			return PTR_ERR(crtc_state);
+		/* The simple-pipe CRTC check adds its primary plane, so update
+		 * also runs for a connector-only power-state change.
+		 */
+	}
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 		if (crtc_state->gamma_lut &&
 		    (!wc->truecolor || crtc_state->gamma_lut->length !=

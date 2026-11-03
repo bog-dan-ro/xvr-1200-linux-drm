@@ -55,6 +55,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
@@ -529,6 +530,8 @@ struct wildcat_device {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
+	struct drm_property *dpms_property;
+	u32 display_dpms;		/* applied DRM_MODE_DPMS_* state */
 	struct drm_plane cursor;	/* hardware cursor sprite (32x32 4bpp) */
 	u32 cursor_shape[WC_CURSOR_SHAPE_DWORDS];	/* ARGB->nibble build buffer */
 
@@ -1117,6 +1120,7 @@ extern const u32 wc_cmc_console[4];				/* wildcat_modeset.c */
 extern const u64 wildcat_modifiers[];				/* wildcat_cursor.c */
 extern const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs;
 void wc_install_scanout_position(struct wildcat_device *wc);
+int wc_display_properties_init(struct wildcat_device *wc);
 void wildcat_restore_scanout(struct wildcat_device *wc);
 extern const struct drm_connector_funcs wildcat_conn_funcs;
 extern const struct drm_connector_helper_funcs wildcat_conn_helper_funcs;
