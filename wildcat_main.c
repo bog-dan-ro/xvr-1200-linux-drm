@@ -51,10 +51,12 @@
 #include <linux/math64.h>
 #include <linux/bitops.h>
 #include <linux/overflow.h>
+#include <linux/file.h>
 #include <linux/uaccess.h>
 #include <linux/seq_file.h>
 #include <drm/drm_debugfs.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_auth.h>
 
 /* heal=1 (default): after writing the converted rows to physical buffer 0,
  * broadcast them into buffer 1 with ONE JFB engine copy instead of a second
@@ -204,7 +206,7 @@ int param_zs_readback_explicit = 1;
 int param_target_trace;
 static int param_present_copy = 1;
 module_param_named(present_copy, param_present_copy, int, 0644);
-MODULE_PARM_DESC(present_copy, "Enable experimental master-only full-frame presentation copy (default 0)");
+MODULE_PARM_DESC(present_copy, "Enable master-only direct presentation copy and scanout lease (default 1)");
 module_param_named(target_trace, param_target_trace, int, 0644);
 MODULE_PARM_DESC(target_trace, "log target ownership transitions and selection results (default 0)");
 module_param_named(zs_readback_explicit, param_zs_readback_explicit, int, 0644);
@@ -749,6 +751,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 				       WC_TEX_BLOCK_BYTES_LOG2;
 	}
 
+	if (((struct wildcat_file *)file->driver_priv)->x11_client)
+		info->features |= DRM_WILDCAT_FEATURE_X11_CLIENT;
 	return 0;
 }
 
@@ -4256,6 +4260,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	 * another file may hold the engine between here and wc_3d_submit(),
 	 * which re-selects under the same generation. */
 	target = *wc_3d_target_for_locked(wc, file);
+	if (a->flags & DRM_WILDCAT_SUBMIT_X11_FRONT)
+		target = wc->context3d.display_target;
 	target_generation = wc->context3d.target_generation;
 	validation.msaa_visual =
 		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
@@ -4374,7 +4380,8 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	ret = wc_3d_submit(wc, file, cmd, words, target_generation,
 			   validation.msaa_visual,
 			   validation.required_execute_function ?: WC_TC_EXEC_TRI,
-			   validation.msctrl, seq);
+			   validation.msctrl,
+			   a->flags & DRM_WILDCAT_SUBMIT_X11_FRONT, seq);
 	if (ret) {
 		wc->draw_reject_build++;
 		wc->draw_reject_last_index = 0xffff;
@@ -4405,8 +4412,13 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 
 	if (a->size != sizeof(*a))
 		return -EINVAL;
-	if (a->flags && a->op != DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER)
-		return -EINVAL;
+	if (a->flags && a->op != DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER) {
+		if (a->op != DRM_WILDCAT_SUBMIT_DRAW ||
+		    a->flags != DRM_WILDCAT_SUBMIT_X11_FRONT)
+			return -EINVAL;
+		if (!drm_is_current_master(file))
+			return -EACCES;
+	}
 	if (!wc->truecolor || !wc->width || !wc->height)
 		return -EOPNOTSUPP;	/* no established IMAGE0 surface */
 	if (READ_ONCE(wc->context3d.msaa_active) &&
@@ -4480,6 +4492,12 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			return -EBUSY;
 		}
 		was_hidden = wc_3d_hidden_draw_has(wc, file);
+		if (enable && !hidden &&
+		    ((struct wildcat_file *)file->driver_priv)->x11_client &&
+		    !((struct wildcat_file *)file->driver_priv)->x11_granted) {
+			wc_dma_unlock(wc);
+			return -EACCES;
+		}
 		/*
 		 * ABI 1.55 hidden draw: no ownership, any number of holders.
 		 * The request only records the file; the hardware change is
@@ -5670,7 +5688,9 @@ static int wildcat_texture_ioctl(struct drm_device *dev, void *data,
 		      WC_TEX_MAX_TEXEL_BYTES : WC_TEX_MAX_READBACK_BYTES))
 		return -EINVAL;
 	mutex_lock(&wc->dma_mutex);
-	al = wc_tex_find(wc, file, a->address);
+	al = a->op == DRM_WILDCAT_TEX_READBACK ?
+		wc_tex_find_sampled(wc, file, a->address) :
+		wc_tex_find(wc, file, a->address);
 	if (!al || al->target != a->target || al->width != a->width ||
 	    al->height != a->height || al->depth != a->depth ||
 	    (a->op == DRM_WILDCAT_TEX_UPLOAD &&
@@ -6112,7 +6132,8 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 	int ret = 0;
 
 	if (a->size != sizeof(*a) || a->flags || !a->gem_handle ||
-	    a->width || a->height || a->grants ||
+	    ((a->width || a->height) && a->op != DRM_WILDCAT_SNAPSHOT_COPY) ||
+	    a->grants ||
 	    memchr_inv(a->reserved, 0, sizeof(a->reserved)))
 		return -EINVAL;
 	switch (a->op) {
@@ -6134,7 +6155,8 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 	if (a->op == DRM_WILDCAT_SNAPSHOT_COPY) {
 		/* Lock order: render_target_mutex -> dma_mutex, as TEXCOPY. */
 		mutex_lock(&wc->render_target_mutex);
-		ret = wc_3d_snapshot_copy(wc, file, obj, &a->grants);
+		ret = wc_3d_snapshot_copy(wc, file, obj, a->width, a->height,
+					 &a->grants);
 		mutex_unlock(&wc->render_target_mutex);
 		drm_gem_object_put(obj);
 		return ret;
@@ -6588,8 +6610,9 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * owner.  The selector is relative to its current draw image, so a
 	 * competing file cannot name that other image. */
 	if (front && (wc->context3d.target.explicit_base ||
-		      !wc->context3d.double_buffered ||
-		      wc->context3d.double_buffer_owner != file)) {
+		      (!drm_is_current_master(file) &&
+		       (!wc->context3d.double_buffered ||
+			wc->context3d.double_buffer_owner != file)))) {
 		wc_dma_unlock(wc);
 		return -EOPNOTSUPP;
 	}
@@ -6663,7 +6686,9 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 */
 	if (engine) {
 		ret = wc_color_readback_locked(wc, a->x, a->y, a->width,
-				       a->height, row, front);
+				       a->height, row, front &&
+				       wc->context3d.display_image !=
+				       wc->context3d.draw_image);
 		if (ret)
 			goto out;
 		for (y = 0; y < a->height; y++) {
@@ -6929,7 +6954,174 @@ out:
 	return ret;
 }
 
+/* Caller holds dma_mutex; closing/master-loss may no longer run hardware. */
+static bool wildcat_x11_drop_locked(struct wildcat_device *wc,
+				   struct drm_file *file)
+{
+	struct wildcat_file *priv, *tmp;
+	bool released = false;
+
+	list_for_each_entry_safe(priv, tmp, &wc->x11_clients, x11_link) {
+		if (priv->file != file && priv->x11_master != file)
+			continue;
+		priv->x11_granted = false;
+		priv->x11_master = NULL;
+		if (wc->context3d.double_buffer_owner == priv->file) {
+			wc->context3d.double_buffer_owner = NULL;
+			released = true;
+		}
+		list_del_init(&priv->x11_link);
+	}
+	return released;
+}
+
+static int wildcat_x11_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct wildcat_device *wc = to_wildcat(dev);
+	struct drm_wildcat_x11 *a = data;
+	struct wildcat_file *priv = file->driver_priv;
+	struct file *client_filp = NULL;
+	struct drm_file *client;
+	bool released = false;
+	int ret = 0;
+
+	if (a->size != sizeof(*a) || a->flags ||
+	    memchr_inv(a->reserved, 0, sizeof(a->reserved)))
+		return -EINVAL;
+	if (a->op == DRM_WILDCAT_X11_QUERY) {
+		struct drm_gem_object *obj = NULL;
+
+		if (a->client_fd)
+			return -EINVAL;
+		if ((a->cookie || a->gem_handle) && !drm_is_current_master(file))
+			return -EACCES;
+		if (a->gem_handle) {
+			if (a->cookie)
+				return -EINVAL;
+			obj = drm_gem_object_lookup(file, a->gem_handle);
+			if (!obj)
+				return -ENOENT;
+		}
+		mutex_lock(&wc->dma_mutex);
+		if (obj) {
+			struct wc_tex_alloc *al;
+
+			spin_lock(&wc->snapshot_lock);
+			al = wc_gem_snapshot(obj);
+			spin_unlock(&wc->snapshot_lock);
+			if (!al || !al->owner) {
+				ret = -ENOENT;
+				goto query_out;
+			}
+			priv = al->owner->driver_priv;
+		} else if (a->cookie) {
+			struct wildcat_file *candidate;
+
+			priv = NULL;
+			list_for_each_entry(candidate, &wc->x11_clients, x11_link)
+				if (candidate->x11_cookie == a->cookie &&
+				    candidate->x11_master == file) {
+					priv = candidate;
+					break;
+				}
+			if (!priv) {
+				ret = -ENOENT;
+				goto query_out;
+			}
+		}
+		if (priv->file != file && priv->x11_master != file) {
+			ret = -EACCES;
+			goto query_out;
+		}
+		a->cookie = priv->x11_cookie;
+		a->flags = (priv->x11_client ? DRM_WILDCAT_X11_REGISTERED : 0) |
+			(priv->x11_granted ? DRM_WILDCAT_X11_GRANTED : 0) |
+			(wc->context3d.double_buffer_owner == priv->file ?
+			 DRM_WILDCAT_X11_EXCLUSIVE : 0);
+query_out:
+		wc_dma_unlock(wc);
+		if (obj)
+			drm_gem_object_put(obj);
+		return ret;
+	}
+	if (a->gem_handle)
+		return -EINVAL;
+	if (!drm_is_current_master(file))
+		return -EACCES;
+	if (a->op == DRM_WILDCAT_X11_REGISTER) {
+		if (a->cookie)
+			return -EINVAL;
+		client_filp = fget(a->client_fd);
+		if (!client_filp)
+			return -EBADF;
+		if (client_filp->f_op != file->filp->f_op) {
+			ret = -EINVAL;
+			goto put;
+		}
+		client = client_filp->private_data;
+		if (!client || client == file || client->minor->dev != dev ||
+		    client->minor->type != DRM_MINOR_PRIMARY) {
+			ret = -EINVAL;
+			goto put;
+		}
+		priv = client->driver_priv;
+	} else if ((a->op != DRM_WILDCAT_X11_GRANT &&
+		    a->op != DRM_WILDCAT_X11_REVOKE) ||
+		   a->client_fd || !a->cookie) {
+		return -EINVAL;
+	}
+	mutex_lock(&wc->dma_mutex);
+	if (a->op == DRM_WILDCAT_X11_REGISTER) {
+		if (priv->x11_client || wc->x11_cookie_next == U32_MAX ||
+		    wc->context3d.double_buffer_owner == client) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+		priv->x11_client = true;
+		priv->x11_master = file;
+		priv->x11_cookie = ++wc->x11_cookie_next;
+		list_add_tail(&priv->x11_link, &wc->x11_clients);
+		a->cookie = priv->x11_cookie;
+		goto unlock;
+	}
+	priv = NULL;
+	{
+		struct wildcat_file *candidate;
+
+		list_for_each_entry(candidate, &wc->x11_clients, x11_link)
+			if (candidate->x11_cookie == a->cookie &&
+			    candidate->x11_master == file) {
+				priv = candidate;
+				break;
+			}
+	}
+	if (!priv) {
+		ret = -ENOENT;
+		goto unlock;
+	}
+	priv->x11_granted = a->op == DRM_WILDCAT_X11_GRANT;
+	if (!priv->x11_granted &&
+	    wc->context3d.double_buffer_owner == priv->file) {
+		wc->context3d.double_buffer_owner = NULL;
+		released = true;
+	}
+unlock:
+	wc_dma_unlock(wc);
+	if (released) {
+		ret = wc_3d_settle_buffering(wc);
+		if (!ret)
+			wildcat_restore_scanout(wc);
+	}
+put:
+	if (client_filp)
+		fput(client_filp);
+	return ret;
+}
+
 static const struct drm_ioctl_desc wildcat_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(WILDCAT_X11, wildcat_x11_ioctl,
+			  DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_GET_INFO, wildcat_get_info_ioctl,
 			  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT_GEM_CREATE, wc_gem_create_ioctl,
@@ -7000,8 +7192,14 @@ static void wc_render_targets_release_file(struct wildcat_device *wc,
  */
 static int wildcat_open(struct drm_device *dev, struct drm_file *file)
 {
-	file->driver_priv = kzalloc(sizeof(struct wildcat_file), GFP_KERNEL);
-	return file->driver_priv ? 0 : -ENOMEM;
+	struct wildcat_file *priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+
+	if (!priv)
+		return -ENOMEM;
+	priv->file = file;
+	INIT_LIST_HEAD(&priv->x11_link);
+	file->driver_priv = priv;
+	return 0;
 }
 
 static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
@@ -7026,6 +7224,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	wc_snapshot_release_grants(wc, file);
 	wc_tex_release_file(wc, file);
 	release_double_buffer = wc->context3d.double_buffer_owner == file;
+	release_double_buffer |= wildcat_x11_drop_locked(wc, file);
 	release_hidden = wc_3d_hidden_draw_remove(wc, file);
 	release_target = wc->context3d.target_owner == file;
 	release_msaa = wc->context3d.msaa_owner == file;
@@ -7130,8 +7329,11 @@ static void wildcat_master_drop(struct drm_device *dev,
 	mutex_lock(&wc->dma_mutex);
 	/* The sole DRM master owns every grant and every fallback snapshot. */
 	wc_scanout_lease_drop_locked(wc);
+	bool released = wildcat_x11_drop_locked(wc, file);
 	wc_dma_unlock(wc);
 	mutex_unlock(&wc->render_target_mutex);
+	if (released)
+		wc_3d_settle_buffering(wc);
 }
 
 static const struct drm_driver wildcat_drm_driver = {

@@ -422,6 +422,12 @@ struct wc_scanout_lease {
 /* Hidden IMAGE1 is shared scratch space, not an allocation per window. */
 struct wildcat_file {
 	bool hidden_draw;	/* protected by dma_mutex */
+	bool x11_client;
+	bool x11_granted;
+	u32 x11_cookie;
+	struct drm_file *file;
+	struct drm_file *x11_master;
+	struct list_head x11_link;
 };
 
 struct wc_3d_context {
@@ -653,6 +659,8 @@ struct wildcat_device {
 	 * object under it), so its free hook cannot take dma_mutex.
 	 */
 	spinlock_t snapshot_lock;
+	struct list_head x11_clients;	/* dma_mutex */
+	u32 x11_cookie_next;
 	u32 snapshot_copies;		/* successful SNAPSHOT COPY operations */
 	/*
 	 * SNAPSHOT COPY as a RING job (texcopy_ring=1).  While a copy may be
@@ -1178,7 +1186,7 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
 		 const u32 *cmd_le, u32 n_words, u64 target_generation,
 		 bool expected_msaa, u32 execute_function, u32 msctrl,
-		 u64 *out_seq);
+		 bool x11_front, u64 *out_seq);
 int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
 		 u32 buffers, u32 clear_color, u32 clear_depth,
 		 u32 color_write_mask, bool alpha_buffer, u32 stencil_word,
@@ -1221,7 +1229,8 @@ void wc_snapshot_reap_worker(struct work_struct *work);
 unsigned int wc_engine_copy_max_width(void);
 
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
-			struct drm_gem_object *obj, u32 *out_grants);
+			struct drm_gem_object *obj, u32 width, u32 height,
+			u32 *out_grants);
 struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 				 struct drm_file *file, u32 address);
 int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,

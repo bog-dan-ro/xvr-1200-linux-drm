@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
+#include <drm/drm_auth.h>
 #include "wildcat_scanout.h"
 
 /* =========================== DMA engine + IRQ =============================
@@ -4360,6 +4361,8 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 	}
 	if (wc->context3d.double_buffer_owner)
 		return wc->context3d.double_buffer_owner == file;
+	if (((struct wildcat_file *)file->driver_priv)->x11_client)
+		return wc_3d_hidden_draw_has(wc, file);
 	if (wc->context3d.hidden_draw_count)
 		return wc_3d_hidden_draw_has(wc, file);
 	return true;
@@ -5989,7 +5992,8 @@ out:
  * is referenced by the caller.
  */
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
-			struct drm_gem_object *obj, u32 *out_grants)
+			struct drm_gem_object *obj, u32 width, u32 height,
+			u32 *out_grants)
 {
 	const struct wc3d_target *source;
 	struct wc_tex_alloc *al = NULL;
@@ -6031,8 +6035,10 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -E2BIG;
 		goto out;
 	}
-	if (!wc->bound_render_target || wc->bound_render_target->owner != file ||
-	    wc->context3d.msaa_active || wc->context3d.target_owner != file) {
+	if (wc->context3d.msaa_active ||
+	    (!wc_3d_hidden_draw_has(wc, file) &&
+	     (!wc->bound_render_target || wc->bound_render_target->owner != file ||
+	      wc->context3d.target_owner != file))) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -6041,12 +6047,21 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 	if (ret)
 		goto out;
 	source = &wc->context3d.target;
-	if (!source->valid || !source->explicit_base) {
+	if (!source->valid || (!source->explicit_base &&
+			      !wc_3d_hidden_draw_has(wc, file))) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
 	w = min(source->width, al->width);
 	h = min(source->height, al->height);
+	if (width || height) {
+		if (!width || !height || width > w || height > h) {
+			ret = -EINVAL;
+			goto out;
+		}
+		w = width;
+		h = height;
+	}
 	/*
 	 * texcopy_ring=1: queue the copy behind the frame instead of waiting for
 	 * it.  The drain below sat in an asynchronous swap's held FILL until the
@@ -6068,7 +6083,7 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		}
 		ret = wc_tex_copy_ring_locked(wc, source, al->address,
 					      al->width, al->height, w, h, &seq);
-		if (!ret)
+		if (!ret && source->explicit_base)
 			wc->bound_render_target->snapshot_seq = seq;
 		goto copied;
 	}
@@ -9480,7 +9495,7 @@ static int wc_readback_probe_locked(struct wildcat_device *wc, u32 x, u32 y,
 int wc_3d_submit(struct wildcat_device *wc, struct drm_file *file,
 		 const u32 *cmd_le, u32 n_words, u64 target_generation,
 		 bool expected_msaa, u32 execute_function, u32 msctrl,
-		 u64 *out_seq)
+		 bool x11_front, u64 *out_seq)
 {
 	unsigned long flags;
 	unsigned int slot;
@@ -9524,7 +9539,12 @@ retry_lease:
 		ret = -EAGAIN;
 		goto out;
 	}
-	if (!wc_3d_display_write_allowed_locked(wc, file)) {
+	if (x11_front ?
+	    (!drm_is_current_master(file) ||
+	     wc->context3d.double_buffer_owner || wc->context3d.msaa_active ||
+	     (wc->context3d.target_owner &&
+	      !wc->context3d.target_owner_render_node)) :
+	    !wc_3d_display_write_allowed_locked(wc, file)) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -9539,6 +9559,8 @@ retry_lease:
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret)
 		goto out;
+	if (x11_front)
+		wc->context3d.target = wc->context3d.display_target;
 	if (wc->context3d.msaa_active) {
 		if (wc->context3d.msaa_owner != file) {
 			ret = -EBUSY;

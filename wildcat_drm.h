@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	106	/* ABI 1.106: native-window MSAA with destination alpha.
+#define DRM_WILDCAT_ABI_MINOR	107	/* ABI 1.107: X-server fullscreen permission.
+					 * 1.106: native-window MSAA with destination alpha.
 					 * 1.105: native-window 16x MSAA.
 					 * 1.104: native-window 8x MSAA.
 					 * 1.103: polygon smooth in the
@@ -847,6 +848,9 @@
  * section 9.16.
  */
 #define DRM_WILDCAT_FEATURE_LINEAR_TEXGEN		(1ULL << 62)
+
+/* Per-file: this primary-node fd was registered by the current X server. */
+#define DRM_WILDCAT_FEATURE_X11_CLIENT		(1ULL << 63)
 /*
  * ABI 1.81: the second feature word, drm_wildcat_get_info.features2 (the first
  * is full).  Its bits are DRM_WILDCAT_FEATURE2_*.
@@ -1362,6 +1366,44 @@ struct drm_wildcat_snapshot {
 #define DRM_IOCTL_WILDCAT_SNAPSHOT \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SNAPSHOT, \
 		 struct drm_wildcat_snapshot)
+
+/*
+ * ABI 1.107. REGISTER/GRANT/REVOKE are current-master-only. REGISTER names
+ * an open primary-node fd in the server's own fd table before DRI3 hands it
+ * to the client, and returns a non-reused cookie. GRANT authorizes that file
+ * to request exclusive double buffering; it does not enable buffering.
+ * REVOKE stops an existing exclusive owner synchronously. The X server must
+ * retain the displayed frame in its shadow before revoking, and revoke before
+ * drawing an overlapping X window. QUERY reports only the calling file.
+ * Master loss/close and client close revoke permission. No process id, raw
+ * kernel pointer, framebuffer address or foreign-process fd is accepted.
+ */
+#define DRM_WILDCAT_X11_REGISTER	1
+#define DRM_WILDCAT_X11_GRANT	2
+#define DRM_WILDCAT_X11_REVOKE	3
+#define DRM_WILDCAT_X11_QUERY	4
+#define DRM_WILDCAT_X11_REGISTERED	(1u << 0)
+#define DRM_WILDCAT_X11_GRANTED	(1u << 1)
+#define DRM_WILDCAT_X11_EXCLUSIVE	(1u << 2)
+
+struct drm_wildcat_x11 {
+	__u32 size;
+	__u32 op;
+	__u32 client_fd;	/* REGISTER only, in the server's fd table */
+	__u32 cookie;		/* REGISTER: out; GRANT/REVOKE: in */
+	__u32 flags;		/* QUERY: out; zero on entry */
+	__u32 gem_handle;	/* master QUERY: owner of this snapshot */
+	__u32 reserved[2];
+};
+
+#define DRM_WILDCAT_X11	0x17
+#define DRM_IOCTL_WILDCAT_X11 \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_X11, struct drm_wildcat_x11)
+
+/* DRAW only, current master only: draw to IMAGE0 while X clients use IMAGE1.
+ * Refused during exclusive ownership, native MSAA or a primary private target.
+ * The ordinary typed stream and texture-grant validation still apply. */
+#define DRM_WILDCAT_SUBMIT_X11_FRONT	(1u << 0)
 
 /*
  * Hardware 2D acceleration on the active scanout (Cougar 2D engine).
