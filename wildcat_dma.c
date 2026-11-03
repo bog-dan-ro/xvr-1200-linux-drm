@@ -7744,9 +7744,10 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 			if (ret)
 				goto out;
 		}
-		ret = wc_3d_build_swap(wc->dmabuf,
+		ret = wc_3d_build_swap_for_target(wc->dmabuf,
 				       WC_DMABUF_SIZE / sizeof(__le32),
-				       0, wc->width, wc->height, &swap_words);
+				       &wc->context3d.display_target, 0,
+				       wc->width, wc->height, &swap_words);
 		if (ret)
 			goto out;
 		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus,
@@ -7754,14 +7755,6 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 					  WC_TBUS_FIFO, 0);
 		if (ret)
 			goto out;
-		/* Source DMA retirement does not finish the control-plane FILL.
-		 * The next user may be X's 2D uploader rather than another 3D
-		 * frame. Establish that boundary before publishing single mode. */
-		if (seq) {
-			ret = wc_3d_render_finish_locked(wc);
-			if (ret)
-				goto out;
-		}
 	}
 
 	wc->context3d.double_buffered = enable;
