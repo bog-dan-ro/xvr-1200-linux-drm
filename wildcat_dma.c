@@ -7754,6 +7754,14 @@ int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable)
 					  WC_TBUS_FIFO, 0);
 		if (ret)
 			goto out;
+		/* Source DMA retirement does not finish the control-plane FILL.
+		 * The next user may be X's 2D uploader rather than another 3D
+		 * frame. Establish that boundary before publishing single mode. */
+		if (seq) {
+			ret = wc_3d_render_finish_locked(wc);
+			if (ret)
+				goto out;
+		}
 	}
 
 	wc->context3d.double_buffered = enable;
