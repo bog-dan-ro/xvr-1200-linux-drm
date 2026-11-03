@@ -166,6 +166,9 @@ group_drm() {
 	# VRT IRQ delivery, DRM MSC accounting, event-driven legacy page flips,
 	# and restoration of the framebuffer that was active before the test.
 	reg wcvblank     30  ./wcvblank
+	# Hardware gamma, atomic/legacy entry points, malformed LUTs and all
+	# four DPMS states. Uses guarded debugfs MISR, no user BAR mapping.
+	reg wcdisplay    60  ./wcdisplay
 	reg wc2dtest     120 ./wc2dtest
 	# B4: typed 0x31701080 host-image upload, including a payload larger
 	# than the vendor command threshold, padded pitch and fail-closed inputs.

@@ -17,6 +17,7 @@
 static int fd, failures;
 static uint32_t crtc_id, connector_id, gamma_id, dpms_id;
 static uint32_t *pixels, pitch, width, height, fb_id;
+static uint32_t initial_gamma;
 
 static void check(int ok, const char *name)
 {
@@ -34,8 +35,11 @@ static uint32_t property(uint32_t object, uint32_t type, const char *name)
 	for (uint32_t i = 0; i < props->count_props; i++) {
 		drmModePropertyPtr p = drmModeGetProperty(fd, props->props[i]);
 
-		if (p && !strcmp(p->name, name))
+		if (p && !strcmp(p->name, name)) {
 			id = p->prop_id;
+			if (!strcmp(name, "GAMMA_LUT"))
+				initial_gamma = props->prop_values[i];
+		}
 		if (p)
 			drmModeFreeProperty(p);
 	}
@@ -123,6 +127,7 @@ int main(int argc, char **argv)
 	drmModeCrtcPtr saved;
 	drmModeResPtr res;
 	drmModeConnectorPtr conn;
+	drmModePropertyBlobPtr saved_gamma = NULL;
 	struct drm_color_lut lut[256];
 	uint16_t ramp[256], readback[256 * 3];
 	uint32_t direct = 0, identity = 0, inverse = 0, expected = 0;
@@ -196,6 +201,8 @@ int main(int argc, char **argv)
 	check(gamma_id != 0, "GAMMA_LUT property");
 	check(saved->gamma_size == 256, "legacy gamma size 256");
 	check(dpms_id != 0, "four-state DPMS property");
+	if (initial_gamma)
+		saved_gamma = drmModeGetPropertyBlob(fd, initial_gamma);
 	if (!gamma_id || drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd))
 		goto out;
 	pitch = cd.pitch;
@@ -242,7 +249,10 @@ int main(int argc, char **argv)
 		double elapsed = end.tv_sec - start.tv_sec + (end.tv_nsec - start.tv_nsec) * 1e-9;
 
 		printf("interlaced retrace rate %.3f Hz\n", 60 / elapsed);
-		check(ok, "60 interlaced vblank events");
+		double nominal = mode.clock * 1000.0 / mode.htotal / mode.vtotal;
+
+		check(ok && 60 / elapsed > nominal * .94 && 60 / elapsed < nominal * 1.06,
+		      "60 full-frame interlaced vblank events at the expected rate");
 	}
 	check(!gamma_blob(NULL, 0, 0), "atomic gamma bypass");
 	paint(0);
@@ -301,7 +311,10 @@ int main(int argc, char **argv)
 restore:
 	if (dpms_id)
 		drmModeConnectorSetProperty(fd, connector_id, dpms_id, 0);
-	gamma_blob(NULL, 0, 0);
+	if (saved_gamma)
+		gamma_blob(saved_gamma->data, saved_gamma->length, 0);
+	else
+		gamma_blob(NULL, 0, 0);
 	if (saved->mode_valid)
 		drmModeSetCrtc(fd, crtc_id, saved->buffer_id, saved->x, saved->y,
 			       &connector_id, 1, &saved->mode);
@@ -318,6 +331,8 @@ out:
 		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
 	}
 	drmModeFreeConnector(conn);
+	if (saved_gamma)
+		drmModeFreePropertyBlob(saved_gamma);
 	drmModeFreeCrtc(saved);
 	drmModeFreeResources(res);
 	close(fd);
