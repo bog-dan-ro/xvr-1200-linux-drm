@@ -9621,6 +9621,8 @@ retry_lease:
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	wc_3d_note_drawn_locked(wc, file);
 	wc->context3d.machine_3d = true;
+	if (x11_front)
+		wc->x11_front_draws++;
 	wc_3d_state_queued_locked(wc, first_use, execute_table,
 				  execute_function);
 	if (wc->context3d.msaa_active && msctrl)

@@ -661,6 +661,7 @@ struct wildcat_device {
 	spinlock_t snapshot_lock;
 	struct list_head x11_clients;	/* dma_mutex */
 	u32 x11_cookie_next;
+	u64 x11_front_draws;
 	u32 snapshot_copies;		/* successful SNAPSHOT COPY operations */
 	/*
 	 * SNAPSHOT COPY as a RING job (texcopy_ring=1).  While a copy may be

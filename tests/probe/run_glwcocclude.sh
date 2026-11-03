@@ -142,7 +142,7 @@ if sys.argv[3] == 'competitor':
     sys.exit(0)
 if not near(gl_after, (30, 70, 230)):
     raise SystemExit('native GL quad did not reach displayed image')
-if not near(after, before):
+if not near(after, (220, 40, 40) if sys.argv[3] == 'late' else before):
     raise SystemExit('OCCLUSION VIOLATION: GL covered an X window above it')
 print('PASS: occluded X window retained on displayed image')
 PY
@@ -154,4 +154,6 @@ if [ "$mode" = competitor ]; then
 	grep -q 'X capture root GL quad: 30/70/230' "$out/probe.log"
 else
 	grep -qE 'wildcat: [1-9][0-9]* batches submitted' "$out/probe.log"
+	grep -q 'X capture GL window GL quad: 30/70/230' "$out/probe.log"
+	grep -q 'X capture root GL quad: 30/70/230' "$out/probe.log"
 fi

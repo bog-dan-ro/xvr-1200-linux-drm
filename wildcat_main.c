@@ -7442,6 +7442,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->context3d.double_buffer_owner ? "held" : "none");
 	seq_printf(m, "hidden_draw_files %u\n",
 		   wc->context3d.hidden_draw_count);
+	seq_printf(m, "x11_front_draws  %llu\n",
+		   (unsigned long long)wc->x11_front_draws);
 	seq_printf(m, "msaa_active       %u\n", wc->context3d.msaa_active);
 	seq_printf(m, "msaa_owner        %s\n",
 		   wc->context3d.msaa_owner ? "held" : "none");
