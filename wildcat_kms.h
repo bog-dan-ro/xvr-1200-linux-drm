@@ -533,7 +533,6 @@ struct wildcat_device {
 	struct drm_connector connector;
 	struct drm_property *dpms_property;
 	u32 display_dpms;		/* applied DRM_MODE_DPMS_* state */
-	bool interlaced;
 	struct drm_plane cursor;	/* hardware cursor sprite (32x32 4bpp) */
 	u32 cursor_shape[WC_CURSOR_SHAPE_DWORDS];	/* ARGB->nibble build buffer */
 
