@@ -85,7 +85,8 @@ dmesg > "$OUT/dmesg.before"
 cp "$STATE" "$OUT/state.before"
 
 echo "### B.QS windowed gate: desktop 1920x1080, Quake II and III in ${W}x${H} windows"
-QT_QPA_PLATFORM=offscreen BQS_DIRECT_PRESENT=1 BQS_FULLSCREEN_MODESET=1 \
+unset BQS_DIRECT_PRESENT
+QT_QPA_PLATFORM=offscreen BQS_FULLSCREEN_MODESET=1 \
 	BQS_PRESENT_TIMING=1 setsid "$MESA_RUN" "$BQS_BINARY" --kms \
 	--size 1920x1080 --wayland-socket-name "$SOCK" >"$BQS_LOG" 2>&1 </dev/null &
 BQS_PID=$!

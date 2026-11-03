@@ -168,6 +168,22 @@ static void run_position(Display *dpy, XVisualInfo *vi, int px, int py,
 	x_check(dpy, win, vi, 40, WSZ - 1 - 40, cq);
 	x_check(dpy, win, vi, 120, WSZ - 1 - 120, cb);
 
+	/* Leave persistent client state armed when X composes the next snapshot.
+	 * Neither NOOP nor an empty stipple changes GL's pixels; X must still copy
+	 * those pixels in full instead of inheriting either operation. */
+	{
+		unsigned char empty[128] = {0};
+
+		glPolygonStipple(empty);
+		glEnable(GL_POLYGON_STIPPLE);
+		glLogicOp(GL_NOOP);
+		glEnable(GL_COLOR_LOGIC_OP);
+		glRecti(0, 0, WSZ, WSZ);
+		glFinish();
+		x_check(dpy, win, vi, 40, WSZ - 1 - 40, cq);
+		x_check(dpy, win, vi, 120, WSZ - 1 - 120, cb);
+	}
+
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);
 	XDestroyWindow(dpy, win);
@@ -185,6 +201,8 @@ int main(void)
 	XSetWindowAttributes swa;
 	const char *renderer;
 	unsigned seed = (unsigned)getpid() | 1u;
+	const char *native = getenv("WILDCAT_NATIVE");
+	int software = native && !strcmp(native, "0");
 
 	if (!dpy) {
 		fprintf(stderr, "no display\n");
@@ -211,8 +229,9 @@ int main(void)
 		return 2;
 	renderer = (const char *)glGetString(GL_RENDERER);
 	printf("GL_RENDERER: %s\n", renderer ? renderer : "(null)");
-	check(renderer && strstr(renderer, "native draw submission"),
-	      "the native draw path is installed");
+	check(renderer && (software ? !strstr(renderer, "native draw submission") :
+				    !!strstr(renderer, "native draw submission")),
+	      software ? "explicit software control" : "the native draw path is installed");
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, probe_ctx);
 	XDestroyWindow(dpy, probe_win);

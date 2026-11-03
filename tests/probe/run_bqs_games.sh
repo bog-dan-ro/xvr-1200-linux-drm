@@ -95,7 +95,8 @@ rm -f "$BQS_LOG" "$Q3_LOG" "$Q2_LOG" "$XDG_RUNTIME_DIR/$SOCK"
 dmesg -c >/dev/null 2>&1 || true
 
 echo "### B.QS game gate: desktop $BQS_SIZE, Q3 640x480 -> 1024x768, Q2 1024x768"
-QT_QPA_PLATFORM=offscreen BQS_DIRECT_PRESENT=1 BQS_FULLSCREEN_MODESET=1 \
+unset BQS_DIRECT_PRESENT
+QT_QPA_PLATFORM=offscreen BQS_FULLSCREEN_MODESET=1 \
 	setsid "$MESA_RUN" "$BQS_BINARY" --kms --size "$BQS_SIZE" \
 	--wayland-socket-name "$SOCK" >"$BQS_LOG" 2>&1 </dev/null &
 BQS_PID=$!
