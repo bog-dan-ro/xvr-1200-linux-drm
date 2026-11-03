@@ -184,6 +184,16 @@ static void run_position(Display *dpy, XVisualInfo *vi, int px, int py,
 		x_check(dpy, win, vi, 120, WSZ - 1 - 120, cb);
 	}
 
+	glDisable(GL_POLYGON_STIPPLE);
+	glDisable(GL_COLOR_LOGIC_OP);
+	glClearColor(cq[0] / 255.f, cq[1] / 255.f, cq[2] / 255.f, 1.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFinish();
+	/* Move a fresh native frame without another GL draw or X read first. */
+	XMoveWindow(dpy, win, px + 30, py + 20);
+	XSync(dpy, False);
+	x_check(dpy, win, vi, 80, 80, cq);
+
 	glXMakeCurrent(dpy, None, NULL);
 	glXDestroyContext(dpy, ctx);
 	XDestroyWindow(dpy, win);
