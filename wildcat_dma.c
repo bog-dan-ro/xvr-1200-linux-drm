@@ -3022,7 +3022,7 @@ static int wc_msaa_probe_phase1_run(struct seq_file *m,
 	if (!pitch || pitch > 0xffff || !blocks || (blocks & 1) ||
 	    (per_cougar_base & (WC_MSAA_TILE_BYTES - 1)) ||
 	    (base_tile & 1) || store_per_cougar > image_per_cougar ||
-	    wc->img1 > WC_VRAM_CPU || store_bytes > WC_VRAM_CPU - wc->img1 ||
+	    wc->img1 > wc->cpu_vram_bytes || store_bytes > wc->cpu_vram_bytes - wc->img1 ||
 	    store_bytes > image_bytes) {
 		ret = -ENOSPC;
 		goto out_unlock;
@@ -3251,8 +3251,8 @@ int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	    wc->num_cougars != 2 || !wc->context3d.target.valid ||
 	    wc->context3d.target.explicit_base ||
 	    wc->context3d.target_owner ||
-	    wc->img0 > WC_VRAM_CPU || snapshot_bytes > WC_VRAM_CPU - wc->img0 ||
-	    wc->img1 > WC_VRAM_CPU || snapshot_bytes > WC_VRAM_CPU - wc->img1) {
+	    wc->img0 > wc->cpu_vram_bytes || snapshot_bytes > wc->cpu_vram_bytes - wc->img0 ||
+	    wc->img1 > wc->cpu_vram_bytes || snapshot_bytes > wc->cpu_vram_bytes - wc->img1) {
 		ret = -EINVAL;
 		goto out_report;
 	}
@@ -3314,15 +3314,15 @@ int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
 		if (!pitch || pitch > 0xffff || !blocks || (blocks & 1) ||
 		    (per_cougar_base & (WC_MSAA_TILE_BYTES - 1)) ||
 		    (base_tile & 1) || store_per_cougar > image_per_cougar ||
-		    wc->img1 > WC_VRAM_CPU ||
-		    store_bytes > WC_VRAM_CPU - wc->img1 ||
+		    wc->img1 > wc->cpu_vram_bytes ||
+		    store_bytes > wc->cpu_vram_bytes - wc->img1 ||
 		    store_bytes > image_bytes) {
 			ret = -ENOSPC;
 			goto out_report;
 		}
 	}
-	raw_available = store_global_base <= WC_VRAM_CPU &&
-		store_bytes <= WC_VRAM_CPU - store_global_base;
+	raw_available = store_global_base <= wc->cpu_vram_bytes &&
+		store_bytes <= wc->cpu_vram_bytes - store_global_base;
 
 	wc_msaa_snapshot_registers(wc, link_reg, &saved_resolver,
 				   saved_link, &saved_msctrl,
@@ -9757,7 +9757,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 
 	if (!wc->truecolor || !wc->dma_ok || !wc->stride_px || iter < 1)
 		return;
-	if ((size_t)h * dst_pitch > WC_VRAM_CPU)	/* keep writes in-window */
+	if ((size_t)h * dst_pitch > wc->cpu_vram_bytes)	/* keep writes in-window */
 		return;
 	src = vmalloc((size_t)w * h * 4);
 	if (!src)
@@ -9955,7 +9955,7 @@ void wc_dma_image_test(struct wildcat_device *wc)
 	}
 	y = wc->height - 140;
 	off = wc->img0 + (u32)(y + h / 2) * dst_pitch + (u32)(x + w / 2) * 4;
-	if (off + 4 > WC_VRAM_CPU) {
+	if (off + 4 > wc->cpu_vram_bytes) {
 		drm_info(&wc->drm, "image-write test skipped (probe off-window)\n");
 		return;
 	}
@@ -10003,7 +10003,7 @@ void wc_dma_wide_test(struct wildcat_device *wc)
 		return;
 	w = wc->width;
 	y0 = 200;
-	if ((size_t)(y0 + h) * dst_pitch > WC_VRAM_CPU)
+	if ((size_t)(y0 + h) * dst_pitch > wc->cpu_vram_bytes)
 		return;
 	if (!wc_rop_wait(wc->regs))
 		return;

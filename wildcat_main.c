@@ -8675,8 +8675,8 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wc->heal      = param_heal;
 
 	if (wc->truecolor) {
-		/* one LE staging row; max stride = next_pow2(max_width 1280) */
-		wc->linebuf = devm_kmalloc(&pdev->dev, 2048 * sizeof(u32),
+		/* One converted row, including the widest admitted mode. */
+		wc->linebuf = devm_kmalloc(&pdev->dev, WC_MAX_WIDTH * sizeof(u32),
 					   GFP_KERNEL);
 		if (!wc->linebuf)
 			return -ENOMEM;
@@ -8744,9 +8744,9 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * max_*, the connector DMT list and wc_mode_check). Keep it small so the
 	 * 32x32 hardware-cursor fb is accepted (min_width=320 rejected it). */
 	dev->mode_config.min_width  = WC_CURSOR_SIZE;
-	dev->mode_config.max_width  = 1920;
+	dev->mode_config.max_width  = WC_MAX_WIDTH;
 	dev->mode_config.min_height = WC_CURSOR_SIZE;
-	dev->mode_config.max_height = 1200;
+	dev->mode_config.max_height = WC_MAX_HEIGHT;
 	dev->mode_config.preferred_depth = 24;	/* XRGB8888 fbdev */
 	dev->mode_config.funcs = &wildcat_mode_config_funcs;
 	/* DRM disables the ADDFB2 ioctl on big-endian by default ("addfb2 broken

@@ -361,27 +361,43 @@ const u32 wc_cmc_console[4] = {
 	WC_CMC_CONSOLE0, WC_CMC_CONSOLE1, WC_CMC_CONSOLE2, WC_CMC_CONSOLE3,
 };
 
-/* CPU access to BAR0 decodes ONLY where a buffer descriptor covers the
- * address (hardware-probed: moving the STENCIL descriptor away made its
- * old range read 0xffffffff and did NOT open its new range at +40MB; the
- * INVALID region never decodes CPU access at all). The proven CPU-decodable
- * span on this board is ~30MB; DDR beyond that is engine-only territory (the
- * board strap claims 128MB, the card carries 384MB total). The vendor jfb
- * driver at 1920x1080+ happily places DEPTH/STENCIL/INVALID past the CPU
- * window — nothing CPU-side ever touches them — so a mode is admissible iff
- * its CPU-touched regions (IMAGE0..OVERLAY1 = 10 bytes/px of stride*height)
- * fit the window. */
+/* BAR0 decode follows the plane descriptors and ends at FB_INVALID, not at
+ * a fixed 30 MiB (docs/01-hardware-overview.md section 1.5.2). Admit the full
+ * ladder plus the existing hidden/private target reservation together.
+ */
 enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 					  const struct drm_display_mode *mode)
 {
-	u32 bytes = (1u << order_base_2(mode->hdisplay)) * mode->vdisplay;
+	u64 vram = pci_resource_len(to_pci_dev(wc->drm.dev), 0);
+	u64 end = 0;
+	static const u8 spans[] = { 4, 4, 1, 1, 4, 1 };
+	struct wc3d_target target;
+	u32 bytes, stride;
 	u32 khz, word;
+	unsigned int i;
 
+	if (mode->hdisplay <= 0 || mode->hdisplay > WC_MAX_WIDTH ||
+	    mode->vdisplay <= 0 || mode->vdisplay > WC_MAX_HEIGHT ||
+	    mode->hsync_start < mode->hdisplay ||
+	    mode->hsync_end <= mode->hsync_start || mode->htotal <= mode->hsync_end ||
+	    mode->vsync_start < mode->vdisplay ||
+	    mode->vsync_end <= mode->vsync_start || mode->vtotal <= mode->vsync_end)
+		return MODE_BAD;
+	stride = 1u << order_base_2(mode->hdisplay);
+	bytes = stride * mode->vdisplay;
 	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
 		return MODE_NO_INTERLACE;
 	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
 		return MODE_NO_DBLESCAN;
-	if (10ull * bytes > WC_VRAM_CPU)	/* IMG0+IMG1+OVL0+OVL1 */
+	for (i = 0; i < ARRAY_SIZE(spans); i++)
+		end = ALIGN(end + (u64)spans[i] * bytes, SZ_4K);
+	if (end + bytes > vram)
+		return MODE_MEM;
+	if (wc->num_cougars == 2 &&
+	    (wc3d_plan_target(&target, mode->hdisplay, mode->vdisplay,
+			      stride, wc->num_cougars, vram, 1) ||
+	     wc3d_plan_target(&target, mode->hdisplay, mode->vdisplay,
+			      stride, wc->num_cougars, vram, 0)))
 		return MODE_MEM;
 	if (!wc->truecolor && bytes > WC_SCRATCH_SIZE)
 		return MODE_MEM;
@@ -628,6 +644,7 @@ int wc_modeset(struct wildcat_device *wc,
 	wc->img1 = img1 - wc->fb_base32;	/* 8 MiB at 1280x1024 */
 	wc->buf0 = ovl0 - img0;
 	wc->buf1 = ovl1 - img0;
+	wc->cpu_vram_bytes = invalid - img0;
 	wc_3d_target_update(wc);
 	if (wc->scratch)
 		memset(wc->scratch, 0, WC_SCRATCH_SIZE);

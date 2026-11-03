@@ -171,7 +171,8 @@ const void *wc_gem_scanout_read_map(struct drm_gem_object *obj);
 #define WC_FB_MAX_TRANSFER_WORDS 0x00002000u
 #define WC_FB_WORD_ALIGNMENT     0x00000800u
 #define WC_FB_ADDRESS_WINDOW_WORDS 0x00010000u
-#define WC_VRAM_CPU	0x01e00000u	/* proven CPU-decodable span (30MB) */
+#define WC_MAX_WIDTH	4096u
+#define WC_MAX_HEIGHT	4096u
 #define WC_SCRATCH_SIZE	(2048u * 1200u)	/* 8bpp shadow: max stride * height */
 
 /* Solaris jfb_thermal_arm() uses these exact LM75 thresholds.  Linux keeps
@@ -537,6 +538,7 @@ struct wildcat_device {
 
 	void __iomem *regs;		/* BAR1 register block */
 	void __iomem *fb;		/* BAR0 aperture */
+	u32 cpu_vram_bytes;		/* descriptor-covered span below FB_INVALID */
 	u32 img0;			/* byte offset of the 32bpp IMAGE0 buffer */
 	/*
 	 * ...and of IMAGE1, the second physical 32bpp buffer, which is where a
