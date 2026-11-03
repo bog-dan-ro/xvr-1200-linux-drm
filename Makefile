@@ -241,7 +241,7 @@ mesa-stream-gate:
 
 ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wcsnapwide wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3dtexsub wc3ddepth \
 		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec wc3dlights \
-		   wcauth wcreadback \
+		   wcauth wcreadback wcx11policy \
 		   wcswapmisr wcvblank wc3dscene wc3dbatch
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  The group includes
 # the real EGL window double-buffer gate and the ABI 1.36 staged FBO gate;
@@ -380,7 +380,7 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # glCopyTexSubImage and checks the copied texels.
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
-	      glwccopy glwcla glwccube glwcwindow glwchidden glwcwindows glwcscene glwcoffdepth \
+	      glwccopy glwcla glwccube glwcwindow glwchidden glwcwindows glwcocclude glwcscene glwcoffdepth \
 	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat glwcoffset \
 	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
 	      glwcbitmap glwcfrontread glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha

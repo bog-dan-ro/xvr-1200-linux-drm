@@ -17,6 +17,23 @@ struct wc_3d_emit_state {
 	u32 index;
 };
 
+/* Handoff 10 lab arm: omit Solaris's seven-word CG_DSKTPCLPCTRL frame
+ * before the ordinary display-select FILL. Other swap experiments are intact. */
+static bool param_swap_prefix = true;
+module_param_named(swap_prefix, param_swap_prefix, bool, 0644);
+MODULE_PARM_DESC(swap_prefix, "Lab: retain the normal swap CG_DSKTPCLPCTRL prefix (default 1)");
+
+static void wc_3d_swap_prefix(__le32 *dst, u32 offset, u32 *words)
+{
+	const u32 prefix_words = 7;
+
+	if (READ_ONCE(param_swap_prefix))
+		return;
+	memmove(dst + offset, dst + offset + prefix_words,
+		(*words - offset - prefix_words) * sizeof(*dst));
+	*words -= prefix_words;
+}
+
 static int wc_3d_emit_le(void *opaque, wc3d_u32 word)
 {
 	struct wc_3d_emit_state *state = opaque;
@@ -665,6 +682,7 @@ int wc_3d_build_swap(__le32 *dst, u32 capacity_words, u32 buffer,
 	if (emit.index != writer.count || writer.count != WC3D_SWAP_WORDS)
 		return -EIO;
 	*out_words = writer.count;
+	wc_3d_swap_prefix(dst, 0, out_words);
 	return 0;
 }
 
@@ -819,6 +837,7 @@ int wc_3d_build_swap_for_target(__le32 *dst, u32 capacity_words,
 			    WC3D_SWAP_WORDS)
 		return -EIO;
 	*out_words = writer.count;
+	wc_3d_swap_prefix(dst, WC3D_DYNAMIC_PREAMBLE_DISPLAY_WORDS, out_words);
 	return 0;
 }
 

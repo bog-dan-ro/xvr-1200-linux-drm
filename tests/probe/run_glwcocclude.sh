@@ -21,6 +21,15 @@ display_image()
 	awk '$1 == "display_image" { print $2; exit }' "$state"
 }
 
+grab()
+{
+	if dmesg | grep -q 'engine wedged'; then
+		echo 'REFUSED: engine wedged; BAR left alone' >&2
+		return 1
+	fi
+	DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word "$@"
+}
+
 wait_for()
 {
 	file=$1
@@ -81,7 +90,7 @@ if [ "$mode" = competitor ]; then
 fi
 cat "$state" >"$out/state-before.txt"
 before_image=$(display_image)
-DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
+grab \
 	"$out/before.ppm" 1024x768 "$before_image"
 
 printf x >&3
@@ -90,7 +99,7 @@ if [ "$mode" = late ]; then
 	sleep 0.3
 	cat "$state" >"$out/state-middle.txt"
 	middle_image=$(display_image)
-	DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
+	grab \
 		"$out/middle.ppm" 1024x768 "$middle_image"
 	printf x >&3
 fi
@@ -98,7 +107,7 @@ wait_for "$out/probe.log" 'READY GL frames complete'
 sleep 0.3
 cat "$state" >"$out/state-after.txt"
 after_image=$(display_image)
-DISPLAY=:1 /root/wildcat/probe/wcfbgrab-word \
+grab \
 	"$out/after.ppm" 1024x768 "$after_image"
 printf x >&3
 wait "$probe_pid"
