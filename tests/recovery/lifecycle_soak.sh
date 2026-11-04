@@ -26,19 +26,37 @@ sync)
 	chvt 1
 	cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.before"
 	sync
-	python3 - "$health" > "$out/console.log" <<'PY'
-import os, sys, time
-fd = os.open('/dev/tty1', os.O_WRONLY)
-start = time.monotonic()
-i = 0
-while time.monotonic() - start < 300:
-    if i % 200 == 0 and 'wedged 0\n' not in open(sys.argv[1]).read():
-        raise SystemExit(f'engine wedged after {i} lines; console soak stopped')
-    os.write(fd, (f'h13 sync DMA scroll {i:06d} ' + '0123456789' * 8 + '\n').encode())
-    i += 1
-    time.sleep(.005)
-os.close(fd)
-print(f'{i} console lines in {time.monotonic()-start:.3f}s')
+	python3 - "$health" "$out" > "$out/fbdev.log" <<'PY'
+import mmap, struct, sys, time
+from pathlib import Path
+health, out = Path(sys.argv[1]), Path(sys.argv[2])
+stride = int(Path('/sys/class/graphics/fb0/stride').read_text())
+width, height = map(int, Path('/sys/class/graphics/fb0/virtual_size').read_text().split(','))
+bind = Path('/sys/class/vtconsole/vtcon1/bind')
+old_bind = bind.read_text()
+colors = (0x00204060, 0x00c08020)
+frames = [((struct.pack('=I', c) * width) + bytes(stride - width*4))*height for c in colors]
+try:
+    # Exercise the fbdev damage/scanout path without entering the TTY echo
+    # loop that stopped the earlier shutdown. Leave no console cursor writer.
+    bind.write_text('0\n')
+    with open('/dev/fb0', 'r+b', buffering=0) as fb:
+        shadow = mmap.mmap(fb.fileno(), stride*height)
+        start = time.monotonic()
+        i = 0
+        while time.monotonic() - start < 300:
+            if 'wedged 0\n' not in health.read_text():
+                raise SystemExit(f'engine wedged after {i} frames; fbdev soak stopped')
+            shadow[:] = frames[i & 1]
+            shadow.flush()
+            i += 1
+            time.sleep(.03)
+        shadow.close()
+    time.sleep(1)
+    (out/'frame.expected').write_text(f'{width} {height} {colors[(i-1)&1]:06x}\n')
+    print(f'{i} full fbdev frames in {time.monotonic()-start:.3f}s', flush=True)
+finally:
+    bind.write_text(old_bind)
 PY
 	grep -q '^wedged 0' "$health"
 	cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.after"
