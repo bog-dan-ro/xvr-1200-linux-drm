@@ -73,6 +73,11 @@ module_param_named(overlays, param_overlays, int, 0444);
 MODULE_PARM_DESC(overlays,
 	"1=Solaris cold-load seg0+12 (default), 0=RHEL3 seg0-only");
 
+static bool param_point_table = true;
+module_param_named(point_table, param_point_table, bool, 0444);
+MODULE_PARM_DESC(point_table,
+	"Send vendor point constants (default 1); 0 is a lifecycle lab experiment");
+
 /*
  * RHEL3 installs five primitive dispatch functions before the first execute
  * block.  Keep the reconstructed transaction opt-in until it passes the live
@@ -323,9 +328,11 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 		wc->ucode_resident[s->type] = s->id;
 	}
 
-	ret = wc_ucode_send_point_table(wc);
-	if (ret)
-		goto upload_failed;
+	if (param_point_table) {
+		ret = wc_ucode_send_point_table(wc);
+		if (ret)
+			goto upload_failed;
+	}
 
 	wc->geometry_fw = fw;
 	wc->ucode_mode = DRM_WILDCAT_UCODE_GEOMETRY;
@@ -334,8 +341,8 @@ static int wc_ucode_load_geometry(struct wildcat_device *wc)
 	if (wc->indirect_exec_enabled)
 		drm_info(&wc->drm,
 			 "Tomcat execute table will be installed after the first context bootstrap\n");
-	drm_info(&wc->drm,
-		 "Tomcat RHEL3 point constants loaded (25 words)\n");
+	drm_info(&wc->drm, "Tomcat RHEL3 point constants %s\n",
+		 param_point_table ? "loaded (25 words)" : "omitted (lab)");
 	drm_info(&wc->drm,
 		 "Tomcat geometry ucode v0x%x: resident segments grpA=%u grpB=%u%s; raw 2D DMA stays on\n",
 		 wc->ucode_version, wc->ucode_resident[1], wc->ucode_resident[2],

@@ -10077,6 +10077,56 @@ void wc_dma_wide_test(struct wildcat_device *wc)
  * pass-through and full geometry (geomprobe 0/1260) and additionally self-heals
  * via the deferred-io full-frame first flush.  ucode=0 (no forwarder resident)
  * is already covered by the raw_dma_blocked gate set in wc_ucode_load. */
+static bool param_warmup_probe;
+module_param_named(warmup_probe, param_warmup_probe, bool, 0444);
+MODULE_PARM_DESC(warmup_probe, "Lab only: measure 12 raw image writes before blind warmup");
+static unsigned int param_warmup_fences;
+module_param_named(warmup_fences, param_warmup_fences, uint, 0444);
+MODULE_PARM_DESC(warmup_fences, "Lab only: null DMA fences before the warmup probe (0..1024)");
+static unsigned int param_warmup_delay_us;
+module_param_named(warmup_delay_us, param_warmup_delay_us, uint, 0444);
+MODULE_PARM_DESC(warmup_delay_us, "Lab only: delay before the warmup probe (0..1000000 us)");
+
+void wc_dma_lifecycle_probe(struct wildcat_device *wc)
+{
+	u32 len, got, off, want;
+	unsigned int i;
+	ktime_t start;
+	int ret;
+
+	if (!param_warmup_probe || !wc->truecolor || !wc->stride_px ||
+	    wc->width < 256 || wc->height < 64 ||
+	    param_warmup_fences > 1024 || param_warmup_delay_us > 1000000)
+		return;
+	start = ktime_get();
+	for (i = 0; i < param_warmup_fences; i++)
+		if (wc_dma_submit_sync(wc, wc->dmabuf_bus, 4, WC_TBUS_NULL, 0))
+			return;
+	if (param_warmup_delay_us)
+		usleep_range(param_warmup_delay_us, param_warmup_delay_us + 100);
+	for (i = 0; i < 12; i++) {
+		off = wc->img0 + ((wc->height - 32) * wc->stride_px +
+				 i * 16 + 2) * 4;
+		if (off + 4 > wc->cpu_vram_bytes || wc_engine_is_wedged(wc))
+			return;
+		want = 0x00300080 | (i << 8) | i;
+		len = wc_build_image_write(wc->dmabuf, i * 16,
+				wc->height - 34, 4, 4, NULL, want);
+		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+		if (ret || wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
+			return;
+		/* Discard the prefetched first word, as in the BAR0 oracles. */
+		readl(wc->fb + off);
+		got = readl(wc->fb + off);
+		drm_info(&wc->drm,
+			 "warmup probe: recovery %u fences %u delay %u i %u us %lld got %08x want %08x %s\n",
+			 READ_ONCE(wc->recovery_active), param_warmup_fences,
+			 param_warmup_delay_us, i,
+			 ktime_us_delta(ktime_get(), start), got, want,
+			 got == want ? "LAND" : "DROP");
+	}
+}
+
 void wc_dma_warmup(struct wildcat_device *wc)
 {
 	u32 len;
@@ -10084,6 +10134,7 @@ void wc_dma_warmup(struct wildcat_device *wc)
 
 	if (!wc->truecolor || !wc->stride_px || wc->height < 64)
 		return;
+	wc_dma_lifecycle_probe(wc);
 	y = wc->height - 40;
 	for (i = 0; i < 6; i++) {
 		if (!wc_rop_wait(wc->regs))

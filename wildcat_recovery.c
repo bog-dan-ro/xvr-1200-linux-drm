@@ -111,6 +111,8 @@ static void wc_recovery_worker(struct work_struct *work)
 	      (old_ucode && wc->ucode_mode != old_ucode) ? -EIO : 0;
 	if (!ret)
 		ret = wc_display_recover(wc);
+	if (!ret)
+		wc_dma_lifecycle_probe(wc);
 	/* nofbdev may leave the CRTC disabled while direct clients have installed
 	 * a target via SET_TARGET. Re-plan that target before priming it. */
 	if (!ret && !wc->context3d.target.valid && wc->width && wc->height)
