@@ -448,7 +448,10 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	 * its leaf flags before acknowledging the top-level source, as jfb does,
 	 * otherwise it can immediately reassert. Bit 24 is VRT; bit 28 is the
 	 * unrelated paused-DMA indication found in the RHEL3 ISR. */
-	if ((status & WC_INTR_SUBSYS) && !wc->texcopy_irq_masked) {
+	/* A disabled source can remain pending in the snapshot of a DMA IRQ.
+	 * Recovery owns per-Cougar routing until display restoration ends. */
+	if ((status & WC_INTR_SUBSYS) && !wc->texcopy_irq_masked &&
+	    !READ_ONCE(wc->recovery_active)) {
 		u32 csr;
 		u32 ack;
 
