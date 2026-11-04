@@ -50,6 +50,8 @@
 
 #include <xf86drm.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #include "../../wildcat_drm.h"
 
 #define XVR1200_PCI_DEVICE_ID		0x07a2u
@@ -115,6 +117,7 @@ static void fault_handler(int sig)
 
 static int guarded_memcpy(void *dst, const void *src, size_t bytes)
 {
+	wc_bar_check();
 	fault_signal = 0;
 	if (sigsetjmp(fault_env, 1)) {
 		fault_armed = 0;

@@ -44,6 +44,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 
 #define MAX_WORDS	(1u << 20)	/* 4 MB of command words */
@@ -159,6 +161,7 @@ static unsigned next_pow2(unsigned v)
 static void read_px(const uint8_t *px, unsigned stride_px, unsigned x,
 		    unsigned y, uint8_t out[3])
 {
+	wc_bar_check();
 	const volatile uint8_t *p = px + ((size_t)y * stride_px + x) * 4;
 
 	out[0] = p[0];

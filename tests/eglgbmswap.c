@@ -30,6 +30,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #define W 1280
 #define H 1024
 #define SAMPLE_COUNT 8
@@ -168,6 +170,7 @@ static unsigned next_pow2(unsigned value)
 
 static int read_samples(unsigned image, struct sample *samples)
 {
+	wc_bar_check();
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = next_pow2(W);
 	size_t image_size = (size_t)stride * H * 4;

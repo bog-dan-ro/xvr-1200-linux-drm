@@ -50,6 +50,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 #include "../wildcat_3d_client.h"
 
@@ -224,6 +226,7 @@ static int map_bar0(void)
  * channel decides it and there is no halfway value to argue about. */
 static int lit(unsigned x, unsigned sy)
 {
+	wc_bar_check();
 	return bar0[((size_t)sy * stride_px + x) * 4] > 0x7f;
 }
 

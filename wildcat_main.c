@@ -7888,6 +7888,20 @@ static void wc_lifecycle_save_tier2(struct wildcat_device *wc,
 		 (unsigned int)ARRAY_SIZE(tier2));
 }
 
+/* RAM-only status for diagnostics with user BAR mappings. In particular, do
+ * not add register reads or queue a recovery from this report. */
+static int wildcat_debugfs_health(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+
+	seq_printf(m, "wedged %u\nrecovering %u\nrecovery_attempts %u\n",
+		   !!atomic_read(&wc->engine_wedged),
+		   READ_ONCE(wc->recovery_active),
+		   READ_ONCE(wc->recovery_attempts));
+	return 0;
+}
+
 /* Recovery status and optional healthy-card lifecycle capture.
  * unwedge=1 requests the vendor worker; it never clears a latch by itself. */
 static int wildcat_debugfs_recover(struct seq_file *m, void *unused)
@@ -8476,6 +8490,7 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_engine", wildcat_debugfs_engine, 0 },
 	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
 	{ "wildcat_recover", wildcat_debugfs_recover, 0 },
+	{ "wildcat_health", wildcat_debugfs_health, 0 },
 };
 
 /* Primary-plane scanout formats (used only here, at pipe init). */

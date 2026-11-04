@@ -93,6 +93,7 @@ ACCUM_ORACLE  := tests/check_wc3d_accum
 PLL_ORACLE    := tests/check_wc_pll
 FASTCLR_ORACLE := tests/check_wc3d_fastclear
 ZSW_ORACLE    := tests/check_wc3d_zs_write
+BAR_ORACLE    := tests/check_wc_bar_guard
 # The Mesa Gallium driver carries byte-identical copies of the client emitter
 # and of the Cougar register map it includes.
 MESA_CLIENT   := ../mesa/src/gallium/drivers/wildcat/wildcat_3d_client.h
@@ -111,7 +112,7 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) $(KBUILD_ARCH) $(KBUILD_CROSS) $(KBUILD_LOCALVER) clean
 	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE) \
-		$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE) $(ZSW_ORACLE)
+		$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE) $(ZSW_ORACLE) $(BAR_ORACLE)
 
 $(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
@@ -260,10 +261,14 @@ GLX_BENCH_LIBS  := -lGL -lX11 -lXrandr -lm
 # down, so they are not part of run-suite.sh's tiers either.
 WAYLAND_TESTS   := wcwaylandgl
 TEST_SRCS       := $(addprefix tests/,$(addsuffix .c,$(ON_TARGET_TESTS) $(GL_TESTS) $(GLX_BENCHES) $(WAYLAND_TESTS)))
-TEST_HDRS       := wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h \
+TEST_HDRS       := wildcat_bar_guard.h wildcat_drm.h wildcat_3d_client.h wildcat_3d_bootstrap.h \
 		   wildcat_cougar_regs.h
 
-test-host: oracle
+$(BAR_ORACLE): tests/check_wc_bar_guard.c wildcat_bar_guard.h
+	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
+
+test-host: oracle $(BAR_ORACLE)
+	./$(BAR_ORACLE)
 
 test-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests'

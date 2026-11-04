@@ -19,6 +19,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #define WC_RESOURCE0 "/sys/bus/pci/devices/0003:00:02.0/resource0"
 #define WC_HW_STRIDE 2048u
 
@@ -158,6 +160,7 @@ int main(int argc, char **argv)
 	min_y = attrs.height;
 
 	for (y = 0; y < (unsigned int)attrs.height; y++) {
+		wc_bar_check();
 		for (x = 0; x < (unsigned int)attrs.width; x++) {
 			uint32_t source = XGetPixel(image, x, y);
 			uint32_t got = le32toh(bar[(size_t)(root_y + y) *

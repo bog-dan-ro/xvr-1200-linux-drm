@@ -22,6 +22,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #define WC_RESOURCE0 "/sys/bus/pci/devices/0003:00:02.0/resource0"
 #define WC_HW_STRIDE 2048u
 
@@ -63,6 +65,7 @@ static unsigned int compare_bar(const volatile uint32_t *bar, const XImage *imag
 				unsigned int width, unsigned int height,
 				unsigned int step, const char *stage)
 {
+	wc_bar_check();
 	unsigned int bad = 0, checked = 0, x, y;
 
 	for (y = 0; y < height; y += step) {

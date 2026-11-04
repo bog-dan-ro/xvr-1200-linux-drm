@@ -26,11 +26,14 @@
 #include <unistd.h>
 #include <dirent.h>
 
+#include "../wildcat_bar_guard.h"
+
 #define BDF "0003:00:02.0"
 #define SYSDEV "/sys/bus/pci/devices/" BDF
 
 static uint32_t reg_rd(volatile uint32_t *bar1, uint32_t off)
 {
+	wc_bar_check();
 	return __builtin_bswap32(bar1[off / 4]);	/* LE regs, BE host */
 }
 
@@ -68,6 +71,7 @@ static uint64_t rom_phys(void)
 /* Enable ROM decode, copy the 64KB image, disable again. */
 static uint8_t *rom_read(void)
 {
+	wc_bar_check();
 	static uint8_t img[0x10000];
 	uint8_t cfg[4];
 	uint64_t phys = rom_phys();

@@ -32,6 +32,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #include "../../wildcat_drm.h"
 
 static int fd;
@@ -149,6 +151,7 @@ int main(int argc, char **argv)
 				memcpy(dst, (const void *)bar, (size_t)W * 4);
 				t0 = now_ms();
 				for (i = 0; i < iter; i++) {
+					wc_bar_check();
 					unsigned y;
 
 					for (y = 0; y < H; y++)

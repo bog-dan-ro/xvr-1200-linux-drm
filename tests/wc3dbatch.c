@@ -59,6 +59,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 #include "../wildcat_3d_client.h"
 
@@ -244,6 +246,7 @@ static int map_bar0(void)
 
 static struct rgb read_rgb(unsigned x, unsigned y)
 {
+	wc_bar_check();
 	size_t offset = ((size_t)y * stride_px + x) * 4;
 	struct rgb value;
 

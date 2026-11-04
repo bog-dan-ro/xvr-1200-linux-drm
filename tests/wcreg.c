@@ -16,14 +16,24 @@
 #include <sys/mman.h>
 #include <time.h>
 
+#include "../wildcat_bar_guard.h"
+
 #define RES1 "/sys/bus/pci/devices/0003:00:02.0/resource1"
 #define BAR1_LEN 0x20000
 #define CSR 0x8044
 
 static volatile uint32_t *base;
 
-static uint32_t rd(uint32_t off) { return __builtin_bswap32(base[off/4]); }
-static void wr(uint32_t off, uint32_t val) { base[off/4] = __builtin_bswap32(val); }
+static uint32_t rd(uint32_t off)
+{
+	wc_bar_check();
+	return __builtin_bswap32(base[off/4]);
+}
+static void wr(uint32_t off, uint32_t val)
+{
+	wc_bar_check();
+	base[off/4] = __builtin_bswap32(val);
+}
 
 static void dumpone(const char *name, uint32_t off)
 {
@@ -126,6 +136,7 @@ static void misr_sample(int n)
  * stride 2048 px, 1024 rows, XRGB. Visible width 1280. */
 static int fill32(uint32_t phase, int only)
 {
+	wc_bar_check();
     int fd = open(RES0, O_RDWR | O_SYNC);
     if (fd < 0) { perror("open " RES0); return 1; }
     size_t len = 0x1000000;     /* first 16MB covers both image buffers */
@@ -157,6 +168,7 @@ static int fill32(uint32_t phase, int only)
  * If c0/c1 vertical stripes -> per-column cougar interleave. */
 static int solid2(uint32_t c0, uint32_t c1)
 {
+	wc_bar_check();
     int fd = open(RES0, O_RDWR | O_SYNC);
     if (fd < 0) { perror("open " RES0); return 1; }
     size_t len = 0x1000000;
@@ -176,6 +188,7 @@ static int solid2(uint32_t c0, uint32_t c1)
  * the only bug is that we don't write every tile the display samples. */
 static int fillall(uint32_t color)
 {
+	wc_bar_check();
     int fd = open(RES0, O_RDWR | O_SYNC);
     if (fd < 0) { perror("open " RES0); return 1; }
     size_t len = 0x8000000;     /* 128 MB */
@@ -195,6 +208,7 @@ static int fillall(uint32_t color)
  * per-tile addressing (compacted/interleaved), so screen-linear is wrong. */
 static int tilegrid(void)
 {
+	wc_bar_check();
     int fd = open(RES0, O_RDWR | O_SYNC);
     if (fd < 0) { perror("open " RES0); return 1; }
     size_t len = 0x1000000;

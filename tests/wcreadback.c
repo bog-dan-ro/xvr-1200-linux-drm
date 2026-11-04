@@ -30,6 +30,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 
 #define RB_X 64
@@ -81,6 +83,7 @@ static int do_readback(int fd, uint32_t *out)
 /* The same rectangle, straight out of the BAR0 aperture. */
 static int read_aperture(uint32_t *out, unsigned screen_w, unsigned screen_h)
 {
+	wc_bar_check();
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = next_pow2(screen_w);
 	size_t map_size = (size_t)stride * screen_h * 4;

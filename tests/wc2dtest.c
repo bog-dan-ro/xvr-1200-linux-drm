@@ -28,6 +28,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 /* --- UAPI (mirror of drm-wildcat/wildcat_drm.h) --- */
 #define DRM_WILDCAT_2D_FILL 1
 #define DRM_WILDCAT_2D_COPY 2
@@ -56,6 +58,7 @@ static void cache_init(void)
 }
 static void cache_flush(void)
 {
+	wc_bar_check();
 	volatile long s = 0;
 	unsigned i;
 	if (!thrash) return;

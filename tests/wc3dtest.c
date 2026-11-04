@@ -31,6 +31,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 
 static int fd;
@@ -52,6 +54,7 @@ static void cache_flush(void) { volatile long s = 0; unsigned i; if (!thrash) re
 static uint32_t next_pow2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 static void bar_rgb(unsigned x, unsigned y, uint8_t *r, uint8_t *g, uint8_t *b)
 {
+	wc_bar_check();
 	size_t off = ((size_t)y * STRIDE_PX + x) * 4;
 
 	/* As with every promoted BAR0 oracle, discard the stale first aperture
@@ -65,6 +68,7 @@ static void check(int cond, const char *what)
 /* Sample every `step` bytes of [base, base+nbytes) into snap (3 bytes/sample). */
 static void bar_snapshot(const volatile uint8_t *base, size_t nbytes, size_t step, uint8_t *snap)
 {
+	wc_bar_check();
 	size_t n = nbytes / step, i;
 	for (i = 0; i < n; i++) {
 		const volatile uint8_t *q = base + i * step;
@@ -75,6 +79,7 @@ static void bar_snapshot(const volatile uint8_t *base, size_t nbytes, size_t ste
 static size_t bar_diff(const volatile uint8_t *base, size_t nbytes, size_t step,
 		       const uint8_t *snap, const char *label)
 {
+	wc_bar_check();
 	size_t n = nbytes / step, i, changed = 0, lo = (size_t)-1, hi = 0;
 	int shown = 0;
 	for (i = 0; i < n; i++) {
@@ -130,6 +135,7 @@ struct layout_hit {
 
 static int bar_layout_report(size_t bar0_size)
 {
+	wc_bar_check();
 	struct layout_hit hits[LAYOUT_DIM][LAYOUT_DIM];
 	struct {
 		size_t first, last;

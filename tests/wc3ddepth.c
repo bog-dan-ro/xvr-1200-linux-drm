@@ -31,6 +31,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 #include "../wildcat_3d_client.h"
 
@@ -227,6 +229,7 @@ static int map_bar0(void)
 static void read_rgb(unsigned x, unsigned y,
 		     uint8_t *red, uint8_t *green, uint8_t *blue)
 {
+	wc_bar_check();
 	size_t offset = ((size_t)y * stride_px + x) * 4;
 
 	*red = bar0[offset];
@@ -236,6 +239,7 @@ static void read_rgb(unsigned x, unsigned y,
 
 static void print_depth_raw(unsigned x, unsigned y, const char *name)
 {
+	wc_bar_check();
 	size_t offset = depth_offset + ((size_t)y * stride_px + x) * 4;
 
 	printf("  depth %-7s (%4u,%4u) off %#zx = %02x/%02x/%02x/%02x\n",
@@ -245,6 +249,7 @@ static void print_depth_raw(unsigned x, unsigned y, const char *name)
 
 static uint32_t read_depth_raw(unsigned x, unsigned y)
 {
+	wc_bar_check();
 	size_t offset = depth_offset + ((size_t)y * stride_px + x) * 4;
 
 	return (uint32_t)bar0[offset] |

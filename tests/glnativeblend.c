@@ -41,6 +41,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 
 /* The geometry the kernel bootstrap oracle covers; see tests/wc3dtest.c.  This
@@ -206,6 +208,7 @@ static unsigned next_pow2(unsigned v)
 
 static int read_samples(unsigned image, struct sample *s, unsigned n)
 {
+	wc_bar_check();
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = next_pow2(W);
 	size_t image_size = (size_t)stride * H * 4;

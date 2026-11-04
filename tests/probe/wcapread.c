@@ -25,6 +25,8 @@
 
 #include <sys/mman.h>
 
+#include "../../wildcat_bar_guard.h"
+
 static const char *PATH = "/sys/class/drm/card0/device/resource0";
 
 static double now_s(void)
@@ -69,6 +71,7 @@ static void run(const char *what, int prot, size_t off, size_t chunk,
 	}
 	memcpy(dst, bar + off, chunk);		/* warm */
 	for (i = 0; i < reps; i++) {
+		wc_bar_check();
 		double t0 = now_s(), dt;
 		unsigned long iters = 0;
 

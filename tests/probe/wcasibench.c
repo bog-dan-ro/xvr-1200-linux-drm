@@ -64,6 +64,8 @@
 #include <xf86drm.h>
 #include <drm/drm_mode.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
 #error "wcasibench encodes big-endian byte numbering"
 #endif
@@ -502,6 +504,7 @@ static const uint32_t edge_words[] = {
  */
 static int validate(void)
 {
+	wc_bar_check();
 	const size_t cap = 4096 + PAD_WORDS;
 	uint32_t *src = memalign(64, cap * 4);
 	uint32_t *got = memalign(64, cap * 4);

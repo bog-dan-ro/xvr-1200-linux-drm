@@ -122,6 +122,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../../wildcat_bar_guard.h"
+
 /*
  * Two levels: this probe is built by `make probe-deploy` in
  * /root/wildcat/tests/probe/, where this resolves to the header that target just
@@ -390,6 +392,7 @@ static unsigned next_pow2(unsigned v)
 
 static int read_samples(struct sample *s, unsigned n)
 {
+	wc_bar_check();
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = next_pow2(W);
 	size_t map_size = (size_t)stride * H * 4;

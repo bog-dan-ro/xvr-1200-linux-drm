@@ -53,6 +53,8 @@
 #include <GL/glx.h>
 #include <X11/Xlib.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #define W 1280
 #define H 1024
 
@@ -168,6 +170,7 @@ static unsigned next_pow2(unsigned v)
 /* Double-read: the first BAR0 access after a draw can be a stale cache line. */
 static int sample(unsigned x, unsigned y, uint8_t *r, uint8_t *g, uint8_t *b)
 {
+	wc_bar_check();
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = next_pow2(W);
 	size_t map_size = (size_t)stride * H * 4;

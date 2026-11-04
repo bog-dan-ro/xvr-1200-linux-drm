@@ -22,6 +22,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../wildcat_bar_guard.h"
+
 #include "../wildcat_drm.h"
 
 #define VENDOR_MAX_WORDS 0x17f3cu
@@ -63,6 +65,7 @@ static uint32_t next_pow2(uint32_t value)
 
 static void cache_flush(void)
 {
+	wc_bar_check();
 	volatile unsigned long sum = 0;
 	size_t i;
 

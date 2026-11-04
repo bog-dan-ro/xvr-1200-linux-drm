@@ -41,6 +41,8 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../../wildcat_bar_guard.h"
+
 #include "../../wildcat_drm.h"
 
 #define W 1280
@@ -240,6 +242,7 @@ static void undo_modeset(void)
 /* The whole scanout out of BAR0, as R,G,B bytes per pixel. */
 static uint8_t *read_aperture(void)
 {
+	wc_bar_check();
 	const char *path = "/sys/class/drm/card0/device/resource0";
 	unsigned stride = 2048;		/* next power of two of 1280 */
 	size_t map_size = (size_t)stride * H * 4;

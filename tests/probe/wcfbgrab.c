@@ -10,9 +10,9 @@
  *
  * The 32bpp IMAGE planes live at the start of BAR0 and are plain linear
  * XRGB8888 at the hardware stride, so reading them needs no engine operation at
- * all: mmap the aperture and copy.  That also means this is safe to run from a
- * second shell while a GL client is drawing -- it cannot wedge anything, and the
- * worst case is a torn sample.
+ * all: mmap the aperture and copy. A healthy GL client can cause a torn sample.
+ * The RAM-only health guard refuses a wedge/recovery and checks every row;
+ * never run a recovery experiment concurrently with a BAR-reading tool.
  *
  *   wcfbgrab [out.ppm] [WxH] [image]
  *     image 0 = IMAGE0 (BAR0 + 0), image 1 = IMAGE1 (BAR0 + next_pow2(W)*H*4).
@@ -34,6 +34,8 @@
 #include <unistd.h>
 
 #include <sys/mman.h>
+
+#include "../../wildcat_bar_guard.h"
 
 #define RES0 "/sys/bus/pci/devices/0003:00:02.0/resource0"
 
@@ -95,6 +97,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	for (y = 0; y < h; y++) {
+		wc_bar_check();
 		const volatile uint32_t *src = (const volatile uint32_t *)
 			(px + base + (size_t)y * stride_px * 4);
 		uint32_t pixel;
