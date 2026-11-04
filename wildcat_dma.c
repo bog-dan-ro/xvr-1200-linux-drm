@@ -10098,11 +10098,16 @@ void wc_dma_lifecycle_probe(struct wildcat_device *wc)
 	    wc->width < 256 || wc->height < 64 ||
 	    param_warmup_fences > 1024 || param_warmup_delay_us > 1000000)
 		return;
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		goto out;
 	start = ktime_get();
 	seed = (u32)ktime_to_ns(start) & 0x00ffffff;
 	for (i = 0; i < param_warmup_fences; i++)
-		if (wc_dma_submit_sync(wc, wc->dmabuf_bus, 4, WC_TBUS_NULL, 0))
-			return;
+		if (__wc_dma_run_locked(wc, wc->dmabuf_bus, 4, WC_TBUS_NULL, 0))
+			goto out;
 	if (param_warmup_delay_us)
 		usleep_range(param_warmup_delay_us, param_warmup_delay_us + 100);
 	for (i = 0; i < 12; i++) {
@@ -10113,12 +10118,12 @@ void wc_dma_lifecycle_probe(struct wildcat_device *wc)
 		 * the pattern on every load so an old frame cannot pass. */
 		off = wc->img0 + ((y + 2) * wc->stride_px + 2) * 4;
 		if (off + 4 > wc->cpu_vram_bytes || wc_engine_is_wedged(wc))
-			return;
+			goto out;
 		want = seed ^ (0x000101 * (i + 1));
 		len = wc_build_image_write(wc->dmabuf, 0, y, 4, 4, NULL, want);
-		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
 		if (ret || wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
-			return;
+			goto out;
 		/* Prime the row and discard the first pixel read, as wcfbgrab. */
 		readl(wc->fb + off - 8);
 		readl(wc->fb + off);
@@ -10130,6 +10135,8 @@ void wc_dma_lifecycle_probe(struct wildcat_device *wc)
 			 ktime_us_delta(ktime_get(), start), got, want,
 			 (got & 0x00ffffff) == want ? "LAND" : "MISS");
 	}
+out:
+	wc_dma_unlock(wc);
 }
 
 void wc_dma_warmup(struct wildcat_device *wc)

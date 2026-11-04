@@ -47,11 +47,8 @@ static inline void wc_bar_check(void)
 
 static inline int wc_bar_ioctl_result(int ret)
 {
-	int saved_errno = errno;
-
-	if (ret && (saved_errno == EIO || saved_errno == ETIMEDOUT))
+	if (ret && (errno == EIO || errno == ETIMEDOUT))
 		wc_bar_stop("engine ioctl reported device loss or timeout");
-	errno = saved_errno;
 	return ret;
 }
 
