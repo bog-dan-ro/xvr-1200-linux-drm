@@ -20,6 +20,7 @@
  * -r resizes to a second size for the middle third, then returns. A size
  * larger than the CRTC exercises failed target replacement and recovery.
  * WCWL_RESIZE_EVERY=N repeats the -r transition every N frames for a soak.
+ * WCWL_FULLSCREEN_EVERY=N alternates fullscreen/windowed every N frames.
  * WCWL_TEXTURE_CHURN=1 also checks that deleted native textures are reclaimed
  * before context exit (requires readable debugfs wildcat_state).
  * WCWL_COMPLEX_DRAW=1 opts into a textured, blended, depth-tested draw on
@@ -246,6 +247,9 @@ int main(int argc, char **argv)
    unsigned frame_pause_us = pause_env ? (unsigned)strtoul(pause_env, NULL, 10) : 0;
    const char *resize_env = getenv("WCWL_RESIZE_EVERY");
    unsigned resize_every = resize_env ? (unsigned)strtoul(resize_env, NULL, 10) : 0;
+   const char *fullscreen_env = getenv("WCWL_FULLSCREEN_EVERY");
+   unsigned fullscreen_every = fullscreen_env ?
+      (unsigned)strtoul(fullscreen_env, NULL, 10) : 0;
    const char *quads_env = getenv("WCWL_COMPLEX_QUADS");
    int complex_quads = quads_env ? atoi(quads_env) : 192;
    int complex_texture = !getenv("WCWL_COMPLEX_TEXTURE") ||
@@ -470,6 +474,16 @@ int main(int argc, char **argv)
          win_h = alternate ? resize_h : original_h;
          wl_egl_window_resize(egl_window, win_w, win_h, 0, 0);
          fprintf(stderr, "RESIZE: frame %d to %dx%d\n", i, win_w, win_h);
+      }
+      if (fullscreen_every && i > 0 && (unsigned)i % fullscreen_every == 0) {
+         int fullscreen = ((unsigned)i / fullscreen_every) & 1;
+         if (fullscreen)
+            xdg_toplevel_set_fullscreen(toplevel, NULL);
+         else
+            xdg_toplevel_unset_fullscreen(toplevel);
+         wl_surface_commit(surface);
+         wl_display_roundtrip(display);
+         fprintf(stderr, "FULLSCREEN: frame %d enabled %d\n", i, fullscreen);
       }
       /* An asymmetric colour per frame, so a screenshot cannot be mistaken for
        * a still one, and a flat clear is enough to exercise the whole path. */
