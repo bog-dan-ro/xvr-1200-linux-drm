@@ -1900,9 +1900,14 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    validation->expected_vertex_mode !=
 		    (vertex_mode & ~0x00100000u))
 			return -EINVAL;
+		/* A new fragment frame may reload the fog ramp without changing
+		 * the already validated vertex mode. Its required mode is then
+		 * zero; the emitter may still repeat that identical fog mode. */
 		if ((vertex_mode & WC_TC_VERTEX_MODE_FOG) &&
 		    validation->expected_vertex_mode !=
-		    (vertex_mode & ~0x00100000u))
+		    (vertex_mode & ~0x00100000u) &&
+		    !(validation->fog &&
+		      validation->vertex_mode == vertex_mode))
 			return -EINVAL;
 		/*
 		 * ABI 1.31.  Fog in the vertex mode is legal ONLY as part of a

@@ -425,6 +425,9 @@ static int build_draw(int textured)
 		wc3c_emit_texture_state(&stream, &tex, &frag);
 	}
 	wc3c_emit_fragment_state(&stream, &frag);
+	/* Reloading a fog frame repeats its unchanged vertex mode. The
+	 * validator must retain the already-proved fog state for that packet. */
+	wc3c_emit_fragment_state(&stream, &frag);
 	if (textured)
 		wc3c_emit_triangles_layout(&stream, textured_vertices, 6, 2, 0,
 					   WC3C_EXEC_FUNCTION);
