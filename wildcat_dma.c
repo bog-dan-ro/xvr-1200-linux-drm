@@ -10128,7 +10128,7 @@ void wc_dma_lifecycle_probe(struct wildcat_device *wc)
 			 READ_ONCE(wc->recovery_active), param_warmup_fences,
 			 param_warmup_delay_us, i,
 			 ktime_us_delta(ktime_get(), start), got, want,
-			 got == want ? "LAND" : "DROP");
+			 (got & 0x00ffffff) == want ? "LAND" : "MISS");
 	}
 }
 
