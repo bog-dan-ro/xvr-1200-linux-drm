@@ -865,6 +865,23 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 			readl(wc->regs + WC_DMA_CTRL),
 			readl(wc->regs + WC_DMA_CURCB),
 			readl(wc->regs + WC_DMA_NEXTCB), (u32)head_bus);
+		/* RAM only: a synchronous flush/read's second CB is not a ring
+		 * restart. Preserve the operation that stalled without requiring
+		 * a dangerous post-wedge register dump. */
+		if (head_bus == wc->cb_bus) {
+			const __le32 *cb = wc->cb;
+
+			dma_rmb();
+			drm_err(&wc->drm,
+				"  sync CB0 src %08x count/flags %08x tbus %08x link %08x; CB1 src %08x count/flags %08x tbus %08x link %08x; ring %08x\n",
+				le32_to_cpu(cb[1]), le32_to_cpu(cb[2]),
+				le32_to_cpu(cb[6]), le32_to_cpu(cb[7]),
+				le32_to_cpu(cb[WC_CB_WORDS + 1]),
+				le32_to_cpu(cb[WC_CB_WORDS + 2]),
+				le32_to_cpu(cb[WC_CB_WORDS + 6]),
+				le32_to_cpu(cb[WC_CB_WORDS + 7]),
+				(u32)wc->cbring_bus);
+		}
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		ret = -ETIMEDOUT;
 		wc_engine_wedge(wc, where);
