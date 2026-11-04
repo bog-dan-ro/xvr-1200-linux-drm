@@ -146,6 +146,11 @@ done:
 			 "failed; wedge remains latched", ret);
 	drm_modeset_unlock_all(&wc->drm);
 	WRITE_ONCE(wc->recovery_active, false);
+	if (!ret) {
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		wc_intr_rearm(wc);
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	}
 	WRITE_ONCE(wc->recovery_task, NULL);
 	wake_up_all(&wc->submit_wq);
 	wake_up_all(&wc->ring_wq);

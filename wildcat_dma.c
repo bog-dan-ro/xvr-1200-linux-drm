@@ -27,6 +27,11 @@ u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 {
 	u32 sources = WC_INTR_DMA_GROUP;
 
+	/* Display recovery temporarily selects individual Cougars. Keep only
+	 * DMA completions until the resting routing has been restored. */
+	if (READ_ONCE(wc->recovery_active))
+		return WC_INTR_EN(sources);
+
 	/* swap_vrt_armed is our OWN demand for VRT: an asynchronous swap is
 	 * holding the ring until the blanking interval.  vblank_polling is the
 	 * opposite arrangement -- the precise poll deliberately masks the source
@@ -9771,6 +9776,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 	s64 cpu_us, dma_us;
 	s64 cpu_conv_ns = 0, cpu_io_ns = 0, dma_conv_ns = 0, dma_xfer_ns = 0;
 	u32 *src;
+	int ret;
 
 	if (!wc->truecolor || !wc->dma_ok || !wc->stride_px || iter < 1)
 		return;
@@ -9781,6 +9787,13 @@ void wc_dma_bench(struct wildcat_device *wc)
 		return;
 	for (i = 0; i < w * h; i++)
 		src[i] = 0x00204060 + i * 7;
+
+	/* fbcon already runs: own shared buffers across construction and DMA. */
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
+		goto out;
 
 	/*
 	 * CPU path: R/B swap -> linebuf -> memcpy_toio per row.
@@ -9793,7 +9806,9 @@ void wc_dma_bench(struct wildcat_device *wc)
 	 * hundreds of microseconds.
 	 */
 	t0 = ktime_get();
-	for (k = 0; k < iter; k++)
+	for (k = 0; k < iter; k++) {
+		if (wc_engine_is_wedged(wc))
+			goto out;
 		for (y = 0; y < h; y++) {
 			const u32 *s = src + (size_t)y * w;
 			size_t off = wc->img0 + (size_t)y * dst_pitch;
@@ -9807,6 +9822,8 @@ void wc_dma_bench(struct wildcat_device *wc)
 			memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
 			cpu_io_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 		}
+		cond_resched();
+	}
 	cpu_us = ktime_us_delta(ktime_get(), t0) / iter;
 	cpu_conv_ns /= iter;
 	cpu_io_ns /= iter;
@@ -9834,15 +9851,21 @@ void wc_dma_bench(struct wildcat_device *wc)
 			dma_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 
 			t1 = ktime_get();
-			wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4,
-					   WC_TBUS_FIFO, 0);
+			ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, i * 4,
+					 WC_TBUS_FIFO, 0);
 			dma_xfer_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
+			if (ret) {
+				drm_err(&wc->drm,
+					"dmabench stopped: frame %u strip %u ret %d\n",
+					k, ry, ret);
+				goto out;
+			}
+			cond_resched();
 		}
 	dma_us = ktime_us_delta(ktime_get(), t0) / iter;
 	dma_conv_ns /= iter;
 	dma_xfer_ns /= iter;
 
-	vfree(src);
 	drm_info(&wc->drm,
 		 "dmabench full-frame %ux%u (%d iters): CPU %lld us, DMA %lld us -> %s %lld%%\n",
 		 w, h, iter, cpu_us, dma_us,
@@ -9857,6 +9880,9 @@ void wc_dma_bench(struct wildcat_device *wc)
 		 dma_conv_ns / 1000, dma_conv_ns / 10 / max_t(s64, dma_us, 1),
 		 dma_xfer_ns / 1000, dma_xfer_ns / 10 / max_t(s64, dma_us, 1),
 		 dma_conv_ns / max_t(s64, (s64)w * h, 1));
+out:
+	wc_dma_unlock(wc);
+	vfree(src);
 }
 
 /* dmatest=1: the vendor's own no-op DMA — 4 bytes from a zeroed host page to
@@ -10147,14 +10173,19 @@ void wc_dma_warmup(struct wildcat_device *wc)
 	if (!wc->truecolor || !wc->stride_px || wc->height < 64)
 		return;
 	wc_dma_lifecycle_probe(wc);
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
 	y = wc->height - 40;
 	for (i = 0; i < 6; i++) {
-		if (!wc_rop_wait(wc->regs))
-			return;
+		if (wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
+			break;
 		len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
-		wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
+		if (__wc_dma_run_locked(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0))
+			break;
 		wc_rop_wait(wc->regs);
 	}
+	wc_dma_unlock(wc);
 }
 
 
