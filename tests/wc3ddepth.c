@@ -400,6 +400,27 @@ static int finish_draw(uint64_t draw_sequence)
 	return wait_sequence(submit.out_sequence, DRM_WILDCAT_WAIT_RENDER);
 }
 
+static int resolve_clear_for_bar(void)
+{
+	uint32_t pixel;
+	struct drm_wildcat_readback readback = {
+		.size = sizeof(readback),
+		.x = W / 2,
+		.y = H / 2,
+		.width = 1,
+		.height = 1,
+		.stride = sizeof(pixel),
+		.data = (uintptr_t)&pixel,
+		.data_size = sizeof(pixel),
+	};
+
+	/* FINISH retires commands, but raw BAR reads do not resolve fast-clear
+	 * tags. READBACK materializes both planes before the independent BAR
+	 * oracle checks the unchanged colour and native depth encoding.
+	 */
+	return drmIoctl(fd, DRM_IOCTL_WILDCAT_READBACK, &readback);
+}
+
 static int validator_negative(void)
 {
 	struct drm_wildcat_submit submit;
@@ -546,6 +567,8 @@ static int run_clear_gate(void)
 	if (finish_draw(sequence))
 		goto failed;
 
+	if (resolve_clear_for_bar())
+		goto failed;
 	read_rgb(W / 2, H / 2, &red, &green, &blue);
 	printf("  color after depth-only clear = %02x/%02x/%02x\n",
 	       red, green, blue);
@@ -558,7 +581,7 @@ static int run_clear_gate(void)
 
 failed:
 	fprintf(stderr,
-		"CLEAR/FINISH failed (%s): sync and REBOOT before another engine operation\n",
+		"CLEAR/FINISH/READBACK failed (%s): sync and REBOOT before another engine operation\n",
 		strerror(errno));
 	return errno == EINVAL || errno == EOPNOTSUPP ? 3 : 2;
 }
