@@ -10089,7 +10089,7 @@ MODULE_PARM_DESC(warmup_delay_us, "Lab only: delay before the warmup probe (0..1
 
 void wc_dma_lifecycle_probe(struct wildcat_device *wc)
 {
-	u32 len, got, off, want;
+	u32 len, got, off, want, seed;
 	unsigned int i;
 	ktime_t start;
 	int ret;
@@ -10099,23 +10099,28 @@ void wc_dma_lifecycle_probe(struct wildcat_device *wc)
 	    param_warmup_fences > 1024 || param_warmup_delay_us > 1000000)
 		return;
 	start = ktime_get();
+	seed = (u32)ktime_to_ns(start) & 0x00ffffff;
 	for (i = 0; i < param_warmup_fences; i++)
 		if (wc_dma_submit_sync(wc, wc->dmabuf_bus, 4, WC_TBUS_NULL, 0))
 			return;
 	if (param_warmup_delay_us)
 		usleep_range(param_warmup_delay_us, param_warmup_delay_us + 100);
 	for (i = 0; i < 12; i++) {
-		off = wc->img0 + ((wc->height - 32) * wc->stride_px +
-				 i * 16 + 2) * 4;
+		u32 y = wc->height - 64 + i * 4;
+
+		/* Use fresh rows: a previous aperture read can prefetch a later
+		 * rectangle in the same row before the engine writes it. Change
+		 * the pattern on every load so an old frame cannot pass. */
+		off = wc->img0 + ((y + 2) * wc->stride_px + 2) * 4;
 		if (off + 4 > wc->cpu_vram_bytes || wc_engine_is_wedged(wc))
 			return;
-		want = 0x00300080 | (i << 8) | i;
-		len = wc_build_image_write(wc->dmabuf, i * 16,
-				wc->height - 34, 4, 4, NULL, want);
+		want = seed ^ (0x000101 * (i + 1));
+		len = wc_build_image_write(wc->dmabuf, 0, y, 4, 4, NULL, want);
 		ret = wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
 		if (ret || wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
 			return;
-		/* Discard the prefetched first word, as in the BAR0 oracles. */
+		/* Prime the row and discard the first pixel read, as wcfbgrab. */
+		readl(wc->fb + off - 8);
 		readl(wc->fb + off);
 		got = readl(wc->fb + off);
 		drm_info(&wc->drm,
