@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
+#include <linux/iopoll.h>
 
 /* ===================== M10b: Tomcat microcode upload =======================
  *
@@ -78,6 +79,43 @@ module_param_named(point_table, param_point_table, bool, 0444);
 MODULE_PARM_DESC(point_table,
 	"Send vendor point constants (default 1); 0 is a lifecycle lab experiment");
 
+static bool param_ucode_idle;
+module_param_named(ucode_idle, param_ucode_idle, bool, 0444);
+MODULE_PARM_DESC(ucode_idle,
+	"Lab only: run the vendor four-rung idle handshake before instruction uploads");
+
+static int wc_ucode_idle(struct wildcat_device *wc)
+{
+	u32 value;
+	int ret = 0;
+
+	if (!param_ucode_idle)
+		return 0;
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = readl_poll_timeout(wc->regs + WC_DMA_CTRL, value,
+				!(value & WC_DMA_BUSY), 10, 100000);
+	if (!ret)
+		ret = readl_poll_timeout(wc->regs + WC_PY_GRFSTAT, value,
+			(value & WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY,
+			10, 100000);
+	if (!ret)
+		ret = readl_poll_timeout(wc->regs + WC_PY_GRFSTAT, value,
+					value & 0x8000, 10, 100000);
+	if (!ret)
+		ret = readl_poll_timeout(wc->regs + WC_TC_STAT, value,
+					value & WC_TC_STAT_IDLE, 10, 100000);
+out:
+	wc_dma_unlock(wc);
+	drm_info(&wc->drm, "ucode idle handshake: result %d\n", ret);
+	return ret;
+}
+
 /*
  * RHEL3 installs five primitive dispatch functions before the first execute
  * block.  Keep the reconstructed transaction opt-in until it passes the live
@@ -99,6 +137,9 @@ static int wc_ucode_send_segment(struct wildcat_device *wc, const u8 *code,
 	u32 i, n, len;
 	int ret;
 
+	ret = wc_ucode_idle(wc);
+	if (ret)
+		return ret;
 	while (units) {
 		n = min_t(u32, units, WC_UCODE_CHUNK_UNITS);
 		i = 0;
