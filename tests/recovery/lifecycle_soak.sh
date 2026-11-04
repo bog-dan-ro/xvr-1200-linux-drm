@@ -64,6 +64,18 @@ PY
 	timeout 120 /root/wildcat/wc2dupload > "$out/upload.after" 2>&1
 	;;
 wayland)
+	seconds=${WC_SOAK_SECONDS:-1800}
+	test "$seconds" -gt 0
+	bqs= client= bqs_launcher= client_launcher=
+	cleanup_wayland() {
+		for p in "$client" "$bqs"; do
+			[ -z "$p" ] || kill "$p" 2>/dev/null || true
+		done
+		for p in "$client_launcher" "$bqs_launcher"; do
+			[ -z "$p" ] || wait "$p" 2>/dev/null || true
+		done
+	}
+	trap cleanup_wayland EXIT
 	insmod "$ko" indirect_exec=1 target_switch_queued=1 zs_readback_explicit=1 nofbdev=1
 	export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=h13-soak
 	mkdir -p "$XDG_RUNTIME_DIR"
@@ -73,10 +85,11 @@ wayland)
 		/root/wildcat/bench/mesa-run.sh /root/src/B.QS/build/bqs \
 		--kms --size 1920x1080 --wayland-socket-name "$WAYLAND_DISPLAY" \
 		> "$out/bqs.log" 2>&1 </dev/null &
-	bqs=$!
+	bqs_launcher=$!
 	for ((i=0; i<80; i++)); do
+		bqs=$(pgrep -n -x bqs || true)
 		test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break
-		kill -0 "$bqs"
+		kill -0 "$bqs_launcher"
 		sleep 1
 	done
 	test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
@@ -88,23 +101,28 @@ wayland)
 		WCWL_FULLSCREEN_EVERY=240 WCWL_FRAME_PAUSE_US=0 \
 		/root/wildcat/wcwaylandgl -d -s 800x600 -r 1024x768 -f 1000000000 \
 		> "$out/client.log" 2>&1 &
-	client=$!
-	while kill -0 "$client" 2>/dev/null && (( SECONDS - start < 1800 )); do
+	client_launcher=$!
+	for ((i=0; i<60; i++)); do
+		client=$(pgrep -n -x wcwaylandgl || true)
+		test -n "$client" && break
+		kill -0 "$client_launcher"
+		sleep 0.1
+	done
+	test -n "$client"
+	while kill -0 "$client" 2>/dev/null && (( SECONDS - start < seconds )); do
 		if ! grep -q '^wedged 0' "$health"; then break; fi
 		sleep 5
 	done
 	elapsed=$((SECONDS-start))
 	cat "$health" > "$out/health.after"
-	kill "$client" 2>/dev/null || true
-	wait "$client" 2>/dev/null || true
-	kill "$bqs" 2>/dev/null || true
-	wait "$bqs" 2>/dev/null || true
+	cleanup_wayland
+	client= bqs= client_launcher= bqs_launcher=
 	printf 'elapsed %s seconds\n' "$elapsed" > "$out/summary"
 	grep -c '^RESIZE:' "$out/client.log" >> "$out/summary" || true
 	grep -c '^FULLSCREEN:' "$out/client.log" >> "$out/summary" || true
 	grep -q '^wedged 0' "$out/health.after"
 	cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.after"
-	test "$elapsed" -ge 1800
+	test "$elapsed" -ge "$seconds"
 	;;
 *) exit 2;;
 esac
