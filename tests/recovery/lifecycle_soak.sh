@@ -6,6 +6,11 @@ tag=${2:?tag}
 out=/root/wildcat/$tag
 health=/sys/kernel/debug/dri/0/wildcat_health
 ko=/root/wildcat/wildcat_kms.ko
+if [ "$arm" = sync ] && [ "${WC_FBDEV_MMAP_REPRO:-0}" != 1 ]; then
+	echo "REFUSED: raw fbdev mmap can hang shmem teardown on this kernel."
+	echo "Use WC_FBDEV_MMAP_REPRO=1 only to reproduce that recorded lab issue."
+	exit 2
+fi
 mkdir -p "$out"
 pkill -x Xorg || true
 while pgrep -x Xorg >/dev/null; do sleep 0.5; done
