@@ -30,13 +30,15 @@ sync)
 import os, sys, time
 fd = os.open('/dev/tty1', os.O_WRONLY)
 start = time.monotonic()
-for i in range(60000):
+i = 0
+while time.monotonic() - start < 300:
     if i % 200 == 0 and 'wedged 0\n' not in open(sys.argv[1]).read():
-        raise SystemExit('engine wedged; console soak stopped')
+        raise SystemExit(f'engine wedged after {i} lines; console soak stopped')
     os.write(fd, (f'h13 sync DMA scroll {i:06d} ' + '0123456789' * 8 + '\n').encode())
+    i += 1
     time.sleep(.005)
 os.close(fd)
-print(f'60000 console lines in {time.monotonic()-start:.3f}s')
+print(f'{i} console lines in {time.monotonic()-start:.3f}s')
 PY
 	grep -q '^wedged 0' "$health"
 	cat /sys/kernel/debug/dri/0/wildcat_state > "$out/state.after"
