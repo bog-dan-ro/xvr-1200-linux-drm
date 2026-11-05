@@ -5159,19 +5159,19 @@ static inline void wc3c_emit_material_state(struct wc3c_stream *s,
 	/* The BOTH-faces set (nibble 6, the ABI 1.44 block) loads front and
 	 * back alike; the two-sided form then overrides the BACK pairs with
 	 * the nibble-4 set (__TCSetCurrentInVertex's back ids). */
-	wc3c_put(s, WC_TC_MATERIAL_FRONT_AMBIENT);
+	wc3c_put(s, WC_TC_MATERIAL_BOTH_AMBIENT);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->ambient[i]);
-	wc3c_put(s, WC_TC_MATERIAL_FRONT_DIFFUSE);
+	wc3c_put(s, WC_TC_MATERIAL_BOTH_DIFFUSE);
 	for (i = 0; i < 4; i++)
 		wc3c_put_f(s, light->diffuse[i]);
-	wc3c_put(s, WC_TC_MATERIAL_FRONT_SPECULAR);
+	wc3c_put(s, WC_TC_MATERIAL_BOTH_SPECULAR);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->specular[i]);
-	wc3c_put(s, WC_TC_MATERIAL_FRONT_EMISSION);
+	wc3c_put(s, WC_TC_MATERIAL_BOTH_EMISSION);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->emission[i]);
-	wc3c_put(s, WC_TC_MATERIAL_FRONT_SHININESS);
+	wc3c_put(s, WC_TC_MATERIAL_BOTH_SHININESS);
 	wc3c_put_f(s, light->shininess);
 	if (light->two_sided) {
 		wc3c_put(s, WC_TC_MATERIAL_BACK_AMBIENT);

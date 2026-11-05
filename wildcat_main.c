@@ -4202,20 +4202,20 @@ ngon_count:
 		    wc_cmd_word(cmd, off + 1) != 0)
 			return -EINVAL;
 		if (n == 21) {
-			if (wc_cmd_word(cmd, off + 2) != WC_TC_MATERIAL_FRONT_AMBIENT ||
-			    wc_cmd_word(cmd, off + 6) != WC_TC_MATERIAL_FRONT_DIFFUSE ||
-			    wc_cmd_word(cmd, off + 11) != WC_TC_MATERIAL_FRONT_SPECULAR ||
-			    wc_cmd_word(cmd, off + 15) != WC_TC_MATERIAL_FRONT_EMISSION ||
-			    wc_cmd_word(cmd, off + 19) != WC_TC_MATERIAL_FRONT_SHININESS)
+			if (wc_cmd_word(cmd, off + 2) != WC_TC_MATERIAL_BOTH_AMBIENT ||
+			    wc_cmd_word(cmd, off + 6) != WC_TC_MATERIAL_BOTH_DIFFUSE ||
+			    wc_cmd_word(cmd, off + 11) != WC_TC_MATERIAL_BOTH_SPECULAR ||
+			    wc_cmd_word(cmd, off + 15) != WC_TC_MATERIAL_BOTH_EMISSION ||
+			    wc_cmd_word(cmd, off + 19) != WC_TC_MATERIAL_BOTH_SHININESS)
 				return -EINVAL;
 		} else if (n == 40) {
 			/* ABI 1.48 two-sided: the both-faces set then the BACK
 			 * overrides (__TCSetCurrentInVertex's nibble-4 ids). */
-			if (wc_cmd_word(cmd, off + 2) != WC_TC_MATERIAL_FRONT_AMBIENT ||
-			    wc_cmd_word(cmd, off + 6) != WC_TC_MATERIAL_FRONT_DIFFUSE ||
-			    wc_cmd_word(cmd, off + 11) != WC_TC_MATERIAL_FRONT_SPECULAR ||
-			    wc_cmd_word(cmd, off + 15) != WC_TC_MATERIAL_FRONT_EMISSION ||
-			    wc_cmd_word(cmd, off + 19) != WC_TC_MATERIAL_FRONT_SHININESS ||
+			if (wc_cmd_word(cmd, off + 2) != WC_TC_MATERIAL_BOTH_AMBIENT ||
+			    wc_cmd_word(cmd, off + 6) != WC_TC_MATERIAL_BOTH_DIFFUSE ||
+			    wc_cmd_word(cmd, off + 11) != WC_TC_MATERIAL_BOTH_SPECULAR ||
+			    wc_cmd_word(cmd, off + 15) != WC_TC_MATERIAL_BOTH_EMISSION ||
+			    wc_cmd_word(cmd, off + 19) != WC_TC_MATERIAL_BOTH_SHININESS ||
 			    wc_cmd_word(cmd, off + 21) != WC_TC_MATERIAL_BACK_AMBIENT ||
 			    wc_cmd_word(cmd, off + 25) != WC_TC_MATERIAL_BACK_DIFFUSE ||
 			    wc_cmd_word(cmd, off + 30) != WC_TC_MATERIAL_BACK_SPECULAR ||
