@@ -269,6 +269,7 @@ $(BAR_ORACLE): tests/check_wc_bar_guard.c wildcat_bar_guard.h
 
 test-host: oracle $(BAR_ORACLE)
 	./$(BAR_ORACLE)
+	python3 tests/check_geomprobe_guard.py
 
 test-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests'

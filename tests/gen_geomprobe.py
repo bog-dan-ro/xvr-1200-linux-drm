@@ -57,12 +57,32 @@ for (rx, ry) in rects:
     samples.append((x, y, pix(x, y, 1)))
 
 with open("geomprobe.py", "w") as f:
-    f.write("""#!/usr/bin/env python3
+    f.write(r"""#!/usr/bin/env python3
 # Scanout integrity check on the fb console: write pattern via /dev/fb0
 # (driver deferred-io flush path), read IMAGE0 back over BAR0, byte-compare.
-import mmap, os, struct, time
+import mmap, os, re, struct, time
 
 W, H, LL, ST = 1920, 1080, 1920*4, 8192
+bar_generation = None
+
+def bar_guard():
+    global bar_generation
+    # RAM only. This reports loss; it cannot exclude unrelated recovery
+    # between the check and a CPU load. Run without other engine clients.
+    try:
+        with open("/sys/kernel/debug/dri/0/wildcat_health") as health:
+            report = health.read()
+    except OSError:
+        raise SystemExit("cannot read wildcat_health; BAR left alone")
+    match = re.fullmatch(r"wedged ([01])\nrecovering ([01])\nrecovery_attempts ([0-9]+)\n", report)
+    if match is None:
+        raise SystemExit("invalid wildcat_health report; BAR left alone")
+    wedged, recovering, generation = map(int, match.groups())
+    if wedged or recovering:
+        raise SystemExit("engine wedged or recovering; BAR left alone")
+    if bar_generation is not None and generation != bar_generation:
+        raise SystemExit("device recovered during this test; BAR left alone")
+    bar_generation = generation
 
 def pix(x, y, phase):
     r = (x*13 + y*3 + phase*17) & 0xff
@@ -73,6 +93,7 @@ def pix(x, y, phase):
 rects = %r
 samples = %r
 
+bar_guard()
 fb = os.open("/dev/fb0", os.O_RDWR)
 frame = open("/root/wildcat/frame.bin", "rb").read()
 os.pwrite(fb, frame, 0)
@@ -84,10 +105,12 @@ for (rx, ry) in rects:
 time.sleep(2)
 os.close(fb)
 
+bar_guard()
 fd = os.open("/sys/bus/pci/devices/0003:00:02.0/resource0", os.O_RDONLY)
 m = mmap.mmap(fd, 0x2000000, mmap.MAP_SHARED, mmap.PROT_READ, offset=0)
 bad = 0
 for (x, y, p) in samples:
+    bar_guard()
     want = bytes(((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff, 0))
     got = m[y*ST + x*4 : y*ST + x*4 + 4]
     if got != want:
