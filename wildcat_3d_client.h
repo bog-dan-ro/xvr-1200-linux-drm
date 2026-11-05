@@ -289,9 +289,9 @@ static inline uint32_t wc3c_stencil_control(uint32_t func, uint32_t ref,
 	return (ref & 0xffu) | ((value_mask & 0xffu) << 8) |
 	       ((fail & 7u) << 16) | ((zfail & 7u) << 19) |
 	       ((zpass & 7u) << 22) | ((func & 7u) << 25) |
-	       ((fail & WC3C_STENCIL_WRAP) ? 0x10000000u : 0u) |
-	       ((zfail & WC3C_STENCIL_WRAP) ? 0x20000000u : 0u) |
-	       ((zpass & WC3C_STENCIL_WRAP) ? 0x40000000u : 0u);
+	       ((fail & WC3C_STENCIL_WRAP) ? WC_CG_STENCIL_WRAP_FAIL : 0u) |
+	       ((zfail & WC3C_STENCIL_WRAP) ? WC_CG_STENCIL_WRAP_ZFAIL : 0u) |
+	       ((zpass & WC3C_STENCIL_WRAP) ? WC_CG_STENCIL_WRAP_ZPASS : 0u);
 }
 
 /*
@@ -715,7 +715,7 @@ static inline int wc3c_polygon_has(const struct wc3c_cull_state *cull,
  */
 static inline uint32_t wc3c_polygon_term(uint32_t mode)
 {
-	return mode == WC3C_POLYGON_LINE ? 0x00800001u :
+	return mode == WC3C_POLYGON_LINE ? WC_TC_VERTEX_MODE_LINE :
 	       mode == WC3C_POLYGON_POINT ? WC_TC_VERTEX_MODE_POINT : WC_TC_VERTEX_MODE_FILL;
 }
 
@@ -734,12 +734,12 @@ static inline uint32_t wc3c_cull_control(const struct wc3c_cull_state *cull)
 	if (!cull || (!cull->enabled && !wc3c_polygon_two_sided(cull) &&
 		      !cull->two_sided_light))
 		return 0;
-	base = cull->front_ccw ? 0x408000f8u : 0xc00000f8u;
+	base = cull->front_ccw ? WC_TC_CULL_CCW : WC_TC_CULL_CW;
 	if (cull->two_sided_light)
-		base |= 0x200u;		/* ABI 1.48: two-sided lighting */
+		base |= WC_TC_CULL_TWO_SIDED_LIGHT;		/* ABI 1.48: two-sided lighting */
 	if (!cull->enabled)
-		return base | 0x100u;
-	return base | (cull->cull_front ? 0x4000u : 0x15000u);
+		return base | WC_TC_CULL_DISABLED;
+	return base | (cull->cull_front ? WC_TC_CULL_FRONT : WC_TC_CULL_BACK);
 }
 
 /* The three per-vertex triangle assembly functions, in stream order. */
@@ -900,11 +900,11 @@ static inline uint32_t wc3c_clip_output_function_units(
 	uint32_t units)
 {
 	if (units > 1u)
-		return raster && raster->flatshade ? 0x00000097u :
-						     0x00000096u;
+		return raster && raster->flatshade ? WC_TC_CLIP_OUTPUT_FN_TWO_UNITS_FLAT :
+						     WC_TC_CLIP_OUTPUT_FN_TWO_UNITS;
 	if (raster && raster->flatshade)
-		return textured ? 0x00000093u : 0x00000092u;
-	return textured ? 0x00000091u : 0x0000008fu;
+		return textured ? WC_TC_CLIP_OUTPUT_FN_TEXTURED_FLAT : WC_TC_CLIP_OUTPUT_FN_FLAT;
+	return textured ? WC_TC_CLIP_OUTPUT_FN_TEXTURED : WC_TC_CLIP_OUTPUT_FN;
 }
 
 static inline uint32_t wc3c_clip_output_function(
@@ -1310,9 +1310,9 @@ static inline uint32_t wc3c_tex_min_filter_bits(uint32_t code)
 static inline uint32_t wc3c_tex_lod_fixed(float lod)
 {
 	if (lod < -31.0f)
-		return 0xffff8400u;		/* sign-extended -31.0 */
+		return WC_CG_TEX_LOD_MIN;		/* sign-extended -31.0 */
 	if (lod > 31.0f)
-		return 0x7c00u;
+		return WC_CG_TEX_LOD_MAX;
 	return (uint32_t)(int32_t)(lod * 1024.0f + (lod < 0.0f ? -0.5f : 0.5f));
 }
 
@@ -1334,7 +1334,7 @@ static inline uint32_t wc3c_tex_lod_bias_bits(float bias)
 	if (bias < -15.9375f)
 		bias = -15.9375f;
 	sixteenths = (int)(bias * 16.0f);	/* C truncates toward zero */
-	return ((uint32_t)sixteenths & 0x1ffu) << 15;
+	return ((uint32_t)sixteenths & WC_CG_TEX_LOD_BIAS_MASK) << 15;
 }
 
 static inline uint32_t wc3c_tex_lod_clamp(float min_lod, float max_lod)
@@ -1433,9 +1433,9 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 			env_mode = WC3C_TEXENV_REPLACE;
 			break;
 		case WC3C_TEX_BASE_RGBA:
-			*combine = unit ? 0x80641200u : 0x80601000u;
-			*rgb_operand = 0x00183231u;
-			*alpha_operand = 0x00000081u;
+			*combine = unit ? WC_CG_TEXCTRL_DECAL1 : WC_CG_TEXCTRL_DECAL0;
+			*rgb_operand = WC_CG_TEXOP_ENV_DECAL;
+			*alpha_operand = WC_CG_TEXOP_SOURCE0;
 			return 1;
 		default:
 			return 0;
@@ -1451,20 +1451,20 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 		switch (base_format) {
 		case WC3C_TEX_BASE_RGB:
 		case WC3C_TEX_BASE_LUMINANCE:
-			*combine = unit ? 0x80001200u : 0x80001000u;
-			*rgb_operand = 0x00008281u;
-			*alpha_operand = 0x00000081u;
+			*combine = unit ? WC_CG_TEXCTRL_RGB1 : WC_CG_TEXCTRL_RGB0;
+			*rgb_operand = WC_CG_TEXOP_ADD;
+			*alpha_operand = WC_CG_TEXOP_SOURCE0;
 			return 1;
 		case WC3C_TEX_BASE_RGBA:
 		case WC3C_TEX_BASE_LUMINANCE_ALPHA:
-			*combine = unit ? 0x80025200u : 0x80021000u;
-			*rgb_operand = 0x00008281u;
-			*alpha_operand = 0x00000021u;
+			*combine = unit ? WC_CG_TEXCTRL_MODULATE1 : WC_CG_TEXCTRL_MODULATE0;
+			*rgb_operand = WC_CG_TEXOP_ADD;
+			*alpha_operand = WC_CG_TEXOP_MODULATE;
 			return 1;
 		case WC3C_TEX_BASE_INTENSITY:
-			*combine = unit ? 0x80025200u : 0x80021000u;
-			*rgb_operand = 0x00008281u;
-			*alpha_operand = 0x00008281u;
+			*combine = unit ? WC_CG_TEXCTRL_MODULATE1 : WC_CG_TEXCTRL_MODULATE0;
+			*rgb_operand = WC_CG_TEXOP_ADD;
+			*alpha_operand = WC_CG_TEXOP_ADD;
 			return 1;
 		case WC3C_TEX_BASE_ALPHA:
 			break;		/* identical to GL_MODULATE */
@@ -1487,20 +1487,20 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 		switch (base_format) {
 		case WC3C_TEX_BASE_RGB:
 		case WC3C_TEX_BASE_LUMINANCE:
-			*combine = unit ? 0x80081200u : 0x80081000u;
-			*rgb_operand = 0x00183221u;
-			*alpha_operand = 0x00000081u;
+			*combine = unit ? WC_CG_TEXCTRL_BLEND_RGB1 : WC_CG_TEXCTRL_BLEND_RGB0;
+			*rgb_operand = WC_CG_TEXOP_ENV_BLEND;
+			*alpha_operand = WC_CG_TEXOP_SOURCE0;
 			return 1;
 		case WC3C_TEX_BASE_RGBA:
 		case WC3C_TEX_BASE_LUMINANCE_ALPHA:
-			*combine = unit ? 0x800a5200u : 0x800a1000u;
-			*rgb_operand = 0x00183221u;
-			*alpha_operand = 0x00000021u;
+			*combine = unit ? WC_CG_TEXCTRL_BLEND_RGBA1 : WC_CG_TEXCTRL_BLEND_RGBA0;
+			*rgb_operand = WC_CG_TEXOP_ENV_BLEND;
+			*alpha_operand = WC_CG_TEXOP_MODULATE;
 			return 1;
 		case WC3C_TEX_BASE_INTENSITY:
-			*combine = unit ? 0x810a5200u : 0x810a1000u;
-			*rgb_operand = 0x00183221u;
-			*alpha_operand = 0x00183221u;
+			*combine = unit ? WC_CG_TEXCTRL_BLEND_INTENSITY1 : WC_CG_TEXCTRL_BLEND_INTENSITY0;
+			*rgb_operand = WC_CG_TEXOP_ENV_BLEND;
+			*alpha_operand = WC_CG_TEXOP_ENV_BLEND;
 			return 1;
 		case WC3C_TEX_BASE_ALPHA:
 			break;		/* identical to GL_MODULATE */
@@ -1511,29 +1511,29 @@ wc3c_tex_env_words_unit(uint32_t env_mode, uint32_t base_format, uint32_t unit,
 
 	switch (base_format) {
 	case WC3C_TEX_BASE_ALPHA:
-		*combine = unit ? 0x80024000u : 0x80020000u;
-		*rgb_operand = 0x00000081u;
+		*combine = unit ? WC_CG_TEXCTRL_ALPHA1 : WC_CG_TEXCTRL_ALPHA0;
+		*rgb_operand = WC_CG_TEXOP_SOURCE0;
 		*alpha_operand = env_mode == WC3C_TEXENV_REPLACE ?
-			0x00000082u : 0x00000021u;
+			WC_CG_TEXOP_SOURCE1 : WC_CG_TEXOP_MODULATE;
 		break;
 	case WC3C_TEX_BASE_RGB:
 	case WC3C_TEX_BASE_LUMINANCE:
-		*combine = unit ? 0x80001200u : 0x80001000u;
+		*combine = unit ? WC_CG_TEXCTRL_RGB1 : WC_CG_TEXCTRL_RGB0;
 		*rgb_operand = env_mode == WC3C_TEXENV_REPLACE ?
-			0x00000082u : 0x00000021u;
-		*alpha_operand = 0x00000081u;
+			WC_CG_TEXOP_SOURCE1 : WC_CG_TEXOP_MODULATE;
+		*alpha_operand = WC_CG_TEXOP_SOURCE0;
 		break;
 	case WC3C_TEX_BASE_RGBA:
 	case WC3C_TEX_BASE_LUMINANCE_ALPHA:
 	case WC3C_TEX_BASE_INTENSITY:
 		if (env_mode == WC3C_TEXENV_REPLACE) {
-			*combine = unit ? 0x80000129u : 0x80000108u;
-			*rgb_operand = 0x00000081u;
-			*alpha_operand = 0x00000081u;
+			*combine = unit ? WC_CG_TEXCTRL_REPLACE1 : WC_CG_TEXCTRL_REPLACE0;
+			*rgb_operand = WC_CG_TEXOP_SOURCE0;
+			*alpha_operand = WC_CG_TEXOP_SOURCE0;
 		} else {
-			*combine = unit ? 0x80025200u : 0x80021000u;
-			*rgb_operand = 0x00000021u;
-			*alpha_operand = 0x00000021u;
+			*combine = unit ? WC_CG_TEXCTRL_MODULATE1 : WC_CG_TEXCTRL_MODULATE0;
+			*rgb_operand = WC_CG_TEXOP_MODULATE;
+			*alpha_operand = WC_CG_TEXOP_MODULATE;
 		}
 		break;
 	default:
@@ -1555,45 +1555,45 @@ static inline int
 wc3c_tex_env_words_valid_unit(uint32_t combine, uint32_t rgb_operand,
 			      uint32_t alpha_operand, uint32_t unit)
 {
-	uint32_t alpha_only = unit ? 0x80024000u : 0x80020000u;
-	uint32_t rgb_only = unit ? 0x80001200u : 0x80001000u;
-	uint32_t modulate = unit ? 0x80025200u : 0x80021000u;
-	uint32_t replace = unit ? 0x80000129u : 0x80000108u;
+	uint32_t alpha_only = unit ? WC_CG_TEXCTRL_ALPHA1 : WC_CG_TEXCTRL_ALPHA0;
+	uint32_t rgb_only = unit ? WC_CG_TEXCTRL_RGB1 : WC_CG_TEXCTRL_RGB0;
+	uint32_t modulate = unit ? WC_CG_TEXCTRL_MODULATE1 : WC_CG_TEXCTRL_MODULATE0;
+	uint32_t replace = unit ? WC_CG_TEXCTRL_REPLACE1 : WC_CG_TEXCTRL_REPLACE0;
 	/* ABI 1.35, the GL_BLEND arms; GL_BLEND over GL_ALPHA is `alpha_only`
 	 * with the modulate operands and is already covered above. */
-	uint32_t blend_rgb = unit ? 0x80081200u : 0x80081000u;
-	uint32_t blend_rgba = unit ? 0x800a5200u : 0x800a1000u;
-	uint32_t blend_intensity = unit ? 0x810a5200u : 0x810a1000u;
+	uint32_t blend_rgb = unit ? WC_CG_TEXCTRL_BLEND_RGB1 : WC_CG_TEXCTRL_BLEND_RGB0;
+	uint32_t blend_rgba = unit ? WC_CG_TEXCTRL_BLEND_RGBA1 : WC_CG_TEXCTRL_BLEND_RGBA0;
+	uint32_t blend_intensity = unit ? WC_CG_TEXCTRL_BLEND_INTENSITY1 : WC_CG_TEXCTRL_BLEND_INTENSITY0;
 
 	/* ABI 1.68, the GL_ADD arms: GL_MODULATE's equations with the ADD
 	 * operand word 0x8281.  GL_ADD over GL_ALPHA is `alpha_only` with the
 	 * modulate operands, already covered. */
-	if (rgb_operand == 0x00008281u)
-		return (combine == rgb_only && alpha_operand == 0x00000081u) ||
+	if (rgb_operand == WC_CG_TEXOP_ADD)
+		return (combine == rgb_only && alpha_operand == WC_CG_TEXOP_SOURCE0) ||
 		       (combine == modulate &&
-			(alpha_operand == 0x00000021u ||
-			 alpha_operand == 0x00008281u));
+			(alpha_operand == WC_CG_TEXOP_MODULATE ||
+			 alpha_operand == WC_CG_TEXOP_ADD));
 
 	/* ABI 1.71, the GL_DECAL RGBA arm; over RGB it is GL_REPLACE's. */
-	if (rgb_operand == 0x00183231u)
-		return combine == (unit ? 0x80641200u : 0x80601000u) &&
-		       alpha_operand == 0x00000081u;
+	if (rgb_operand == WC_CG_TEXOP_ENV_DECAL)
+		return combine == (unit ? WC_CG_TEXCTRL_DECAL1 : WC_CG_TEXCTRL_DECAL0) &&
+		       alpha_operand == WC_CG_TEXOP_SOURCE0;
 
-	return (combine == alpha_only && rgb_operand == 0x00000081u &&
-		(alpha_operand == 0x00000021u ||
-		 alpha_operand == 0x00000082u)) ||
-	       (combine == rgb_only && alpha_operand == 0x00000081u &&
-		(rgb_operand == 0x00000021u || rgb_operand == 0x00000082u)) ||
-	       (combine == modulate && rgb_operand == 0x00000021u &&
-		alpha_operand == 0x00000021u) ||
-	       (combine == replace && rgb_operand == 0x00000081u &&
-		alpha_operand == 0x00000081u) ||
-	       (combine == blend_rgb && rgb_operand == 0x00183221u &&
-		alpha_operand == 0x00000081u) ||
-	       (combine == blend_rgba && rgb_operand == 0x00183221u &&
-		alpha_operand == 0x00000021u) ||
-	       (combine == blend_intensity && rgb_operand == 0x00183221u &&
-		alpha_operand == 0x00183221u);
+	return (combine == alpha_only && rgb_operand == WC_CG_TEXOP_SOURCE0 &&
+		(alpha_operand == WC_CG_TEXOP_MODULATE ||
+		 alpha_operand == WC_CG_TEXOP_SOURCE1)) ||
+	       (combine == rgb_only && alpha_operand == WC_CG_TEXOP_SOURCE0 &&
+		(rgb_operand == WC_CG_TEXOP_MODULATE || rgb_operand == WC_CG_TEXOP_SOURCE1)) ||
+	       (combine == modulate && rgb_operand == WC_CG_TEXOP_MODULATE &&
+		alpha_operand == WC_CG_TEXOP_MODULATE) ||
+	       (combine == replace && rgb_operand == WC_CG_TEXOP_SOURCE0 &&
+		alpha_operand == WC_CG_TEXOP_SOURCE0) ||
+	       (combine == blend_rgb && rgb_operand == WC_CG_TEXOP_ENV_BLEND &&
+		alpha_operand == WC_CG_TEXOP_SOURCE0) ||
+	       (combine == blend_rgba && rgb_operand == WC_CG_TEXOP_ENV_BLEND &&
+		alpha_operand == WC_CG_TEXOP_MODULATE) ||
+	       (combine == blend_intensity && rgb_operand == WC_CG_TEXOP_ENV_BLEND &&
+		alpha_operand == WC_CG_TEXOP_ENV_BLEND);
 }
 
 static inline int
@@ -1635,52 +1635,52 @@ static inline uint32_t wc3c_tex_combine_operand_word(uint32_t func,
 	switch (func) {
 	case WC3C_COMBINE_REPLACE:
 		if (scale == 1u)
-			return inv0 ? 0x00030081u : 0x00000081u;
+			return inv0 ? WC_CG_TEXOP_REPLACE_INV0 : WC_CG_TEXOP_SOURCE0;
 		if (scale == 2u)
-			return inv0 ? 0x000b0081u : 0x00080081u;
-		return inv0 ? 0x000c0081u : 0x00090081u;
+			return inv0 ? WC_CG_TEXOP_REPLACE_SCALE2_INV0 : WC_CG_TEXOP_REPLACE_SCALE2;
+		return inv0 ? WC_CG_TEXOP_REPLACE_SCALE4_INV0 : WC_CG_TEXOP_REPLACE_SCALE4;
 	case WC3C_COMBINE_MODULATE:
 		if (scale == 1u)
-			return (inv0 ? 0x00030021u : 0x00000021u) |
-			       (inv1 ? 0x00180000u : 0u);
-		base = scale == 2u ? (inv0 ? 0x00030021u : 0x00000021u) :
-				     (inv0 ? 0x00040021u : 0x00010021u);
-		return base | (inv1 ? 0x00200000u : 0x00080000u);
+			return (inv0 ? WC_CG_TEXOP_MODULATE_INV0 : WC_CG_TEXOP_MODULATE) |
+			       (inv1 ? WC_CG_TEXOP_MODULATE_INV1 : 0u);
+		base = scale == 2u ? (inv0 ? WC_CG_TEXOP_MODULATE_INV0 : WC_CG_TEXOP_MODULATE) :
+				     (inv0 ? WC_CG_TEXOP_MODULATE_SCALE4_INV0 : WC_CG_TEXOP_MODULATE_SCALE4);
+		return base | (inv1 ? WC_CG_TEXOP_MODULATE_SCALED_INV1 : WC_CG_TEXOP_MODULATE_SCALED);
 	case WC3C_COMBINE_ADD:
 	case WC3C_COMBINE_SUBTRACT: {
 		/* GL_SUBTRACT is GL_ADD's tree with 0x9281 for 0x8281. */
-		const uint32_t sub = func == WC3C_COMBINE_SUBTRACT ? 0x1000u : 0u;
+		const uint32_t sub = func == WC3C_COMBINE_SUBTRACT ? WC_CG_TEXOP_SUBTRACT_TERM : 0u;
 
 		if (scale > 2u) {
-			base = (inv0 ? 0x00048281u : 0x00018281u) | sub;
-			w = base | (inv1 ? 0x01000000u : 0x00400000u);
+			base = (inv0 ? WC_CG_TEXOP_ADD_SCALE4_INV0 : WC_CG_TEXOP_ADD_SCALE4) | sub;
+			w = base | (inv1 ? WC_CG_TEXOP_ADD_SCALE4_INV1 : WC_CG_TEXOP_ADD_SCALE4_TERM);
 		} else {
-			base = (inv0 ? 0x00038281u : 0x00008281u) | sub;
-			w = inv1 ? base | 0x00c00000u : base;
+			base = (inv0 ? WC_CG_TEXOP_ADD_INV0 : WC_CG_TEXOP_ADD) | sub;
+			w = inv1 ? base | WC_CG_TEXOP_ADD_INV1 : base;
 		}
-		return scale >= 2u ? w | 0x02080000u : w;
+		return scale >= 2u ? w | WC_CG_TEXOP_ADD_SCALED : w;
 	}
 	case WC3C_COMBINE_ADD_SIGNED:
-		w = !inv1 ? 0x00008281u : inv0 ? 0x00008291u : 0x00009281u;
-		w |= !inv0 ? 0x01410000u : inv1 ? 0x01050000u : 0x01440000u;
+		w = !inv1 ? WC_CG_TEXOP_ADD : inv0 ? WC_CG_TEXOP_SIGNED_INV01 : WC_CG_TEXOP_SIGNED_INV1;
+		w |= !inv0 ? WC_CG_TEXOP_SIGNED_TERM : inv1 ? WC_CG_TEXOP_SIGNED_INV01_TERM : WC_CG_TEXOP_SIGNED_INV0_TERM;
 		if (scale == 1u)
-			w |= 0x10000000u;
+			w |= WC_CG_TEXOP_SIGNED_SCALE1;
 		else if (scale == 4u)
-			w |= 0x02080000u;
+			w |= WC_CG_TEXOP_ADD_SCALED;
 		return w;
 	case WC3C_COMBINE_INTERPOLATE:
 		if (scale == 1u)
-			w = (inv0 ? 0x00033231u : 0x00003231u) |
-			    (inv1 ? 0x00c00000u : 0u);
+			w = (inv0 ? WC_CG_TEXOP_INTERPOLATE_INV0 : WC_CG_TEXOP_INTERPOLATE) |
+			    (inv1 ? WC_CG_TEXOP_ADD_INV1 : 0u);
 		else
-			w = (inv0 ? 0x00043231u : 0x00013231u) |
-			    (inv1 ? 0x01000000u : 0x00400000u);
+			w = (inv0 ? WC_CG_TEXOP_INTERPOLATE_SCALED_INV0 : WC_CG_TEXOP_INTERPOLATE_SCALED) |
+			    (inv1 ? WC_CG_TEXOP_ADD_SCALE4_INV1 : WC_CG_TEXOP_ADD_SCALE4_TERM);
 		if (scale > 2u)
-			return w | (inv2 ? 0x02200000u : 0x08080000u);
-		return w | (inv2 ? 0x00180000u : 0x06000000u);
+			return w | (inv2 ? WC_CG_TEXOP_INTERPOLATE_SCALE4_INV2 : WC_CG_TEXOP_INTERPOLATE_SCALE4);
+		return w | (inv2 ? WC_CG_TEXOP_MODULATE_INV1 : WC_CG_TEXOP_INTERPOLATE_TERM);
 	case WC3C_COMBINE_DOT3_RGB:
 	case WC3C_COMBINE_DOT3_RGBA:
-		return 0x302d0021u;
+		return WC_CG_TEXOP_DOT3;
 	default:
 		return 0;
 	}
@@ -1736,7 +1736,7 @@ static inline int wc3c_tex_combine_words(const struct wc3c_tex_combine *c,
 		if (c->alpha_operand[i] == WC3C_COMBINE_OP_ONE_MINUS_ALPHA)
 			alpha_inv |= 1u << i;
 	}
-	*combine = 0x80000000u | ctrl[0] | ctrl[1] << 9 | ctrl[2] << 18;
+	*combine = WC_CG_TEX_COMBINE_ENABLE | ctrl[0] | ctrl[1] << 9 | ctrl[2] << 18;
 	*rgb_word = wc3c_tex_combine_operand_word(c->rgb_func, c->rgb_scale,
 						  rgb_inv);
 	/* GL_DOT3_RGBA: the arm copies the RGB word into the alpha one and
@@ -1753,10 +1753,10 @@ static inline int wc3c_tex_combine_word_valid(uint32_t combine, uint32_t units)
 {
 	uint32_t i;
 
-	if ((combine & 0xf8000000u) != 0x80000000u)
+	if ((combine & WC_CG_TEX_COMBINE_HEADER_MASK) != WC_CG_TEX_COMBINE_ENABLE)
 		return 0;
 	for (i = 0; i < 3u; i++) {
-		const uint32_t ctrl = (combine >> (9u * i)) & 0x1ffu;
+		const uint32_t ctrl = (combine >> (9u * i)) & WC_CG_TEX_COMBINE_SOURCE_MASK;
 		const uint32_t rgb = ctrl & 0xfu, alpha = ctrl >> 5;
 
 		if (!wc3c_tex_combine_source_valid(rgb) ||
@@ -1812,15 +1812,15 @@ static inline uint32_t wc3c_tex_target_mode(uint32_t target)
 {
 	switch (target) {
 	case WC3C_TEX_TARGET_2D:
-		return 0x20001000u;
+		return WC_CG_TEX_TARGET_2D;
 	case WC3C_TEX_TARGET_3D:
-		return 0x20002000u;
+		return WC_CG_TEX_TARGET_3D;
 	case WC3C_TEX_TARGET_CUBE:
 		/* Cube faces occupy the vendor object's map slots 0..5.  The
 		 * target word carries base map 0 in bits [3:0] and last map 5 in
 		 * bits [7:4], as __CGValidateTexture writes after validating all
 		 * six faces.  Leaving this nibble zero exposes only +X. */
-		return 0x10001050u;
+		return WC_CG_TEX_TARGET_CUBE;
 	default:
 		return 0;
 	}
@@ -1910,7 +1910,7 @@ static inline uint32_t wc3c_tex_configuration(uint32_t width, uint32_t height,
 
 static inline int wc3c_tex_memory_format_valid(uint32_t memory_format)
 {
-	return !(memory_format & ~0x70000000u) &&
+	return !(memory_format & ~WC_CG_TEX_MEMORY_FORMAT_MASK) &&
 	       memory_format <= WC3C_TEX_MEMORY_I8;
 }
 
@@ -2141,9 +2141,9 @@ static inline void wc3c_put_vertex_modes(struct wc3c_stream *s, uint32_t base,
 	wc3c_put(s, WC_TC_LOAD_VERTEX_MODES);
 	wc3c_put(s, front);
 	wc3c_put(s, back);
-	wc3c_put(s, front & 0xff7fffffu);
-	wc3c_put(s, back & 0xff7fffffu);
-	wc3c_put(s, front & 0xff7ffffcu);
+	wc3c_put(s, front & ~(unsigned int)WC_TC_VERTEX_MODE_POINT);
+	wc3c_put(s, back & ~(unsigned int)WC_TC_VERTEX_MODE_POINT);
+	wc3c_put(s, front & ~(unsigned int)(WC_TC_VERTEX_MODE_LINE | WC_TC_VERTEX_MODE_FILL));
 	wc3c_end(s);
 }
 
@@ -2409,7 +2409,7 @@ static inline void wc3c_emit_line_raster_block(
 {
 	uint32_t mode;
 
-	mode = raster->line_smooth ? 0x80000000u :
+	mode = raster->line_smooth ? WC_CG_LINE_SMOOTH :
 		wc3c_line_integer(raster->line_width) - 1u;
 	if (raster->line_stipple &&
 	    (raster->line_stipple_pattern & 0xffffu) != 0xffffu) {
@@ -2419,7 +2419,7 @@ static inline void wc3c_emit_line_raster_block(
 			factor = 1u;
 		else if (factor > 255u)
 			factor = 255u;
-		mode |= (factor - 1u) * 0x2000u | 0x40000f00u;
+		mode |= (factor - 1u) * WC_CG_LINE_STIPPLE_FACTOR | WC_CG_LINE_STIPPLE;
 	}
 	wc3c_begin(s, WC3C_CMD_STATE_PRIM_RASTER);
 	wc3c_put(s, WC_CG_PACKET_HEADER(9));
@@ -2777,7 +2777,7 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 		return;
 	}
 
-	alpha_depth = depth_write ? 0x80000000 : 0;
+	alpha_depth = depth_write ? WC_CG_ADTST_DEPTH_WRITE : 0;
 	if (depth_test)
 		alpha_depth |= function << 16;
 	geometry_mode = WC_CG_GEOMETRY_MODE_BASE | (depth_test ? WC_CG_GEOMETRY_MODE_DEPTH_TEST : 0);
@@ -2866,7 +2866,7 @@ wc3c_fragment_needs_alpha(const struct wc3c_fragment_state *state)
 		       (state->alpha_test && state->alpha_func != 0 &&
 			state->alpha_func != 7) ||
 		       (state->destination_alpha && state->alpha_buffer &&
-			(state->color_write_mask & 0xff000000u)));
+			(state->color_write_mask & WC_RGBA8_A_MASK)));
 }
 
 static inline int wc3c_color_write_mask_valid(uint32_t mask)
@@ -3115,7 +3115,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	    (state->destination_alpha &&
 	     (!wc3c_color_write_mask_valid(state->color_write_mask) ||
 	      (!state->alpha_buffer &&
-	       (state->color_write_mask & 0xff000000u) != 0xff000000u)))) {
+	       (state->color_write_mask & WC_RGBA8_A_MASK) != WC_RGBA8_A_MASK)))) {
 		s->failed = 1;
 		return;
 	}
@@ -3189,7 +3189,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 * (st_atom_depth.c:87-92), so depth_write=1 with depth_test=0 never
 	 * arrives.
 	 */
-	alpha_depth = state->depth_write ? 0x80000000 : 0;
+	alpha_depth = state->depth_write ? WC_CG_ADTST_DEPTH_WRITE : 0;
 	if (state->depth_test)
 		alpha_depth |= state->depth_func << 16;
 	if (alpha_effective)
@@ -3216,7 +3216,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (state->separate_specular && state->texture) {
 		/* ABI 1.52: the Cougar and Tomcat halves of separate specular,
 		 * both shared registers, both OR'd the way fog's are. */
-		geometry_mode |= 0x00040000u;
+		geometry_mode |= WC_CG_GEOMETRY_MODE_SEPARATE_SPECULAR;
 		vertex_mode |= WC_TC_VERTEX_MODE_SEPARATE_SPECULAR;
 	}
 	if (state->fog) {
@@ -3334,7 +3334,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 		wc3c_put(s, state->color_write_mask);
 		wc3c_put(s, WC_CG_LOAD(0x64, CG_PLSCTRL));
 		/* The kernel replaces this abstract bit with target->color_mode | bit. */
-		wc3c_put(s, state->alpha_buffer ? 0 : 0x80000000u);
+		wc3c_put(s, state->alpha_buffer ? 0 : WC_CG_PLSCTRL_NO_ALPHA);
 	}
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
 	wc3c_put(s, geometry_mode);
@@ -3394,7 +3394,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);	/* vertex output function */
 	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
-	wc3c_put(s, state->texture ? 0x000000bfu : 0x000000bdu);
+	wc3c_put(s, state->texture ? WC_TC_VERTEX_OUTPUT_FN(1, 1) : WC_TC_VERTEX_OUTPUT_FN(0, 1));
 	wc3c_end(s);
 
 	/*
@@ -3608,7 +3608,7 @@ wc3c_emit_texture_state_units(
 	 */
 	target_mode = wc3c_tex_target_mode(tex->target) |
 		      wc3c_tex_min_filter_bits(tex->min_filter) |
-		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
+		      (tex->mag_filter == WC3C_TEXFILTER_LINEAR ? WC_CG_TEX_MAG_LINEAR : 0u) |
 		      ((tex->levels > 1u ? tex->levels - 1u : 0u) << 4) |
 		      wc3c_tex_lod_bias_bits(tex->lod_bias);
 	if (!wc3c_tex_unit_env_words(tex, 0, units, &combine, &rgb_operand,
@@ -3650,7 +3650,7 @@ wc3c_emit_texture_state_units(
 		levels1 = tex1->levels > 1u ? tex1->levels : 1u;
 		target_mode1 = wc3c_tex_target_mode(WC3C_TEX_TARGET_2D) |
 			wc3c_tex_min_filter_bits(tex1->min_filter) |
-			(tex1->mag_filter == WC3C_TEXFILTER_LINEAR ? 0x800u : 0u) |
+			(tex1->mag_filter == WC3C_TEXFILTER_LINEAR ? WC_CG_TEX_MAG_LINEAR : 0u) |
 			((levels1 - 1u) << 4) |
 			wc3c_tex_lod_bias_bits(tex1->lod_bias);
 	}
@@ -3672,9 +3672,9 @@ wc3c_emit_texture_state_units(
 		/* ABI 1.52: separate specular -- geometry mode bit 0x40000,
 		 * vertex mode bit 0x100000, and the clip-output row with the
 		 * specular term (__TC3ClipOutputFunctionsTable[5 | 2]). */
-		geometry_mode |= 0x00040000u;
+		geometry_mode |= WC_CG_GEOMETRY_MODE_SEPARATE_SPECULAR;
 		vertex_mode |= WC_TC_VERTEX_MODE_SEPARATE_SPECULAR;
-		clip_output = 0x00000094u;
+		clip_output = WC_TC_CLIP_OUTPUT_FN_SPECULAR;
 	}
 	/*
 	 * Register 166.  Unit 1's nibble is the same three tests shifted four
@@ -3687,7 +3687,7 @@ wc3c_emit_texture_state_units(
 	wrap = enabled ? wc3c_tex_repeat_mask(tex->target, tex->wrap_s,
 					     tex->wrap_t, tex->wrap_r) : 0;
 	if (tex1)
-		wrap |= 0x80000000u |
+		wrap |= WC_TC_WRAP_TWO_UNITS |
 			(wc3c_tex_repeat_mask(WC3C_TEX_TARGET_2D, tex1->wrap_s,
 					      tex1->wrap_t, tex1->wrap_r) << 4);
 
@@ -3743,12 +3743,12 @@ wc3c_emit_texture_state_units(
 		 * combine equation and leaves the other three words at their zero
 		 * initialisation, which is what tears the unit down.
 		 */
-		wc3c_put(s, 0x6d00000f);
+		wc3c_put(s, WC_CG_LOAD_TEX_STAGE(0, 0xf));
 		wc3c_put(s, combine);
 		wc3c_put(s, rgb_operand);
 		wc3c_put(s, alpha_operand);
 		wc3c_put(s, tex->env_color);
-		wc3c_put(s, 0x6d01000f);
+		wc3c_put(s, WC_CG_LOAD_TEX_STAGE(1, 0xf));
 		wc3c_put(s, combine1);
 		wc3c_put(s, rgb_operand1);
 		wc3c_put(s, alpha_operand1);
@@ -3764,7 +3764,7 @@ wc3c_emit_texture_state_units(
 		 * allocator has one address space), so each Cougar can serve
 		 * whichever image its unit names.
 		 */
-		wc3c_put(s, tex1 ? WC_CG_LOAD_ROUTING_COUGAR(0) : 0x5c000003u);
+		wc3c_put(s, tex1 ? WC_CG_LOAD_ROUTING_COUGAR(0) : WC_CG_SET_PIPELINE_LOAD_ROUTING(3));
 		wc3c_put(s, WC_CG_TEX_SAMPLER_GROUP);		/* 6 sampler registers */
 		wc3c_put(s, target_mode);		/* target + min/mag filter */
 		/* configuration: log2 extents + format + wrap.  See
@@ -3876,12 +3876,12 @@ wc3c_emit_texture_state_units(
 		wc3c_put(s, WC_CG_ENVELOPE_OPEN);
 		wc3c_put(s, WC_CG_WAIT);
 		wc3c_put(s, WC_CG_ROUTING_BROADCAST);
-		wc3c_put(s, 0x6d00000f);
+		wc3c_put(s, WC_CG_LOAD_TEX_STAGE(0, 0xf));
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
-		wc3c_put(s, 0x6d01000f);
+		wc3c_put(s, WC_CG_LOAD_TEX_STAGE(1, 0xf));
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
 		wc3c_put(s, 0x00000000);
@@ -3960,7 +3960,7 @@ wc3c_emit_texture_state_units(
 					rows = i + 1;
 			wc3c_put(s, hdr_matrix[unit]);
 			for (i = 0; i < 16; i++)
-				wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+				wc3c_put(s, (i % 5u) ? 0x00000000u : WC_F32_ONE);
 			if (rows) {
 				wc3c_put(s, unit ?
 					 WC_TC_LOAD_TEXGEN_PLANES_UNIT1(4u * rows) :
@@ -3997,7 +3997,7 @@ wc3c_emit_texture_state_units(
 			if (tex->texture_matrix_live)
 				wc3c_put_f(s, tex->texture_matrix[i]);
 			else
-				wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+				wc3c_put(s, (i % 5u) ? 0x00000000u : WC_F32_ONE);
 		}
 		if (rows) {
 			wc3c_put(s, WC_TC_LOAD_TEXGEN_PLANES(4u * rows));	/* registers 114..129 */
@@ -4022,7 +4022,7 @@ wc3c_emit_texture_state_units(
 		wc3c_begin(s, WC3C_CMD_STATE_TEXCOORD);
 		wc3c_put(s, WC_TC_LOAD_TEXTURE_MATRIX);
 		for (i = 0; i < 16; i++)
-			wc3c_put(s, (i % 5u) ? 0x00000000u : 0x3f800000u);
+			wc3c_put(s, (i % 5u) ? 0x00000000u : WC_F32_ONE);
 		wc3c_put(s, WC_TC_LOAD_TEXGEN_FUNCTIONS);
 		for (i = 0; i < 4; i++)
 			wc3c_put(s, WC_TC_TEXGEN_OFF);
@@ -4066,20 +4066,20 @@ wc3c_emit_texture_state_units(
 		 * section 9.16).  ABI 1.80: a live matrix without generation is
 		 * 0xa1.
 		 */
-		wc3c_put(s, tex1 ? 0x000000a6u :
+		wc3c_put(s, tex1 ? WC_TC_TEXCOORD_FN_TWO_UNITS :
 			 !enabled ? 0x00000000u :
 			 !tex->texgen_codes ?
-			 (tex->texture_matrix_live ? 0x000000a1u : 0x000000a0u) :
-			 tex->texture_matrix_live ? 0x000000a5u :
+			 (tex->texture_matrix_live ? WC_TC_TEXCOORD_FN_MATRIX : WC_TC_TEXCOORD_FN_PASSTHROUGH) :
+			 tex->texture_matrix_live ? WC_TC_TEXCOORD_FN_GENERAL :
 			 tex->texgen_codes == (WC3C_TEXGEN_OFF << 24 |
 					       WC3C_TEXGEN_OFF << 16 |
 					       WC3C_TEXGEN_SPHERE << 8 |
-					       WC3C_TEXGEN_SPHERE) ? 0x000000a4u :
+					       WC3C_TEXGEN_SPHERE) ? WC_TC_TEXCOORD_FN_SPHERE_MAP :
 			 tex->texgen_codes == (WC3C_TEXGEN_OFF << 24 |
 					       WC3C_TEXGEN_OFF << 16 |
 					       WC3C_TEXGEN_OBJECT << 8 |
-					       WC3C_TEXGEN_OBJECT) ? 0x000000a2u :
-			 0x000000a5u);
+					       WC3C_TEXGEN_OBJECT) ? WC_TC_TEXCOORD_FN_OBJECT_LINEAR :
+			 WC_TC_TEXCOORD_FN_GENERAL);
 		wc3c_end(s);
 	}
 
@@ -4281,13 +4281,13 @@ static inline void wc3c_emit_polygon_offset_state_units(
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
 	wc3c_put(s, WC_TC_LOAD_RASTER_OUTPUT_FUNCTIONS);
-	wc3c_put(s, routines ? 0x000000b9u : WC_TC_RASTER_OUTPUT_FN);
+	wc3c_put(s, routines ? WC_TC_RASTER_OUTPUT_FN_MSAA_OFFSET : WC_TC_RASTER_OUTPUT_FN);
 	wc3c_put(s, WC_TC_RASTER_OUTPUT_FN);
 	wc3c_end(s);
 
 	wc3c_begin(s, WC3C_CMD_STATE_RASTER);
 	wc3c_put(s, WC_TC_LOAD_CLIP_OUTPUT_FUNCTIONS);
-	wc3c_put(s, routines ? 0x0000009bu : base);
+	wc3c_put(s, routines ? WC_TC_CLIP_OUTPUT_FN_OFFSET : base);
 	wc3c_put(s, base);
 	wc3c_end(s);
 }
@@ -4509,13 +4509,13 @@ static inline int wc3c_vertex_layout_normal(uint32_t texcoords, int rgba,
 	if (texcoords == 0) {
 		*floats = rgba ? WC3C_RGBA_N_FLOATS_PER_VERTEX :
 				 WC3C_N_FLOATS_PER_VERTEX;
-		*iva = rgba ? 0x70004c00u : 0x70003c00u;
+		*iva = rgba ? (WC_TC_IVA_RGBA_XYZ | WC_TC_IVA_NORMAL) : (WC_TC_IVA_XYZ | WC_TC_IVA_NORMAL);
 		return 1;
 	}
 	if (texcoords == 2) {
 		*floats = rgba ? WC3C_ST_RGBA_N_FLOATS_PER_VERTEX :
 				 WC3C_ST_N_FLOATS_PER_VERTEX;
-		*iva = rgba ? 0x70014c00u : 0x70013c00u;
+		*iva = rgba ? (WC_TC_IVA_ST_RGBA_XYZ | WC_TC_IVA_NORMAL) : (WC_TC_IVA_ST_XYZ | WC_TC_IVA_NORMAL);
 		return 1;
 	}
 	if (texcoords == 3) {
@@ -4523,7 +4523,7 @@ static inline int wc3c_vertex_layout_normal(uint32_t texcoords, int rgba,
 		 * XYZ3 -- the texcoord words routine 0x20 requires in the
 		 * vertex (dummies untextured, (s,t,0) for one 2D unit). */
 		*floats = rgba ? 13u : 12u;
-		*iva = rgba ? 0x7001cc00u : 0x7001bc00u;
+		*iva = rgba ? (WC_TC_IVA_STR_RGBA_XYZ | WC_TC_IVA_NORMAL) : (WC_TC_IVA_STR_XYZ | WC_TC_IVA_NORMAL);
 		return 1;
 	}
 	return 0;
@@ -4833,7 +4833,7 @@ static inline void wc3c_emit_attr_class_n(struct wc3c_stream *s,
 {
 	uint32_t exec_word = WC_TC_VERTEX_EXEC_WORD(exec_function);
 	uint32_t vertex_cmd = (exec_word & WC_TC_VERTEX_EXEC_KEEP_MASK) | WC_TC_VERTEX_EXEC_TEMPLATE | 1;
-	uint32_t color_cmd = rgba ? 0x30004004u : 0x30004003u;
+	uint32_t color_cmd = rgba ? WC_TC_ATTRIBUTE_RGBA : WC_TC_ATTRIBUTE_RGB;
 	uint32_t color_n = rgba ? 4u : 3u;
 	uint32_t normal_n = normals ? 3u : 0u;
 	uint32_t stride = 4u + color_n + normal_n + 3u;
@@ -4875,14 +4875,14 @@ static inline void wc3c_emit_attr_class_n(struct wc3c_stream *s,
 		uint32_t i;
 
 		if (normals) {
-			*w++ = 0x30001003;
+			*w++ = WC_TC_ATTRIBUTE_NORMAL;
 			for (i = 0; i < 3u; i++)
 				*w++ = wc3c_float_bits(p[4 + color_n + i]);
 		}
-		*w++ = 0x30002002;
+		*w++ = WC_TC_ATTRIBUTE_TEXCOORD0;
 		*w++ = wc3c_float_bits(p[0]);
 		*w++ = wc3c_float_bits(p[1]);
-		*w++ = 0x3000f002;
+		*w++ = WC_TC_ATTRIBUTE_TEXCOORD1;
 		*w++ = wc3c_float_bits(p[2]);
 		*w++ = wc3c_float_bits(p[3]);
 		*w++ = color_cmd;
@@ -5154,39 +5154,39 @@ static inline void wc3c_emit_material_state(struct wc3c_stream *s,
 	unsigned i;
 
 	wc3c_begin(s, WC3C_CMD_STATE_MATERIAL);
-	wc3c_put(s, 0x51000000u | light->color_material_mask);
+	wc3c_put(s, WC_TC_COLOR_MATERIAL | light->color_material_mask);
 	wc3c_put(s, 0);
 	/* The BOTH-faces set (nibble 6, the ABI 1.44 block) loads front and
 	 * back alike; the two-sided form then overrides the BACK pairs with
 	 * the nibble-4 set (__TCSetCurrentInVertex's back ids). */
-	wc3c_put(s, 0x30005603u);
+	wc3c_put(s, WC_TC_MATERIAL_FRONT_AMBIENT);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->ambient[i]);
-	wc3c_put(s, 0x30006604u);
+	wc3c_put(s, WC_TC_MATERIAL_FRONT_DIFFUSE);
 	for (i = 0; i < 4; i++)
 		wc3c_put_f(s, light->diffuse[i]);
-	wc3c_put(s, 0x30007603u);
+	wc3c_put(s, WC_TC_MATERIAL_FRONT_SPECULAR);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->specular[i]);
-	wc3c_put(s, 0x30008603u);
+	wc3c_put(s, WC_TC_MATERIAL_FRONT_EMISSION);
 	for (i = 0; i < 3; i++)
 		wc3c_put_f(s, light->emission[i]);
-	wc3c_put(s, 0x30009601u);
+	wc3c_put(s, WC_TC_MATERIAL_FRONT_SHININESS);
 	wc3c_put_f(s, light->shininess);
 	if (light->two_sided) {
-		wc3c_put(s, 0x30005403u);
+		wc3c_put(s, WC_TC_MATERIAL_BACK_AMBIENT);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, light->back_ambient[i]);
-		wc3c_put(s, 0x30006404u);
+		wc3c_put(s, WC_TC_MATERIAL_BACK_DIFFUSE);
 		for (i = 0; i < 4; i++)
 			wc3c_put_f(s, light->back_diffuse[i]);
-		wc3c_put(s, 0x30007403u);
+		wc3c_put(s, WC_TC_MATERIAL_BACK_SPECULAR);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, light->back_specular[i]);
-		wc3c_put(s, 0x30008403u);
+		wc3c_put(s, WC_TC_MATERIAL_BACK_EMISSION);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, light->back_emission[i]);
-		wc3c_put(s, 0x30009401u);
+		wc3c_put(s, WC_TC_MATERIAL_BACK_SHININESS);
 		wc3c_put_f(s, light->back_shininess);
 	}
 	wc3c_end(s);
@@ -5201,10 +5201,10 @@ static inline void wc3c_emit_light_stage(struct wc3c_stream *s, uint32_t units,
 	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
 	wc3c_put(s, WC_CG_WAIT);
 	wc3c_put(s, wc3c_route_word(units));
-	wc3c_put(s, 0x6d02000fu);
-	wc3c_put(s, separate_specular ? 0x80000600u : 0x00000600u);
-	wc3c_put(s, 0x00008281u);
-	wc3c_put(s, 0x00000081u);
+	wc3c_put(s, WC_CG_LOAD_TEX_STAGE(2, 0xf));
+	wc3c_put(s, separate_specular ? WC_CG_LIGHT_STAGE_SPECULAR : WC_CG_LIGHT_STAGE);
+	wc3c_put(s, WC_CG_TEXOP_ADD);
+	wc3c_put(s, WC_CG_TEXOP_SOURCE0);
 	wc3c_put(s, 0x00000000u);
 	wc3c_put(s, WC_CG_PACKET_HEADER(2));
 	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
@@ -5294,7 +5294,7 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->dir[i]);
 		/* w: 0 directional, -1.0 positional (ABI 1.48). */
-		wc3c_put(s, lt->positional ? 0xbf800000u : 0u);
+		wc3c_put(s, lt->positional ? WC_F32_NEG_ONE : 0u);
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->half[i]);
 		if (lt->spot)				/* spot exponent */
@@ -5306,7 +5306,7 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 		if (lt->spot)				/* cos cutoff */
 			wc3c_put_f(s, lt->spot_cutoff_cos);
 		else
-			wc3c_put(s, 0xc0000000u);	/* -2.0: no spot */
+			wc3c_put(s, WC_F32_NEG_TWO);	/* -2.0: no spot */
 		for (i = 0; i < 3; i++)
 			wc3c_put_f(s, lt->diffuse[i]);
 		wc3c_put(s, 0);				/* pad */
@@ -5317,7 +5317,7 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 			for (i = 0; i < 3; i++)
 				wc3c_put_f(s, lt->atten[i]);
 		} else {
-			wc3c_put(s, 0x3f800000u);	/* constant attenuation 1 */
+			wc3c_put(s, WC_F32_ONE);	/* constant attenuation 1 */
 			wc3c_put(s, 0);
 			wc3c_put(s, 0);
 		}
@@ -5365,7 +5365,7 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 	wc3c_put(s, (wrap_nibble & 0xf0u) | (light->count << 11) |
 		    (light->normalize ? 1u : 0u) |
 		    (light->local_viewer ? 4u : 0u) |
-		    (light->two_sided ? 0x100u : 0u));
+		    (light->two_sided ? WC_TC_LIGHT_TWO_SIDED : 0u));
 	wc3c_end(s);
 
 	/* Register 50: __TC3LightFunctionsTable[3] = 0x81, infinite lights;
@@ -5379,22 +5379,22 @@ static inline void wc3c_emit_lighting_state_fogged(struct wc3c_stream *s,
 	wc3c_put(s, WC_TC_LOAD_LIGHT_FUNCTION);
 	wc3c_put(s, light->texgen && light->texgen_function ?
 		    light->texgen_function :
-		    ((i & 2u) || light->local_viewer) ? 0x00000085u :
-		    (i & 1u) ? 0x00000083u : 0x00000081u);
+		    ((i & 2u) || light->local_viewer) ? WC_TC_LIGHT_FN_ATTENUATED :
+		    (i & 1u) ? WC_TC_LIGHT_FN_POSITIONAL : WC_TC_LIGHT_FN_DIRECTIONAL);
 	wc3c_end(s);
 
 	/* Register 45: lit is 0xbd, textured lit 0xbf (the vertex-output rule,
 	 * docs/09-geometry-engine.md section 9.10, lit term). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, WC_TC_LOAD_VERTEX_OUTPUT_FUNCTION);
-	wc3c_put(s, textured ? 0x000000bfu : 0x000000bdu);
+	wc3c_put(s, textured ? WC_TC_VERTEX_OUTPUT_FN(1, 1) : WC_TC_VERTEX_OUTPUT_FN(0, 1));
 	wc3c_end(s);
 
 	/* Register 58: __TC3VertexFunctionTable[mask | 0x40], lit rows --
 	 * mask bit 0x04 is texture OR fog (ABI 1.74). */
 	wc3c_begin(s, WC3C_CMD_STATE_CLIPCULL);
 	wc3c_put(s, WC_TC_LOAD_EXEC_FUNCTION);
-	wc3c_put(s, (textured || fogged) ? 0x0000001du : 0x0000001cu);
+	wc3c_put(s, (textured || fogged) ? WC_TC_EXEC_LIT_CULL_TEX : WC_TC_EXEC_LIT_PACKED);
 	wc3c_end(s);
 
 	/* The material: __TCColorMaterial's control then the both-face

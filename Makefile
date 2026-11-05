@@ -114,7 +114,7 @@ clean:
 	$(RM) $(ORACLE_BIN) $(CLIENT_ORACLE) $(SCANOUT_ORACLE) $(MSAA_ORACLE) \
 		$(ACCUM_ORACLE) $(PLL_ORACLE) $(FASTCLR_ORACLE) $(ZSW_ORACLE) $(BAR_ORACLE)
 
-$(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h
+$(ORACLE_BIN): tests/wc3d_bootstrap_dump.c wildcat_3d_bootstrap.h wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
 $(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h \
@@ -124,20 +124,20 @@ $(CLIENT_ORACLE): tests/check_wc3d_client.c wildcat_3d_client.h \
 $(SCANOUT_ORACLE): tests/check_wc_scanout.c wildcat_scanout.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
-$(MSAA_ORACLE): tests/check_wc3d_msaa.c wildcat_3d_bootstrap.h
+$(MSAA_ORACLE): tests/check_wc3d_msaa.c wildcat_3d_bootstrap.h wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
-$(ACCUM_ORACLE): tests/check_wc3d_accum.c wildcat_3d_bootstrap.h
+$(ACCUM_ORACLE): tests/check_wc3d_accum.c wildcat_3d_bootstrap.h wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
 $(PLL_ORACLE): tests/check_wc_pll.c wildcat_pll.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
-$(FASTCLR_ORACLE): tests/check_wc3d_fastclear.c wildcat_3d_bootstrap.h
+$(FASTCLR_ORACLE): tests/check_wc3d_fastclear.c wildcat_3d_bootstrap.h wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
 $(ZSW_ORACLE): tests/check_wc3d_zs_write.c wildcat_zs_write.h \
-	      wildcat_3d_bootstrap.h
+	      wildcat_3d_bootstrap.h wildcat_cougar_regs.h
 	$(HOSTCC) $(HOSTCFLAGS) -I. -o $@ $<
 
 # The kernel-prefix oracle, client-emitter oracle, pure scanout-position oracle,

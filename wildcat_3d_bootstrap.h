@@ -9,7 +9,7 @@
  */
 #ifndef _WILDCAT_3D_BOOTSTRAP_H_
 #define _WILDCAT_3D_BOOTSTRAP_H_
-
+#include "wildcat_cougar_regs.h"
 #ifdef __KERNEL__
 #include <linux/types.h>
 typedef u8 wc3d_u8;
@@ -240,18 +240,18 @@ struct wc3d_writer {
  */
 static const wc3d_u32
 wc3d_ifb_init_orphan_state[WC3D_IFB_INIT_ORPHAN_WORDS] = {
-	0x00400001, 0x540101ff, 0x00400018, 0x617fffff,
+	WC_CG_PACKET_HEADER(1), WC_CG_SET_PIPELINE_ROUTING(0x0101ffu), WC_CG_PACKET_HEADER(24), WC_CG_LOAD_RANGE(0x61, CG_GCR, CG_FOGFACTOR),
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0xffffffff, 0x00000000,
 	0x00000000, 0xffffffff, 0x00008000, 0x00008000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0x00000000, 0xffffffff,
-	0xffff0000, 0xffffffff, 0x00000000, 0x00400012,
-	0x6301ffff, 0x00000000, 0xffffffff, 0x00000000,
+	0xffff0000, 0xffffffff, 0x00000000, WC_CG_PACKET_HEADER(18),
+	WC_CG_LOAD_RANGE(0x63, CG_TXTENV, CG_MSCTRL), 0x00000000, 0xffffffff, 0x00000000,
 	0x00000000, 0x7fff7fff, 0x03000000, 0x03000000,
 	0x80070700, 0x00000000, 0x00000000, 0x00000000,
 	0xffffffff, 0xffffffff, 0xffffffff, 0x00030000,
-	0xffffffff, 0x00000000, 0x00400010, 0x64083fff,
+	0xffffffff, 0x00000000, WC_CG_PACKET_HEADER(16), WC_CG_INIT_SYSTEM_GROUP,
 	0x00000000, 0x00000000, 0x00000000, 0x7fff7fff,
 	0x00000000, 0x7fff7fff, 0x00000000, 0x7fff7fff,
 	0x00030000, 0x02000104, 0x00000000, 0x00000000,
@@ -453,7 +453,7 @@ wc3d_plan_target(struct wc3d_target *target, wc3d_u32 width,
 	target->window_extent = (height - 1) << 16;
 	target->clip_enable = 1;
 	target->clip_high[0] = (width - 1) | ((height - 1) << 16);
-	target->plane_mask_control = 0x00030000;
+	target->plane_mask_control = WC_CG_MSKCTRL_TRUECOLOR;
 	target->route = WC3D_ROUTE_BOTH;
 	return wc3d_rebase_target(target, global_offset, vram_bytes);
 }
@@ -508,60 +508,60 @@ wc3d_plan_msaa_feature_store(struct wc3d_msaa_layout *layout,
  * aStateWords08[0x000..0x2bd] in kernel_3d_bootstrap_sparse_state.tsv.
  */
 static const wc3d_u32 wc3d_system_state[WC3D_SYSTEM_WORDS] = {
-	[0x000] = 0x617fffff,
-	[0x001] = 0x80201000,
+	[0x000] = WC_CG_LOAD_RANGE(0x61, CG_GCR, CG_FOGFACTOR),
+	[0x001] = WC_CG_GEOMETRY_MODE_BASE,
 	[0x005] = 0x00000f00,
 	[0x006] = 0xffffffff,
 	[0x008] = 0x050ffc00,
 	[0x00b] = 0x00080000,
 	[0x00c] = 0x00080000,
-	[0x00d] = 0x7fffffff,
-	[0x013] = 0x3f800000,
-	[0x014] = 0xffffffff,
+	[0x00d] = WC3D_ACCUM_DEPTH_NORMAL,
+	[0x013] = WC_F32_ONE,
+	[0x014] = WC3D_ACCUM_FG_NORMAL,
 	[0x015] = 0xff000000,
-	[0x018] = 0x6400f3ff,
+	[0x018] = WC_CG_DEFAULT_SYSTEM_GROUP,
 	[0x01a] = 0x00000001,
 	[0x01c] = 0x04000400,
 	[0x01e] = 0x04000400,
 	[0x020] = 0x04000400,
-	[0x021] = 0x00030000,
-	[0x022] = 0x02000004,
+	[0x021] = WC_CG_MSKCTRL_TRUECOLOR,
+	[0x022] = WC3D_CLEAR_MODE_DISPLAY,
 	[0x025] = 0x80000000,
 	[0x026] = 0xffffffff,
-	[0x027] = 0x6301fffc,
+	[0x027] = WC_CG_LOAD_RANGE(0x63, CG_FOGCTRL, CG_MSCTRL),
 	[0x02a] = 0x10001000,
 	[0x02c] = 0x07000000,
-	[0x02d] = 0x00010700,
+	[0x02d] = WC3D_ACCUM_ADTST_NORMAL,
 	[0x02e] = 0x0e00ff00,
-	[0x02f] = 0x0000ff00,
-	[0x030] = 0x00000011,
+	[0x02f] = WC3D_ACCUM_STEN_NORMAL,
+	[0x030] = WC3D_ACCUM_BLEND_NORMAL,
 	[0x033] = 0xffffffff,
-	[0x034] = 0x00330000,
+	[0x034] = WC_CG_DLCTRL_COPY,
 	[0x035] = 0xffffffff,
-	[0x037] = 0x67000000,
+	[0x037] = WC_CG_OPCODE(WC_CG_OP_LOAD_POLYGON_STIPPLE),
 	[0x038 ... 0x057] = 0xffffffff,
-	[0x058] = 0x68000000,
-	[0x079] = 0x66000000,
-	[0x07a] = 0x3f800000,
-	[0x07f] = 0x3f800000,
-	[0x084] = 0x3f800000,
-	[0x089] = 0x3f800000,
-	[0x08e] = 0x65020000,
-	[0x18f] = 0x65010000,
-	[0x290] = 0x6d00000f,
+	[0x058] = WC_CG_OPCODE(WC_CG_OP_LOAD_FOG_TABLE),
+	[0x079] = WC_CG_LOAD_COLOR_MATRIX,
+	[0x07a] = WC_F32_ONE,
+	[0x07f] = WC_F32_ONE,
+	[0x084] = WC_F32_ONE,
+	[0x089] = WC_F32_ONE,
+	[0x08e] = (WC_CG_OPCODE(WC_CG_OP_LOAD_PIPELINE_COLOR_TABLE) | 0x20000u),
+	[0x18f] = (WC_CG_OPCODE(WC_CG_OP_LOAD_PIPELINE_COLOR_TABLE) | 0x10000u),
+	[0x290] = WC_CG_LOAD_TEX_STAGE(0, 0xf),
 	[0x291] = 0x00021021,
 	[0x292] = 0x00000021,
 	[0x293] = 0x00000021,
-	[0x295] = 0x6d01000f,
+	[0x295] = WC_CG_LOAD_TEX_STAGE(1, 0xf),
 	[0x296] = 0x00021021,
 	[0x297] = 0x00000021,
 	[0x298] = 0x00000021,
-	[0x29a] = 0x6d02000f,
+	[0x29a] = WC_CG_LOAD_TEX_STAGE(2, 0xf),
 	[0x29f] = WC3D_ROUTE_BOTH,
-	[0x2a0] = 0x5c0000ff,
-	[0x2a1] = 0x64080c00,
-	[0x2a5] = 0x64080c00,
-	[0x2a9] = 0x6227ffff,
+	[0x2a0] = WC_CG_LOAD_ROUTING_ALL,
+	[0x2a1] = WC_CG_ACCUMBUFBASE_PIXELBUFRDBASE_GROUP,
+	[0x2a5] = WC_CG_ACCUMBUFBASE_PIXELBUFRDBASE_GROUP,
+	[0x2a9] = WC_CG_DEFAULT_TEXTURE_GROUP,
 	[0x2aa] = 0x20001600,
 	[0x2ac] = 0x7e000000,
 };
@@ -569,53 +569,53 @@ static const wc3d_u32 wc3d_system_state[WC3D_SYSTEM_WORDS] = {
 /* Fixed 203-word first-use image; byte-equivalent to __TCDefaultBDUState. */
 static const wc3d_u32 wc3d_bdu_state[WC3D_BDU_WORDS] = {
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	WC_F32_ONE, WC_F32_ONE, WC_F32_ONE, WC_F32_ONE,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	WC_F32_ONE, WC_F32_ONE, WC_F32_ONE, WC_F32_ONE,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+	WC_F32_ONE, WC_F32_ONE, WC_F32_ONE, WC_F32_ONE,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
-	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
-	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
-	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
-	0x00000000, 0x00000000, 0x3f800000, 0x00000001,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	WC_F32_ONE, WC_F32_ONE, WC_F32_ONE, WC_F32_ONE,
+	0x00000000, 0x00000000, WC_F32_ONE, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
+	0x00000000, 0x00000000, WC_F32_ONE, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
+	0x00000000, 0x00000000, WC_F32_ONE, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
+	0x00000000, 0x00000000, WC_F32_ONE, 0x00000001,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
-	0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x00000000,
-	0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
+	WC_F32_POINT_TWO, WC_F32_POINT_TWO, WC_F32_POINT_TWO, 0x00000000,
+	WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_POINT_EIGHT, WC_F32_ONE,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x00000000, 0x00000000, WC_F32_ONE,
 	0x00001030, 0xffffffff, 0x01ffff81, 0xffffffff,
 	0x01ffff81, 0xffffffff, 0x01ffff81, 0xffffffff,
 	0x01ffff81, 0x0fffffff, 0x03f00000,
@@ -625,61 +625,61 @@ static const wc3d_u32 wc3d_bdu_state[WC3D_BDU_WORDS] = {
 
 /* Zero-backed aStateWords08[0x2d4..0x655] vertex payload. */
 static const wc3d_u32 wc3d_vertex_state[WC3D_VERTEX_WORDS] = {
-	[WC3D_VIDX(0x2d4)] = 0x3f800000,
-	[WC3D_VIDX(0x2d9)] = 0x3f800000,
-	[WC3D_VIDX(0x2de)] = 0x3f800000,
-	[WC3D_VIDX(0x2e3)] = 0x3f800000,
-	[WC3D_VIDX(0x2f0)] = 0x000000b4,
-	[WC3D_VIDX(0x2f1)] = 0x000000b4,
+	[WC3D_VIDX(0x2d4)] = WC_F32_ONE,
+	[WC3D_VIDX(0x2d9)] = WC_F32_ONE,
+	[WC3D_VIDX(0x2de)] = WC_F32_ONE,
+	[WC3D_VIDX(0x2e3)] = WC_F32_ONE,
+	[WC3D_VIDX(0x2f0)] = WC_TC_RASTER_OUTPUT_FN,
+	[WC3D_VIDX(0x2f1)] = WC_TC_RASTER_OUTPUT_FN,
 	[WC3D_VIDX(0x2f2)] = 0x0000008e,
 	[WC3D_VIDX(0x2f3)] = 0x0000008e,
-	[WC3D_VIDX(0x2f4)] = 0x000000da,
+	[WC3D_VIDX(0x2f4)] = WC_TC_CLIP_MODE_DISABLED,
 	[WC3D_VIDX(0x2f6)] = 0x000000d0,
 	[WC3D_VIDX(0x2f7)] = 0x000000d1,
 	[WC3D_VIDX(0x2f8)] = 0x000000d1,
-	[WC3D_VIDX(0x2fa)] = 0x000000c4,
-	[WC3D_VIDX(0x2fb)] = 0x000000c4,
+	[WC3D_VIDX(0x2fa)] = WC_TC_CULL_FN_UNTEXTURED,
+	[WC3D_VIDX(0x2fb)] = WC_TC_CULL_FN_UNTEXTURED,
 	[WC3D_VIDX(0x2fc)] = 0x000036d8,
 	[WC3D_VIDX(0x2fd)] = 0x10410410,
-	[WC3D_VIDX(0x2fe)] = 0x3e4ccccd,
-	[WC3D_VIDX(0x2ff)] = 0x3e4ccccd,
-	[WC3D_VIDX(0x300)] = 0x3e4ccccd,
-	[WC3D_VIDX(0x301)] = 0x000000bc,
-	[WC3D_VIDX(0x308)] = 0x3f800000,
+	[WC3D_VIDX(0x2fe)] = WC_F32_POINT_TWO,
+	[WC3D_VIDX(0x2ff)] = WC_F32_POINT_TWO,
+	[WC3D_VIDX(0x300)] = WC_F32_POINT_TWO,
+	[WC3D_VIDX(0x301)] = WC_TC_VERTEX_OUTPUT_FN_PLAIN,
+	[WC3D_VIDX(0x308)] = WC_F32_ONE,
 	[WC3D_VIDX(0x30c)] = 0x00088000,
 	[WC3D_VIDX(0x30d)] = 0x00088000,
-	[WC3D_VIDX(0x30e)] = 0x0000001a,
-	[WC3D_VIDX(0x313)] = 0x3f000000,
+	[WC3D_VIDX(0x30e)] = WC_TC_EXEC_CULL,
+	[WC3D_VIDX(0x313)] = WC_F32_HALF,
 	[WC3D_VIDX(0x314)] = 0xffffffff,
 	[WC3D_VIDX(0x315)] = 0x00000001,
-	[WC3D_VIDX(0x316)] = 0x3f000000,
-	[WC3D_VIDX(0x317)] = 0x0000000c,
-	[WC3D_VIDX(0x318)] = 0x3f800000,
-	[WC3D_VIDX(0x31d)] = 0x3f800000,
-	[WC3D_VIDX(0x322)] = 0x3f800000,
-	[WC3D_VIDX(0x327)] = 0x3f800000,
-	[WC3D_VIDX(0x328)] = 0x3f800000,
-	[WC3D_VIDX(0x32c)] = 0x3f800000,
-	[WC3D_VIDX(0x330)] = 0x3f800000,
-	[WC3D_VIDX(0x332)] = 0x3f800000,
-	[WC3D_VIDX(0x337)] = 0x3f800000,
-	[WC3D_VIDX(0x33c)] = 0x3f800000,
-	[WC3D_VIDX(0x341)] = 0x3f800000,
-	[WC3D_VIDX(0x342)] = 0x000000a8,
-	[WC3D_VIDX(0x343)] = 0x000000a8,
-	[WC3D_VIDX(0x344)] = 0x000000a8,
-	[WC3D_VIDX(0x345)] = 0x000000a8,
-	[WC3D_VIDX(0x356)] = 0x3f800000,
-	[WC3D_VIDX(0x35b)] = 0x3f800000,
-	[WC3D_VIDX(0x360)] = 0x3f800000,
-	[WC3D_VIDX(0x365)] = 0x3f800000,
-	[WC3D_VIDX(0x366)] = 0x000000a8,
-	[WC3D_VIDX(0x367)] = 0x000000a8,
-	[WC3D_VIDX(0x368)] = 0x000000a8,
-	[WC3D_VIDX(0x369)] = 0x000000a8,
+	[WC3D_VIDX(0x316)] = WC_F32_HALF,
+	[WC3D_VIDX(0x317)] = WC_TC_POINT_MODE_NON_SMOOTH,
+	[WC3D_VIDX(0x318)] = WC_F32_ONE,
+	[WC3D_VIDX(0x31d)] = WC_F32_ONE,
+	[WC3D_VIDX(0x322)] = WC_F32_ONE,
+	[WC3D_VIDX(0x327)] = WC_F32_ONE,
+	[WC3D_VIDX(0x328)] = WC_F32_ONE,
+	[WC3D_VIDX(0x32c)] = WC_F32_ONE,
+	[WC3D_VIDX(0x330)] = WC_F32_ONE,
+	[WC3D_VIDX(0x332)] = WC_F32_ONE,
+	[WC3D_VIDX(0x337)] = WC_F32_ONE,
+	[WC3D_VIDX(0x33c)] = WC_F32_ONE,
+	[WC3D_VIDX(0x341)] = WC_F32_ONE,
+	[WC3D_VIDX(0x342)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x343)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x344)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x345)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x356)] = WC_F32_ONE,
+	[WC3D_VIDX(0x35b)] = WC_F32_ONE,
+	[WC3D_VIDX(0x360)] = WC_F32_ONE,
+	[WC3D_VIDX(0x365)] = WC_F32_ONE,
+	[WC3D_VIDX(0x366)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x367)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x368)] = WC_TC_TEXGEN_OFF,
+	[WC3D_VIDX(0x369)] = WC_TC_TEXGEN_OFF,
 	[WC3D_VIDX(0x37b)] = 0x00000008,
 	[WC3D_VIDX(0x394)] = 0x108602c0,
-	[WC3D_VIDX(0x655)] = 0x6e00007f,
+	[WC3D_VIDX(0x655)] = WC_CG_LOAD_FAST_CLEAR_GRADIENT,
 };
 
 #undef WC3D_VIDX
@@ -738,7 +738,7 @@ wc3d_build_execute_address_table(
 	wc3d_u32 function;
 
 	if (!segment0 || !function_ids ||
-	    wc3d_put(writer, 0x13c00001) ||
+	    wc3d_put(writer, WC_TC_LOAD_WCS_SYNC) ||
 	    wc3d_put(writer, 0x00000000))
 		return -1;
 
@@ -751,7 +751,7 @@ wc3d_build_execute_address_table(
 
 		if (second + WC3D_EXEC_INSN_WORDS * sizeof(wc3d_u32) >
 		    segment0_bytes ||
-		    wc3d_put(writer, 0xa0000001 |
+		    wc3d_put(writer, WC_TC_LOAD_WCS_INSTRUCTION |
 			      ((0x28u + function) << 12)))
 			return -1;
 		for (word = 0; word < WC3D_EXEC_INSN_WORDS; word++)
@@ -760,7 +760,7 @@ wc3d_build_execute_address_table(
 						     word * sizeof(wc3d_u32))))
 				return -1;
 
-		if (wc3d_put(writer, 0xa0000001 |
+		if (wc3d_put(writer, WC_TC_LOAD_WCS_INSTRUCTION |
 			      ((0x68u + function) << 12)))
 			return -1;
 		for (word = 0; word < WC3D_EXEC_INSN_WORDS; word++)
@@ -784,10 +784,10 @@ static inline int wc3d_put_ifb_init_orphan(struct wc3d_writer *writer)
 static inline int
 wc3d_put_clip(struct wc3d_writer *writer, const struct wc3d_target *target)
 {
-	return wc3d_put(writer, 0x0040000e) ||
-	       wc3d_put(writer, 0x5b000002) ||
-	       wc3d_put(writer, 0x5a000000) ||
-	       wc3d_put(writer, 0x640001ff) ||
+	return wc3d_put(writer, WC_CG_PACKET_HEADER(14)) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	       wc3d_put(writer, WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_MSKCTRL)) ||
 	       wc3d_put(writer, target->window_extent) ||
 	       wc3d_put(writer, target->clip_enable) ||
 	       wc3d_put(writer, target->clip_low[0]) ||
@@ -797,8 +797,8 @@ wc3d_put_clip(struct wc3d_writer *writer, const struct wc3d_target *target)
 	       wc3d_put(writer, target->clip_low[2]) ||
 	       wc3d_put(writer, target->clip_high[2]) ||
 	       wc3d_put(writer, target->plane_mask_control) ||
-	       wc3d_put(writer, 0x5a000001) ||
-	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ? -1 : 0;
 }
 
 /*
@@ -817,15 +817,15 @@ wc3d_put_clip(struct wc3d_writer *writer, const struct wc3d_target *target)
 
 static inline int wc3d_put_first_use(struct wc3d_writer *writer)
 {
-	if (wc3d_put(writer, 0x004002c2) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(706)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
 	    wc3d_put_array(writer, wc3d_system_state, WC3D_SYSTEM_WORDS) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
-	    wc3d_put(writer, 0x48000000) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
+	    wc3d_put(writer, WC_TC_LOAD_BDU_DEFAULTS) ||
 	    wc3d_put_array(writer, wc3d_bdu_state, WC3D_BDU_WORDS) ||
-	    wc3d_put(writer, 0x10800382) ||
+	    wc3d_put(writer, WC_TC_LOAD_VERTEX_DEFAULTS) ||
 	    wc3d_put_array(writer, wc3d_vertex_state, WC3D_VERTEX_WORDS))
 		return -1;
 	return 0;
@@ -835,15 +835,15 @@ static inline int
 wc3d_put_color_mode(struct wc3d_writer *writer,
 		    const struct wc3d_target *target)
 {
-	return wc3d_put(writer, 0x00400008) ||
-	       wc3d_put(writer, 0x5b000002) ||
-	       wc3d_put(writer, 0x5a000000) ||
-	       wc3d_put(writer, 0x64000200) ||
+	return wc3d_put(writer, WC_CG_PACKET_HEADER(8)) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	       wc3d_put(writer, WC_CG_LOAD(0x64, CG_PLSCTRL)) ||
 	       wc3d_put(writer, target->color_mode) ||
-	       wc3d_put(writer, 0x63008000) ||
+	       wc3d_put(writer, WC_CG_LOAD(0x63, CG_IMGWRTMASK)) ||
 	       wc3d_put(writer, 0xffffffff) ||
-	       wc3d_put(writer, 0x5a000001) ||
-	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ? -1 : 0;
 }
 
 static inline int
@@ -852,26 +852,26 @@ wc3d_put_target(struct wc3d_writer *writer,
 {
 	wc3d_u32 cougar;
 
-	if (wc3d_put(writer, 0x00400015) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000))
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(21)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN))
 		return -1;
 	for (cougar = 0; cougar < 2; cougar++) {
-		wc3d_u32 select = 0x54ff0300 | (1u << cougar);
+		wc3d_u32 select = WC_CG_SET_PIPELINE_ROUTING(0xff0300u) | (1u << cougar);
 
 		if (wc3d_put(writer, select) ||
-		    wc3d_put(writer, 0x64000c00) ||
+		    wc3d_put(writer, WC_CG_LOAD_RANGE(0x64, CG_ACCUMBUFBASE, CG_PIXELBUFWRTBASE)) ||
 		    wc3d_put(writer, target->accum_pitch_base) ||
 		    wc3d_put(writer, target->pixel_pitch_base) ||
 		    wc3d_put(writer, select) ||
-		    wc3d_put(writer, 0x64080200) ||
+		    wc3d_put(writer, WC_CG_PLSCTRL_PIXELBUFRDBASE_GROUP) ||
 		    wc3d_put(writer, target->color_mode) ||
 		    wc3d_put(writer, target->pixel_pitch_base))
 			return -1;
 	}
 	return wc3d_put(writer, target->route) ||
-	       wc3d_put(writer, 0x5a000001) ||
-	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ? -1 : 0;
 }
 
 static inline int
@@ -952,20 +952,20 @@ wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
 	    (stencil_word & ~0x0000ffffu) ||
 	    !!(buffers & WC3D_CLEAR_STENCIL) != !!(stencil_word & 0xff00u) ||
 	    target->width > 0xffff || target->height > 0xffff ||
-	    wc3d_put(writer, 0x00400017) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(23)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
 		      clear_depth : 0x00000000) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
 		      clear_color : 0x00000000) ||
-	    wc3d_put(writer, 0x6300c280) ||
+	    wc3d_put(writer, WC_CG_CLEAR_FRAGMENT_GROUP) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
-		      0x80000000 : 0x00000000) ||
+		      WC_CG_ADTST_DEPTH_WRITE : 0x00000000) ||
 	    /*
 	     * CG_STEN.  This slot was a hardcoded zero until ABI 1.34, which is
 	     * exactly ICDClear@00010dd4's no-stencil arm (`dwStencilWriteMask =
@@ -974,19 +974,19 @@ wc3d_build_fragment_clear_masked(struct wc3d_writer *writer,
 	     * is going where it always belonged.
 	     */
 	    wc3d_put(writer, stencil_word) ||
-	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, WC_CG_DLCTRL_COPY) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
 		      color_write_mask : 0x00000000) ||
-	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, WC_CG_2D_WINDOW_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, target->plane_mask_control) ||
 	    wc3d_put(writer, target->clear_mode) ||
-	    wc3d_put(writer, 0x11000000) ||
+	    wc3d_put(writer, WC_CG_RECTANGLE_2D) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (target->height << 16) | target->width) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_PBUFFER_CLEAR_WORDS)
 		return -1;
 	return 0;
@@ -1095,7 +1095,7 @@ static inline wc3d_u32 wc3d_fastclear_op_word(wc3d_u32 color_mode)
 		sel = image_bit + 1u;
 	if (color_mode & 8u)
 		sel += ((image_bit + 1u) & 1u) + 1u;
-	return 0x13000000u | (sel << 10) | (sel << 18);
+	return WC_CG_CONTROL_PLANES_FILL | (sel << 10) | (sel << 18);
 }
 
 /*
@@ -1132,7 +1132,7 @@ wc3d_fastclear_tag_init(struct wc3d_fastclear_tag *tag,
 		return -1;
 	op = wc3d_fastclear_op_word(target->clear_mode);
 	/* Selector 0 enables no control plane; there would be nothing to untag. */
-	if (!(op & 0x00ff0000u))
+	if (!(op & WC_CG_CONTROL_PLANES_ENABLE_MASK))
 		return -1;
 	tag->buffers = buffers;
 	tag->clear_color = clear_color;
@@ -1215,25 +1215,25 @@ wc3d_build_fastclear_arm(struct wc3d_writer *writer,
 	wc3d_u32 enable = tag->fastclr_en;
 
 	if (!tag->rect_extent ||
-	    wc3d_put(writer, 0x00400025) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(37)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
 	    /* bank 0x61 bits 0,12,19: CG_GCR, CG_DEPTH, CG_PCI_FG_COLOR */
-	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, depth) ||
 	    wc3d_put(writer, color) ||
 	    /* bank 0x63 bits 7,9,14,15 */
-	    wc3d_put(writer, 0x6300c280) ||
+	    wc3d_put(writer, WC_CG_CLEAR_FRAGMENT_GROUP) ||
 	    wc3d_put(writer, (tag->buffers & WC3D_CLEAR_DEPTH) ?
-		      0x80000000 : 0x00000000) ||
+		      WC_CG_ADTST_DEPTH_WRITE : 0x00000000) ||
 	    wc3d_put(writer, tag->stencil_word) ||
-	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, WC_CG_DLCTRL_COPY) ||
 	    wc3d_put(writer, tag->color_write_mask) ||
 	    /* bank 0x64 bits 0,1,8,9 */
-	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, WC_CG_2D_WINDOW_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, tag->plane_mask_control) ||
@@ -1241,7 +1241,7 @@ wc3d_build_fastclear_arm(struct wc3d_writer *writer,
 	    /* bank 0x64 bits 14..18: the five fast-clear registers.  Byte-for-byte
 	     * RHEL3 ICDClear@000113db, and kept a SEPARATE group from 0x64000303
 	     * for exactly that reason. */
-	    wc3d_put(writer, 0x6407c000) ||
+	    wc3d_put(writer, WC_CG_LOAD_RANGE(0x64, CG_FASTCLREN, CG_FASTCLRSTEN)) ||
 	    wc3d_put(writer, enable) ||
 	    wc3d_put(writer, tag->color_write_mask) ||
 	    wc3d_put(writer, color) ||
@@ -1253,7 +1253,7 @@ wc3d_build_fastclear_arm(struct wc3d_writer *writer,
 	     * indices behind mask 0x7f are UNKNOWN in every binary we have read,
 	     * so emit this exact mask with these exact flat words or nothing --
 	     * any other mask writes registers we cannot name. */
-	    wc3d_put(writer, 0x6e00007f) ||
+	    wc3d_put(writer, WC_CG_LOAD_FAST_CLEAR_GRADIENT) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (color & 0x000000ffu) << 12) ||
 	    wc3d_put(writer, ((color >> 8) & 0xffu) << 12) ||
@@ -1264,8 +1264,8 @@ wc3d_build_fastclear_arm(struct wc3d_writer *writer,
 	    wc3d_put(writer, tag->op_word) ||
 	    wc3d_put(writer, tag->rect_origin) ||
 	    wc3d_put(writer, tag->rect_extent) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_FASTCLEAR_ARM_WORDS)
 		return -1;
 	return 0;
@@ -1287,15 +1287,15 @@ wc3d_build_fastclear_fill(struct wc3d_writer *writer,
 	 * image is current and swaps the pair, which for us is the IMAGE1 bit of
 	 * the ColorMode the tag was armed with.
 	 */
-	wc3d_u32 mode1 = no_alpha | (image1 ? 0x02000208u : 0x02000104u);
-	wc3d_u32 mode2 = no_alpha | (image1 ? 0x00000104u : 0x00000208u);
+	wc3d_u32 mode1 = no_alpha | (image1 ? WC_CG_PLSCTRL_DISPLAY_IMAGE1 : WC3D_COLOR_MODE_DISPLAY);
+	wc3d_u32 mode2 = no_alpha | (image1 ? WC_CG_PLSCTRL_IMAGE0 : WC_CG_PLSCTRL_IMAGE1);
 
 	if (!tag->rect_extent ||
-	    wc3d_put(writer, 0x0040002c) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(44)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
 	    /*
 	     * CG_GCR = 0x00200000, then bank 0x63 bits 7/9/15/16 all ZERO --
 	     * crucially CG_IMGWRTMASK = 0.  With no colour write mask the
@@ -1305,39 +1305,39 @@ wc3d_build_fastclear_fill(struct wc3d_writer *writer,
 	     * it wrong (a full 0xffffffff write mask) is what repainted the frame
 	     * and took most of the GL suite red.
 	     */
-	    wc3d_put(writer, 0x61000001) ||
-	    wc3d_put(writer, 0x00200000) ||
-	    wc3d_put(writer, 0x63018280) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x61, CG_GCR)) ||
+	    wc3d_put(writer, WC_CG_GEOMETRY_MODE_FASTCLEAR_FILL) ||
+	    wc3d_put(writer, WC_CG_FASTCLEAR_FILL_FRAGMENT_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    /* CG_WNDORG / CG_DSKTPCLPCTRL / CG_MSKCTRL, exactly as RHEL3 frames
 	     * it: the window origin carries (bottom - 1) << 16 | left. */
-	    wc3d_put(writer, 0x64000103) ||
+	    wc3d_put(writer, WC_CG_WNDORG_CLIP_MASK_GROUP) ||
 	    wc3d_put(writer, ((tag->rect_extent >> 16) - 1u) << 16) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x00030000) ||
+	    wc3d_put(writer, WC_CG_MSKCTRL_TRUECOLOR) ||
 	    /* pass 1: current image, with the tag's ARMED enable */
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x64004200) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_PLSCTRL_FASTCLREN_GROUP) ||
 	    wc3d_put(writer, mode1) ||
 	    wc3d_put(writer, tag->fastclr_en) ||
-	    wc3d_put(writer, 0x11000000) ||
+	    wc3d_put(writer, WC_CG_RECTANGLE_2D) ||
 	    wc3d_put(writer, tag->rect_origin) ||
 	    wc3d_put(writer, tag->rect_extent) ||
 	    /* pass 2: the other image, with nothing pending */
-	    wc3d_put(writer, 0x64004200) ||
+	    wc3d_put(writer, WC_CG_PLSCTRL_FASTCLREN_GROUP) ||
 	    wc3d_put(writer, mode2) ||
 	    wc3d_put(writer, WC3D_FASTCLEAR_EN_BASE) ||
-	    wc3d_put(writer, 0x11000000) ||
+	    wc3d_put(writer, WC_CG_RECTANGLE_2D) ||
 	    wc3d_put(writer, tag->rect_origin) ||
 	    wc3d_put(writer, tag->rect_extent) ||
 	    /* epilogue: RHEL3's disarm, with the residual (here always none) */
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x64004000) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_FASTCLREN)) ||
 	    wc3d_put(writer, tag->disarm_value) ||
 	    /*
 	     * Put back the fragment state this frame changed.  RHEL3 can leave it
@@ -1348,17 +1348,17 @@ wc3d_build_fastclear_fill(struct wc3d_writer *writer,
 	     * texels while fastclear=0 passes.  These are the same resting values
 	     * the ordinary clear emits.
 	     */
-	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x6300c280) ||
+	    wc3d_put(writer, WC_CG_CLEAR_FRAGMENT_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, WC_CG_DLCTRL_COPY) ||
 	    wc3d_put(writer, 0xffffffff) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_FASTCLEAR_FILL_WORDS)
 		return -1;
 	return 0;
@@ -1383,20 +1383,20 @@ wc3d_build_fastclear_quiesce(struct wc3d_writer *writer,
 {
 	wc3d_u32 start = writer->count;
 
-	if (!tag->rect_extent || !(tag->op_word & 0x00ff0000u) ||
-	    wc3d_put(writer, 0x0040000b) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
+	if (!tag->rect_extent || !(tag->op_word & WC_CG_CONTROL_PLANES_ENABLE_MASK) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(11)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
 	    /* same enable byte as the arm, data byte 0 */
-	    wc3d_put(writer, 0x13000000u | (tag->op_word & 0x00ff0000u)) ||
+	    wc3d_put(writer, WC_CG_CONTROL_PLANES_FILL | (tag->op_word & WC_CG_CONTROL_PLANES_ENABLE_MASK)) ||
 	    wc3d_put(writer, tag->rect_origin) ||
 	    wc3d_put(writer, tag->rect_extent) ||
-	    wc3d_put(writer, 0x64004000) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_FASTCLREN)) ||
 	    wc3d_put(writer, tag->disarm_value) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_FASTCLEAR_QUIESCE_WORDS)
 		return -1;
 	return 0;
@@ -1444,17 +1444,17 @@ wc3d_put_accum_stage_bracket(struct wc3d_writer *writer, int restore)
 	wc3d_u32 stage01 = restore ? WC3D_ACCUM_STAGE01_NORMAL : 0u;
 	wc3d_u32 stage2 = restore ? WC3D_ACCUM_STAGE2_NORMAL : 0u;
 
-	return wc3d_put(writer, 0x0040000a) ||
-	       wc3d_put(writer, 0x5b000002) ||
-	       wc3d_put(writer, 0x5a000000) ||
-	       wc3d_put(writer, 0x6d000001) ||
+	return wc3d_put(writer, WC_CG_PACKET_HEADER(10)) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	       wc3d_put(writer, WC_CG_LOAD_TEX_STAGE(0, 1)) ||
 	       wc3d_put(writer, stage01) ||
-	       wc3d_put(writer, 0x6d010001) ||
+	       wc3d_put(writer, WC_CG_LOAD_TEX_STAGE(1, 1)) ||
 	       wc3d_put(writer, stage01) ||
-	       wc3d_put(writer, 0x6d020001) ||
+	       wc3d_put(writer, WC_CG_LOAD_TEX_STAGE(2, 1)) ||
 	       wc3d_put(writer, stage2) ||
-	       wc3d_put(writer, 0x5a000001) ||
-	       wc3d_put(writer, 0x5b000001) ? -1 : 0;
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	       wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ? -1 : 0;
 }
 
 /*
@@ -1575,7 +1575,7 @@ wc3d_build_accum(struct wc3d_writer *writer,
 		 * rectangle as the copies above, so both forms agree on where an
 		 * accumulation row lives.
 		 */
-		color_mode = (color_mode & ~0x0000001cu) | 0x00000018u;
+		color_mode = (color_mode & ~WC_CG_PLSCTRL_DRAW_FORMAT_MASK) | WC_CG_PLSCTRL_DRAW_ACCUM;
 		/*
 		 * Every copy above reaches the accumulation surface with the row
 		 * order inverted relative to the colour surface -- that is what
@@ -1592,34 +1592,34 @@ wc3d_build_accum(struct wc3d_writer *writer,
 		 * (0.2/0.3/0.4 -> 50,76,102) instead of its own green.
 		 */
 		fill_xy = ((target->height - y - height) << 16) | x;
-		if (wc3d_put(writer, 0x00400019) ||
-		    wc3d_put(writer, 0x5b000002) ||
-		    wc3d_put(writer, 0x5a000000) ||
-		    wc3d_put(writer, 0x54ff00ff) ||
-		    wc3d_put(writer, 0x5c0000ff) ||
-		    wc3d_put(writer, 0x61081001) ||
+		if (wc3d_put(writer, WC_CG_PACKET_HEADER(25)) ||
+		    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+		    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+		    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+		    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+		    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 		    wc3d_put(writer, 0x00000000) ||
 		    wc3d_put(writer, ((wc3d_u32)clear[3] & 0xffff) << 16 |
 				     ((wc3d_u32)clear[2] & 0xffff)) ||
 		    wc3d_put(writer, ((wc3d_u32)clear[1] & 0xffff) << 16 |
 				     ((wc3d_u32)clear[0] & 0xffff)) ||
-		    wc3d_put(writer, 0x63010000) ||
+		    wc3d_put(writer, WC_CG_LOAD(0x63, CG_MSCTRL)) ||
 		    wc3d_put(writer, 0x00000000) ||
-		    wc3d_put(writer, 0x64000703) ||
+		    wc3d_put(writer, WC_CG_ACCUM_CLEAR_WINDOW_GROUP) ||
 		    wc3d_put(writer, 0x00000000) ||
 		    wc3d_put(writer, 0x00000000) ||
 		    wc3d_put(writer, target->plane_mask_control) ||
 		    wc3d_put(writer, color_mode) ||
 		    wc3d_put(writer, target->accum_pitch_base) ||
 		    wc3d_put(writer, target->route) ||
-		    wc3d_put(writer, 0x5c0000ff) ||
-		    wc3d_put(writer, 0x63004000) ||
-		    wc3d_put(writer, 0x00330000) ||
-		    wc3d_put(writer, 0x11000000) ||
+		    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+		    wc3d_put(writer, WC_CG_LOAD(0x63, CG_DLCTRL)) ||
+		    wc3d_put(writer, WC_CG_DLCTRL_COPY) ||
+		    wc3d_put(writer, WC_CG_RECTANGLE_2D) ||
 		    wc3d_put(writer, fill_xy) ||
 		    wc3d_put(writer, wh) ||
-		    wc3d_put(writer, 0x5a000001) ||
-		    wc3d_put(writer, 0x5b000001) ||
+		    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+		    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 		    writer->count - start != WC3D_ACCUM_CLEAR_WORDS)
 			return -1;
 		return 0;
@@ -1627,16 +1627,16 @@ wc3d_build_accum(struct wc3d_writer *writer,
 	switch (op) {
 	case WC3D_ACCUM_LOAD:
 	case WC3D_ACCUM_ACCUM:
-		color_mode = (color_mode & ~0x0000001cu) | 0x00000018u;
+		color_mode = (color_mode & ~WC_CG_PLSCTRL_DRAW_FORMAT_MASK) | WC_CG_PLSCTRL_DRAW_ACCUM;
 		if (op == WC3D_ACCUM_ACCUM)
-			blend = 0x00001111;
+			blend = WC_CG_BLEND_ONE_ONE;
 		matrix[0] = factor_bits;
 		matrix[5] = factor_bits;
 		matrix[10] = factor_bits;
 		matrix[15] = factor_bits;
 		break;
 	case WC3D_ACCUM_RETURN:
-		color_mode = (color_mode & ~0x00000700u) | 0x00000600u;
+		color_mode = (color_mode & ~WC_CG_PLSCTRL_READ_FORMAT_MASK) | WC_CG_PLSCTRL_READ_ACCUM;
 		matrix[0] = factor_bits;
 		matrix[5] = factor_bits;
 		matrix[10] = factor_bits;
@@ -1648,22 +1648,22 @@ wc3d_build_accum(struct wc3d_writer *writer,
 		if (target->alpha_buffer)
 			matrix[15] = factor_bits;
 		else
-			constant[3] = 0x437f0000;
+			constant[3] = WC_F32_255;
 		write_mask = color_write_mask;
 		break;
 	case WC3D_ACCUM_MULT:
-		color_mode = (color_mode & ~0x0000071cu) | 0x00000618u;
+		color_mode = (color_mode & ~WC_CG_PLSCTRL_READ_DRAW_FORMAT_MASK) | WC_CG_PLSCTRL_READ_DRAW_ACCUM;
 		matrix[0] = factor_bits;
 		matrix[5] = factor_bits;
 		matrix[10] = factor_bits;
 		matrix[15] = factor_bits;
 		break;
 	case WC3D_ACCUM_ADD:
-		color_mode = (color_mode & ~0x0000071cu) | 0x00000618u;
-		matrix[0] = 0x3f800000;
-		matrix[5] = 0x3f800000;
-		matrix[10] = 0x3f800000;
-		matrix[15] = 0x3f800000;
+		color_mode = (color_mode & ~WC_CG_PLSCTRL_READ_DRAW_FORMAT_MASK) | WC_CG_PLSCTRL_READ_DRAW_ACCUM;
+		matrix[0] = WC_F32_ONE;
+		matrix[5] = WC_F32_ONE;
+		matrix[10] = WC_F32_ONE;
+		matrix[15] = WC_F32_ONE;
 		for (i = 0; i < 4; i++)
 			constant[i] = factor_bits;
 		break;
@@ -1674,50 +1674,50 @@ wc3d_build_accum(struct wc3d_writer *writer,
 	if (wc3d_put_accum_stage_bracket(writer, 0))
 		return -1;
 	/* Kernel bindings: CG_ACCUMBUFBASE and CG_IMGWRTMASK. */
-	if (wc3d_put(writer, 0x00400008) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x64000400) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(8)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_ACCUMBUFBASE)) ||
 	    wc3d_put(writer, target->accum_pitch_base) ||
-	    wc3d_put(writer, 0x63008000) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_IMGWRTMASK)) ||
 	    wc3d_put(writer, write_mask) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001))
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN))
 		return -1;
 	/*
 	 * ogl_ifb_eval_scissor@0012c524's frame.  The operation below copies
 	 * the whole drawable, exactly as every Solaris accumulation producer
 	 * does, and this is what bounds it to the requested rectangle.
 	 */
-	if (wc3d_put(writer, 0x00400009) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x61000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(9)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x61, CG_GCR)) ||
 	    wc3d_put(writer, gcr_scissor) ||
-	    wc3d_put(writer, 0x63000018) ||
+	    wc3d_put(writer, WC_CG_LOAD_RANGE(0x63, CG_SCISSORLOW, CG_SCISSORHIGH)) ||
 	    wc3d_put(writer, xy) ||
 	    wc3d_put(writer, ((y + height - 1u) << 16) | (x + width - 1u)) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001))
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN))
 		return -1;
 	/* Operation frame: words 0..40 of the Solaris stream. */
-	if (wc3d_put(writer, 0x00400028) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x61081001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(40)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 	    wc3d_put(writer, (gcr_scissor & WC3D_ACCUM_GCR_KEEP_MASK) |
 			     WC3D_ACCUM_GCR_RMW) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x63004680) ||
-	    wc3d_put(writer, WC3D_ACCUM_ADTST_NORMAL & 0xfff8ffffu) ||
+	    wc3d_put(writer, WC_CG_ACCUM_FRAGMENT_GROUP) ||
+	    wc3d_put(writer, WC3D_ACCUM_ADTST_NORMAL & ~WC_CG_ADTST_DEPTH_FUNCTION_MASK) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, blend) ||
-	    wc3d_put(writer, (WC3D_ACCUM_DLCTRL_NORMAL & 0xff00ffffu) |
-			     0x00330000u) ||
-	    wc3d_put(writer, 0x64000200) ||
+	    wc3d_put(writer, (WC3D_ACCUM_DLCTRL_NORMAL & ~WC_CG_DLCTRL_ROP_MASK) |
+			     WC_CG_DLCTRL_COPY) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_PLSCTRL)) ||
 	    wc3d_put(writer, color_mode) ||
-	    wc3d_put(writer, 0x66000001))
+	    wc3d_put(writer, WC_CG_LOAD_COLOR_MATRIX_BIAS))
 		return -1;
 	for (i = 0; i < 16; i++)
 		if (wc3d_put(writer, matrix[i]))
@@ -1741,46 +1741,46 @@ wc3d_build_accum(struct wc3d_writer *writer,
 	 * `glwcaccum`'s five-operation chain came out 70,60,79 where GL wants
 	 * 64,45,83 -- so the vendor's own copy shape is what this emits.
 	 */
-	if (wc3d_put(writer, 0x54ff0000u | (cougar_mask << 8) | cougar_mask) ||
-	    wc3d_put(writer, 0x33f01008) ||
+	if (wc3d_put(writer, WC_CG_SET_PIPELINE_ROUTING(0xff0000u) | (cougar_mask << 8) | cougar_mask) ||
+	    wc3d_put(writer, WC_CG_ACCUM_COPY) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (target->height << 16) | target->width) ||
 	    wc3d_put(writer, target->window_extent) ||
 	    wc3d_put(writer, target->route))
 		return -1;
 	/* Inline normal-state restore: words 41..75, closing the bracket. */
-	if (wc3d_put(writer, 0x00400022) ||
-	    wc3d_put(writer, 0x61081001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(34)) ||
+	    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 	    wc3d_put(writer, WC3D_ACCUM_GCR_NORMAL) ||
 	    wc3d_put(writer, WC3D_ACCUM_DEPTH_NORMAL) ||
 	    wc3d_put(writer, WC3D_ACCUM_FG_NORMAL) ||
-	    wc3d_put(writer, 0x63004680) ||
+	    wc3d_put(writer, WC_CG_ACCUM_FRAGMENT_GROUP) ||
 	    wc3d_put(writer, WC3D_ACCUM_ADTST_NORMAL) ||
 	    wc3d_put(writer, WC3D_ACCUM_STEN_NORMAL) ||
 	    wc3d_put(writer, WC3D_ACCUM_BLEND_NORMAL) ||
 	    wc3d_put(writer, WC3D_ACCUM_DLCTRL_NORMAL) ||
-	    wc3d_put(writer, 0x64000200) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_PLSCTRL)) ||
 	    wc3d_put(writer, target->color_mode) ||
-	    wc3d_put(writer, 0x66000001))
+	    wc3d_put(writer, WC_CG_LOAD_COLOR_MATRIX_BIAS))
 		return -1;
 	for (i = 0; i < 16; i++)
-		if (wc3d_put(writer, (i % 5u) ? 0u : 0x3f800000u))
+		if (wc3d_put(writer, (i % 5u) ? 0u : WC_F32_ONE))
 			return -1;
 	for (i = 0; i < 4; i++)
 		if (wc3d_put(writer, 0u))
 			return -1;
-	if (wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	if (wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    wc3d_put_accum_stage_bracket(writer, 1))
 		return -1;
 	/* Return CG_IMGWRTMASK to the preamble's value. */
-	if (wc3d_put(writer, 0x00400006) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x63008000) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(6)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_IMGWRTMASK)) ||
 	    wc3d_put(writer, 0xffffffffu) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_ACCUM_WORDS)
 		return -1;
 	return 0;
@@ -1835,40 +1835,40 @@ wc3d_build_msaa_clear(struct wc3d_writer *writer,
 		return -1;
 	xy = (y << 16) | x;
 	wh = (height << 16) | width;
-	if (wc3d_put(writer, 0x0040001d) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(29)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
 	    wc3d_put(writer, color_routing) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x61081001) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_GCR_DEPTH_FG_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
 		      clear_depth : 0x00000000) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
 		      clear_color : 0x00000000) ||
-	    wc3d_put(writer, 0x6301c280) ||
+	    wc3d_put(writer, WC_CG_ADTSTCTRL_STEN_DLCTRL_GROUP) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_DEPTH ?
-		      0x80000000 : 0x00000000) ||
+		      WC_CG_ADTST_DEPTH_WRITE : 0x00000000) ||
 	    wc3d_put(writer, stencil_word) ||
-	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, WC_CG_DLCTRL_COPY) ||
 	    wc3d_put(writer, buffers & WC3D_CLEAR_COLOR ?
 		      color_write_mask : 0x00000000) ||
 	    wc3d_put(writer, msctrl) ||
-	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, WC_CG_2D_WINDOW_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, target->plane_mask_control) ||
 	    wc3d_put(writer, target->clear_mode) ||
 	    wc3d_put(writer, alpha_routing) ||
-	    wc3d_put(writer, 0x13800000) ||
+	    wc3d_put(writer, WC_CG_MSAA_CLEAR) ||
 	    wc3d_put(writer, xy) ||
 	    wc3d_put(writer, wh) ||
 	    wc3d_put(writer, color_routing) ||
-	    wc3d_put(writer, 0x11000001) ||
+	    wc3d_put(writer, WC_CG_RECTANGLE_2D_ABSOLUTE) ||
 	    wc3d_put(writer, xy) ||
 	    wc3d_put(writer, wh) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_MSAA_CLEAR_WORDS)
 		return -1;
 	return 0;
@@ -1883,21 +1883,21 @@ wc3d_build_msaa_state(struct wc3d_writer *writer, wc3d_u32 route,
 	wc3d_u32 start = writer->count;
 	wc3d_u32 i;
 
-	if (wc3d_put(writer, 0x00400027) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(39)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
 	    wc3d_put(writer, route) ||
-	    wc3d_put(writer, 0x63010000) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_MSCTRL)) ||
 	    wc3d_put(writer, msctrl) ||
 	    wc3d_put(writer, 0x6c000000))
 		return -1;
 	for (i = 0; i < WC3D_MSAA_DITHER_WORDS; i++)
 		if (wc3d_put(writer, dither ? dither[i] : 0))
 			return -1;
-	if (wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_MSAA_STATE_WORDS)
 		return -1;
 	return 0;
@@ -1929,40 +1929,40 @@ wc3d_build_msaa_cleanup(struct wc3d_writer *writer,
 		return -1;
 	xy = (y << 16) | x;
 	wh = (height << 16) | width;
-	if (wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x0040000f) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x61000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(15)) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x61, CG_GCR)) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x6301c280) ||
-	    wc3d_put(writer, 0x80000000) ||
-	    wc3d_put(writer, 0x0000ff00) ||
-	    wc3d_put(writer, 0x00330000) ||
+	    wc3d_put(writer, WC_CG_ADTSTCTRL_STEN_DLCTRL_GROUP) ||
+	    wc3d_put(writer, WC_CG_ADTST_DEPTH_WRITE) ||
+	    wc3d_put(writer, WC3D_ACCUM_STEN_NORMAL) ||
+	    wc3d_put(writer, WC_CG_DLCTRL_COPY) ||
 	    wc3d_put(writer, 0xffffffff) ||
 	    wc3d_put(writer, tag) ||
-	    wc3d_put(writer, 0x64000303) ||
+	    wc3d_put(writer, WC_CG_2D_WINDOW_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, target->plane_mask_control) ||
 	    wc3d_put(writer, cleanup_mode) ||
-	    wc3d_put(writer, 0x00400008) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(8)) ||
 	    wc3d_put(writer, alpha_routing) ||
-	    wc3d_put(writer, 0x13800000) ||
+	    wc3d_put(writer, WC_CG_MSAA_CLEAR) ||
 	    wc3d_put(writer, xy) ||
 	    wc3d_put(writer, wh) ||
 	    wc3d_put(writer, color_routing) ||
-	    wc3d_put(writer, 0x11000001) ||
+	    wc3d_put(writer, WC_CG_RECTANGLE_2D_ABSOLUTE) ||
 	    wc3d_put(writer, xy) ||
 	    wc3d_put(writer, wh) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x63010000) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_MSCTRL)) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_MSAA_CLEANUP_WORDS)
 		return -1;
 	return 0;
@@ -1979,13 +1979,13 @@ wc3d_build_depthvis_reset(struct wc3d_writer *writer,
 {
 	wc3d_u32 start = writer->count;
 
-	if (wc3d_put(writer, 0x00400006) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x63000080) ||
-	    wc3d_put(writer, alpha_depth_control | 0x00f00000) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(6)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_ADTSTCTRL)) ||
+	    wc3d_put(writer, alpha_depth_control | WC_CG_ADTST_RESET_VISIBILITY) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_DEPTHVIS_RESET_WORDS)
 		return -1;
 	return 0;
@@ -2017,16 +2017,16 @@ wc3d_build_fragment_flush_read(struct wc3d_writer *writer,
 	if (!num_cougars || num_cougars > 8)
 		return -1;
 	cougar_mask = (1u << num_cougars) - 1;
-	if (wc3d_put(writer, 0x00400008) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x54ff0000 |
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(8)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_SET_PIPELINE_ROUTING(0xff0000u) |
 		      (cougar_mask << 8) | cougar_mask) ||
-	    wc3d_put(writer, 0x4170108c) ||
+	    wc3d_put(writer, WC_CG_FRAGMENT_FLUSH_READ) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, 0x00010001) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_FRAGMENT_FLUSH_WORDS)
 		return -1;
 	return 0;
@@ -2048,23 +2048,23 @@ wc3d_build_swap(struct wc3d_writer *writer, wc3d_u32 buffer,
 	if (buffer > 1 || !width || !height ||
 	    width > 0xffff || height > 0xffff)
 		return -1;
-	if (wc3d_put(writer, 0x00400006) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x64000002) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(6)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_DSKTPCLPCTRL)) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
-	    wc3d_put(writer, 0x00400009) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x13010000 | (buffer << 8)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(9)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_SWAP_IMAGE | (buffer << 8)) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (height << 16) | width) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_SWAP_WORDS)
 		return -1;
 	return 0;
@@ -2091,36 +2091,36 @@ wc3d_build_swap_wait(struct wc3d_writer *writer, wc3d_u32 buffer,
 		     wc3d_u32 width, wc3d_u32 height, wc3d_u32 mode)
 {
 	static const wc3d_u32 slots[4][4] = {
-		{ 0x530d0000, 0x51000000, 0x535e0000, 0x531c0000 },
-		{ 0x530d0000, 0x51000000, 0x51000000, 0x51000000 },
-		{ 0x51000000, 0x51000000, 0x535e0000, 0x51000000 },
-		{ 0x51000000, 0x51000000, 0x51000000, 0x531c0000 },
+		{ (WC_CG_WAIT | 0x000d0000u), WC_CG_NOOP(0), (WC_CG_WAIT | 0x005e0000u), (WC_CG_WAIT | 0x001c0000u) },
+		{ (WC_CG_WAIT | 0x000d0000u), WC_CG_NOOP(0), WC_CG_NOOP(0), WC_CG_NOOP(0) },
+		{ WC_CG_NOOP(0), WC_CG_NOOP(0), (WC_CG_WAIT | 0x005e0000u), WC_CG_NOOP(0) },
+		{ WC_CG_NOOP(0), WC_CG_NOOP(0), WC_CG_NOOP(0), (WC_CG_WAIT | 0x001c0000u) },
 	};
 	wc3d_u32 start = writer->count;
 
 	if (buffer > 1 || !width || !height ||
 	    width > 0xffff || height > 0xffff || mode < 1 || mode > 4)
 		return -1;
-	if (wc3d_put(writer, 0x00400006) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x64000002) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(6)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_DSKTPCLPCTRL)) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
-	    wc3d_put(writer, 0x0040000c) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(12)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
 	    wc3d_put(writer, slots[mode - 1][0]) ||
 	    wc3d_put(writer, slots[mode - 1][1]) ||
 	    wc3d_put(writer, slots[mode - 1][2]) ||
 	    wc3d_put(writer, slots[mode - 1][3]) ||
-	    wc3d_put(writer, 0x13010000 | (buffer << 8)) ||
+	    wc3d_put(writer, WC_CG_SWAP_IMAGE | (buffer << 8)) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (height << 16) | width) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_SWAP_WAIT_WORDS)
 		return -1;
 	return 0;
@@ -2146,29 +2146,29 @@ wc3d_build_swap_vendor(struct wc3d_writer *writer, wc3d_u32 buffer,
 		       wc3d_u32 width, wc3d_u32 height, wc3d_u32 slots)
 {
 	static const wc3d_u32 sync[2][9] = {
-		{ 0x530d0000, 0x51000000, 0x535e0000, 0x531c0000, 0x51000004,
+		{ (WC_CG_WAIT | 0x000d0000u), WC_CG_NOOP(0), (WC_CG_WAIT | 0x005e0000u), (WC_CG_WAIT | 0x001c0000u), WC_CG_NOOP(4),
 		  0, 0, 0, 0 },
-		{ 0x530d0000, 0x51000007, 0, 0, 0, 0, 0, 0, 0 },
+		{ (WC_CG_WAIT | 0x000d0000u), WC_CG_NOOP(7), 0, 0, 0, 0, 0, 0, 0 },
 	};
 	wc3d_u32 start = writer->count, i;
 
 	if (buffer > 1 || !width || !height ||
 	    width > 0xffff || height > 0xffff || slots < 1 || slots > 2)
 		return -1;
-	if (wc3d_put(writer, 0x00400000 | (WC3D_SWAP_VENDOR_WORDS - 1)))
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(0) | (WC3D_SWAP_VENDOR_WORDS - 1)))
 		return -1;
 	for (i = 0; i < 9; i++)
 		if (wc3d_put(writer, sync[slots - 1][i]))
 			return -1;
-	if (wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x64000200) ||
+	if (wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x64, CG_PLSCTRL)) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x13010000 | (buffer << 8)) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_SWAP_IMAGE | (buffer << 8)) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, (height << 16) | width) ||
-	    wc3d_put(writer, 0x5b000003) ||
+	    wc3d_put(writer, WC_CG_PASS_TOKEN(3)) ||
 	    writer->count - start != WC3D_SWAP_VENDOR_WORDS)
 		return -1;
 	return 0;
@@ -2177,7 +2177,7 @@ wc3d_build_swap_vendor(struct wc3d_writer *writer, wc3d_u32 buffer,
 static inline int
 wc3d_build_swap_vendor_stop(struct wc3d_writer *writer)
 {
-	return wc3d_put(writer, 0x00400001) || wc3d_put(writer, 0x5b000003);
+	return wc3d_put(writer, WC_CG_PACKET_HEADER(1)) || wc3d_put(writer, WC_CG_PASS_TOKEN(3));
 }
 
 /*
@@ -2234,7 +2234,7 @@ wc3d_build_readback_rect_setup_render(struct wc3d_writer *writer,
 	 * zero base for a window.  Only a private pbuffer enables READ base and
 	 * supplies its pitch/base word.
 	 */
-	route = target->explicit_base ? target->route | 0x0000ff00 :
+	route = target->explicit_base ? target->route | WC_CG_ROUTING_READ_ALL :
 					 target->route;
 	pixel_base = target->explicit_base ? target->pixel_pitch_base : 0;
 	source = ((target->height - 1 - y) << 16) | (x & 0xffff);
@@ -2243,36 +2243,36 @@ wc3d_build_readback_rect_setup_render(struct wc3d_writer *writer,
 	 * Default pixel-transfer state, followed by PassThrough-open and
 	 * ICDReadPixels' display/pbuffer packet.
 	 */
-	if (wc3d_put(writer, 0x00400004) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x00400004) ||
-	    wc3d_put(writer, 0x61000001) ||
-	    wc3d_put(writer, 0x00201000) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x00400010) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(4)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(4)) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x61, CG_GCR)) ||
+	    wc3d_put(writer, WC_CG_GEOMETRY_MODE_READ) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(16)) ||
 	    wc3d_put(writer, route) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x64080200) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_PLSCTRL_PIXELBUFRDBASE_GROUP) ||
 	    wc3d_put(writer, target->color_mode) ||
 	    wc3d_put(writer, pixel_base) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
 	    wc3d_put(writer, render_command) ||
 	    wc3d_put(writer, source) ||
 	    wc3d_put(writer, (height << 16) | width) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
 	    writer->count - start != WC3D_READBACK_SETUP_WORDS)
 		return -1;
 	return 0;
@@ -2323,9 +2323,9 @@ static inline int wc3d_build_readback_close(struct wc3d_writer *writer)
 {
 	wc3d_u32 start = writer->count;
 
-	if (wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_READBACK_CLOSE_WORDS)
 		return -1;
 	return 0;
@@ -2425,7 +2425,7 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	 * extents drive bounds and GL-origin arithmetic.  The caller admits
 	 * only measured negative shapes and the rightward 2x overlap.
 	 */
-	const int zoomed = zoom_x != 0x00080000u || zoom_y != 0x00080000u;
+	const int zoomed = zoom_x != WC_CG_ZOOM_ONE || zoom_y != WC_CG_ZOOM_ONE;
 	wc3d_u32 dst_w, dst_h;
 
 	/* The ioctl bounds both signed magnitudes before calling the builder.
@@ -2459,12 +2459,12 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	 * docs/12-buffers-and-presentation.md section 12.8.3.
 	 * Separate descriptors MUST name disjoint memory; the caller owns that
 	 * proof. Such a copy never uses same-drawable overlap directions. */
-	route = source->explicit_base ? target->route | 0x0000ff00u :
+	route = source->explicit_base ? target->route | WC_CG_ROUTING_READ_ALL :
 					target->route;
 	src_base = source->explicit_base ? source->pixel_pitch_base : 0;
 	dst_base = target->explicit_base ? target->pixel_pitch_base : 0;
-	mode = (target->color_mode & ~0x00002700u) |
-	       (source->color_mode & 0x00002700u);
+	mode = (target->color_mode & ~WC_CG_PLSCTRL_READ_SELECTION_MASK) |
+	       (source->color_mode & WC_CG_PLSCTRL_READ_SELECTION_MASK);
 	/* Physical-image polarity is shared by read and draw. ICDCopyPixels
 	 * @0001deca flips read selector 1 <-> 2 (xor 0x300) when the two
 	 * drawables' image-polarity flags differ. TCProcessRequestBuffer
@@ -2472,8 +2472,8 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	 * read-selector correction copies the wrong private plane whenever the
 	 * destination is IMAGE1. */
 	if (((source->color_mode ^ target->color_mode) & WC3D_COLOR_MODE_IMAGE1) &&
-	    ((mode & 0x700u) == 0x100u || (mode & 0x700u) == 0x200u))
-		mode ^= 0x300u;
+	    ((mode & WC_CG_PLSCTRL_READ_FORMAT_MASK) == WC_CG_PLSCTRL_READ_IMAGE0 || (mode & WC_CG_PLSCTRL_READ_FORMAT_MASK) == WC_CG_PLSCTRL_READ_IMAGE1))
+		mode ^= WC_CG_PLSCTRL_READ_IMAGE_XOR;
 	src_gl_y = source->height - src_y - height;
 	dst_gl_y = target->height - dst_y - dst_h;
 	/* Disjoint negative zoom uses X/Y reverse walk bits from ICDCopyPixels.
@@ -2482,8 +2482,8 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	dir = (wc3d_s32)zoom_x < 0 || (wc3d_s32)zoom_y < 0 ?
 	      0x8u | ((wc3d_s32)zoom_x < 0 ? 0x1u : 0u) |
 	      ((wc3d_s32)zoom_y < 0 ? 0x2u : 0u) :
-	      zoomed && !separate && zoom_x == 0x00100000u &&
-	      zoom_y == 0x00080000u && dst_y == src_y &&
+	      zoomed && !separate && zoom_x == WC_CG_ZOOM_TWO &&
+	      zoom_y == WC_CG_ZOOM_ONE && dst_y == src_y &&
 	      dst_x > src_x && dst_x < src_x + width ? 0x7u :
 	      (zoomed || separate) ? 0x8u :
 	      wc3d_copy_direction((int)src_x - (int)dst_x,
@@ -2493,13 +2493,13 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	sx = (dir & 0x4u) ? src_x + width - 1u : src_x;
 	sy = (dir & 0x8u) ? src_y + height - 1u : src_y;
 
-	if (wc3d_put(writer, 0x00400004) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x00400003) ||
-	    wc3d_put(writer, 0x61000006) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(4)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||
+	    wc3d_put(writer, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF)) ||
 	    /*
 	     * CG_VPXOFF/CG_VPYOFF -- the destination as the viewport origin,
 	     * (dest - 0.5) at the 2048 scale.  MEASURED: GCR bit 1
@@ -2521,33 +2521,33 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	     * negative s12.19 word as a huge unsigned scale; supply its positive
 	     * magnitude and use render-command direction bits to reverse it. */
 	    (zoomed &&
-	     (wc3d_put(writer, 0x00400003) ||
-	      wc3d_put(writer, 0x61000c00) ||
+	     (wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||
+	      wc3d_put(writer, WC_CG_LOAD_RANGE(0x61, CG_ZOOMX, CG_ZOOMY)) ||
 	      wc3d_put(writer, abs_zx) ||
 	      wc3d_put(writer, abs_zy))) ||
-	    wc3d_put(writer, 0x00400003) ||
-	    wc3d_put(writer, 0x61080001) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||
+	    wc3d_put(writer, WC_CG_GCR_PCI_FG_COLOR_GROUP) ||
 	    /* The READ frame's geometry control, bit 1 clear like the rest of
 	     * this stack (see the position comment above; setting bit 1 here
 	     * with the live state's 2048-scaled viewport registers made the
 	     * copy vanish entirely).  Bit 0x800 arms the zoom
 	     * (__CGSetupZoomRegisters). */
-	    wc3d_put(writer, zoomed ? 0x00201800 : 0x00201000) ||
+	    wc3d_put(writer, zoomed ? WC_CG_GEOMETRY_MODE_READ_ZOOM : WC_CG_GEOMETRY_MODE_READ) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x0040000b) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(11)) ||
 	    wc3d_put(writer, route) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x64080a00) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_PLSCTRL_PIXELBUFWRTBASE_PIXELBUFRDBASE_GROUP) ||
 	    wc3d_put(writer, mode) ||
 	    wc3d_put(writer, dst_base) ||
 	    wc3d_put(writer, src_base) ||
-	    wc3d_put(writer, 0x33f01300u | dir) ||
+	    wc3d_put(writer, WC_CG_COPY_PIXELS | dir) ||
 	    /* On reverse walks, 2048+destination extent lands one extent too
 	     * far back, while 2048 lands one extent too far forward.  Half the
 	     * scaled destination extent positions the result.  Compute it
@@ -2564,19 +2564,19 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	     * -0.5 * 2048 pair every draw runs under, so the operation is
 	     * self-contained instead of relying on the client's next state
 	     * emission (the vendor leaves this to its GL revalidation). */
-	    wc3d_put(writer, 0x00400003) ||
-	    wc3d_put(writer, 0x61000006) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||
+	    wc3d_put(writer, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF)) ||
 	    wc3d_put(writer, 0xfffffc00) ||
 	    wc3d_put(writer, 0xfffffc00) ||
 	    /* And the zoom back to 1.0 for the same reason. */
 	    (zoomed &&
-	     (wc3d_put(writer, 0x00400003) ||
-	      wc3d_put(writer, 0x61000c00) ||
-	      wc3d_put(writer, 0x00080000) ||
-	      wc3d_put(writer, 0x00080000))) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	     (wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||
+	      wc3d_put(writer, WC_CG_LOAD_RANGE(0x61, CG_ZOOMX, CG_ZOOMY)) ||
+	      wc3d_put(writer, WC_CG_ZOOM_ONE) ||
+	      wc3d_put(writer, WC_CG_ZOOM_ONE))) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start !=
 		    (zoomed ? WC3D_COPY_ZOOM_WORDS : WC3D_COPY_WORDS))
 		return -1;
@@ -2727,13 +2727,13 @@ static inline int wc3d_build_tex_segment_open(struct wc3d_writer *writer)
 {
 	wc3d_u32 start = writer->count;
 
-	if (wc3d_put(writer, 0x00400006) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x61080000) ||	/* bit 19 only -> one operand */
-	    wc3d_put(writer, 0xff000000) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(6)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x61, CG_PCI_FG_COLOR)) ||	/* bit 19 only -> one operand */
+	    wc3d_put(writer, WC_RGBA8_A_MASK) ||
 	    writer->count - start != WC3D_TEX_OPEN_WORDS)
 		return -1;
 	return 0;
@@ -2743,9 +2743,9 @@ static inline int wc3d_build_tex_segment_close(struct wc3d_writer *writer)
 {
 	wc3d_u32 start = writer->count;
 
-	if (wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != WC3D_TEX_CLOSE_WORDS)
 		return -1;
 	return 0;
@@ -2956,22 +2956,22 @@ wc3d_build_texture_upload_format(struct wc3d_writer *writer, wc3d_u32 target,
 	    !load_mask || load_mask > 0xffu ||
 	    !route_mask || route_mask > 0xffu)
 		return -1;
-	if (wc3d_put(writer, 0x00400000u |
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(0) |
 			     (payload_words + WC3D_TEX_UPLOAD_HDR_WORDS - 1u)) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x5c000000u | load_mask) ||
-	    wc3d_put(writer, 0x61080001) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_SET_PIPELINE_LOAD_ROUTING(0) | load_mask) ||
+	    wc3d_put(writer, WC_CG_GCR_PCI_FG_COLOR_GROUP) ||
 	    wc3d_put(writer, 0x00000000) ||
-	    wc3d_put(writer, 0xff000000) ||
-	    wc3d_put(writer, 0x62100003) ||
+	    wc3d_put(writer, WC_RGBA8_A_MASK) ||
+	    wc3d_put(writer, WC_CG_TXTCFG_20AC_GROUP) ||
 	    wc3d_put(writer, wc3d_tex_setup_control(target)) ||
 	    wc3d_put(writer, wc3d_tex_configuration_format(width, height,
 							   depth, map_format)) ||
 	    wc3d_put(writer, 0x00000000) ||	/* miscControl: SGIS colour mask */
-	    wc3d_put(writer, 0x5c000000u | route_mask) ||
-	    wc3d_put(writer, 0x62000008) ||
+	    wc3d_put(writer, WC_CG_SET_PIPELINE_LOAD_ROUTING(0) | route_mask) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD)) ||
 	    wc3d_put(writer, address) ||
-	    wc3d_put(writer, 0x5c000000u | load_mask) ||
+	    wc3d_put(writer, WC_CG_SET_PIPELINE_LOAD_ROUTING(0) | load_mask) ||
 	    wc3d_put(writer, WC3D_TEX_UPLOAD_OP | f->restore) ||
 	    wc3d_put(writer, cols ? (cols << 16) | x : width << 16) ||
 	    wc3d_put(writer, rows ? (rows << 16) | y : height << 16) ||
@@ -3010,7 +3010,7 @@ wc3d_build_texture_upload_continue(struct wc3d_writer *writer,
 
 	if (!payload_words ||
 	    payload_words > WC3D_TEX_SEGMENT_MAX_WORDS - 1u ||
-	    wc3d_put(writer, 0x00400000u | payload_words) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(0) | payload_words) ||
 	    writer->count - start != 1u)
 		return -1;
 	return 0;
@@ -3040,12 +3040,12 @@ wc3d_build_texture_readback_format(struct wc3d_writer *writer, wc3d_u32 target,
 	    width > 2048u || height > 2048u ||
 	    !wc3d_tex_target_valid(target, depth) || cougar > 7u)
 		return -1;
-	if (wc3d_put(writer, 0x00400000u | (WC3D_TEX_READBACK_WORDS - 1u)) ||
-	    wc3d_put(writer, 0x54ff00ffu | (0x100u << cougar)) ||
-	    wc3d_put(writer, 0x5c0000ff) ||
-	    wc3d_put(writer, 0x61000001) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(0) | (WC3D_TEX_READBACK_WORDS - 1u)) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST | (0x100u << cougar)) ||
+	    wc3d_put(writer, WC_CG_LOAD_ROUTING_ALL) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x61, CG_GCR)) ||
 	    wc3d_put(writer, 0x00000000) ||	/* GCR */
-	    wc3d_put(writer, 0x6200000b) ||
+	    wc3d_put(writer, WC_CG_TXTCFG_TXTMAP0BASEADD_GROUP) ||
 	    wc3d_put(writer, wc3d_tex_setup_control(target)) ||
 	    wc3d_put(writer, wc3d_tex_configuration_format(width, height,
 							   depth, map_format)) ||
@@ -3054,10 +3054,10 @@ wc3d_build_texture_readback_format(struct wc3d_writer *writer, wc3d_u32 target,
 	    wc3d_put(writer, width << 16) ||
 	    wc3d_put(writer, height << 16) ||
 	    wc3d_put(writer, depth << 16) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
-	    wc3d_put(writer, 0x51000000) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
+	    wc3d_put(writer, WC_CG_NOOP(0)) ||
 	    writer->count - start != WC3D_TEX_READBACK_WORDS)
 		return -1;
 	return 0;

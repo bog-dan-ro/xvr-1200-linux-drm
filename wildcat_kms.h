@@ -1080,7 +1080,7 @@ extern int param_lifecycle;
  */
 /* IEEE-754 single-precision bit patterns, for command words built without
  * floating point in the kernel. */
-#define WC_F32_ONE		0x3f800000u
+/* WC_F32_ONE is shared with the portable emitters in wildcat_cougar_regs.h. */
 
 /* The driver's own poison for buffers it expects the engine to overwrite. */
 #define WC_POISON_BYTE		0xa5

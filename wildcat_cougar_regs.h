@@ -928,6 +928,303 @@ static_assert(WC_CG_PLYGNCTRL_STIPPLE == 0x400ffc00u, "the full 32x32 stipple fi
 	(WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_DSKTPCLPCTRL) | \
 	 WC_CG_LOAD_RANGE(0x64, CG_MSKCTRL, CG_PLSCTRL))
 
+/* Bank groups from docs/02-register-map.md section 2.12.1; the
+ * bootstrap image is docs/14-porting-guide.md section 14.9.2.
+ * Numeric endpoints are unnamed holes, per register-map section 2.16. */
+#define WC_CG_GCR_PCI_FG_COLOR_GROUP \
+	(WC_CG_LOAD(0x61, CG_GCR) | \
+	 WC_CG_LOAD(0x61, CG_PCI_FG_COLOR))
+static_assert(WC_CG_GCR_PCI_FG_COLOR_GROUP == 0x61080001u, "bank group");
+#define WC_CG_GCR_DEPTH_FG_GROUP \
+	(WC_CG_LOAD(0x61, CG_GCR) | \
+	 WC_CG_LOAD(0x61, CG_DEPTH) | \
+	 WC_CG_LOAD(0x61, CG_PCI_FG_COLOR))
+static_assert(WC_CG_GCR_DEPTH_FG_GROUP == 0x61081001u, "bank group");
+#define WC_CG_TXTCFG_TXTMAP0BASEADD_GROUP \
+	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTBDRCLR) | \
+	 WC_CG_LOAD(0x62, CG_TXTMAP0BASEADD))
+static_assert(WC_CG_TXTCFG_TXTMAP0BASEADD_GROUP == 0x6200000bu, "bank group");
+#define WC_CG_TXTCFG_20AC_GROUP \
+	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTBDRCLR) | \
+	 WC_CG_LOAD(0x62, 0x20ac))
+static_assert(WC_CG_TXTCFG_20AC_GROUP == 0x62100003u, "bank group");
+#define WC_CG_DEFAULT_TEXTURE_GROUP \
+	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTMAP15BASEADD) | \
+	 WC_CG_LOAD(0x62, 0x20ad))
+static_assert(WC_CG_DEFAULT_TEXTURE_GROUP == 0x6227ffffu, "bank group");
+#define WC_CG_ACCUM_FRAGMENT_GROUP \
+	(WC_CG_LOAD(0x63, CG_ADTSTCTRL) | \
+	 WC_CG_LOAD_RANGE(0x63, CG_STEN, CG_BLNDCTRL) | \
+	 WC_CG_LOAD(0x63, CG_DLCTRL))
+static_assert(WC_CG_ACCUM_FRAGMENT_GROUP == 0x63004680u, "bank group");
+#define WC_CG_CLEAR_FRAGMENT_GROUP \
+	(WC_CG_LOAD(0x63, CG_ADTSTCTRL) | \
+	 WC_CG_LOAD(0x63, CG_STEN) | \
+	 WC_CG_LOAD_RANGE(0x63, CG_DLCTRL, CG_IMGWRTMASK))
+static_assert(WC_CG_CLEAR_FRAGMENT_GROUP == 0x6300c280u, "bank group");
+#define WC_CG_FASTCLEAR_FILL_FRAGMENT_GROUP \
+	(WC_CG_LOAD(0x63, CG_ADTSTCTRL) | \
+	 WC_CG_LOAD(0x63, CG_STEN) | \
+	 WC_CG_LOAD_RANGE(0x63, CG_IMGWRTMASK, CG_MSCTRL))
+static_assert(WC_CG_FASTCLEAR_FILL_FRAGMENT_GROUP == 0x63018280u, "bank group");
+#define WC_CG_ADTSTCTRL_STEN_DLCTRL_GROUP \
+	(WC_CG_LOAD(0x63, CG_ADTSTCTRL) | \
+	 WC_CG_LOAD(0x63, CG_STEN) | \
+	 WC_CG_LOAD_RANGE(0x63, CG_DLCTRL, CG_MSCTRL))
+static_assert(WC_CG_ADTSTCTRL_STEN_DLCTRL_GROUP == 0x6301c280u, "bank group");
+#define WC_CG_WNDORG_CLIP_MASK_GROUP \
+	(WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_DSKTPCLPCTRL) | \
+	 WC_CG_LOAD(0x64, CG_MSKCTRL))
+static_assert(WC_CG_WNDORG_CLIP_MASK_GROUP == 0x64000103u, "bank group");
+#define WC_CG_ACCUM_CLEAR_WINDOW_GROUP \
+	(WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_DSKTPCLPCTRL) | \
+	 WC_CG_LOAD_RANGE(0x64, CG_MSKCTRL, CG_ACCUMBUFBASE))
+static_assert(WC_CG_ACCUM_CLEAR_WINDOW_GROUP == 0x64000703u, "bank group");
+#define WC_CG_PLSCTRL_FASTCLREN_GROUP \
+	(WC_CG_LOAD(0x64, CG_PLSCTRL) | \
+	 WC_CG_LOAD(0x64, CG_FASTCLREN))
+static_assert(WC_CG_PLSCTRL_FASTCLREN_GROUP == 0x64004200u, "bank group");
+#define WC_CG_DEFAULT_SYSTEM_GROUP \
+	(WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_PLSCTRL) | \
+	 WC_CG_LOAD_RANGE(0x64, CG_MSBUFRDBASE, CG_FASTCLRIMGEN))
+static_assert(WC_CG_DEFAULT_SYSTEM_GROUP == 0x6400f3ffu, "bank group");
+#define WC_CG_PLSCTRL_PIXELBUFRDBASE_GROUP \
+	(WC_CG_LOAD(0x64, CG_PLSCTRL) | \
+	 WC_CG_LOAD(0x64, CG_PIXELBUFRDBASE))
+static_assert(WC_CG_PLSCTRL_PIXELBUFRDBASE_GROUP == 0x64080200u, "bank group");
+#define WC_CG_PLSCTRL_PIXELBUFWRTBASE_PIXELBUFRDBASE_GROUP \
+	(WC_CG_LOAD(0x64, CG_PLSCTRL) | \
+	 WC_CG_LOAD(0x64, CG_PIXELBUFWRTBASE) | \
+	 WC_CG_LOAD(0x64, CG_PIXELBUFRDBASE))
+static_assert(WC_CG_PLSCTRL_PIXELBUFWRTBASE_PIXELBUFRDBASE_GROUP == 0x64080a00u, "bank group");
+#define WC_CG_ACCUMBUFBASE_PIXELBUFRDBASE_GROUP \
+	(WC_CG_LOAD_RANGE(0x64, CG_ACCUMBUFBASE, CG_PIXELBUFWRTBASE) | \
+	 WC_CG_LOAD(0x64, CG_PIXELBUFRDBASE))
+static_assert(WC_CG_ACCUMBUFBASE_PIXELBUFRDBASE_GROUP == 0x64080c00u, "bank group");
+#define WC_CG_INIT_SYSTEM_GROUP \
+	(WC_CG_LOAD_RANGE(0x64, CG_WNDORG, CG_MSBUFWRTBASE) | \
+	 WC_CG_LOAD(0x64, CG_PIXELBUFRDBASE))
+static_assert(WC_CG_INIT_SYSTEM_GROUP == 0x64083fffu, "bank group");
+
+/* IEEE-754 binary32 words in the vendor default images and light payloads
+ * (docs/09-geometry-engine.md sections 9.12-9.13; porting-guide 14.9.2).
+ * These are bits, not floating expressions evaluated by the host compiler. */
+#define WC_F32_ONE                     0x3f800000u
+#define WC_F32_HALF                    0x3f000000u
+#define WC_F32_POINT_TWO               0x3e4ccccdu
+#define WC_F32_POINT_EIGHT             0x3f4ccccdu
+#define WC_F32_NEG_ONE                 0xbf800000u
+#define WC_F32_NEG_TWO                 0xc0000000u
+#define WC_F32_255                     0x437f0000u
+
+/* Proven complete words; unknown subfields are deliberately not decoded.
+ * Sources: command-stream sections 8.3/8.4; geometry-engine 9.12/9.13;
+ * fragment-pipeline 10.17; buffers-and-presentation 12.6/12.7. */
+#define WC_CG_LOAD_TEX_STAGE(stage, mask) \
+	(WC_CG_OPCODE(WC_CG_OP_LOAD_TEX_STAGE_REGISTERS) | \
+	 (unsigned int)(stage) << 16 | (unsigned int)(mask))
+#define WC_CG_LOAD_FAST_CLEAR_GRADIENT \
+	(WC_CG_OPCODE(WC_CG_OP_LOAD_FAST_CLEAR_GRADIENT_REGS) | 0x7fu)
+#define WC_CG_LOAD_COLOR_MATRIX        WC_CG_OPCODE(WC_CG_OP_LOAD_COLOR_MATRIX)
+#define WC_CG_LOAD_COLOR_MATRIX_BIAS   (WC_CG_LOAD_COLOR_MATRIX | 1u)
+#define WC_CG_RECTANGLE_2D             WC_CG_OPCODE(WC_CG_OP_RECTANGLE_2D)
+#define WC_CG_RECTANGLE_2D_ABSOLUTE    (WC_CG_RECTANGLE_2D | 1u)
+#define WC_CG_MSAA_CLEAR               0x13800000u
+#define WC_CG_SWAP_IMAGE              0x13010000u
+#define WC_CG_FRAGMENT_FLUSH_READ     0x4170108cu
+#define WC_CG_ACCUM_COPY              0x33f01008u
+#define WC_CG_ADTST_DEPTH_WRITE       0x80000000u
+#define WC_CG_ADTST_RESET_VISIBILITY  0x00f00000u
+#define WC_CG_DLCTRL_COPY             0x00330000u
+#define WC_CG_MSKCTRL_TRUECOLOR       0x00030000u
+#define WC_TC_LOAD_BDU_DEFAULTS       0x48000000u
+#define WC_TC_LOAD_VERTEX_DEFAULTS    0x10800382u
+#define WC_TC_LOAD_WCS_INSTRUCTION    0xa0000001u
+
+/* Per-attribute commands, vendor __TC*Cmds tables (geometry-engine 9.12,
+ * command-stream 8.11).  Material records distinguish front/back by bit 9. */
+#define WC_TC_ATTRIBUTE_NORMAL        0x30001003u
+#define WC_TC_ATTRIBUTE_TEXCOORD0      0x30002002u
+#define WC_TC_ATTRIBUTE_TEXCOORD1      0x3000f002u
+#define WC_TC_ATTRIBUTE_RGB            0x30004003u
+#define WC_TC_ATTRIBUTE_RGBA           0x30004004u
+#define WC_TC_MATERIAL_FRONT_AMBIENT   0x30005603u
+#define WC_TC_MATERIAL_FRONT_DIFFUSE   0x30006604u
+#define WC_TC_MATERIAL_FRONT_SPECULAR  0x30007603u
+#define WC_TC_MATERIAL_FRONT_EMISSION  0x30008603u
+#define WC_TC_MATERIAL_FRONT_SHININESS 0x30009601u
+#define WC_TC_MATERIAL_BACK_AMBIENT    0x30005403u
+#define WC_TC_MATERIAL_BACK_DIFFUSE    0x30006404u
+#define WC_TC_MATERIAL_BACK_SPECULAR   0x30007403u
+#define WC_TC_MATERIAL_BACK_EMISSION   0x30008403u
+#define WC_TC_MATERIAL_BACK_SHININESS  0x30009401u
+
+
+/* Payload fields proved by the corresponding vendor producers; names are
+ * the fields in docs/09-geometry-engine.md sections 9.6/9.12/9.13 and
+ * docs/10-fragment-pipeline.md sections 10.5/10.8/10.14. */
+#define WC_TC_CULL_CCW                 0x408000f8u
+#define WC_TC_CULL_CW                  0xc00000f8u
+#define WC_TC_CULL_TWO_SIDED_LIGHT     0x200u
+#define WC_TC_CULL_DISABLED            0x100u
+#define WC_TC_CULL_FRONT               0x4000u
+#define WC_TC_CULL_BACK                0x15000u
+#define WC_TC_IVA_NORMAL               0x800u
+#define WC_TC_COLOR_MATERIAL           0x51000000u
+#define WC_CG_STENCIL_WRAP_FAIL        0x10000000u
+#define WC_CG_STENCIL_WRAP_ZFAIL       0x20000000u
+#define WC_CG_STENCIL_WRAP_ZPASS       0x40000000u
+#define WC_CG_GEOMETRY_MODE_SEPARATE_SPECULAR 0x00040000u
+#define WC_CG_LINE_SMOOTH              0x80000000u
+#define WC_CG_LINE_STIPPLE             0x40000f00u
+#define WC_CG_LINE_STIPPLE_FACTOR      0x2000u
+#define WC_TC_CLIP_OUTPUT_FN_OFFSET    0x9bu
+#define WC_TC_CLIP_OUTPUT_FN_SPECULAR  0x94u
+#define WC_CG_TEX_MAG_LINEAR           0x800u
+#define WC_CG_TEX_MEMORY_FORMAT_MASK   0x70000000u
+#define WC_CG_TEX_LOD_MIN              0xffff8400u
+#define WC_CG_TEX_LOD_MAX              0x7c00u
+#define WC_CG_TEX_LOD_BIAS_MASK        0x1ffu
+
+/* Whole combine/operand words, without guessing their internal bit layout.
+ * Every value is a row of docs/11-textures.md sections 11.10.2/11.10.3;
+ * the operator variants below are section 11.10.7's vendor formulas. */
+#define WC_CG_TEXCTRL_ALPHA0           0x80020000u
+#define WC_CG_TEXCTRL_ALPHA1           0x80024000u
+#define WC_CG_TEXCTRL_RGB0             0x80001000u
+#define WC_CG_TEXCTRL_RGB1             0x80001200u
+#define WC_CG_TEXCTRL_MODULATE0        0x80021000u
+#define WC_CG_TEXCTRL_MODULATE1        0x80025200u
+#define WC_CG_TEXCTRL_REPLACE0         0x80000108u
+#define WC_CG_TEXCTRL_REPLACE1         0x80000129u
+#define WC_CG_TEXCTRL_BLEND_RGB0       0x80081000u
+#define WC_CG_TEXCTRL_BLEND_RGB1       0x80081200u
+#define WC_CG_TEXCTRL_BLEND_RGBA0      0x800a1000u
+#define WC_CG_TEXCTRL_BLEND_RGBA1      0x800a5200u
+#define WC_CG_TEXCTRL_BLEND_INTENSITY0 0x810a1000u
+#define WC_CG_TEXCTRL_BLEND_INTENSITY1 0x810a5200u
+#define WC_CG_TEXCTRL_DECAL0           0x80601000u
+#define WC_CG_TEXCTRL_DECAL1           0x80641200u
+#define WC_CG_TEXOP_SOURCE0            0x00000081u
+#define WC_CG_TEXOP_SOURCE1            0x00000082u
+#define WC_CG_TEXOP_MODULATE           0x00000021u
+#define WC_CG_TEXOP_ADD                0x00008281u
+#define WC_CG_TEXOP_ENV_BLEND          0x00183221u
+#define WC_CG_TEXOP_ENV_DECAL          0x00183231u
+#define WC_CG_TEXOP_DOT3               0x302d0021u
+#define WC_CG_TEX_COMBINE_ENABLE       0x80000000u
+#define WC_CG_TEX_COMBINE_HEADER_MASK  0xf8000000u
+#define WC_CG_TEX_COMBINE_SOURCE_MASK  0x1ffu
+
+
+/* The remaining complete operator terms, verbatim from the scale/invert
+ * columns of docs/11-textures.md section 11.10.7.  A name identifies a
+ * vendor formula term, not an inferred meaning for each constituent bit. */
+#define WC_CG_TEXOP_REPLACE_INV0        0x00030081u
+#define WC_CG_TEXOP_REPLACE_SCALE2      0x00080081u
+#define WC_CG_TEXOP_REPLACE_SCALE2_INV0 0x000b0081u
+#define WC_CG_TEXOP_REPLACE_SCALE4      0x00090081u
+#define WC_CG_TEXOP_REPLACE_SCALE4_INV0 0x000c0081u
+#define WC_CG_TEXOP_MODULATE_INV0       0x00030021u
+#define WC_CG_TEXOP_MODULATE_SCALE4     0x00010021u
+#define WC_CG_TEXOP_MODULATE_SCALE4_INV0 0x00040021u
+#define WC_CG_TEXOP_MODULATE_INV1       0x00180000u
+#define WC_CG_TEXOP_MODULATE_SCALED     0x00080000u
+#define WC_CG_TEXOP_MODULATE_SCALED_INV1 0x00200000u
+#define WC_CG_TEXOP_SUBTRACT_TERM       0x00001000u
+#define WC_CG_TEXOP_ADD_SCALE4          0x00018281u
+#define WC_CG_TEXOP_ADD_SCALE4_INV0     0x00048281u
+#define WC_CG_TEXOP_ADD_INV0            0x00038281u
+#define WC_CG_TEXOP_ADD_INV1            0x00c00000u
+#define WC_CG_TEXOP_ADD_SCALE4_TERM     0x00400000u
+#define WC_CG_TEXOP_ADD_SCALE4_INV1     0x01000000u
+#define WC_CG_TEXOP_ADD_SCALED          0x02080000u
+#define WC_CG_TEXOP_SIGNED_INV1         0x00009281u
+#define WC_CG_TEXOP_SIGNED_INV01        0x00008291u
+#define WC_CG_TEXOP_SIGNED_TERM         0x01410000u
+#define WC_CG_TEXOP_SIGNED_INV0_TERM    0x01440000u
+#define WC_CG_TEXOP_SIGNED_INV01_TERM   0x01050000u
+#define WC_CG_TEXOP_SIGNED_SCALE1       0x10000000u
+#define WC_CG_TEXOP_INTERPOLATE         0x00003231u
+#define WC_CG_TEXOP_INTERPOLATE_INV0    0x00033231u
+#define WC_CG_TEXOP_INTERPOLATE_SCALED  0x00013231u
+#define WC_CG_TEXOP_INTERPOLATE_SCALED_INV0 0x00043231u
+#define WC_CG_TEXOP_INTERPOLATE_TERM    0x06000000u
+#define WC_CG_TEXOP_INTERPOLATE_SCALE4  0x08080000u
+#define WC_CG_TEXOP_INTERPOLATE_SCALE4_INV2 0x02200000u
+
+
+/* Geometry function-table rows and texture target words: geometry-engine
+ * sections 9.10/9.12/9.13/9.16; textures sections 11.7 and 11.11. */
+#define WC_TC_CLIP_OUTPUT_FN_TEXTURED      0x91u
+#define WC_TC_CLIP_OUTPUT_FN_FLAT          0x92u
+#define WC_TC_CLIP_OUTPUT_FN_TEXTURED_FLAT 0x93u
+#define WC_TC_CLIP_OUTPUT_FN_TWO_UNITS     0x96u
+#define WC_TC_CLIP_OUTPUT_FN_TWO_UNITS_FLAT 0x97u
+#define WC_TC_TEXCOORD_FN_PASSTHROUGH      0xa0u
+#define WC_TC_TEXCOORD_FN_MATRIX           0xa1u
+#define WC_TC_TEXCOORD_FN_OBJECT_LINEAR    0xa2u
+#define WC_TC_TEXCOORD_FN_SPHERE_MAP       0xa4u
+#define WC_TC_TEXCOORD_FN_GENERAL          0xa5u
+#define WC_TC_TEXCOORD_FN_TWO_UNITS        0xa6u
+#define WC_TC_LIGHT_FN_DIRECTIONAL        0x81u
+#define WC_TC_LIGHT_FN_POSITIONAL         0x83u
+#define WC_TC_LIGHT_FN_ATTENUATED         0x85u
+#define WC_TC_LIGHT_TWO_SIDED             0x100u
+#define WC_CG_LIGHT_STAGE                 0x00000600u
+#define WC_CG_LIGHT_STAGE_SPECULAR        0x80000600u
+#define WC_CG_TEX_TARGET_2D               0x20001000u
+#define WC_CG_TEX_TARGET_3D               0x20002000u
+#define WC_CG_TEX_TARGET_CUBE             0x10001050u
+#define WC_TC_WRAP_TWO_UNITS             0x80000000u
+
+/* Packed RGBA byte lanes used by __CGValidateFragmentRegisters
+ * (fragment-pipeline section 10.8); canonical CLEAR uses AARRGGBB. */
+#define WC_RGBA8_R_MASK                   0x000000ffu
+#define WC_RGBA8_G_MASK                   0x0000ff00u
+#define WC_RGBA8_B_MASK                   0x00ff0000u
+#define WC_RGBA8_A_MASK                   0xff000000u
+#define WC_RGBA8_RGB_MASK                 0x00ffffffu
+#define WC_RGBA8_ALL_MASK                 0xffffffffu
+#define WC_ARGB8_R_MASK                   WC_RGBA8_B_MASK
+#define WC_ARGB8_G_MASK                   WC_RGBA8_G_MASK
+#define WC_ARGB8_B_MASK                   WC_RGBA8_R_MASK
+#define WC_ARGB8_A_MASK                   WC_RGBA8_A_MASK
+
+
+/* WCRendInitializeContext alphaSize == 0: buffers-and-presentation 12.2.2. */
+#define WC_CG_PLSCTRL_NO_ALPHA            0x80000000u
+
+
+/* Read/copy and accumulation fields: buffers-and-presentation sections
+ * 12.2.2, 12.6 and 12.8; fragment-pipeline sections 10.17 and 10.22. */
+#define WC_CG_GEOMETRY_MODE_READ          0x00201000u
+#define WC_CG_GEOMETRY_MODE_READ_ZOOM     0x00201800u
+#define WC_CG_GEOMETRY_MODE_FASTCLEAR_FILL 0x00200000u
+#define WC_CG_PLSCTRL_DRAW_FORMAT_MASK    0x0000001cu
+#define WC_CG_PLSCTRL_DRAW_ACCUM          0x00000018u
+#define WC_CG_PLSCTRL_READ_FORMAT_MASK    0x00000700u
+#define WC_CG_PLSCTRL_READ_ACCUM          0x00000600u
+#define WC_CG_PLSCTRL_READ_DRAW_FORMAT_MASK 0x0000071cu
+#define WC_CG_PLSCTRL_READ_DRAW_ACCUM     0x00000618u
+#define WC_CG_PLSCTRL_READ_SELECTION_MASK 0x00002700u
+#define WC_CG_PLSCTRL_READ_IMAGE0         0x00000100u
+#define WC_CG_PLSCTRL_READ_IMAGE1         0x00000200u
+#define WC_CG_PLSCTRL_READ_IMAGE_XOR      0x00000300u
+#define WC_CG_PLSCTRL_DISPLAY_IMAGE1      0x02000208u
+#define WC_CG_PLSCTRL_IMAGE0              0x00000104u
+#define WC_CG_PLSCTRL_IMAGE1              0x00000208u
+#define WC_CG_BLEND_ONE_ONE              0x00001111u
+#define WC_CG_ADTST_DEPTH_FUNCTION_MASK   0x00070000u
+#define WC_CG_DLCTRL_ROP_MASK            0x00ff0000u
+#define WC_CG_ROUTING_READ_ALL           0x0000ff00u
+#define WC_CG_ZOOM_ONE                   0x00080000u
+#define WC_CG_ZOOM_TWO                   0x00100000u
+#define WC_CG_COPY_PIXELS                0x33f01300u
+#define WC_CG_CONTROL_PLANES_FILL        0x13000000u
+#define WC_CG_CONTROL_PLANES_ENABLE_MASK 0x00ff0000u
+
+
 /*
  * ---------------------------------------------------------------------------
  * WC_CG_CONFIRMATIONS — the derived map's evidence, as build-time assertions
