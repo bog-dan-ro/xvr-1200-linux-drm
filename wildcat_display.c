@@ -637,7 +637,7 @@ const struct drm_simple_display_pipe_funcs wildcat_pipe_funcs = {
 	.disable_vblank = wc_disable_vblank,
 	.begin_fb_access = wildcat_begin_fb_access,
 	.end_fb_access = drm_gem_simple_kms_end_shadow_fb_access,
-	.reset_plane = drm_gem_simple_kms_reset_shadow_plane,
+	WC_SIMPLE_PIPE_SHADOW_STATE_FUNC,
 	.duplicate_plane_state = drm_gem_simple_kms_duplicate_shadow_plane_state,
 	.destroy_plane_state = drm_gem_simple_kms_destroy_shadow_plane_state,
 };
@@ -852,7 +852,7 @@ wildcat_fb_create(struct drm_device *dev, struct drm_file *file,
 }
 
 static int wildcat_atomic_check(struct drm_device *dev,
-				struct drm_atomic_state *state)
+			       WC_ATOMIC_STATE *state)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_crtc *crtc;

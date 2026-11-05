@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.107.1-1) unstable; urgency=medium
+
+  * Support the Linux 7.4 simple-pipe shadow plane creation callback.
+  * Use the existing atomic callback compatibility type for mode checks.
+  * Recommend headers for the updated Blade 6.12 LTS kernel.
+    The DRM userspace ABI remains 1.107.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 05 Nov 2026 17:10:00 +0200
+
 xvr-1200-linux-drm (1.107-1) unstable; urgency=medium
 
   * Update Wildcat DRM module and development headers to ABI 1.107.

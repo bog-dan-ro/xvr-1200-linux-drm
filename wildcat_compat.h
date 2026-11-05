@@ -2,7 +2,7 @@
 /*
  * The DRM API differences between the kernels this driver is built for.
  *
- * Compiled against 6.6.157, 6.12.111, 6.18.54 and 7.2.8 on sparc64.
+ * Compiled against the Blade 6.6, 6.12, 6.18 and 7.4 kernels on sparc64.
  * Most of what changed between them can be written once for both and so is
  * written once, in the driver itself:
  *
@@ -37,6 +37,15 @@
 #define WC_ATOMIC_STATE struct drm_atomic_commit
 #else
 #define WC_ATOMIC_STATE struct drm_atomic_state
+#endif
+
+/* Simple KMS replaced plane reset with state creation in 7.4. */
+#if WC_KERNEL_AT_LEAST(7, 4, 0)
+#define WC_SIMPLE_PIPE_SHADOW_STATE_FUNC \
+	.create_plane_state = drm_gem_simple_kms_create_shadow_plane_state
+#else
+#define WC_SIMPLE_PIPE_SHADOW_STATE_FUNC \
+	.reset_plane = drm_gem_simple_kms_reset_shadow_plane
 #endif
 
 #if WC_KERNEL_AT_LEAST(6, 13, 0)
