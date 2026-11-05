@@ -1225,6 +1225,66 @@ static_assert(WC_CG_INIT_SYSTEM_GROUP == 0x64083fffu, "bank group");
 #define WC_CG_CONTROL_PLANES_ENABLE_MASK 0x00ff0000u
 
 
+/* Pixel-conversion records and copy setup, from the producers cited in
+ * buffers-and-presentation 12.8, textures 11.14.6 and fragment-pipeline 10.5.4.
+ * The viewport companion is -0.5 * 2048 (geometry-engine 9.4). */
+#define WC_TC_LOAD_PIXEL_CONVERSION       0x1c9f8003u
+#define WC_TC_LOAD_PIXEL_TILE             0x109f4007u
+#define WC_CG_VIEWPORT_ORIGIN             0xfffffc00u
+#define WC_CG_ADTST_DEPTH_ALWAYS          0x00070000u
+#define WC_CG_ADTST_DEPTH_MASK            0x80070000u
+#define WC_CG_ADTST_VALID_MASK            0x800707ffu
+#define WC_CG_STENCIL_ALWAYS_FULL_MASK    0x0e00ff00u
+#define WC_CG_STENCIL_WRITE_MASK          0x0000ff00u
+#define WC_F32_TEXCOPY_ROUNDING_BIAS      0x3efff000u
+#define WC_CG_TEXCOPY_SETUP               0x000010f0u
+#define WC_CG_COPY_TEXELS                 0x37000008u
+#define WC_CG_GEOMETRY_MODE_COLOR_MATRIX  0x00000010u
+
+/* Alias the same captured terms for INTERPOLATE's own arguments, instead
+ * of describing its argument 2 with MODULATE's argument-1 name (11.10.7). */
+#define WC_CG_TEXOP_INTERPOLATE_INV1       0x00c00000u
+#define WC_CG_TEXOP_INTERPOLATE_INV2       0x00180000u
+#define WC_CG_TEXOP_INTERPOLATE_SCALED_INV1 0x01000000u
+#define WC_CG_TEXOP_INTERPOLATE_SCALED_TERM 0x00400000u
+
+/* Vertex-mode polygon bits are independent of the texture/fog fields
+ * (geometry-engine sections 9.8/9.9); fragment masks are unions of named
+ * enables, not a claim that the validator may accept other combinations. */
+#define WC_TC_VERTEX_MODE_POLYGON_MASK \
+	(WC_TC_VERTEX_MODE_LINE | WC_TC_VERTEX_MODE_FILL)
+#define WC_CG_GEOMETRY_FRAGMENT_MASK \
+	(WC_CG_GEOMETRY_MODE_FLAT | WC_CG_GEOMETRY_MODE_SCISSOR | \
+	 WC_CG_GEOMETRY_MODE_ALPHA_TEST | WC_CG_GEOMETRY_MODE_DEPTH_TEST | \
+	 WC_CG_GEOMETRY_MODE_BLEND | WC_CG_GEOMETRY_MODE_SEPARATE_SPECULAR)
+#define WC_CG_GEOMETRY_FRAGMENT_STENCIL_FOG_MASK \
+	(WC_CG_GEOMETRY_FRAGMENT_MASK | WC_CG_GEOMETRY_MODE_STENCIL | \
+	 WC_CG_GEOMETRY_MODE_FOG)
+
+
+/* Raster-position state groups for __TCDrawPixelsDepth, decoded through
+ * the same bank formula (fragment-pipeline section 10.5.4). */
+#define WC_CG_RASTER_POSITION_COLOR_GROUP \
+	(WC_CG_LOAD_RANGE(0x61, CG_GCR, CG_VPYOFF) | \
+	 WC_CG_LOAD(0x61, CG_PCI_FG_COLOR))
+static_assert(WC_CG_RASTER_POSITION_COLOR_GROUP == 0x61080007u, "pixel position");
+
+
+/* Captured 2D host upload word: 2d-engine section 5.12.1.  Its low
+ * operand bits remain undecoded.  IEEE fields below are binary32 arithmetic,
+ * used by the validator, not undocumented hardware enables. */
+#define WC_CG_HOST_IMAGE_WRITE          0x31701080u
+#define WC_F32_SIGN_BIT                 0x80000000u
+#define WC_F32_EXPONENT_MASK            0x7f800000u
+#define WC_F32_128                      0x43000000u
+#define WC_F32_ONE_POINT_FIVE           0x3fc00000u
+#define WC_CG_BLEND_EQUATION_MASK        0xffff0000u
+#define WC_CG_STENCIL_RESERVED          0x80000000u
+#define WC_CG_MSBUF_BASE_TEMPLATE        0x80000000u
+#define WC_TC_VERTEX_EXEC_FUNCTION_MASK 0x0fc00000u
+#define WC_CG_TEX_MAP_ADDRESS_MASK       0x00fffff8u
+
+
 /*
  * ---------------------------------------------------------------------------
  * WC_CG_CONFIRMATIONS — the derived map's evidence, as build-time assertions

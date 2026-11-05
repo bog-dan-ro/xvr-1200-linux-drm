@@ -2566,8 +2566,8 @@ static inline int wc3d_build_copy_between(struct wc3d_writer *writer,
 	     * emission (the vendor leaves this to its GL revalidation). */
 	    wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||
 	    wc3d_put(writer, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF)) ||
-	    wc3d_put(writer, 0xfffffc00) ||
-	    wc3d_put(writer, 0xfffffc00) ||
+	    wc3d_put(writer, WC_CG_VIEWPORT_ORIGIN) ||
+	    wc3d_put(writer, WC_CG_VIEWPORT_ORIGIN) ||
 	    /* And the zoom back to 1.0 for the same reason. */
 	    (zoomed &&
 	     (wc3d_put(writer, WC_CG_PACKET_HEADER(3)) ||

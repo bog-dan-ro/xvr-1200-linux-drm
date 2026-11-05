@@ -773,6 +773,12 @@ static inline void wc_read_layout_8bpp(void __iomem *regs, u32 barlow,
  * Numeric suffixes are addresses only.  See register-map sections 2.3.6,
  * 2.8.1 and 2.16, and probe-init-and-safety section 3.7.  Existing mode-set
  * aliases (WC_PY_MODE_ACK, WC_PLL_DATA/STROBE, etc.) retain their API names. */
+#define WC_BAR1_3028              0x3028
+#define WC_BAR1_31A8              0x31a8
+#define WC_BAR1_31AC              0x31ac
+#define WC_BAR1_31D8              0x31d8
+#define WC_BAR1_31DC              0x31dc
+#define WC_BAR1_31E0              0x31e0
 #define WC_BAR1_3184              0x3184
 #define WC_BAR1_3190              0x3190
 #define WC_BAR1_3198              0x3198
@@ -837,5 +843,8 @@ static inline void wc_read_layout_8bpp(void __iomem *regs, u32 barlow,
 #define WC_REINIT_GCFG_SLAVE_CLOCKS  0x00010001
 #define WC_REINIT_GCFG_MAIN_START    0x00001011
 #define WC_REINIT_GCFG_SLAVE_START   0x00010111
+
+/* PY_CSR's pending-source byte (probe-init-and-safety 3.9.1). */
+#define WC_INTR_PENDING_MASK       0x00ff0000
 
 #endif /* _WILDCAT_REGS_H_ */

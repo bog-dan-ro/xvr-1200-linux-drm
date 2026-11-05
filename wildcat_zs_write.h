@@ -115,50 +115,50 @@ wc3d_build_zs_write_plane(struct wc3d_writer *writer,
 	 * fragment carries the raster colour, so without the mask it would paint
 	 * the rectangle.  Stencil adds CG_STENCTRL=ALWAYS and CG_STEN=full mask.
 	 */
-	if (wc3d_put(writer, stencil ? 0x0040000c : 0x00400008) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x63000080) ||	/* CG_ADTSTCTRL */
-	    wc3d_put(writer, stencil ? 0x00070000 : 0x80070000))
+	if (wc3d_put(writer, stencil ? WC_CG_PACKET_HEADER(12) : WC_CG_PACKET_HEADER(8)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_ADTSTCTRL)) ||	/* CG_ADTSTCTRL */
+	    wc3d_put(writer, stencil ? WC_CG_ADTST_DEPTH_ALWAYS : WC_CG_ADTST_DEPTH_MASK))
 		return -1;
 	if (stencil &&
-	    (wc3d_put(writer, 0x63000100) ||	/* CG_STENCTRL */
-	     wc3d_put(writer, 0x0e00ff00) ||
-	     wc3d_put(writer, 0x63000200) ||	/* CG_STEN */
-	     wc3d_put(writer, 0x0000ff00)))
+	    (wc3d_put(writer, WC_CG_LOAD(0x63, CG_STENCTRL)) ||	/* CG_STENCTRL */
+	     wc3d_put(writer, WC_CG_STENCIL_ALWAYS_FULL_MASK) ||
+	     wc3d_put(writer, WC_CG_LOAD(0x63, CG_STEN)) ||	/* CG_STEN */
+	     wc3d_put(writer, WC_CG_STENCIL_WRITE_MASK)))
 		return -1;
-	if (wc3d_put(writer, 0x63008000) ||	/* CG_IMGWRTMASK */
+	if (wc3d_put(writer, WC_CG_LOAD(0x63, CG_IMGWRTMASK)) ||	/* CG_IMGWRTMASK */
 	    wc3d_put(writer, color_write_mask) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001))
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN))
 		return -1;
 	/*
 	 * __TCDrawPixelsDepth: open, then CG_GCR (bit 0x40000 cleared, a no-op
 	 * here), the raster position through CG_VPXOFF/CG_VPYOFF and the packed
 	 * raster colour CG_PCI_FG_COLOR in one 0x61080007 load, then close.
 	 */
-	if (wc3d_put(writer, 0x00400004) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x00400005) ||
-	    wc3d_put(writer, 0x61080007) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(4)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(5)) ||
+	    wc3d_put(writer, WC_CG_RASTER_POSITION_COLOR_GROUP) ||
 	    wc3d_put(writer, stencil ? WC3D_ZS_WRITE_GCR_STENCIL :
 				      WC3D_ZS_WRITE_GCR) ||
 	    wc3d_put(writer, (wc3d_u32)((int)x * 2048 - 1024)) ||
 	    wc3d_put(writer, (wc3d_u32)((int)gl_y * 2048 - 1024)) ||
 	    wc3d_put(writer, raster_color) ||
-	    wc3d_put(writer, 0x00400002) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001))
+	    wc3d_put(writer, WC_CG_PACKET_HEADER(2)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN))
 		return -1;
 	/* Depth scale and bias as float bits, then the render command. */
-	if (wc3d_put(writer, 0x1c9f8003) ||
-	    wc3d_put(writer, 0x3f800000) ||
+	if (wc3d_put(writer, WC_TC_LOAD_PIXEL_CONVERSION) ||
+	    wc3d_put(writer, WC_F32_ONE) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, stencil ? WC3D_ZS_WRITE_RENDER_STENCIL :
 					WC3D_ZS_WRITE_RENDER_DEPTH))
@@ -169,11 +169,11 @@ wc3d_build_zs_write_plane(struct wc3d_writer *writer,
 	 * layer 0, and the row count as a float.  Packet B: the request with
 	 * the dwords per row, (rows - 1) << 16 | (chunks - 1), the payload.
 	 */
-	if (wc3d_put(writer, 0x109f4007) ||
+	if (wc3d_put(writer, WC_TC_LOAD_PIXEL_TILE) ||
 	    wc3d_put(writer, WC3D_ZS_WRITE_ANCHOR) ||
 	    wc3d_put(writer, WC3D_ZS_WRITE_ANCHOR) ||
 	    wc3d_put(writer, wc3d_f32_bits_uint(width)) ||
-	    wc3d_put(writer, 0x3f800000) ||
+	    wc3d_put(writer, WC_F32_ONE) ||
 	    wc3d_put(writer, (1u << 16) | width) ||
 	    wc3d_put(writer, 0x00000000) ||
 	    wc3d_put(writer, wc3d_f32_bits_uint(height)) ||
@@ -188,26 +188,26 @@ wc3d_build_zs_write_plane(struct wc3d_writer *writer,
 				return -1;
 	}
 	/* The vendor's close: CG_GCR and the viewport origin back. */
-	if (wc3d_put(writer, 0x0040000a) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x53000000) ||
-	    wc3d_put(writer, 0x54ff00ff) ||
-	    wc3d_put(writer, 0x61000007) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(10)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_WAIT) ||
+	    wc3d_put(writer, WC_CG_ROUTING_BROADCAST) ||
+	    wc3d_put(writer, WC_CG_LOAD_RANGE(0x61, CG_GCR, CG_VPYOFF)) ||
 	    wc3d_put(writer, WC3D_ZS_WRITE_GCR_RESTORE) ||
-	    wc3d_put(writer, 0xfffffc00) ||
-	    wc3d_put(writer, 0xfffffc00) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001))
+	    wc3d_put(writer, WC_CG_VIEWPORT_ORIGIN) ||
+	    wc3d_put(writer, WC_CG_VIEWPORT_ORIGIN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN))
 		return -1;
 	/* CG_IMGWRTMASK back to the preamble's value. */
-	if (wc3d_put(writer, 0x00400006) ||
-	    wc3d_put(writer, 0x5b000002) ||
-	    wc3d_put(writer, 0x5a000000) ||
-	    wc3d_put(writer, 0x63008000) ||
+	if (wc3d_put(writer, WC_CG_PACKET_HEADER(6)) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN_TOKEN) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_OPEN) ||
+	    wc3d_put(writer, WC_CG_LOAD(0x63, CG_IMGWRTMASK)) ||
 	    wc3d_put(writer, 0xffffffffu) ||
-	    wc3d_put(writer, 0x5a000001) ||
-	    wc3d_put(writer, 0x5b000001) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE) ||
+	    wc3d_put(writer, WC_CG_ENVELOPE_CLOSE_TOKEN) ||
 	    writer->count - start != (stencil ?
 		wc3d_stencil_write_words(width, height) :
 		wc3d_zs_write_words(width, height)))

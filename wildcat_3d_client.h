@@ -1671,13 +1671,13 @@ static inline uint32_t wc3c_tex_combine_operand_word(uint32_t func,
 	case WC3C_COMBINE_INTERPOLATE:
 		if (scale == 1u)
 			w = (inv0 ? WC_CG_TEXOP_INTERPOLATE_INV0 : WC_CG_TEXOP_INTERPOLATE) |
-			    (inv1 ? WC_CG_TEXOP_ADD_INV1 : 0u);
+			    (inv1 ? WC_CG_TEXOP_INTERPOLATE_INV1 : 0u);
 		else
 			w = (inv0 ? WC_CG_TEXOP_INTERPOLATE_SCALED_INV0 : WC_CG_TEXOP_INTERPOLATE_SCALED) |
-			    (inv1 ? WC_CG_TEXOP_ADD_SCALE4_INV1 : WC_CG_TEXOP_ADD_SCALE4_TERM);
+			    (inv1 ? WC_CG_TEXOP_INTERPOLATE_SCALED_INV1 : WC_CG_TEXOP_INTERPOLATE_SCALED_TERM);
 		if (scale > 2u)
 			return w | (inv2 ? WC_CG_TEXOP_INTERPOLATE_SCALE4_INV2 : WC_CG_TEXOP_INTERPOLATE_SCALE4);
-		return w | (inv2 ? WC_CG_TEXOP_MODULATE_INV1 : WC_CG_TEXOP_INTERPOLATE_TERM);
+		return w | (inv2 ? WC_CG_TEXOP_INTERPOLATE_INV2 : WC_CG_TEXOP_INTERPOLATE_TERM);
 	case WC3C_COMBINE_DOT3_RGB:
 	case WC3C_COMBINE_DOT3_RGBA:
 		return WC_CG_TEXOP_DOT3;
@@ -2577,8 +2577,8 @@ static inline void wc3c_emit_viewport(struct wc3c_stream *s,
 	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
 	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
 	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_VPXOFF, CG_VPYOFF));
-	wc3c_put(s, 0xfffffc00);
-	wc3c_put(s, 0xfffffc00);
+	wc3c_put(s, WC_CG_VIEWPORT_ORIGIN);
+	wc3c_put(s, WC_CG_VIEWPORT_ORIGIN);
 	wc3c_put(s, WC_CG_LOAD(0x64, CG_WNDORG));
 	wc3c_put(s, (height - 1) << 16);
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_GCR));
