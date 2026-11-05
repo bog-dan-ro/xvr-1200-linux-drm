@@ -554,10 +554,10 @@ static inline void wc_rop_jfb(void __iomem *regs, int sx, int sy,
 	writel(spr, reg); writel(splr, reg);
 	writel(WC_CG_LOAD(0x61, CG_GCR), reg); writel(0, reg);
 	writel(WC_CG_2D_FRAGMENT_GROUP, reg);
-	writel(0x80000000, reg); writel(rop, reg); writel(planemask, reg);
+	writel(WC_CG_ADTST_DEPTH_WRITE, reg); writel(rop, reg); writel(planemask, reg);
 	writel(0, reg);
 	writel(WC_CG_2D_WINDOW_GROUP, reg); writel(WC_COORDS(0, 0), reg);
-	writel(0, reg); writel(0x00030000, reg); writel(WC_JFB_BLIT_MODE, reg);
+	writel(0, reg); writel(WC_CG_MSKCTRL_TRUECOLOR, reg); writel(WC_JFB_BLIT_MODE, reg);
 	writel(WC_JFB_BLIT | dir, reg); writel(WC_COORDS(dx, dy), reg);
 	writel(WC_COORDS(w, h), reg); writel(WC_COORDS(sx, sy), reg);
 	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);

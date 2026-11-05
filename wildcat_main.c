@@ -930,7 +930,7 @@ static const u32 wc_flush_trailer[] = {
 	WC_CG_PACKET_HEADER(6),
 	WC_CG_ENVELOPE_OPEN_TOKEN,
 	WC_CG_ENVELOPE_OPEN,
-	WC_CG_LOAD(0x63, 0x20c7),
+	WC_CG_LOAD(0x63, CG_20C7),
 	0x00000000,
 	WC_CG_ENVELOPE_CLOSE,
 	WC_CG_ENVELOPE_CLOSE_TOKEN,
@@ -1793,7 +1793,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			/* ABI 1.76: the count field is six bits, [16:11]
 			 * (__TC3ValidateLightParameters@0013843c clears it with
 			 * 0xfffe07ff), and takes up to 32 lights. */
-			if (glc & ~0x0001f9f5u)
+			if (glc & ~WC_TC_LIGHT_CONTROL_MASK)
 				return -EINVAL;
 			validation->lights_two_sided = (glc & WC_TC_LIGHT_TWO_SIDED) != 0;
 			validation->light_count = (glc >> 11) & 0x3fu;
@@ -2023,7 +2023,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			mode_word = wc_cmd_word(cmd, off + 17);
 			last_level = (mode_word >> 4) & 0xfu;
-			top = mode_word & ~(0xff0u | WC_TEX_MODE_LOD_BIAS_MASK);
+			top = mode_word & ~(WC_CG_TEX_FILTER_LAST_MASK | WC_TEX_MODE_LOD_BIAS_MASK);
 			switch (top) {
 			case WC_CG_TEX_TARGET_2D:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
@@ -2035,7 +2035,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				texture_vertex_mode = WC_TC_VERTEX_MODE_TARGET_3D;
 				map_count = 1;
 				break;
-			case 0x10001000:
+			case WC_CG_TEX_TARGET_CUBE_BASE:
 				texture_target = DRM_WILDCAT_TEX_TARGET_2D;
 				texture_vertex_mode = WC_TC_VERTEX_MODE_TARGET_CUBE;
 				map_count = 6;
@@ -2258,13 +2258,13 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 * face (checked as the addresses were resolved). */
 			configuration = wc_cmd_word(cmd, off + 18);
 			if (texture_vertex_mode == WC_TC_VERTEX_MODE_TARGET_3D) {
-				if ((configuration & ~0x00db0000u) !=
+				if ((configuration & ~WC_CG_TEX_CONFIG_WRAP_3D_MASK) !=
 				    wc3d_tex_configuration_format(tex_width,
 								  tex_height,
 								  tex_depth,
 								  tex_format))
 					return -EINVAL;
-			} else if ((configuration & ~0x001b0000u) !=
+			} else if ((configuration & ~WC_CG_TEX_CONFIG_WRAP_2D_MASK) !=
 				   wc3d_tex_configuration_format(tex_width,
 								 tex_height, 1,
 								 tex_format)) {
@@ -2312,7 +2312,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				 */
 				if (wc_cmd_word(cmd, g) != WC_CG_LOAD_ROUTING_COUGAR(1) ||
 				    wc_cmd_word(cmd, g + 1) != WC_CG_TEX_SAMPLER_GROUP ||
-				    (mode1 & ~(0xff0u | WC_TEX_MODE_LOD_BIAS_MASK)) !=
+				    (mode1 & ~(WC_CG_TEX_FILTER_LAST_MASK | WC_TEX_MODE_LOD_BIAS_MASK)) !=
 					    WC_CG_TEX_TARGET_2D ||
 				    ((mode1 >> 4) & 0xfu) != addr_words1 - 1u ||
 				    !wc_tex_lod_clamp_valid(wc_cmd_word(cmd, g + 4)) ||
@@ -2344,7 +2344,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				wc_dma_unlock(wc);
 				cfg1 = wc_cmd_word(cmd, g + 3);
 				if (!maps_valid || !w1 || !h1 ||
-				    (cfg1 & ~0x001b0000u) !=
+				    (cfg1 & ~WC_CG_TEX_CONFIG_WRAP_2D_MASK) !=
 					    wc3d_tex_configuration_format(w1, h1, 1,
 									  f1))
 					return -EINVAL;
@@ -2576,9 +2576,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + 5) != WC_CG_LOAD(0x63, CG_ADTSTCTRL) ||
 		    (wc_cmd_word(cmd, off + 6) & ~WC_CG_ADTST_DEPTH_MASK) ||
 		    wc_cmd_word(cmd, off + 7) != WC_CG_LOAD(0x61, CG_GCR) ||
-		    (wc_cmd_word(cmd, off + 8) & ~0x02040000u) !=
+		    (wc_cmd_word(cmd, off + 8) & ~(WC_CG_GEOMETRY_MODE_DEPTH_TEST | WC_CG_GEOMETRY_MODE_SEPARATE_SPECULAR)) !=
 		    (validation->texture_bound ? (WC_CG_GEOMETRY_MODE_BASE | WC_CG_GEOMETRY_MODE_TEXTURING) : WC_CG_GEOMETRY_MODE_BASE) ||
-		    ((wc_cmd_word(cmd, off + 8) & 0x00040000u) &&
+		    ((wc_cmd_word(cmd, off + 8) & WC_CG_GEOMETRY_MODE_SEPARATE_SPECULAR) &&
 		     !validation->texture_bound) ||
 		    wc_cmd_word(cmd, off + 9) != WC_CG_PACKET_HEADER(2) ||
 		    wc_cmd_word(cmd, off + 10) != WC_CG_ENVELOPE_CLOSE ||
@@ -2922,7 +2922,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		depth_func = (alpha_depth >> 16) & 7;
 		alpha_func = (alpha_depth >> 8) & 7;
 		if ((!depth_test && depth_func) ||
-		    (!alpha_test && (alpha_depth & 0x7ff)) ||
+		    (!alpha_test && (alpha_depth & WC_CG_ADTST_ALPHA_MASK)) ||
 		    (alpha_test && alpha_func == 7))
 			return -EINVAL;
 
@@ -2979,7 +2979,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		top = wc_cmd_word(cmd, off + 6);
 		if (top != 0 && top != WC_CG_PLYGNCTRL_POLYGON_OFFSET)
 			return -EINVAL;
-		if (n == 13 && wc_cmd_word(cmd, off + 7) != WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e))
+		if (n == 13 && wc_cmd_word(cmd, off + 7) != WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, CG_208E))
 			return -EINVAL;
 		break;
 	case DRM_WILDCAT_CMD_STATE_POLYSTIPPLE:
@@ -3123,7 +3123,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			     * zero and nothing else.
 			     */
 			    (quality != 0 &&
-			     !((mode & WC_CG_LINE_SMOOTH) && quality == 0x00008991u)))
+			     !((mode & WC_CG_LINE_SMOOTH) && quality == WC_CG_LINE_FILTER_AA_QUALITY)))
 				return -EINVAL;
 			/*
 			 * line_aa_quality=1 forces the xorg.conf high-quality
@@ -3137,10 +3137,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			 */
 			if ((mode & WC_CG_LINE_SMOOTH) &&
 			    READ_ONCE(param_line_aa_quality))
-				wc_cmd_set_word(cmd, off + 9, 0x00008991u);
-			if (mode & 0x40000000u) {
+				wc_cmd_set_word(cmd, off + 9, WC_CG_LINE_FILTER_AA_QUALITY);
+			if (mode & WC_CG_LINE_STIPPLE_ENABLE) {
 				if ((mode & WC_CG_LINE_STIPPLE) != WC_CG_LINE_STIPPLE ||
-				    (mode & ~0xc01fefffu) ||
+				    (mode & ~WC_CG_LINE_VALID_MASK) ||
 				    ((mode >> 13) & 0xffu) > 0xfeu ||
 				    ((mode & WC_CG_LINE_SMOOTH) && (mode & 0xffu)))
 					return -EINVAL;
@@ -3167,8 +3167,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
 			return -EINVAL;
 		begin = wc_cmd_word(cmd, off + 1);
-		count = begin & 0x1ff;
-		top = begin & ~0x1ff;
+		count = begin & WC_TC_BEGIN_COUNT_MASK;
+		top = begin & ~WC_TC_BEGIN_COUNT_MASK;
 		/*
 		 * (exec & 0x8ffffbfe) | IVA, with the count in bits[8:0].  The IVA
 		 * word's texcoord field is bits[17:15] (2 components = 0x10000,
@@ -4098,7 +4098,7 @@ ngon_count:
 		validation->lights_positional = false;
 		validation->lights_attenuated = false;
 		validation->lights_spot = false;
-		if (n < 23 || hdr != (0x10860000u | (n - 1)) || (n - 1) % 22 ||
+		if (n < 23 || hdr != (WC_TC_LOAD_LIGHTS(0) | (n - 1)) || (n - 1) % 22 ||
 		    ((n - 1) / 22) & 1)
 			return -EINVAL;
 		lights = (n - 1) / 22;
@@ -4968,7 +4968,7 @@ static u32 wc_texmem_usable(const struct wildcat_device *wc)
 static u32 wc_tex_encode_address(const struct wildcat_device *wc, u32 logical)
 {
 	if (wc->tex_wrap_bit && logical >= wc->tex_wrap_bit)
-		return 0x80000000u | (logical - wc->tex_wrap_bit);
+		return WC_TEX_ADDRESS_BANK1 | (logical - wc->tex_wrap_bit);
 	return logical;
 }
 
@@ -4976,17 +4976,17 @@ static u32 wc_tex_encode_address(const struct wildcat_device *wc, u32 logical)
 static bool wc_tex_decode_address(const struct wildcat_device *wc, u32 address,
 				  u32 *logical)
 {
-	u32 local = address & 0x7fffffffu;
+	u32 local = address & WC_TEX_ADDRESS_LOCAL_MASK;
 
 	if (!wc->tex_wrap_bit) {
-		if (address & 0x80000000u)
+		if (address & WC_TEX_ADDRESS_BANK1)
 			return false;
 		*logical = local;
 		return true;
 	}
 	if (local >= wc->tex_wrap_bit)
 		return false;
-	*logical = local + ((address & 0x80000000u) ? wc->tex_wrap_bit : 0);
+	*logical = local + ((address & WC_TEX_ADDRESS_BANK1) ? wc->tex_wrap_bit : 0);
 	return true;
 }
 
@@ -6793,9 +6793,9 @@ static int wildcat_copy_ioctl(struct drm_device *dev, void *data,
 	 */
 	zx = a->zoom_x ? a->zoom_x : WC_CG_ZOOM_ONE;
 	zy = a->zoom_y ? a->zoom_y : WC_CG_ZOOM_ONE;
-	if (!zx || !zy || (s32)zx < -(0xfff << 19) ||
-	    (s32)zy < -(0xfff << 19) ||
-	    (s32)zx > (0xfff << 19) || (s32)zy > (0xfff << 19))
+	if (!zx || !zy || (s32)zx < -((int)WC_CG_ZOOM_INTEGER_MAX << 19) ||
+	    (s32)zy < -((int)WC_CG_ZOOM_INTEGER_MAX << 19) ||
+	    (s32)zx > ((int)WC_CG_ZOOM_INTEGER_MAX << 19) || (s32)zy > ((int)WC_CG_ZOOM_INTEGER_MAX << 19))
 		return -EINVAL;
 	/* Only these negative factors have a full-frame hardware oracle. */
 	if (((s32)zx < 0 || (s32)zy < 0) &&

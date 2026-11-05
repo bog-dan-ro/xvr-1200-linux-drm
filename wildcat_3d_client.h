@@ -4040,7 +4040,7 @@ wc3c_emit_texture_state_units(
 		wc3c_begin(s, WC3C_CMD_STATE_RASTER);
 		wc3c_put(s, WC_TC_LOAD_TEXTURE_WRAP_CONTROL);
 		wc3c_put(s, wrap);
-		wc3c_put(s, 0x00000008);
+		wc3c_put(s, WC_TC_TEXTURE_WRAP_DEFAULT);
 		wc3c_end(s);
 	}
 
@@ -4266,7 +4266,7 @@ static inline void wc3c_emit_polygon_offset_state_units(
 	wc3c_put(s, wc3c_route_word(units));
 	wc3c_put(s, WC_CG_LOAD(0x61, CG_PLYGNCTRL));
 	wc3c_put(s, WC_CG_PLYGNCTRL_POLYGON_OFFSET);
-	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e));
+	wc3c_put(s, WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, CG_208E));
 	wc3c_put_f(s, po->factor);
 	wc3c_put(s, (uint32_t)(int32_t)((double)po->units * 256.0));
 	wc3c_put(s, WC_CG_PACKET_HEADER(2));
@@ -4969,7 +4969,7 @@ static inline void wc3c_emit_flush_trailer(struct wc3c_stream *s)
 	wc3c_put(s, WC_CG_PACKET_HEADER(6));
 	wc3c_put(s, WC_CG_ENVELOPE_OPEN_TOKEN);
 	wc3c_put(s, WC_CG_ENVELOPE_OPEN);
-	wc3c_put(s, WC_CG_LOAD(0x63, 0x20c7));
+	wc3c_put(s, WC_CG_LOAD(0x63, CG_20C7));
 	wc3c_put(s, 0x00000000);
 	wc3c_put(s, WC_CG_ENVELOPE_CLOSE);
 	wc3c_put(s, WC_CG_ENVELOPE_CLOSE_TOKEN);

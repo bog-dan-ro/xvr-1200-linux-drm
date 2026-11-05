@@ -317,6 +317,17 @@ enum wc_cougar_reg {
 	CG_JTRSHFLTBLDATA	= 0x20ef,
 };
 
+/* Numeric identities only: these holes have no vendor register name.
+ * Keep them together, per docs/02-register-map.md sections 2.12.2/2.16. */
+enum wc_cougar_unnamed_reg {
+	CG_208E = 0x208e,
+	CG_20AB = 0x20ab,
+	CG_20AC = 0x20ac,
+	CG_20AD = 0x20ad,
+	CG_20C7 = 0x20c7,
+	CG_20CB = 0x20cb,
+};
+
 /*
  * Correction 3's honest name for 0x2093: the DDX long-name table's
  * CG_PCI_FG_COLOR (docs/02-register-map.md).  Same register as CG_FOGCLR, which
@@ -877,7 +888,7 @@ static_assert(WC_CG_PLYGNCTRL_STIPPLE == 0x400ffc00u, "the full 32x32 stipple fi
  */
 #define WC_CG_TEX_SAMPLER_GROUP \
 	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTLODCLMP) | \
-	 WC_CG_LOAD_RANGE(0x62, 0x20ab, 0x20ad))
+	 WC_CG_LOAD_RANGE(0x62, CG_20AB, CG_20AD))
 
 /*
  * The six-face cube address header: consecutive map slots 0..5, one face per
@@ -946,11 +957,11 @@ static_assert(WC_CG_GCR_DEPTH_FG_GROUP == 0x61081001u, "bank group");
 static_assert(WC_CG_TXTCFG_TXTMAP0BASEADD_GROUP == 0x6200000bu, "bank group");
 #define WC_CG_TXTCFG_20AC_GROUP \
 	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTBDRCLR) | \
-	 WC_CG_LOAD(0x62, 0x20ac))
+	 WC_CG_LOAD(0x62, CG_20AC))
 static_assert(WC_CG_TXTCFG_20AC_GROUP == 0x62100003u, "bank group");
 #define WC_CG_DEFAULT_TEXTURE_GROUP \
 	(WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTMAP15BASEADD) | \
-	 WC_CG_LOAD(0x62, 0x20ad))
+	 WC_CG_LOAD(0x62, CG_20AD))
 static_assert(WC_CG_DEFAULT_TEXTURE_GROUP == 0x6227ffffu, "bank group");
 #define WC_CG_ACCUM_FRAGMENT_GROUP \
 	(WC_CG_LOAD(0x63, CG_ADTSTCTRL) | \
@@ -1296,6 +1307,30 @@ static_assert(WC_CG_RASTER_POSITION_COLOR_GROUP == 0x61080007u, "pixel position"
 #define WC_CG_ZOOM_INTEGER_MAX         0xfffu
 
 
+/* Remaining documented field masks: geometry-engine 9.12, textures
+ * 11.8/11.9, fragment-pipeline 10.4/10.14 and command-stream 8.11.
+ * Policy masks are composed from these fields at the validator use sites. */
+#define WC_TC_LIGHT_COUNT_MASK           0x0001f800u
+#define WC_TC_LIGHT_WRAP_MASK            0x000000f0u
+#define WC_TC_LIGHT_NORMALIZE            0x00000001u
+#define WC_TC_LIGHT_LOCAL_VIEWER         0x00000004u
+#define WC_TC_LIGHT_CONTROL_MASK \
+	(WC_TC_LIGHT_COUNT_MASK | WC_TC_LIGHT_WRAP_MASK | \
+	 WC_TC_LIGHT_TWO_SIDED | WC_TC_LIGHT_NORMALIZE | WC_TC_LIGHT_LOCAL_VIEWER)
+#define WC_CG_TEX_FILTER_LAST_MASK       0x00000ff0u
+#define WC_CG_TEX_TARGET_CUBE_BASE       0x10001000u
+#define WC_CG_TEX_CONFIG_WRAP_2D_MASK    0x001b0000u
+#define WC_CG_TEX_CONFIG_WRAP_3D_MASK    0x00db0000u
+#define WC_CG_ADTST_ALPHA_MASK           0x000007ffu
+#define WC_CG_LINE_STIPPLE_ENABLE        0x40000000u
+#define WC_CG_LINE_VALID_MASK            0xc01fefffu
+#define WC_CG_LINE_FILTER_AA_QUALITY     0x00008991u
+#define WC_TC_BEGIN_COUNT_MASK          0x000001ff
+#define WC_TC_TEXTURE_WRAP_DEFAULT      0x00000008u
+#define WC_TEX_ADDRESS_BANK1             0x80000000u
+#define WC_TEX_ADDRESS_LOCAL_MASK        0x7fffffffu
+
+
 /*
  * ---------------------------------------------------------------------------
  * WC_CG_CONFIRMATIONS — the derived map's evidence, as build-time assertions
@@ -1320,7 +1355,7 @@ static_assert(WC_CG_LOAD(0x61, CG_LNSMTHFILTER) == 0x61000040u,
 	      "0x61000040 = AA-line quality (CG_LNSMTHFILTER)");
 static_assert(WC_CG_LOAD(0x61, CG_PLYGNCTRL) == 0x61000080u,
 	      "0x61000080 = polygon raster mode (CG_PLYGNCTRL)");
-static_assert(WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e) == 0x61006000u,
+static_assert(WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, CG_208E) == 0x61006000u,
 	      "0x61006000 = polygon-offset factor + units");
 /*
  * The two independently observed stipple words, decoded through one field
@@ -1347,7 +1382,7 @@ static_assert((WC_CG_LOAD(0x61, CG_GCR) | WC_CG_LOAD(0x61, CG_DEPTH) |
 	       WC_CG_LOAD(0x61, CG_PCI_FG_COLOR)) == 0x61081001u,
 	      "0x61081001 = the bootstrap's geometry mode + depth + foreground");
 static_assert((WC_CG_LOAD_RANGE(0x61, CG_GCR, CG_PLYGNCTRL) |
-	       WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, 0x208e) |
+	       WC_CG_LOAD_RANGE(0x61, CG_DEPTHFACTOR, CG_208E) |
 	       WC_CG_LOAD(0x61, CG_TXTQ)) == 0x610460ffu,
 	      "0x610460ff = the DDX raster template");
 static_assert(WC_CG_LOAD_RANGE(0x61, CG_GCR, CG_FOGFACTOR) == 0x617fffffu,
@@ -1364,10 +1399,10 @@ static_assert(WC_CG_TEX_SAMPLER_GROUP == 0x62380007u,
 static_assert(WC_CG_TEX_CUBE_ADDR_HEADER == 0x620001f8u,
 	      "0x620001f8 = the vendors' cube faces at map slots 0..5");
 static_assert((WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTBDRCLR) |
-	       WC_CG_LOAD(0x62, 0x20ac)) == 0x62100003u,
+	       WC_CG_LOAD(0x62, CG_20AC)) == 0x62100003u,
 	      "0x62100003 = the bootstrap's texture group");
 static_assert((WC_CG_LOAD_RANGE(0x62, CG_TXTCFG, CG_TXTMAP15BASEADD) |
-	       WC_CG_LOAD(0x62, 0x20ad)) == 0x6227ffffu,
+	       WC_CG_LOAD(0x62, CG_20AD)) == 0x6227ffffu,
 	      "0x6227ffff = the bootstrap's near-whole-bank texture load");
 
 /* bank 0x63 */
@@ -1403,7 +1438,7 @@ static_assert(WC_CG_LOAD_RANGE(0x63, CG_TXTENV, CG_MSCTRL) == 0x6301ffffu,
 	      "0x6301ffff = the bootstrap's whole-bank fragment load");
 static_assert(WC_CG_LOAD_RANGE(0x63, CG_FOGCTRL, CG_MSCTRL) == 0x6301fffcu,
 	      "0x6301fffc = the same, minus the two texture-env registers");
-static_assert(WC_CG_LOAD(0x63, 0x20c7) == 0x63800000u,
+static_assert(WC_CG_LOAD(0x63, CG_20C7) == 0x63800000u,
 	      "0x63800000 = the flush trailer register (unnamed 0x20c7)");
 
 /* bank 0x64 */
