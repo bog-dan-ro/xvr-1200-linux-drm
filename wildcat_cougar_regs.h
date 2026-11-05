@@ -1285,6 +1285,17 @@ static_assert(WC_CG_RASTER_POSITION_COLOR_GROUP == 0x61080007u, "pixel position"
 #define WC_CG_TEX_MAP_ADDRESS_MASK       0x00fffff8u
 
 
+/* Packed fields used by the GL adapter (buffers-and-presentation 12.8):
+ * coordinate halves, byte lanes, and the exact s12.19 zoom limits.  Byte
+ * lanes have no implied colour order; native RGBA and canonical ARGB use
+ * the separate format-specific names above. */
+#define WC_CG_COORD_MASK               0xffffu
+#define WC_BYTE_MASK(lane)             (0xffu << ((lane) * 8u))
+#define WC_WORD_LOW24_MASK             0x00ffffffu
+#define WC_CG_ZOOM_FRACTION_MASK       0x0007ffffu
+#define WC_CG_ZOOM_INTEGER_MAX         0xfffu
+
+
 /*
  * ---------------------------------------------------------------------------
  * WC_CG_CONFIRMATIONS — the derived map's evidence, as build-time assertions
