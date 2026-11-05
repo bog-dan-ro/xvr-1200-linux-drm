@@ -8,8 +8,8 @@
  * ones that must INVERT when SUBMIT/WAIT/TEXTURE gain DRM_RENDER_ALLOW, and
  * they are written now so the change is measured rather than asserted.
  *
- * The point the audit turned on (findings/phase7_dri/
- * k2_render_submit_audit_2026-09-19.md): the handler-side ownership gate is
+ * The boundary is documented in docs/12-buffers-and-presentation.md
+ * section 12.12.1: the handler-side ownership gate is
  * already present on the DRAW path -- wc_3d_submit() calls
  * wc_3d_display_write_allowed_locked(), the same gate CLEAR proved. So what
  * refuses a render client today is the ioctl FLAG, not a missing boundary, and

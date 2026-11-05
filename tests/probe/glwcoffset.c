@@ -40,7 +40,7 @@
  *   pointfactor the same for GL_POINT faces
  * The Cougar's line / point offset bits add the units but never a slope term
  * -- 0 on all three factor arms even with the vendor's routine class 0x1a and
- * outputs 0xb9 / 0x9b (findings/phase7_dri/face_offset_attempt_*.patch) -- so
+ * outputs 0xb9 / 0x9b (docs/10-fragment-pipeline.md section 10.13.1) -- so
  * these faces stay on the draw module, which offsets the triangle before its
  * unfilled stage splits it.
  *

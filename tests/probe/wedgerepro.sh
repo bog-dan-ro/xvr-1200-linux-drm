@@ -1,7 +1,7 @@
 #!/bin/sh
 # wedgerepro.sh -- try to provoke the ring-drain wedge with the instrument armed.
 #
-# The wedge (findings/phase4_memory_dma/ring_wedge_nextcb_equals_curcb_2026-09-19.md)
+# The wedge (docs/06-dma-and-memory.md section 6.7.6)
 # has been seen twice, both times minutes into sustained GL with module reloads in
 # the mix, and both times reporting the same state: 3 in-flight, ctrl 00000007,
 # NEXTCB == CURCB.  The drain timeout now names its caller, flags NEXTCB == CURCB
@@ -10,7 +10,7 @@
 #
 # ⚠ nofbdev=1 is MANDATORY here.  Without it fbcon's deferred-io damage worker
 # keeps drawing on a poisoned aperture and panics the box with no user action at
-# all (findings/PCI_recovery.md section 2.4), which destroys the evidence this
+# all (docs/03-probe-init-and-safety.md section 3.14.6), destroying the evidence this
 # run exists to collect.
 #
 # ⚠ A wedge is recovered ONLY by a physical power cycle.  This script stops the

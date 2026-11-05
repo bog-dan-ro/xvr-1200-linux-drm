@@ -41,8 +41,8 @@ flock -n /var/lock/wildcat-bench.lock true || { echo "REFUSED: the bench lock is
 
 # Serial logging off, always.  This console is 9600 baud: a single WARN backtrace
 # is ~2 s of printk, which wrecks any timing taken across it and is a suspected
-# route into the ring wedge (findings/phase4_memory_dma/
-# ring_wedge_nextcb_equals_curcb_2026-09-19.md).  The boot command line keeps
+# route into the ring wedge (docs/06-dma-and-memory.md
+# section 6.7.6).  The boot command line keeps
 # ignore_loglevel on purpose, to preserve early Oops capture; this turns it off for
 # the working session only, and says so rather than leaving it to memory.
 echo N > /sys/module/printk/parameters/ignore_loglevel 2>/dev/null || true

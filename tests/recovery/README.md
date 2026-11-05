@@ -49,8 +49,8 @@ recovery. A failed attempt stays wedged; there is no endless reset loop.
 `unwedge=1` lab knob makes a read queue this same worker; it no longer clears
 only the software latch. Wedged/recovering reads suppress the register report.
 
-Hardware evidence is in `findings/PCI_recovery.md` sections 6.8 onward and
-`findings/phase8_go_wild/raw/reinit_probe_2026-10-02/` in the parent repository.
+The recovery protocol and hardware evidence are documented in
+`docs/03-probe-init-and-safety.md` section 3.7.6 in the parent repository.
 Responsive DMA-timeout recovery passed; poisoned-aperture recovery and seamless
 preservation of live application GPU resources are not established.
 
