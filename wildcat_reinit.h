@@ -10,7 +10,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/pci.h>
-
+#include "wildcat_regs.h"
 struct wc_reinit_state {
 	struct pci_dev *pdev;
 	void __iomem *regs;
@@ -20,14 +20,14 @@ struct wc_reinit_state {
 };
 
 #ifdef SPARC64_HAVE_GUARDED_MMIO
-#define ROUTE_ALL 0x010f01ff
-#define ROUTE_MAIN 0x010f0101
-#define ROUTE_SLAVE 0x010f0202
+#define ROUTE_ALL (WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_ALL)
+#define ROUTE_MAIN (WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_COUGAR(0))
+#define ROUTE_SLAVE (WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_COUGAR(1))
 
 /* Snapshot only registers subsequently written by the vendor transcript. */
 static const u32 saved_offsets[] = {
-	0x6050, 0x6080, 0x4090, 0x4490, 0x40a0, 0x44a0, 0x44b0,
-	0x80e8, 0x8180, 0x80d8, 0x8160, 0x8098, 0x80f4,
+	WC_BAR1_6050, WC_BAR1_6080, WC_BAR1_4090, (WC_BAR1_4090 + WC_TC_CBUS_STRIDE), WC_BAR1_40A0, (WC_BAR1_40A0 + WC_TC_CBUS_STRIDE), (WC_PLL_DATA + WC_TC_CBUS_STRIDE),
+	WC_CG_BYTE(CG_RFRSHCTRL), WC_BAR1_8180, WC_CG_BYTE(CG_FRMBUFMEMCTRL), WC_BAR1_8160, WC_CG_BYTE(CG_TXTMEMCTRL), WC_CG_VIDEO_CLK_CTRL,
 };
 enum {
 	MEM6050, MEM6080, MEM4090, MEM4490, PLL40A0, PLL44A0, PLL44B0,
@@ -64,7 +64,7 @@ static void wc_reinit_wr(struct wc_reinit_state *s, u32 offset, u32 value)
 		       offset, value);
 	/* Flush posted writes with a separate guarded read. Writes can still
 	 * raise deferred errors on this platform; this is a lab experiment. */
-	wc_reinit_rd(s, 0x3004); /* Python readback, including writes to unreadable palette data */
+	wc_reinit_rd(s, WC_PY_DCSR); /* Python readback, including writes to unreadable palette data */
 }
 
 static void wc_reinit_rmw(struct wc_reinit_state *s, u32 offset, u32 mask, u32 bits)
@@ -87,13 +87,13 @@ static void wc_reinit_config(struct wc_reinit_state *s, u32 value)
 
 static void wc_reinit_route(struct wc_reinit_state *s, u32 value)
 {
-	u32 old = wc_reinit_rd(s, 0x8040), dog = wc_reinit_rd(s, 0x80cc);
+	u32 old = wc_reinit_rd(s, WC_CG_GSR), dog = wc_reinit_rd(s, WC_CG_DOG_TRACK);
 	unsigned int i;
 
-	wc_reinit_wr(s, 0x8040, value);
-	if ((old ^ value) & 0xff00)
+	wc_reinit_wr(s, WC_CG_GSR, value);
+	if ((old ^ value) & WC_REINIT_GSR_CLOCK_MASK)
 		for (i = 0; i < 10; i++)
-			wc_reinit_wr(s, 0x80cc, dog);
+			wc_reinit_wr(s, WC_CG_DOG_TRACK, dog);
 }
 
 static void wc_reinit_poll(struct wc_reinit_state *s, u32 offset, u32 mask, u32 target, unsigned int count)
@@ -115,12 +115,12 @@ static void wc_reinit_cbr(struct wc_reinit_state *s)
 
 	for (i = 0; i < 8 && !s->error; i++) {
 		usleep_range(1000, 1100);
-		if (!(wc_reinit_rd(s, 0x3008) & 0x02000000)) {
+		if (!(wc_reinit_rd(s, WC_PY_SDRAMCSR) & WC_REINIT_SDRAM_CBR_EVENT)) {
 			pr_err("Wildcat reinit: missing CBR event %u\n", i);
 			s->error = -ETIMEDOUT;
 			return;
 		}
-		wc_reinit_wr(s, 0x3008, 0x02000000);
+		wc_reinit_wr(s, WC_PY_SDRAMCSR, WC_REINIT_SDRAM_CBR_EVENT);
 	}
 }
 
@@ -133,13 +133,13 @@ static void wc_reinit_pll(struct wc_reinit_state *s, u32 word)
 
 	for (i = 0; i < 3 && !s->error; i++) {
 		byte = (word >> (8 * i)) & 0xff;
-		wc_reinit_wr(s, 0x31a4 + 4 * i, byte);
-		if ((wc_reinit_rd(s, 0x31a4 + 4 * i) & 0xff) != byte)
+		wc_reinit_wr(s, WC_BAR1_31A4 + 4 * i, byte);
+		if ((wc_reinit_rd(s, WC_BAR1_31A4 + 4 * i) & 0xff) != byte)
 			s->error = -EIO;
 	}
-	wc_reinit_wr(s, 0x3190, 1);
-	wc_reinit_poll(s, 0x3190, 1, 0, 10000);
-	if (wc_reinit_rd(s, 0x3190) & 2)
+	wc_reinit_wr(s, WC_BAR1_3190, 1);
+	wc_reinit_poll(s, WC_BAR1_3190, 1, 0, 10000);
+	if (wc_reinit_rd(s, WC_BAR1_3190) & 2)
 		s->error = -EIO;
 	msleep(10);
 }
@@ -150,99 +150,99 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 	/* ProgramClocks3 toggles 0x31d0 bit 0 only when header 0x32ba bit 6 is
 	 * set; this board's header byte is 0xbc, so the vendor never touches it
 	 * (docs/03-probe-init-and-safety.md section 3.7.2, steps 5 and 20). */
-	bool toggle_31d0 = (wc_reinit_rd(s, 0x32b8) >> 16) & 0x40;
+	bool toggle_31d0 = (wc_reinit_rd(s, (WC_PY_CONFIG_HEADER_REGION + 0x18)) >> 16) & 0x40;
 
 	pr_info("Wildcat reinit: ProgramClocks3 A/B reset and SDRAM\n");
-	wc_reinit_rmw(s, 0x3184, ~0U, 3);
-	wc_reinit_rmw(s, 0x3184, ~1U, 0);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~0U, 3);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~1U, 0);
 	wc_reinit_config(s, 1);
 	udelay(1);
-	wc_reinit_rmw(s, 0x3004, ~0U, 0x8000);
-	wc_reinit_rmw(s, 0x3020, ~0U, 0xc00000);
-	wc_reinit_rmw(s, 0x3184, ~0U, 0x10);
+	wc_reinit_rmw(s, WC_PY_DCSR, ~0U, WC_REINIT_DCSR_BIT15);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~0U, WC_REINIT_TBUS_CLOCK_MASK);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~0U, 0x10);
 	if (toggle_31d0)
-		wc_reinit_rmw(s, 0x31d0, ~1U, 0);
-	wc_reinit_rmw(s, 0x3184, ~0U, 8);
-	wc_reinit_rmw(s, 0x3184, ~0U, 4);
-	wc_reinit_rmw(s, 0x3004, 0xffffc0ff, 0x1300);
-	wc_reinit_wr(s, 0x3198, 2);
+		wc_reinit_rmw(s, WC_BAR1_31D0, ~1U, 0);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~0U, 8);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~0U, 4);
+	wc_reinit_rmw(s, WC_PY_DCSR, WC_REINIT_DCSR_TIMING_KEEP, WC_REINIT_DCSR_TIMING);
+	wc_reinit_wr(s, WC_BAR1_3198, 2);
 	usleep_range(1000, 1100);
-	wc_reinit_wr(s, 0x3198, 3);
-	wc_reinit_rmw(s, 0x3004, ~0x8000U, 0);
+	wc_reinit_wr(s, WC_BAR1_3198, 3);
+	wc_reinit_rmw(s, WC_PY_DCSR, ~(unsigned int)WC_REINIT_DCSR_BIT15, 0);
 	usleep_range(1000, 1100);
 	wc_reinit_config(s, 0);
 	udelay(1);
-	wc_reinit_rmw(s, 0x3004, ~0U, 0x80000);
-	wc_reinit_wr(s, 0x3008, 0x01000400);
+	wc_reinit_rmw(s, WC_PY_DCSR, ~0U, WC_REINIT_DCSR_BIT19);
+	wc_reinit_wr(s, WC_PY_SDRAMCSR, WC_REINIT_SDRAM_CSR0);
 	wc_reinit_cbr(s);
-	wc_reinit_wr(s, 0x3008, 0x00009000);
-	wc_reinit_wr(s, 0x3008, 0x00908100);
-	wc_reinit_wr(s, 0x3008, 0x01000400);
+	wc_reinit_wr(s, WC_PY_SDRAMCSR, WC_REINIT_SDRAM_CSR1);
+	wc_reinit_wr(s, WC_PY_SDRAMCSR, WC_REINIT_SDRAM_CSR2);
+	wc_reinit_wr(s, WC_PY_SDRAMCSR, WC_REINIT_SDRAM_CSR0);
 	wc_reinit_cbr(s);
-	wc_reinit_wr(s, 0x3008, 0x00908023);
+	wc_reinit_wr(s, WC_PY_SDRAMCSR, WC_REINIT_SDRAM_CSR3);
 	wc_reinit_cbr(s);
 	if (s->error)
 		return s->error;
 
 	pr_info("Wildcat reinit: ProgramClocks3 C/G staging clocks\n");
-	wc_reinit_pll(s, 0x002c82);
-	wc_reinit_pll(s, 0x61fcb3);
-	wc_reinit_pll(s, 0xc90000);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_BUS_50MHZ);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_CORE_35MHZ);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_STAGING);
 	usleep_range(1000, 1100);
-	wc_reinit_rmw(s, 0x3020, 0x08c0ffff, 0x22150000);
-	wc_reinit_rmw(s, 0x3020, ~0x800000U, 0);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, WC_REINIT_TBUS_TIMING_KEEP, WC_REINIT_TBUS_STAGING);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~WC_REINIT_TBUS_CLOCK_23, 0);
 	usleep_range(1000, 1100);
-	wc_reinit_rmw(s, 0x3020, ~0x400000U, 0);
-	wc_reinit_rmw(s, 0x3184, ~2U, 0);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~WC_REINIT_TBUS_CLOCK_22, 0);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~2U, 0);
 	msleep(100);
-	wc_reinit_wr(s, 0x44b0, s->saved[PLL44B0]);
-	wc_reinit_wr(s, 0x44c0, 0x1000);
+	wc_reinit_wr(s, (WC_PLL_DATA + WC_TC_CBUS_STRIDE), s->saved[PLL44B0]);
+	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), WC_REINIT_PLL_LOAD_VIDEO);
 	udelay(10);
-	wc_reinit_wr(s, 0x44c0, 0);
-	wc_reinit_wr(s, 0x31a0, 0);
+	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), 0);
+	wc_reinit_wr(s, WC_PY_MODE_ACK, 0);
 	msleep(10);
-	wc_reinit_wr(s, 0x8040, ROUTE_ALL);
+	wc_reinit_wr(s, WC_CG_GSR, ROUTE_ALL);
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
-		wc_reinit_wr(s, 0x8058, i ? 0x00010001 : 0x00001001);
+		wc_reinit_wr(s, WC_CG_BYTE(CG_GCFG), i ? WC_REINIT_GCFG_SLAVE_CLOCKS : WC_REINIT_GCFG_MAIN_CLOCKS);
 	}
 	wc_reinit_route(s, ROUTE_ALL);
-	wc_reinit_wr(s, 0x6050, s->saved[MEM6050]);
-	wc_reinit_wr(s, 0x40a0, s->saved[PLL40A0]);
-	wc_reinit_wr(s, 0x44a0, s->saved[PLL44A0]);
-	wc_reinit_wr(s, 0x6080, s->saved[MEM6080]);
-	wc_reinit_wr(s, 0x4090, s->saved[MEM4090]);
-	wc_reinit_wr(s, 0x4490, s->saved[MEM4490]);
-	wc_reinit_wr(s, 0x60c0, 0x111);
+	wc_reinit_wr(s, WC_BAR1_6050, s->saved[MEM6050]);
+	wc_reinit_wr(s, WC_BAR1_40A0, s->saved[PLL40A0]);
+	wc_reinit_wr(s, (WC_BAR1_40A0 + WC_TC_CBUS_STRIDE), s->saved[PLL44A0]);
+	wc_reinit_wr(s, WC_BAR1_6080, s->saved[MEM6080]);
+	wc_reinit_wr(s, WC_BAR1_4090, s->saved[MEM4090]);
+	wc_reinit_wr(s, (WC_BAR1_4090 + WC_TC_CBUS_STRIDE), s->saved[MEM4490]);
+	wc_reinit_wr(s, WC_BAR1_60C0, WC_REINIT_PLL_LOAD_ALL);
 	udelay(10);
-	wc_reinit_wr(s, 0x60c0, 0);
+	wc_reinit_wr(s, WC_BAR1_60C0, 0);
 	msleep(10);
 	if (s->error)
 		return s->error;
 
 	pr_info("Wildcat reinit: ProgramClocks3 H/J runtime clocks\n");
-	wc_reinit_rmw(s, 0x3020, ~0U, 0xc00000);
-	wc_reinit_rmw(s, 0x3184, ~0U, 1);
-	wc_reinit_rmw(s, 0x3020, 0x08c0ffff, 0x24150000);
-	wc_reinit_pll(s, 0x01182f);
-	wc_reinit_pll(s, 0x61fcb3);
-	wc_reinit_pll(s, 0xc91000);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~0U, WC_REINIT_TBUS_CLOCK_MASK);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~0U, 1);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, WC_REINIT_TBUS_TIMING_KEEP, WC_REINIT_TBUS_RUNTIME);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_BUS_85MHZ);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_CORE_35MHZ);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_RUNTIME);
 	if (toggle_31d0)
-		wc_reinit_rmw(s, 0x31d0, ~0U, 1);
-	wc_reinit_rmw(s, 0x3020, ~0x800000U, 0);
+		wc_reinit_rmw(s, WC_BAR1_31D0, ~0U, 1);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~WC_REINIT_TBUS_CLOCK_23, 0);
 	usleep_range(1000, 1100);
-	wc_reinit_rmw(s, 0x3020, ~0x400000U, 0);
-	wc_reinit_rmw(s, 0x3184, ~1U, 0);
+	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~WC_REINIT_TBUS_CLOCK_22, 0);
+	wc_reinit_rmw(s, WC_BAR1_3184, ~1U, 0);
 	msleep(11);
-	wc_reinit_pll(s, 0x01182f);
-	wc_reinit_pll(s, 0x610013);
-	wc_reinit_pll(s, 0xc91000);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_BUS_85MHZ);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_CORE_91MHZ);
+	wc_reinit_pll(s, WC_REINIT_ICS9161_RUNTIME);
 	wc_reinit_route(s, ROUTE_ALL);
-	wc_reinit_wr(s, 0x80f4, 0);
-	wc_reinit_wr(s, 0x44b0, s->saved[PLL44B0]);
-	wc_reinit_wr(s, 0x44c0, 0x1000);
+	wc_reinit_wr(s, WC_CG_VIDEO_CLK_CTRL, 0);
+	wc_reinit_wr(s, (WC_PLL_DATA + WC_TC_CBUS_STRIDE), s->saved[PLL44B0]);
+	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), WC_REINIT_PLL_LOAD_VIDEO);
 	udelay(10);
-	wc_reinit_wr(s, 0x44c0, 0);
+	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), 0);
 	msleep(100);
 	return s->error;
 }
@@ -253,21 +253,21 @@ static int wc_reinit_startup(struct wc_reinit_state *s)
 
 	pr_info("Wildcat reinit: Init3 Tomcat/Cougar startup\n");
 	/* IRQs remain disabled in this standalone operation; KMS arms them. */
-	wc_reinit_wr(s, 0x3000, 0x00ffffff);
-	wc_reinit_wr(s, 0x3068, 0x00200020);
-	wc_reinit_wr(s, 0x306c, 0x00200020);
-	wc_reinit_wr(s, 0x3010, 0x40);
-	wc_reinit_rmw(s, 0x3004, 0xdfffffff, 0x10000000);
-	wc_reinit_wr(s, 0x302c, 0x6000);
-	wc_reinit_wr(s, 0x301c, 0x8000);
-	wc_reinit_wr(s, 0x31bc, 0x40);
+	wc_reinit_wr(s, WC_PY_CSR, WC_INTR_ACK_MASK);
+	wc_reinit_wr(s, WC_PY_DHWM, WC_REINIT_FIFO_WATERMARK);
+	wc_reinit_wr(s, WC_PY_DTWM, WC_REINIT_FIFO_WATERMARK);
+	wc_reinit_wr(s, WC_PY_FBPCTL, 0x40);
+	wc_reinit_rmw(s, WC_PY_DCSR, WC_REINIT_DCSR_START_KEEP, WC_REINIT_DCSR_START);
+	wc_reinit_wr(s, WC_PY_PUTPTR, WC_REINIT_PUTPTR);
+	wc_reinit_wr(s, WC_PY_GETPTR, WC_REINIT_GETPTR);
+	wc_reinit_wr(s, WC_BAR1_31BC, 0x40);
 	/* Init3's Tomcat topology.  DetermineConfiguration3@001180f4 takes both
 	 * the Tomcat count and the CBus count from header 0x32a4 & 0xf, one
 	 * Tomcat per CBus.  One Tomcat is configured directly; more take one
 	 * broadcast write carrying the CBus count, and every Tomcat's TC_CSR is
 	 * dummy-read before the start and polled after it
 	 * (docs/03-probe-init-and-safety.md section 3.7.3). */
-	ntc = wc_reinit_rd(s, 0x32a4) & 0xf;
+	ntc = wc_reinit_rd(s, (WC_PY_CONFIG_HEADER_REGION + 4)) & 0xf;
 	if (!s->error && (!ntc || ntc > 4)) {
 		pr_err("Wildcat reinit: implausible Tomcat count %u\n", ntc);
 		s->error = -EINVAL;
@@ -275,50 +275,50 @@ static int wc_reinit_startup(struct wc_reinit_state *s)
 	if (s->error)
 		return s->error;
 	if (ntc == 1)
-		wc_reinit_wr(s, 0x4040, 0x05020802);
+		wc_reinit_wr(s, WC_TC_CONFIG_AT(0), WC_REINIT_TC_CONFIG_ONE);
 	else
-		wc_reinit_wr(s, 0x6040, 0x05020800 | (ntc - 1) << 4);
+		wc_reinit_wr(s, WC_TC_BROADCAST_CONFIG, WC_REINIT_TC_CONFIG_MANY | (ntc - 1) << 4);
 	for (i = 0; i < ntc; i++)
-		wc_reinit_rd(s, 0x4010 + 0x400 * i);
-	wc_reinit_wr(s, 0x6010, 1);
+		wc_reinit_rd(s, WC_TC_CSR_AT(i));
+	wc_reinit_wr(s, WC_TC_BROADCAST_CSR, 1);
 	for (i = 0; i < ntc; i++)
-		wc_reinit_poll(s, 0x4010 + 0x400 * i, 4, 4, 1000000);
+		wc_reinit_poll(s, WC_TC_CSR_AT(i), WC_TC_STAT_IDLE, WC_TC_STAT_IDLE, 1000000);
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
-		wc_reinit_wr(s, 0x8058, i ? 0x00010111 : 0x00001011);
+		wc_reinit_wr(s, WC_CG_BYTE(CG_GCFG), i ? WC_REINIT_GCFG_SLAVE_START : WC_REINIT_GCFG_MAIN_START);
 	}
 	wc_reinit_route(s, ROUTE_ALL);
-	wc_reinit_wr(s, 0x8044, 1);
+	wc_reinit_wr(s, WC_STATUS, 1);
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
-		wc_reinit_poll(s, 0x8044, 4, 4, 1000000);
+		wc_reinit_poll(s, WC_STATUS, WC_STATUS_DONE, WC_STATUS_DONE, 1000000);
 	}
 	wc_reinit_route(s, ROUTE_ALL);
-	wc_reinit_wr(s, 0x809c, 0x00160400);
-	wc_reinit_wr(s, 0x80a0, 0x00160551);
-	wc_reinit_wr(s, 0x80a4, 0x00160792);
-	wc_reinit_wr(s, 0x80a8, 0x00160550);
-	wc_reinit_wr(s, 0x80bc, 0);
-	wc_reinit_wr(s, 0x80c0, 0x3fffffff);
-	wc_reinit_wr(s, 0x80c0, 0);
-	wc_reinit_wr(s, 0x80e8, s->saved[REFRESH]);
-	wc_reinit_wr(s, 0x8180, s->saved[CG8180]);
-	wc_reinit_wr(s, 0x80d8, s->saved[FBMEM]);
-	wc_reinit_wr(s, 0x8160, s->saved[CG8160]);
-	wc_reinit_wr(s, 0x8098, s->saved[TEXMEM]);
-	wc_reinit_wr(s, 0x31c8, 1);
-	wc_reinit_wr(s, 0x80f4, 0x01000000);
+	wc_reinit_wr(s, WC_COLOR_MODE0, WC_REINIT_CMC0);
+	wc_reinit_wr(s, (WC_COLOR_MODE0 + 4), WC_REINIT_CMC1);
+	wc_reinit_wr(s, (WC_COLOR_MODE0 + 8), WC_REINIT_CMC2);
+	wc_reinit_wr(s, (WC_COLOR_MODE0 + 12), WC_REINIT_CMC3);
+	wc_reinit_wr(s, WC_CMAP_INDEX, 0);
+	wc_reinit_wr(s, WC_CMAP_DATA, WC_REINIT_CLUT_CLEAR_MASK);
+	wc_reinit_wr(s, WC_CMAP_DATA, 0);
+	wc_reinit_wr(s, WC_CG_BYTE(CG_RFRSHCTRL), s->saved[REFRESH]);
+	wc_reinit_wr(s, WC_BAR1_8180, s->saved[CG8180]);
+	wc_reinit_wr(s, WC_CG_BYTE(CG_FRMBUFMEMCTRL), s->saved[FBMEM]);
+	wc_reinit_wr(s, WC_BAR1_8160, s->saved[CG8160]);
+	wc_reinit_wr(s, WC_CG_BYTE(CG_TXTMEMCTRL), s->saved[TEXMEM]);
+	wc_reinit_wr(s, WC_BAR1_31C8, 1);
+	wc_reinit_wr(s, WC_CG_VIDEO_CLK_CTRL, WC_REINIT_VIDEO_CLOCK_START);
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
 		for (j = 0; j < 6; j++)
-			wc_reinit_wr(s, 0x8190 + 4 * j, s->ddr[i][j]);
+			wc_reinit_wr(s, WC_BAR1_8190 + 4 * j, s->ddr[i][j]);
 	}
 	wc_reinit_route(s, ROUTE_ALL);
-	wc_reinit_wr(s, 0x3040, 0);
-	wc_reinit_wr(s, 0x3048, 0);
-	wc_reinit_wr(s, 0x3044, 0);
-	wc_reinit_wr(s, 0x3050, 0);
-	wc_reinit_wr(s, 0x3000, 0x00ffffff);
+	wc_reinit_wr(s, WC_DMA_CTRL, 0);
+	wc_reinit_wr(s, WC_DMA_NEXTCB, 0);
+	wc_reinit_wr(s, WC_DMA_CURCB, 0);
+	wc_reinit_wr(s, WC_DMA_STATUS1, 0);
+	wc_reinit_wr(s, WC_PY_CSR, WC_INTR_ACK_MASK);
 	return s->error;
 }
 
@@ -329,14 +329,14 @@ static int wc_reinit_snapshot(struct wc_reinit_state *s)
 	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(expected_header); i++) {
-		v = wc_reinit_rd(s, 0x32a0 + 4 * i);
+		v = wc_reinit_rd(s, WC_PY_CONFIG_HEADER_REGION + 4 * i);
 		if (s->error || v != expected_header[i]) {
 			pr_err("Wildcat reinit: unexpected header[%u]=%08x\n", i, v);
 			ret = s->error ?: -ENODEV;
 			return ret;
 		}
 	}
-	old_route = wc_reinit_rd(s, 0x8040);
+	old_route = wc_reinit_rd(s, WC_CG_GSR);
 	for (i = 0; i < ARRAY_SIZE(saved_offsets); i++) {
 		s->saved[i] = wc_reinit_rd(s, saved_offsets[i]);
 		pr_debug("Wildcat reinit: saved BAR1+%04x=%08x\n",
@@ -352,10 +352,10 @@ static int wc_reinit_snapshot(struct wc_reinit_state *s)
 	}
 	for (i = 0; i < 2 && !s->error; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
-		if (!(wc_reinit_rd(s, 0x8044) & 4))
+		if (!(wc_reinit_rd(s, WC_STATUS) & WC_STATUS_DONE))
 			s->error = -EBUSY;
 		for (j = 0; j < 6; j++) {
-			s->ddr[i][j] = wc_reinit_rd(s, 0x8190 + 4 * j);
+			s->ddr[i][j] = wc_reinit_rd(s, WC_BAR1_8190 + 4 * j);
 			pr_debug("Wildcat reinit: DDR cougar%u word%u=%08x\n",
 				i, j, s->ddr[i][j]);
 		}

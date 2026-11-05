@@ -747,4 +747,95 @@ static inline void wc_read_layout_8bpp(void __iomem *regs, u32 barlow,
 	l->buf1      = readl(regs + WC_FB8_ADDR1) - barlow;
 }
 
+/* Python names printed by WCReadProcRegisters/WCDumpRegs:
+ * docs/02-register-map.md section 2.3.1 (BAR1 byte offsets). */
+#define WC_PY_DCSR                0x3004
+#define WC_PY_SDRAMCSR            0x3008
+#define WC_PY_FBPCTL              0x3010
+#define WC_PY_GETPTR              0x301c
+#define WC_PY_TBUSCTL             0x3020
+#define WC_PY_PUTPTR              0x302c
+#define WC_PY_DTC                 0x3054
+#define WC_PY_DHWM                0x3068
+#define WC_PY_DTWM                0x306c
+#define WC_PY_CONFIG_HEADER_REGION 0x32a0
+
+/* One Tomcat per CBus on this board.  This is the documented register
+ * addressing formula, including TC_CSR at the second unit's 0x4410,
+ * not a new assumption about how many units exist (section 2.7.1). */
+#define WC_TC_CBUS_STRIDE         0x400
+#define WC_TC_CSR_AT(cbus)        (WC_TC_STAT + WC_TC_CBUS_STRIDE * (cbus))
+#define WC_TC_CONFIG_AT(cbus)     (0x4040 + WC_TC_CBUS_STRIDE * (cbus))
+#define WC_TC_BROADCAST_CSR       (WC_JFB_ENGINE + 0x10)
+#define WC_TC_BROADCAST_CONFIG    (WC_JFB_ENGINE + 0x40)
+
+/* Offsets without a vendor name, collected here without inventing one.
+ * Numeric suffixes are addresses only.  See register-map sections 2.3.6,
+ * 2.8.1 and 2.16, and probe-init-and-safety section 3.7.  Existing mode-set
+ * aliases (WC_PY_MODE_ACK, WC_PLL_DATA/STROBE, etc.) retain their API names. */
+#define WC_BAR1_3184              0x3184
+#define WC_BAR1_3190              0x3190
+#define WC_BAR1_3198              0x3198
+#define WC_BAR1_31A4              0x31a4
+#define WC_BAR1_31BC              0x31bc
+#define WC_BAR1_31C8              0x31c8
+#define WC_BAR1_31D0              0x31d0
+#define WC_BAR1_4090              0x4090
+#define WC_BAR1_40A0              0x40a0
+#define WC_BAR1_6050              0x6050
+#define WC_BAR1_6080              0x6080
+#define WC_BAR1_60C0              0x60c0
+#define WC_BAR1_8160              0x8160 /* Cougar word 0x2058 */
+#define WC_BAR1_8180              0x8180 /* Cougar word 0x2060 */
+#define WC_BAR1_8190              0x8190 /* first DDR calibration word */
+
+/* Complete transcript words, not a decoding of unknown register fields.
+ * ProgramClocks3's staging/runtime phases and Init3's machine start are
+ * docs/03-probe-init-and-safety.md sections 3.7.2/3.7.3. */
+#define WC_REINIT_SDRAM_CBR_EVENT  0x02000000
+#define WC_REINIT_TBUS_CLOCK_MASK 0x00c00000
+#define WC_REINIT_TBUS_TIMING_KEEP 0x08c0ffff
+#define WC_REINIT_TBUS_STAGING    0x22150000
+#define WC_REINIT_TBUS_RUNTIME    0x24150000
+#define WC_REINIT_TBUS_CLOCK_23   0x00800000U
+#define WC_REINIT_TBUS_CLOCK_22   0x00400000U
+#define WC_REINIT_TC_CONFIG_ONE  0x05020802
+#define WC_REINIT_TC_CONFIG_MANY 0x05020800
+#define WC_REINIT_PLL_LOAD_VIDEO 0x1000
+#define WC_REINIT_PLL_LOAD_ALL   0x111
+#define WC_REINIT_GSR_CLOCK_MASK 0xff00
+
+/* ProgramClocks3's exact SDRAM/ICS9161 words and Init3's fixed words
+ * (probe-init-and-safety 3.5.3, 3.7.2 and 3.7.3).  Suffixes naming bits
+ * or addresses deliberately make no claim about undecoded hardware fields. */
+#define WC_REINIT_SDRAM_CSR0           0x01000400
+#define WC_REINIT_SDRAM_CSR1           0x00009000
+#define WC_REINIT_SDRAM_CSR2           0x00908100
+#define WC_REINIT_SDRAM_CSR3           0x00908023
+#define WC_REINIT_ICS9161_BUS_50MHZ    0x002c82
+#define WC_REINIT_ICS9161_CORE_35MHZ   0x61fcb3
+#define WC_REINIT_ICS9161_STAGING      0xc90000
+#define WC_REINIT_ICS9161_BUS_85MHZ    0x01182f
+#define WC_REINIT_ICS9161_CORE_91MHZ   0x610013
+#define WC_REINIT_ICS9161_RUNTIME      0xc91000
+#define WC_REINIT_DCSR_BIT15          0x8000
+#define WC_REINIT_DCSR_BIT19          0x80000
+#define WC_REINIT_DCSR_TIMING_KEEP    0xffffc0ff
+#define WC_REINIT_DCSR_TIMING         0x1300
+#define WC_REINIT_DCSR_START_KEEP     0xdfffffff
+#define WC_REINIT_DCSR_START          0x10000000
+#define WC_REINIT_FIFO_WATERMARK      0x00200020
+#define WC_REINIT_PUTPTR              0x6000
+#define WC_REINIT_GETPTR              0x8000
+#define WC_REINIT_CMC0                0x00160400
+#define WC_REINIT_CMC1                0x00160551
+#define WC_REINIT_CMC2                0x00160792
+#define WC_REINIT_CMC3                0x00160550
+#define WC_REINIT_CLUT_CLEAR_MASK     0x3fffffff
+#define WC_REINIT_VIDEO_CLOCK_START   0x01000000
+#define WC_REINIT_GCFG_MAIN_CLOCKS   0x00001001
+#define WC_REINIT_GCFG_SLAVE_CLOCKS  0x00010001
+#define WC_REINIT_GCFG_MAIN_START    0x00001011
+#define WC_REINIT_GCFG_SLAVE_START   0x00010111
+
 #endif /* _WILDCAT_REGS_H_ */
