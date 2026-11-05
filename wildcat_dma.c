@@ -27,11 +27,6 @@ u32 wc_intr_enable_mask(const struct wildcat_device *wc)
 {
 	u32 sources = WC_INTR_DMA_GROUP;
 
-	/* Display recovery temporarily selects individual Cougars. Keep only
-	 * DMA completions until the resting routing has been restored. */
-	if (READ_ONCE(wc->recovery_active))
-		return WC_INTR_EN(sources);
-
 	/* swap_vrt_armed is our OWN demand for VRT: an asynchronous swap is
 	 * holding the ring until the blanking interval.  vblank_polling is the
 	 * opposite arrangement -- the precise poll deliberately masks the source
@@ -448,10 +443,7 @@ static irqreturn_t wc_irq(int irq, void *arg)
 	 * its leaf flags before acknowledging the top-level source, as jfb does,
 	 * otherwise it can immediately reassert. Bit 24 is VRT; bit 28 is the
 	 * unrelated paused-DMA indication found in the RHEL3 ISR. */
-	/* A disabled source can remain pending in the snapshot of a DMA IRQ.
-	 * Recovery owns per-Cougar routing until display restoration ends. */
-	if ((status & WC_INTR_SUBSYS) && !wc->texcopy_irq_masked &&
-	    !READ_ONCE(wc->recovery_active)) {
+	if ((status & WC_INTR_SUBSYS) && !wc->texcopy_irq_masked) {
 		u32 csr;
 		u32 ack;
 
@@ -873,23 +865,6 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 			readl(wc->regs + WC_DMA_CTRL),
 			readl(wc->regs + WC_DMA_CURCB),
 			readl(wc->regs + WC_DMA_NEXTCB), (u32)head_bus);
-		/* RAM only: a synchronous flush/read's second CB is not a ring
-		 * restart. Preserve the operation that stalled without requiring
-		 * a dangerous post-wedge register dump. */
-		if (head_bus == wc->cb_bus) {
-			const __le32 *cb = wc->cb;
-
-			dma_rmb();
-			drm_err(&wc->drm,
-				"  sync CB0 src %08x count/flags %08x tbus %08x link %08x; CB1 src %08x count/flags %08x tbus %08x link %08x; ring %08x\n",
-				le32_to_cpu(cb[1]), le32_to_cpu(cb[2]),
-				le32_to_cpu(cb[6]), le32_to_cpu(cb[7]),
-				le32_to_cpu(cb[WC_CB_WORDS + 1]),
-				le32_to_cpu(cb[WC_CB_WORDS + 2]),
-				le32_to_cpu(cb[WC_CB_WORDS + 6]),
-				le32_to_cpu(cb[WC_CB_WORDS + 7]),
-				(u32)wc->cbring_bus);
-		}
 		spin_unlock_irqrestore(&wc->irq_lock, flags);
 		ret = -ETIMEDOUT;
 		wc_engine_wedge(wc, where);
@@ -9779,7 +9754,6 @@ void wc_dma_bench(struct wildcat_device *wc)
 	s64 cpu_us, dma_us;
 	s64 cpu_conv_ns = 0, cpu_io_ns = 0, dma_conv_ns = 0, dma_xfer_ns = 0;
 	u32 *src;
-	int ret;
 
 	if (!wc->truecolor || !wc->dma_ok || !wc->stride_px || iter < 1)
 		return;
@@ -9790,13 +9764,6 @@ void wc_dma_bench(struct wildcat_device *wc)
 		return;
 	for (i = 0; i < w * h; i++)
 		src[i] = 0x00204060 + i * 7;
-
-	/* fbcon already runs: own shared buffers across construction and DMA. */
-	mutex_lock(&wc->dma_mutex);
-	wc_engine_lock(wc);
-	wc_ring_drain(wc);
-	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
-		goto out;
 
 	/*
 	 * CPU path: R/B swap -> linebuf -> memcpy_toio per row.
@@ -9809,9 +9776,7 @@ void wc_dma_bench(struct wildcat_device *wc)
 	 * hundreds of microseconds.
 	 */
 	t0 = ktime_get();
-	for (k = 0; k < iter; k++) {
-		if (wc_engine_is_wedged(wc))
-			goto out;
+	for (k = 0; k < iter; k++)
 		for (y = 0; y < h; y++) {
 			const u32 *s = src + (size_t)y * w;
 			size_t off = wc->img0 + (size_t)y * dst_pitch;
@@ -9825,8 +9790,6 @@ void wc_dma_bench(struct wildcat_device *wc)
 			memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
 			cpu_io_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 		}
-		cond_resched();
-	}
 	cpu_us = ktime_us_delta(ktime_get(), t0) / iter;
 	cpu_conv_ns /= iter;
 	cpu_io_ns /= iter;
@@ -9854,21 +9817,15 @@ void wc_dma_bench(struct wildcat_device *wc)
 			dma_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 
 			t1 = ktime_get();
-			ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, i * 4,
-					 WC_TBUS_FIFO, 0);
+			wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4,
+					   WC_TBUS_FIFO, 0);
 			dma_xfer_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
-			if (ret) {
-				drm_err(&wc->drm,
-					"dmabench stopped: frame %u strip %u ret %d\n",
-					k, ry, ret);
-				goto out;
-			}
-			cond_resched();
 		}
 	dma_us = ktime_us_delta(ktime_get(), t0) / iter;
 	dma_conv_ns /= iter;
 	dma_xfer_ns /= iter;
 
+	vfree(src);
 	drm_info(&wc->drm,
 		 "dmabench full-frame %ux%u (%d iters): CPU %lld us, DMA %lld us -> %s %lld%%\n",
 		 w, h, iter, cpu_us, dma_us,
@@ -9883,9 +9840,6 @@ void wc_dma_bench(struct wildcat_device *wc)
 		 dma_conv_ns / 1000, dma_conv_ns / 10 / max_t(s64, dma_us, 1),
 		 dma_xfer_ns / 1000, dma_xfer_ns / 10 / max_t(s64, dma_us, 1),
 		 dma_conv_ns / max_t(s64, (s64)w * h, 1));
-out:
-	wc_dma_unlock(wc);
-	vfree(src);
 }
 
 /* dmatest=1: the vendor's own no-op DMA — 4 bytes from a zeroed host page to
@@ -10106,68 +10060,6 @@ void wc_dma_wide_test(struct wildcat_device *wc)
  * pass-through and full geometry (geomprobe 0/1260) and additionally self-heals
  * via the deferred-io full-frame first flush.  ucode=0 (no forwarder resident)
  * is already covered by the raw_dma_blocked gate set in wc_ucode_load. */
-static bool param_warmup_probe;
-module_param_named(warmup_probe, param_warmup_probe, bool, 0444);
-MODULE_PARM_DESC(warmup_probe, "Lab only: measure 12 raw image writes before blind warmup");
-static unsigned int param_warmup_fences;
-module_param_named(warmup_fences, param_warmup_fences, uint, 0444);
-MODULE_PARM_DESC(warmup_fences, "Lab only: null DMA fences before the warmup probe (0..1024)");
-static unsigned int param_warmup_delay_us;
-module_param_named(warmup_delay_us, param_warmup_delay_us, uint, 0444);
-MODULE_PARM_DESC(warmup_delay_us, "Lab only: delay before the warmup probe (0..1000000 us)");
-
-void wc_dma_lifecycle_probe(struct wildcat_device *wc)
-{
-	u32 len, got, off, want, seed;
-	unsigned int i;
-	ktime_t start;
-	int ret;
-
-	if (!param_warmup_probe || !wc->truecolor || !wc->stride_px ||
-	    wc->width < 256 || wc->height < 64 ||
-	    param_warmup_fences > 1024 || param_warmup_delay_us > 1000000)
-		return;
-	mutex_lock(&wc->dma_mutex);
-	wc_engine_lock(wc);
-	wc_ring_drain(wc);
-	if (wc_engine_is_wedged(wc))
-		goto out;
-	start = ktime_get();
-	seed = (u32)ktime_to_ns(start) & 0x00ffffff;
-	for (i = 0; i < param_warmup_fences; i++)
-		if (__wc_dma_run_locked(wc, wc->dmabuf_bus, 4, WC_TBUS_NULL, 0))
-			goto out;
-	if (param_warmup_delay_us)
-		usleep_range(param_warmup_delay_us, param_warmup_delay_us + 100);
-	for (i = 0; i < 12; i++) {
-		u32 y = wc->height - 64 + i * 4;
-
-		/* Use fresh rows: a previous aperture read can prefetch a later
-		 * rectangle in the same row before the engine writes it. Change
-		 * the pattern on every load so an old frame cannot pass. */
-		off = wc->img0 + ((y + 2) * wc->stride_px + 2) * 4;
-		if (off + 4 > wc->cpu_vram_bytes || wc_engine_is_wedged(wc))
-			goto out;
-		want = seed ^ (0x000101 * (i + 1));
-		len = wc_build_image_write(wc->dmabuf, 0, y, 4, 4, NULL, want);
-		ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
-		if (ret || wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
-			goto out;
-		/* Prime the row and discard the first pixel read, as wcfbgrab. */
-		readl(wc->fb + off - 8);
-		readl(wc->fb + off);
-		got = readl(wc->fb + off);
-		drm_info(&wc->drm,
-			 "warmup probe: recovery %u fences %u delay %u i %u us %lld got %08x want %08x %s\n",
-			 READ_ONCE(wc->recovery_active), param_warmup_fences,
-			 param_warmup_delay_us, i,
-			 ktime_us_delta(ktime_get(), start), got, want,
-			 (got & 0x00ffffff) == want ? "LAND" : "MISS");
-	}
-out:
-	wc_dma_unlock(wc);
-}
-
 void wc_dma_warmup(struct wildcat_device *wc)
 {
 	u32 len;
@@ -10175,20 +10067,14 @@ void wc_dma_warmup(struct wildcat_device *wc)
 
 	if (!wc->truecolor || !wc->stride_px || wc->height < 64)
 		return;
-	wc_dma_lifecycle_probe(wc);
-	mutex_lock(&wc->dma_mutex);
-	wc_engine_lock(wc);
-	wc_ring_drain(wc);
 	y = wc->height - 40;
 	for (i = 0; i < 6; i++) {
-		if (wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
-			break;
+		if (!wc_rop_wait(wc->regs))
+			return;
 		len = wc_build_image_write(wc->dmabuf, 0, y, 32, 32, NULL, 0);
-		if (__wc_dma_run_locked(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0))
-			break;
+		wc_dma_submit_sync(wc, wc->dmabuf_bus, len, WC_TBUS_FIFO, 0);
 		wc_rop_wait(wc->regs);
 	}
-	wc_dma_unlock(wc);
 }
 
 

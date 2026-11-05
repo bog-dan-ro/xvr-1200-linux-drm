@@ -111,8 +111,6 @@ static void wc_recovery_worker(struct work_struct *work)
 	      (old_ucode && wc->ucode_mode != old_ucode) ? -EIO : 0;
 	if (!ret)
 		ret = wc_display_recover(wc);
-	if (!ret)
-		wc_dma_lifecycle_probe(wc);
 	/* nofbdev may leave the CRTC disabled while direct clients have installed
 	 * a target via SET_TARGET. Re-plan that target before priming it. */
 	if (!ret && !wc->context3d.target.valid && wc->width && wc->height)
@@ -146,11 +144,6 @@ done:
 			 "failed; wedge remains latched", ret);
 	drm_modeset_unlock_all(&wc->drm);
 	WRITE_ONCE(wc->recovery_active, false);
-	if (!ret) {
-		spin_lock_irqsave(&wc->irq_lock, flags);
-		wc_intr_rearm(wc);
-		spin_unlock_irqrestore(&wc->irq_lock, flags);
-	}
 	WRITE_ONCE(wc->recovery_task, NULL);
 	wake_up_all(&wc->submit_wq);
 	wake_up_all(&wc->ring_wq);
