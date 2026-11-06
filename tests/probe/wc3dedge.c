@@ -30,6 +30,10 @@
  *   twosided  front LINE / back FILL: the front-facing octagon with one flag
  *             cleared equals the LINE/LINE result, and the back-facing one
  *             fills exactly as the packed polygon does
+ *   refuse    the validator: a flag of 2, a restore of 0 or by another
+ *             command, a vertex without its edge-flag command, a position on
+ *             routine 0x10, and FILL/FILL faces are each refused with EINVAL
+ *             and draw nothing; a well-formed packet still draws after them
  *
  * Run with the production insmod (display_target=1 double_buffer=N
  * pbuffer_clear=0), X down, `sync` first.  If the engine wedges: sync and
@@ -570,6 +574,81 @@ static int run_split(const struct faces *f, const float *v, unsigned n,
 
 static float poly[1200 * 6];
 
+/*
+ * The validator's side of the class: one edge packet under LINE/LINE with
+ * one word changed must be refused with EINVAL before anything reaches the
+ * engine -- a flag that is not 0 or 1, a restore that does not hand back 1,
+ * a command word that is not the edge flag, a position on another routine --
+ * and so must a well-formed packet under FILL faces.  A refused submission
+ * draws nothing, so the read-back stays the clear colour.
+ */
+enum mutation { M_NONE, M_FLAG2, M_RESTORE0, M_RESTORE_CMD, M_EDGE_CMD,
+		M_ROUTINE, M_FILL };
+
+static int submit_refused(const float *v, enum mutation mu, const char *what)
+{
+	static const uint8_t ones[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+	static const struct faces FILL_FILL = { WC3C_POLYGON_FILL,
+						WC3C_POLYGON_FILL };
+	struct packet edge = { WC3C_CMD_PRIM_POLYGON_EDGE, v, ones, 8 };
+	struct drm_wildcat_submit submit = {
+		.size = sizeof(submit),
+		.op = DRM_WILDCAT_SUBMIT_DRAW,
+	};
+	unsigned e, off = 0, n = 0, found = 0;
+	int ret, err;
+	char label[200];
+
+	if (clear_color() ||
+	    build_draw(mu == M_FILL ? &FILL_FILL : &LINE_LINE, &edge, 1))
+		return -1;
+	for (e = 0; e < stream.entry_count; e++)
+		if (entries[e].type == WC3C_CMD_PRIM_POLYGON_EDGE) {
+			off = entries[e].offset_words;
+			n = entries[e].words;
+			found = 1;
+		}
+	if (!found)
+		return -1;
+	/* vertex v's words start at off + 1 + v * 10 (RGB layout) */
+	switch (mu) {
+	case M_FLAG2:
+		command[off + 1 + 10 + 1] = 2u;
+		break;
+	case M_RESTORE0:
+		command[off + n - 1] = 0u;
+		break;
+	case M_RESTORE_CMD:
+		command[off + n - 2] = WC_TC_ATTRIBUTE_RGB;
+		break;
+	case M_EDGE_CMD:
+		command[off + 1 + 10] = WC_TC_ATTRIBUTE_NORMAL;
+		break;
+	case M_ROUTINE:
+		command[off + 1 + 10 + 6] = WC_TC_VERTEX_EXEC_WORD(WC_TC_EXEC_TRI);
+		break;
+	default:
+		break;
+	}
+	submit.commands = (uintptr_t)pack_command_le();
+	submit.command_words = stream.count;
+	submit.num_entries = stream.entry_count;
+	submit.entries = (uintptr_t)entries;
+	ret = drmIoctl(fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+	err = errno;
+	if (!ret) {
+		/* accepted: let it finish before the next arm */
+		wait_sequence(submit.out_sequence, 0);
+		finish_draw(submit.out_sequence);
+	}
+	if (read_region(got_px))
+		return -1;
+	snprintf(label, sizeof(label), "%s: refused with EINVAL, nothing drawn (%s, %u lit)",
+		 what, ret ? strerror(err) : "accepted", count_lit(got_px));
+	check(ret && err == EINVAL && !count_lit(got_px), label);
+	return 0;
+}
+
 static int run(const char *arm)
 {
 	const int all = !strcmp(arm, "all");
@@ -655,6 +734,20 @@ static int run(const char *arm)
 			goto engine_failed;
 	}
 
+	if (all || !strcmp(arm, "refuse")) {
+		printf("\n-- refuse: malformed edge packets and FILL faces --\n");
+		if (submit_refused(oct, M_FLAG2, "flag 2") ||
+		    submit_refused(oct, M_RESTORE0, "restore to 0") ||
+		    submit_refused(oct, M_RESTORE_CMD, "restore command not the edge flag") ||
+		    submit_refused(oct, M_EDGE_CMD, "a vertex's edge-flag command replaced") ||
+		    submit_refused(oct, M_ROUTINE, "one position on routine 0x10") ||
+		    submit_refused(oct, M_FILL, "FILL/FILL faces"))
+			goto engine_failed;
+		/* and the well-formed packet still draws afterwards */
+		if (run_allones(&LINE_LINE, oct, 8, "after the refusals"))
+			goto engine_failed;
+	}
+
 	if (all || !strcmp(arm, "twosided")) {
 		uint8_t flags[8];
 		struct packet edge = { WC3C_CMD_PRIM_POLYGON_EDGE, oct, flags, 8 };
@@ -695,9 +788,9 @@ int main(int argc, char **argv)
 	if (strcmp(arm, "all") && strcmp(arm, "allones") &&
 	    strcmp(arm, "hideone") && strcmp(arm, "restore") &&
 	    strcmp(arm, "split") && strcmp(arm, "point") &&
-	    strcmp(arm, "twosided")) {
+	    strcmp(arm, "twosided") && strcmp(arm, "refuse")) {
 		fprintf(stderr,
-			"usage: %s [/dev/dri/card0] [all|allones|hideone|restore|split|point|twosided]\n",
+			"usage: %s [/dev/dri/card0] [all|allones|hideone|restore|split|point|twosided|refuse]\n",
 			argv[0]);
 		return 1;
 	}

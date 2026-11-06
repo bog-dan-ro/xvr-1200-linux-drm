@@ -892,7 +892,7 @@ if [ -x /root/wildcat/probe/glwcedge ]; then
 	fi
 	if ! grep -aqE 'wildcat: [1-9][0-9]* unfilled polygon draws native as edge-flagged polygons \([1-9][0-9]* packets\), [1-9][0-9]* of them with GL edge flags' "$elog1" ||
 	   grep -aqE 'draws native as edge-flagged polygons' "$elog0" ||
-	   grep -a 'fell back' "$elog1" | grep -avq 'an unfilled polygon has edge flags'; then
+	   grep -aE 'fell back [0-9]+ x: ' "$elog1" | grep -avq 'x: an unfilled polygon has edge flags$'; then
 		echo "### GATE FAILED: glwcedge did not compare native edge-flagged polygons with the draw module"
 		grep -aE 'edge-flagged polygons|fell back|hardware T.L' "$elog0" "$elog1" || true
 		exit 1
