@@ -5,7 +5,7 @@ alter hardware state and need an idle Blade, serial access, and reboot recovery.
 Build against the running kernel, which must export the SPARC64 guarded MMIO API:
 
 ```sh
-make -C ../../../linux-6.12.111 O=../build-6.12.111-smp-blade \
+make -C ../../../linux-6.12.115 O=../build-6.12.115-smp-blade \
   ARCH=sparc CROSS_COMPILE=sparc64-linux-gnu- LOCALVERSION= \
   M="$PWD" modules
 ```

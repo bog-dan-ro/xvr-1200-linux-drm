@@ -25,29 +25,28 @@ else
 # KDIR= pointing at the running kernel -- must not inherit a sparc64 cross
 # toolchain that either is not installed or is not what the kernel was built
 # with.  `make KDIR=/lib/modules/$(uname -r)/build` therefore just works.
-# Cross-build objdir.  Overridable, and the default is deliberately left alone
-# because other things in this tree expect it:
+# Cross-build objdir.  Overridable:
 #
-#   make DEV_KDIR=$(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101-smp-blade
+#   make DEV_KDIR=$(HOME)/work/blade/wildcat/xvr-1200/build-<release>
 #
-# WHICH ONE YOU WANT depends on what the module is for.  The objdir's release
-# string is stamped into every module and a mismatch is refused outright:
+# The default is an objdir configured as the kernel that boots on the blade
+# (6.12.115-smp-blade since 2026-11-06), so `make deploy` produces a module the
+# blade loads.  The objdir's release string is stamped into every module and a
+# mismatch is refused outright:
 #
 #   wildcat_kms: version magic '6.12.101-blade SMP mod_unload '
 #                should be '6.12.101-smp-blade SMP mod_unload '
 #
-# The default below is configured CONFIG_LOCALVERSION="-blade" and predates
-# several of the packaged kernel's options (AUTOFS_FS, CGROUP_PIDS, I2C_CHARDEV,
-# FB_XVR500 off), so it compiles but the blade will NOT load the result.  It is
-# fine for a compile test and is what the rest of this tree is set up around.
+# When the blade boots a new kernel, build a matching objdir like this and
+# point the default at it:
 #
-# To build something the blade can actually load, override DEV_KDIR with an
-# objdir configured as the kernel that boots there.  Build one like this:
-#
-#   cp <blade>:/boot/config-6.12.101-smp-blade <objdir>/.config
-#   make -C linux-6.12.101 O=<objdir> ARCH=sparc CROSS_COMPILE=sparc64-linux-gnu- \
+#   cp <blade>:/boot/config-<release> <objdir>/.config
+#   make -C linux-<version> O=<objdir> ARCH=sparc CROSS_COMPILE=sparc64-linux-gnu- \
 #        LOCALVERSION= olddefconfig modules_prepare
-#   scp <blade>:/usr/src/linux-headers-6.12.101-smp-blade/Module.symvers <objdir>/
+#   scp <blade>:/usr/src/linux-headers-<release>/Module.symvers <objdir>/
+#
+# linux-<version> must carry the Blade patches the booting kernel was built
+# with (the guarded MMIO API among them); modpost reports any missing export.
 #
 # Building on the blade itself against its own headers works too and needs no
 # objdir at all -- see the KDIR note below.
@@ -59,7 +58,7 @@ else
 #
 #   strings wildcat_kms.ko | grep ^vermagic=
 #
-DEV_KDIR      ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.101
+DEV_KDIR      ?= $(HOME)/work/blade/wildcat/xvr-1200/build-6.12.115-smp-blade
 KDIR          ?= $(DEV_KDIR)
 ifeq ($(KDIR),$(DEV_KDIR))
 ARCH          ?= sparc
