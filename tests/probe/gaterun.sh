@@ -26,6 +26,8 @@
 #                 glwcclamp                                hardware PIXEL gates
 #   4g X up    -> glwcquads twice: native quads against triangle lists
 #   4g' X up   -> glwcstrips twice: native strips and fans against lists
+#   4g'' X up  -> glwclines twice: points and lines on the engine (and native
+#                 line strips/loops) against the draw module
 #   4h X up    -> glwcflat twice: GL_FLAT by default, then every arm on the
 #                 Cougar flat bit (WILDCAT_HW_FLAT=2)
 #   5. X up    -> glwcscene                    the same scene through GL
@@ -814,6 +816,46 @@ if [ -x /root/wildcat/probe/glwcstrips ]; then
 	echo "== PASS: native strips and fans match the triangle lists region for region =="
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcstrips is absent (make probe-deploy)"
+fi
+
+# Handoff 02 task 4 / ABI 1.109: points and lines on the geometry engine, line
+# strips and loops under their own begin headers.  WILDCAT_HWTL_POINTS_LINES=0
+# is the draw module's path for every one of them.  The two cannot be
+# bit-identical -- the draw module's window-to-NDC round trip through 1/768 is
+# inexact and can flip a rasterization tie -- so the native run compares each
+# region with the control run's pixels inside the probe's budget (glwclines.c),
+# and must report engine point and line draws (strips/loops among them) where
+# the control reports none.  The fog region is informational (the control run
+# fogs it in softpipe); the probe checks its samples against GL's formula.
+if [ -x /root/wildcat/probe/glwclines ]; then
+	echo
+	echo "### glwclines (X up, points and lines on the engine against the draw module)"
+	llog0=/tmp/gate_glwclines_drawmod_$TAG.log
+	llog1=/tmp/gate_glwclines_native_$TAG.log
+	lref=/tmp/gate_glwclines_ref_$TAG
+	lnat=/tmp/gate_glwclines_nat_$TAG
+	rm -rf "$lref" "$lnat"
+	mkdir -p "$lref" "$lnat"
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_HWTL_POINTS_LINES=0 \
+		GLWC_DUMP="$lref" DISPLAY=:1 /root/wildcat/probe/glwclines >"$llog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 GLWC_DUMP="$lnat" \
+		GLWC_REFERENCE="$lref" DISPLAY=:1 /root/wildcat/probe/glwclines >"$llog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$llog0" || ! grep -aq "^== PASS" "$llog1"; then
+		echo "### GATE FAILED: glwclines -- see $llog0 and $llog1"
+		grep -aE 'FAIL|differ from the draw module' "$llog1" || true
+		exit 1
+	fi
+	if ! grep -aqE 'wildcat: [1-9][0-9]* point and [1-9][0-9]* line draws on the geometry engine, [1-9][0-9]* of them line strips' "$llog1" ||
+	   grep -aqE 'line draws on the geometry engine' "$llog0"; then
+		echo "### GATE FAILED: glwclines did not compare engine points/lines with the draw module"
+		grep -aE 'line draws on the geometry engine|hardware T.L' "$llog0" "$llog1" || true
+		exit 1
+	fi
+	grep -aE 'line draws on the geometry engine|differ from the draw module' "$llog1" |
+		grep -vE ': 0 pixels differ' || true
+	echo "== PASS: points and lines on the engine match the draw module inside the budget =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwclines is absent (make probe-deploy)"
 fi
 
 # ABI 1.75: GL_FLAT on the Cougar (geometry-mode bit 0).  The default run puts

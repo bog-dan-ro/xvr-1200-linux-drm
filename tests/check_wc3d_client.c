@@ -3448,6 +3448,50 @@ int main(void)
 		k += stream.failed ? 2u : 0u;
 		check(k == 3u, "strip and fan refusals: fewer than 3 vertices");
 		stream.failed = 0;
+
+		/* ABI 1.109: line strips and loops -- __TCBeginHeaders
+		 * entries 3 and 2, the line list's framing, 2..511 vertices,
+		 * any count in between (no quantum). */
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_line_strip_layout_exec(&stream, quad, 3, 0, 0, 0,
+						 WC3C_EXEC_FUNCTION);
+		check(!stream.failed && stream.entry_count == 1 &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_LINE_STRIP &&
+		      words[0] == 0x62813321u &&
+		      words[1] == ((0x74000401u & 0x8ffffbfeu) | WC_TC_IVA_XYZ | 3u) &&
+		      stream.count == 3u + 3u * 6u &&
+		      words[stream.count - 1] == 0x61c00000u,
+		      "GL_LINE_STRIP: header 0x62813321, begin | 3 (an odd count), terminator");
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_line_strip_layout_exec(&stream, quad, 2, 0, 0, 1,
+						 WC3C_EXEC_FUNCTION);
+		check(!stream.failed && stream.entry_count == 1 &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_LINE_LOOP &&
+		      words[0] == 0x62812321u &&
+		      words[1] == ((0x74000401u & 0x8ffffbfeu) | WC_TC_IVA_XYZ | 2u),
+		      "GL_LINE_LOOP: header 0x62812321, begin | 2");
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_line_strip_layout_exec(&stream, quad, 1, 0, 0, 0,
+						 WC3C_EXEC_FUNCTION);
+		k = stream.failed;
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_line_strip_layout_exec(&stream, quad, 1, 0, 0, 1,
+						 WC3C_EXEC_FUNCTION);
+		k += stream.failed ? 2u : 0u;
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_line_strip_layout_exec(&stream, quad, 512, 0, 0, 0,
+						 WC3C_EXEC_FUNCTION);
+		k += stream.failed ? 4u : 0u;
+		check(k == 7u,
+		      "line strip and loop refusals: fewer than 2 vertices, more than 511");
+		stream.failed = 0;
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

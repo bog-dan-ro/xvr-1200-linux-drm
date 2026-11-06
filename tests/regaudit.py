@@ -52,6 +52,8 @@ NOT_A_BANK_LOAD = {
     0x62019252: "geometry BEGIN word for polygons (ABI 1.51)",
     0x61815342: "geometry BEGIN word for triangle strips (ABI 1.108)",
     0x61816252: "geometry BEGIN word for triangle fans (ABI 1.108)",
+    0x62812321: "geometry BEGIN word for line loops (ABI 1.109)",
+    0x62813321: "geometry BEGIN word for line strips (ABI 1.109)",
     0x64626D65: "ASCII pattern in tests/probe/wcmembench.c, not a command word",
 }
 

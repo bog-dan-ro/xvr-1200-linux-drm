@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	108	/* ABI 1.108: native triangle strips and fans
+#define DRM_WILDCAT_ABI_MINOR	109	/* ABI 1.109: native line strips and loops
+					 * (FEATURE2_LINE_STRIP_LOOP).
+					 * 1.108: native triangle strips and fans
 					 * (FEATURE2_TRI_STRIP_FAN).
 					 * 1.107: X-server fullscreen permission.
 					 * 1.106: native-window MSAA with destination alpha.
@@ -993,6 +995,13 @@
  */
 #define DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN		(1ULL << 20)
 /*
+ * ABI 1.109: DRM_WILDCAT_CMD_PRIM_LINE_STRIP and _LINE_LOOP on the float
+ * vertex layouts, under the routine an independent line list of the same
+ * state runs: unlit, no texgen, user clipping or multisampling, untextured
+ * or one unit.
+ */
+#define DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP		(1ULL << 21)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -1801,6 +1810,18 @@ struct drm_wildcat_2d_upload {
  */
 #define DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP	33
 #define DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN	34
+/*
+ * ABI 1.109.  Line strips and line loops under the vendor's own begin headers
+ * (__TCBeginHeaders@00233a1c entries 3 and 2: 0x62813321, 0x62812321),
+ * framed like a line list: at least two and at most 511 vertices.
+ * __TC3FillVertexExecAddressTable@001399ba stores the lines' execution word
+ * into all three slots, so the routine is the one GL_LINES takes.  A loop
+ * longer than one packet is the client's to send as strips:
+ * __glim_DrawArrays@000a1422 sends every batch of a split loop as a strip and
+ * appends the first vertex to the last.  See DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP.
+ */
+#define DRM_WILDCAT_CMD_PRIM_LINE_STRIP		35
+#define DRM_WILDCAT_CMD_PRIM_LINE_LOOP		36
 
 /*
  * Typed entries one DRAW may carry.

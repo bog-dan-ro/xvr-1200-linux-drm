@@ -681,7 +681,8 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
  * opcodes (tests/regaudit.py NOT_A_BANK_LOAD).  Proved per class on hardware:
  * triangles/points/lines by the 2026-07 bring-up, quads/quad strips/polygons
  * by docs/09-geometry-engine.md section 9.9 (ABI 1.51).  The triangle strip
- * and fan words are __TCBeginHeaders@00233a1c entries 5 and 6 (ABI 1.108).
+ * and fan words are __TCBeginHeaders@00233a1c entries 5 and 6 (ABI 1.108),
+ * the line loop and strip words its entries 2 and 3 (ABI 1.109).
  */
 #define WC_TC_BEGIN_TRIANGLES			0x6201433au
 #define WC_TC_BEGIN_POINTS			0x62810300u
@@ -691,6 +692,8 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_BEGIN_POLYGON			0x62019252u
 #define WC_TC_BEGIN_TRIANGLE_STRIP		0x61815342u
 #define WC_TC_BEGIN_TRIANGLE_FAN		0x61816252u
+#define WC_TC_BEGIN_LINE_LOOP			0x62812321u
+#define WC_TC_BEGIN_LINE_STRIP			0x62813321u
 #define WC_TC_PRIMITIVE_TERMINATOR		0x61c00000u
 
 /*

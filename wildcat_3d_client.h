@@ -66,6 +66,8 @@
 #define WC3C_CMD_PRIM_QUAD_STRIP_ATTR	32u
 #define WC3C_CMD_PRIM_TRIANGLE_STRIP	33u	/* ABI 1.108: native strips */
 #define WC3C_CMD_PRIM_TRIANGLE_FAN	34u	/* and fans */
+#define WC3C_CMD_PRIM_LINE_STRIP	35u	/* ABI 1.109: native line strips */
+#define WC3C_CMD_PRIM_LINE_LOOP		36u	/* and loops */
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -4716,6 +4718,36 @@ static inline void wc3c_emit_lines_layout(struct wc3c_stream *s,
 {
 	wc3c_emit_lines_layout_exec(s, vertices, n_vertices, texcoords, rgba,
 		texcoords == 3 ? WC3C_EXEC_FUNCTION_STR : WC3C_EXEC_FUNCTION);
+}
+
+/*
+ * ABI 1.109: a line strip or line loop -- the line list's framing under
+ * __TCBeginHeaders@00233a1c entries 3 and 2 (0x62813321, 0x62812321), at
+ * least two and at most the count field's 511 vertices, with the lines'
+ * routine (__TC3FillVertexExecAddressTable@001399ba stores one word into all
+ * three line slots).  The engine closes a loop itself; a loop longer than one
+ * packet goes out as strips, the last carrying the first vertex again, which
+ * is how __glim_DrawArrays@000a1422 splits one.
+ */
+static inline void wc3c_emit_line_strip_layout_exec(struct wc3c_stream *s,
+						    const float *vertices,
+						    uint32_t n_vertices,
+						    uint32_t texcoords,
+						    int rgba, int loop,
+						    uint32_t exec_function)
+{
+	uint32_t iva, floats;
+
+	if (n_vertices < 2 ||
+	    !wc3c_vertex_layout(texcoords, rgba, &floats, &iva)) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats, iva,
+		exec_function,
+		loop ? WC3C_CMD_PRIM_LINE_LOOP : WC3C_CMD_PRIM_LINE_STRIP,
+		loop ? WC_TC_BEGIN_LINE_LOOP : WC_TC_BEGIN_LINE_STRIP,
+		1u, WC3C_MAX_PRIM_VERTICES);
 }
 
 static inline void wc3c_emit_triangles_st(struct wc3c_stream *s,

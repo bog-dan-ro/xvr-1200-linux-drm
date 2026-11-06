@@ -708,7 +708,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_MIPMAP_3D |
 					   DRM_WILDCAT_FEATURE2_LOD_BIAS |
 					   DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET |
-					   DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN;
+					   DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN |
+					   DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -1672,7 +1673,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ||
-	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN) &&
+	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP) &&
 	    validation->fog && !validation->modelview)
 		return -EINVAL;
 
@@ -3163,6 +3166,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_PRIM_POLYGON:	/* per class (00233a1c) */
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP:	/* ABI 1.108, the same */
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN:	/* table's entries 5, 6 */
+	case DRM_WILDCAT_CMD_PRIM_LINE_STRIP:	/* ABI 1.109: entries 3 */
+	case DRM_WILDCAT_CMD_PRIM_LINE_LOOP:	/* and 2 */
 		if (n < 3 ||
 		    hdr != (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? WC_TC_BEGIN_TRIANGLES :
 			   e->type == DRM_WILDCAT_CMD_PRIM_POINTS ? WC_TC_BEGIN_POINTS :
@@ -3173,6 +3178,10 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 				WC_TC_BEGIN_TRIANGLE_STRIP :
 			   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN ?
 				WC_TC_BEGIN_TRIANGLE_FAN :
+			   e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ?
+				WC_TC_BEGIN_LINE_STRIP :
+			   e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ?
+				WC_TC_BEGIN_LINE_LOOP :
 			   WC_TC_BEGIN_LINES) ||
 		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
 			return -EINVAL;
@@ -3500,6 +3509,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     WC_TC_CLIP_OUTPUT_FN_SMOOTH_POINT_FACE) &&
 		    (e->type == DRM_WILDCAT_CMD_PRIM_POINTS ||
 		     e->type == DRM_WILDCAT_CMD_PRIM_LINES ||
+		     e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
+		     e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ||
 		     (validation->polygon_front != WC_TC_VERTEX_MODE_POINT &&
 		      validation->polygon_back != WC_TC_VERTEX_MODE_POINT)))
 			return -EINVAL;
@@ -3821,13 +3832,27 @@ ngon_count:
 			}
 		} else {
 			u32 expected = texcoords == 3 ? 0x20 : 0x10;
+			/*
+			 * ABI 1.109: a line strip or loop runs the lines'
+			 * routine (__TC3FillVertexExecAddressTable@001399ba
+			 * gives the three line slots one word), 2..511
+			 * vertices.  Held to what wc3dline measured: unlit
+			 * and single-sampled.
+			 */
+			const bool strip_loop =
+				e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
+				e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP;
 
 			if (!validation->line_raster_seen ||
 			    !validation->line_quality_seen ||
 			    exec_fn != ((validation->msaa_visual &&
 					 validation->multisample_enabled) ?
 					msaa_exec : expected) ||
-			    !count || count % 2 || count > 510)
+			    (strip_loop ?
+			     (count < 2 || count > 511 || lit ||
+			      (validation->msaa_visual &&
+			       validation->multisample_enabled)) :
+			     (!count || count % 2 || count > 510)))
 				return -EINVAL;
 		}
 		if (validation->texture_bound) {
