@@ -325,7 +325,8 @@ test: test-host test-deploy
 #
 #   make probe-deploy                    just the default list
 #   make probe-deploy PROBES="wcclear"    one probe
-PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold wczswrite wc3dmipmap wcpixelpaths
+PROBES ?= wc3dmultitex wc3dtexdraw wchiddenhold wczswrite wc3dmipmap wcpixelpaths \
+	  wc3dstrip
 # Probes that are real GL clients, so they link EGL/GL and cannot share the
 # plain -ldrm rule above.  glnativemultitex is the Mesa multitexture gate: the
 # two-unit path through the state tracker, its compiled fragment program and the
@@ -369,7 +370,9 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # is its float-layout control.
 # glwcquads draws filled quads and quad strips natively and, with
 # WILDCAT_NATIVE_QUADS=0, as triangle lists; gaterun.sh compares the two runs'
-# region hashes.
+# region hashes.  glwcstrips does the same for triangle strips and fans
+# (ABI 1.108, WILDCAT_NATIVE_STRIPS=0); wc3dstrip is their raw-ioctl first
+# execution, list against strip pixel for pixel, X down.
 # glwcclamp measures where the engine clamps an out-of-range vertex colour
 # (per vertex, as GL requires, or after interpolation); WILDCAT_COLOR_CLAMP=0
 # drops the host clamp so the engine's own answer is what it reads.
@@ -386,7 +389,7 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcwindows glwcocclude glwcpresent glwcscene glwcoffdepth \
-	      glwcpushback glwcpacked glwcclamp glwcquads glwcflat glwcoffset \
+	      glwcpushback glwcpacked glwcclamp glwcquads glwcstrips glwcflat glwcoffset \
 	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
 	      glwcbitmap glwcfrontread glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha
 probe-deploy:

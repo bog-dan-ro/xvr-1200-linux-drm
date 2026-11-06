@@ -25,6 +25,7 @@
 #                 glwcfcalpha, glwcpushback, glwcpacked,
 #                 glwcclamp                                hardware PIXEL gates
 #   4g X up    -> glwcquads twice: native quads against triangle lists
+#   4g' X up   -> glwcstrips twice: native strips and fans against lists
 #   4h X up    -> glwcflat twice: GL_FLAT by default, then every arm on the
 #                 Cougar flat bit (WILDCAT_HW_FLAT=2)
 #   5. X up    -> glwcscene                    the same scene through GL
@@ -776,6 +777,43 @@ if [ -x /root/wildcat/probe/glwcquads ]; then
 	echo "== PASS: native quads match the triangle lists region for region =="
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcquads is absent (make probe-deploy)"
+fi
+
+# ABI 1.108: GL_TRIANGLE_STRIP / GL_TRIANGLE_FAN under their own begin headers.
+# The reference is the same scene decomposed into triangle lists
+# (WILDCAT_NATIVE_STRIPS=0): every compared region must hash identically, and
+# the native run must actually have sent strips or fans natively.  Region
+# "odd" uses non-affine colours and is reported only.
+if [ -x /root/wildcat/probe/glwcstrips ]; then
+	echo
+	echo "### glwcstrips (X up, native strips and fans against triangle lists)"
+	slog0=/tmp/gate_glwcstrips_lists_$TAG.log
+	slog1=/tmp/gate_glwcstrips_native_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_STRIPS=0 \
+		DISPLAY=:1 /root/wildcat/probe/glwcstrips >"$slog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		DISPLAY=:1 /root/wildcat/probe/glwcstrips >"$slog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$slog0" || ! grep -aq "^== PASS" "$slog1"; then
+		echo "### GATE FAILED: glwcstrips -- see $slog0 and $slog1"
+		exit 1
+	fi
+	grep -a '^region' "$slog0" | grep -v informational >"$slog0.regions"
+	grep -a '^region' "$slog1" | grep -v informational >"$slog1.regions"
+	if ! cmp -s "$slog0.regions" "$slog1.regions"; then
+		echo "### GATE FAILED: native strips/fans drew different pixels from the lists"
+		diff "$slog0.regions" "$slog1.regions" || true
+		exit 1
+	fi
+	if ! grep -aqE 'wildcat: [1-9][0-9]* triangle strip/fan draws native' "$slog1" ||
+	   grep -aqE 'triangle strip/fan draws native' "$slog0"; then
+		echo "### GATE FAILED: glwcstrips did not compare native strips and fans with lists"
+		grep -aE 'strip/fan draws native|hardware T.L' "$slog0" "$slog1" || true
+		exit 1
+	fi
+	grep -aE 'strip/fan draws native' "$slog1"
+	echo "== PASS: native strips and fans match the triangle lists region for region =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcstrips is absent (make probe-deploy)"
 fi
 
 # ABI 1.75: GL_FLAT on the Cougar (geometry-mode bit 0).  The default run puts

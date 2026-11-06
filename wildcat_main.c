@@ -707,7 +707,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP |
 					   DRM_WILDCAT_FEATURE2_MIPMAP_3D |
 					   DRM_WILDCAT_FEATURE2_LOD_BIAS |
-					   DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET;
+					   DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET |
+					   DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -1621,6 +1622,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool has_normal = false, lit = false;	/* ABI 1.44 */
 	bool packed = false;			/* ABI 1.72 */
 	bool filled_quads = false;		/* ABI 1.84 */
+	bool strip_fan = false;			/* ABI 1.108 */
 	bool stencil = false, logicop_present = false;
 	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
@@ -1668,7 +1670,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
-	     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
+	     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN) &&
 	    validation->fog && !validation->modelview)
 		return -EINVAL;
 
@@ -3157,12 +3161,18 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_PRIM_QUADS:	/* ABI 1.51: same framing, the */
 	case DRM_WILDCAT_CMD_PRIM_QUAD_STRIP:	/* vendor's own begin header */
 	case DRM_WILDCAT_CMD_PRIM_POLYGON:	/* per class (00233a1c) */
+	case DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP:	/* ABI 1.108, the same */
+	case DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN:	/* table's entries 5, 6 */
 		if (n < 3 ||
 		    hdr != (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? WC_TC_BEGIN_TRIANGLES :
 			   e->type == DRM_WILDCAT_CMD_PRIM_POINTS ? WC_TC_BEGIN_POINTS :
 			   e->type == DRM_WILDCAT_CMD_PRIM_QUADS ? WC_TC_BEGIN_QUADS :
 			   e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ? WC_TC_BEGIN_QUAD_STRIP :
 			   e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ? WC_TC_BEGIN_POLYGON :
+			   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ?
+				WC_TC_BEGIN_TRIANGLE_STRIP :
+			   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN ?
+				WC_TC_BEGIN_TRIANGLE_FAN :
 			   WC_TC_BEGIN_LINES) ||
 		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
 			return -EINVAL;
@@ -3421,6 +3431,27 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		      validation->texture_vertex_mode != WC_TC_VERTEX_MODE_TARGET_2D &&
 		      !filled_quads)))
 			return -EINVAL;
+		/*
+		 * ABI 1.108: strips and fans run the triangles' routine
+		 * (__TC3FillVertexExecAddressTable@001399ba), but only the
+		 * state family the hardware step measured is admitted: filled
+		 * faces, unlit, no texgen, user clipping or multisampling,
+		 * untextured or one 2D unit.  The routing chain below then
+		 * holds the routine to the triangles' own.
+		 */
+		strip_fan = e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ||
+			    e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN;
+		if (strip_fan &&
+		    (validation->polygon_front != 0x2u ||
+		     validation->polygon_back != 0x2u ||
+		     lit || validation->texgen || has_normal ||
+		     validation->clip_mode == 0xe4u ||
+		     (validation->msaa_visual &&
+		      validation->multisample_enabled) ||
+		     validation->texture_units == 2 ||
+		     (validation->texture_bound &&
+		      validation->texture_vertex_mode != WC_TC_VERTEX_MODE_TARGET_2D)))
+			return -EINVAL;
 		/* The non-FILL polygon's routine 0x25 is the whole-submission
 		 * table image, decided inside wc_cmd_validate_msaa_primitive
 		 * exactly like the clip routine 0x24.  Explicit LINE/POINT
@@ -3475,7 +3506,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 		    e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
 		    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
-		    e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) {
+		    e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ||
+		    strip_fan) {
 			u32 tri_fn = exec_fn;
 
 			/*
@@ -3670,7 +3702,8 @@ ngon_count:
 			    (!count || count % 4 || count > 508) :
 			    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ?
 			    (count < 4 || count % 2 || count > 510) :
-			    e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ?
+			    (e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ||
+			     strip_fan) ?
 			    (count < 3 || count > 511) :
 			    (!count || count % 3 || count > 510))
 				return -EINVAL;

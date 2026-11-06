@@ -64,6 +64,8 @@
 #define WC3C_CMD_PRIM_POLYGON		30u
 #define WC3C_CMD_PRIM_QUADS_ATTR	31u	/* ABI 1.90: two units on quads */
 #define WC3C_CMD_PRIM_QUAD_STRIP_ATTR	32u
+#define WC3C_CMD_PRIM_TRIANGLE_STRIP	33u	/* ABI 1.108: native strips */
+#define WC3C_CMD_PRIM_TRIANGLE_FAN	34u	/* and fans */
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -4488,6 +4490,45 @@ static inline void wc3c_emit_polygon_iva(struct wc3c_stream *s,
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
 		iva, exec_function, WC3C_CMD_PRIM_POLYGON, WC_TC_BEGIN_POLYGON,
 		1u, 511u);
+}
+
+/*
+ * ABI 1.108: triangle strips and fans -- triangle-list framing under
+ * __TCBeginHeaders@00233a1c entries 5 and 6, at least three vertices and at
+ * most the 9-bit count field's 511.  Where a long strip or fan is cut into
+ * packets is the caller's choice (see the restart rules beside the Mesa
+ * packer); the emitter only frames one packet.
+ */
+static inline void wc3c_emit_triangle_strip_iva(struct wc3c_stream *s,
+						const float *vertices,
+						uint32_t n_vertices,
+						uint32_t floats_per_vertex,
+						uint32_t iva,
+						uint32_t exec_function)
+{
+	if (n_vertices < 3) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
+		iva, exec_function, WC3C_CMD_PRIM_TRIANGLE_STRIP,
+		WC_TC_BEGIN_TRIANGLE_STRIP, 1u, 511u);
+}
+
+static inline void wc3c_emit_triangle_fan_iva(struct wc3c_stream *s,
+					      const float *vertices,
+					      uint32_t n_vertices,
+					      uint32_t floats_per_vertex,
+					      uint32_t iva,
+					      uint32_t exec_function)
+{
+	if (n_vertices < 3) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
+		iva, exec_function, WC3C_CMD_PRIM_TRIANGLE_FAN,
+		WC_TC_BEGIN_TRIANGLE_FAN, 1u, 511u);
 }
 
 /*

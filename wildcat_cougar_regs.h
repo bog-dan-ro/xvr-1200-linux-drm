@@ -680,7 +680,8 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
  * by the Cougar bank decoder, although their top bytes look like bank
  * opcodes (tests/regaudit.py NOT_A_BANK_LOAD).  Proved per class on hardware:
  * triangles/points/lines by the 2026-07 bring-up, quads/quad strips/polygons
- * by docs/09-geometry-engine.md section 9.9 (ABI 1.51).
+ * by docs/09-geometry-engine.md section 9.9 (ABI 1.51).  The triangle strip
+ * and fan words are __TCBeginHeaders@00233a1c entries 5 and 6 (ABI 1.108).
  */
 #define WC_TC_BEGIN_TRIANGLES			0x6201433au
 #define WC_TC_BEGIN_POINTS			0x62810300u
@@ -688,6 +689,8 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_BEGIN_QUADS			0x6201736fu
 #define WC_TC_BEGIN_QUAD_STRIP			0x61818377u
 #define WC_TC_BEGIN_POLYGON			0x62019252u
+#define WC_TC_BEGIN_TRIANGLE_STRIP		0x61815342u
+#define WC_TC_BEGIN_TRIANGLE_FAN		0x61816252u
 #define WC_TC_PRIMITIVE_TERMINATOR		0x61c00000u
 
 /*

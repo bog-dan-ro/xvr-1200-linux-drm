@@ -3413,6 +3413,41 @@ int main(void)
 		check(k == 7u,
 		      "quantum refusals: quads %% 4, quad strips >= 4 and even, polygons >= 3");
 		stream.failed = 0;
+
+		/* ABI 1.108: strips and fans -- __TCBeginHeaders entries 5
+		 * and 6, triangle-list framing, any count from 3 to 511. */
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_triangle_strip_iva(&stream, quad, 4, floats, iva,
+					     WC3C_EXEC_FUNCTION);
+		check(!stream.failed && stream.entry_count == 1 &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_TRIANGLE_STRIP &&
+		      words[0] == 0x61815342u &&
+		      words[1] == ((0x74000401u & 0x8ffffbfeu) | iva | 4u) &&
+		      words[stream.count - 1] == 0x61c00000u,
+		      "GL_TRIANGLE_STRIP: header 0x61815342, begin | 4, terminator");
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_triangle_fan_iva(&stream, quad, 3, floats, iva,
+					   WC3C_EXEC_FUNCTION);
+		check(!stream.failed && stream.entry_count == 1 &&
+		      stream.entries[0].type == WC3C_CMD_PRIM_TRIANGLE_FAN &&
+		      words[0] == 0x61816252u &&
+		      words[1] == ((0x74000401u & 0x8ffffbfeu) | iva | 3u),
+		      "GL_TRIANGLE_FAN: header 0x61816252, begin | 3 (an odd count)");
+		stream.count = 0;
+		stream.entry_count = 0;
+		wc3c_emit_triangle_strip_iva(&stream, quad, 2, floats, iva,
+					     WC3C_EXEC_FUNCTION);
+		k = stream.failed;
+		stream.count = 0;
+		stream.entry_count = 0;
+		stream.failed = 0;
+		wc3c_emit_triangle_fan_iva(&stream, quad, 2, floats, iva,
+					   WC3C_EXEC_FUNCTION);
+		k += stream.failed ? 2u : 0u;
+		check(k == 3u, "strip and fan refusals: fewer than 3 vertices");
+		stream.failed = 0;
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

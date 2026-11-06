@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	107	/* ABI 1.107: X-server fullscreen permission.
+#define DRM_WILDCAT_ABI_MINOR	108	/* ABI 1.108: native triangle strips and fans
+					 * (FEATURE2_TRI_STRIP_FAN).
+					 * 1.107: X-server fullscreen permission.
 					 * 1.106: native-window MSAA with destination alpha.
 					 * 1.105: native-window 16x MSAA.
 					 * 1.104: native-window 8x MSAA.
@@ -984,6 +986,13 @@
 /* ABI 1.106: 4x native-window MSAA with an RGBA8 destination. */
 #define DRM_WILDCAT_FEATURE2_MSAA_ALPHA		(1ULL << 19)
 /*
+ * ABI 1.108: DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP and _TRIANGLE_FAN on the
+ * packed vertex layouts: filled faces, unlit, no texgen, user clipping or
+ * multisampling, untextured or one 2D unit.  The routine is the one a
+ * triangle list of the same state runs.
+ */
+#define DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN		(1ULL << 20)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -1782,6 +1791,16 @@ struct drm_wildcat_2d_upload {
  */
 #define DRM_WILDCAT_CMD_PRIM_QUADS_ATTR		31
 #define DRM_WILDCAT_CMD_PRIM_QUAD_STRIP_ATTR	32
+/*
+ * ABI 1.108.  Triangle strips and fans under the vendor's own begin headers
+ * (__TCBeginHeaders@00233a1c entries 5 and 6: 0x61815342, 0x61816252),
+ * framed exactly like a triangle list: at least three and at most 511
+ * vertices.  __TC3FillVertexExecAddressTable@001399ba gives strips and fans
+ * the triangles' execution word in every state.  Held to the envelope the
+ * hardware step measured; see DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN.
+ */
+#define DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP	33
+#define DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN	34
 
 /*
  * Typed entries one DRAW may carry.
