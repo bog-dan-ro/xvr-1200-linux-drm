@@ -3492,6 +3492,74 @@ int main(void)
 		check(k == 7u,
 		      "line strip and loop refusals: fewer than 2 vertices, more than 511");
 		stream.failed = 0;
+
+		/* ABI 1.110: the edge-flagged polygon -- the per-attribute
+		 * polygon on routine 0x25, an edge flag before every colour,
+		 * and the current edge flag handed back as 1 after the end. */
+		{
+			static const uint8_t flags4[4] = { 1, 0, 2, 0 };
+			const uint32_t vs = 2u + 4u + 4u;
+
+			stream.count = 0;
+			stream.entry_count = 0;
+			wc3c_emit_polygon_edge(&stream, quad, flags4, 4, 0);
+			check(!stream.failed && stream.entry_count == 1 &&
+			      stream.entries[0].type == WC3C_CMD_PRIM_POLYGON_EDGE &&
+			      stream.count == wc3c_polygon_edge_words(4, 0) &&
+			      stream.count == 1u + 4u * vs + 3u &&
+			      words[0] == 0x62019252u &&
+			      words[1] == 0x30003001u && words[2] == 1u &&
+			      words[3] == 0x30004003u &&
+			      words[7] == 0x79400401u &&
+			      words[1 + vs] == 0x30003001u && words[2 + vs] == 0u &&
+			      words[2 + 2 * vs] == 1u &&
+			      words[8] == wc3c_float_bits(-1.0f) &&
+			      words[stream.count - 3] == 0x61c00000u &&
+			      words[stream.count - 2] == 0x30003001u &&
+			      words[stream.count - 1] == 1u,
+			      "edge polygon: 0x62019252, {0x30003001 f, 0x30004003 rgb, 0x79400401 xyz}, end, {0x30003001 1}");
+			stream.count = 0;
+			stream.entry_count = 0;
+			stream.failed = 0;
+			wc3c_emit_polygon_edge(&stream, quad, flags4, 2, 0);
+			check(stream.failed, "edge polygon refusal: fewer than 3 vertices");
+			stream.failed = 0;
+		}
+		/* The vendor's split (__glim_DrawArrays@000a1422): with a
+		 * packet limit of 5, a 12-vertex polygon is [0,5) + {0}[4,8)
+		 * + {0}[7,11) + {0}[10,12); the hub and each closing vertex
+		 * flag 0 except the polygon's own last vertex. */
+		{
+			uint32_t idx[8], total = 0, pk, m, edges = 0, j;
+			uint8_t fl[8], drawn[12] = { 0 };
+			int ok_split = 1;
+			static const uint32_t want_first[4] = { 0, 4, 7, 10 };
+			static const uint32_t want_n[4] = { 5, 5, 5, 3 };
+
+			for (pk = 0; (m = wc3c_polygon_edge_split(12, 5, pk, NULL,
+								    idx, fl)); pk++) {
+				if (pk >= 4 || m != want_n[pk] ||
+				    (pk && (idx[0] != 0 || fl[0])) ||
+				    idx[pk ? 1 : 0] != want_first[pk])
+					ok_split = 0;
+				for (j = 0; j < m; j++)
+					if (fl[j]) {
+						/* the edge idx[j] -> next */
+						if (drawn[idx[j]]++)
+							ok_split = 0;
+						edges++;
+					}
+				if (fl[m - 1] && idx[m - 1] != 11)
+					ok_split = 0;
+				total++;
+			}
+			check(ok_split && total == 4 && edges == 12,
+			      "edge split: 12 vertices in packets of 5, every edge flagged once");
+			check(wc3c_polygon_edge_split(5, 5, 0, NULL, idx, fl) == 5 &&
+			      fl[4] == 1 &&
+			      !wc3c_polygon_edge_split(5, 5, 1, NULL, idx, fl),
+			      "edge split: a polygon that fits is one packet, all flags kept");
+		}
 	}
 
 	printf("== %s: %d failure(s) ==\n", failures ? "FAIL" : "PASS",

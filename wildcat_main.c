@@ -709,7 +709,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_LOD_BIAS |
 					   DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET |
 					   DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN |
-					   DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP;
+					   DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP |
+					   DRM_WILDCAT_FEATURE2_POLYGON_EDGE;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -1599,6 +1600,70 @@ static bool wc_tex_lod_clamp_valid(u32 word)
 	return max_lod >= min_lod;
 }
 
+/*
+ * ABI 1.110: the framing of DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE (wildcat_drm.h),
+ * the vendor's per-attribute producer __TCDrawArraysGeneric@0016e992 with only
+ * the edge flag, the colour and the position live:
+ *
+ *   [0]                  0x62019252, checked by the caller
+ *   per vertex, from 1:  0x30003001 f, 0x30004003 r g b (or ...4004 + a),
+ *                        exec x y z
+ *   [n - 3 .. n - 1]     0x61c00000, 0x30003001, 1
+ *
+ * Every command word is pinned, a flag is 0 or 1, and every position word is
+ * the vertex template with one routine, which is returned for the caller's
+ * state checks (they hold it to 0x25) together with the count and the colour
+ * width.  The trailing pair is mandatory: the edge flag is engine state that
+ * outlives the primitive, and a later packed polygon must not inherit a 0.
+ */
+static int wc_cmd_parse_polygon_edge(const u32 *cmd, u32 off, u32 n,
+				     u32 *count, u32 *exec_fn, bool *rgba)
+{
+	u32 vstride, color_n, nverts, v, fn = 0;
+
+	if (n < 4 + 3 * 10)
+		return -EINVAL;
+	switch (wc_cmd_word(cmd, off + 3)) {
+	case WC_TC_ATTRIBUTE_RGB:
+		color_n = 3;
+		break;
+	case WC_TC_ATTRIBUTE_RGBA:
+		color_n = 4;
+		break;
+	default:
+		return -EINVAL;
+	}
+	vstride = 2 + 1 + color_n + 4;
+	if ((n - 4) % vstride)
+		return -EINVAL;
+	nverts = (n - 4) / vstride;
+	if (nverts < 3 || nverts > 511 ||
+	    wc_cmd_word(cmd, off + n - 3) != WC_TC_PRIMITIVE_TERMINATOR ||
+	    wc_cmd_word(cmd, off + n - 2) != WC_TC_ATTRIBUTE_EDGE_FLAG ||
+	    wc_cmd_word(cmd, off + n - 1) != 1u)
+		return -EINVAL;
+	for (v = 0; v < nverts; v++) {
+		u32 g = off + 1 + v * vstride;
+		u32 pos = wc_cmd_word(cmd, g + 3 + color_n);
+		u32 pos_fn = (pos >> 22) & 0x3f;
+
+		if (wc_cmd_word(cmd, g) != WC_TC_ATTRIBUTE_EDGE_FLAG ||
+		    wc_cmd_word(cmd, g + 1) > 1u ||
+		    wc_cmd_word(cmd, g + 2) !=
+			    (color_n == 4 ? WC_TC_ATTRIBUTE_RGBA : WC_TC_ATTRIBUTE_RGB) ||
+		    (pos & ~WC_TC_VERTEX_EXEC_FUNCTION_MASK) != WC_TC_VERTEX_EXEC_TEMPLATE)
+			return -EINVAL;
+		if (v == 0)
+			fn = pos_fn;
+		else if (pos_fn != fn)
+			return -EINVAL;
+	}
+	*count = nverts;
+	*exec_fn = fn;
+	*rgba = color_n == 4;
+	return 0;
+}
+
 static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			      u32 *cmd, u32 words,
 			      const struct wc3d_target *target,
@@ -1624,6 +1689,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	bool packed = false;			/* ABI 1.72 */
 	bool filled_quads = false;		/* ABI 1.84 */
 	bool strip_fan = false;			/* ABI 1.108 */
+	bool edge_polygon = false, edge_rgba = false;	/* ABI 1.110 */
+	u32 ptype = e->type;
 	bool stencil = false, logicop_present = false;
 	u32 stencil_control = 0, logicop_control = 0;
 	bool depth_test, alpha_test, depth_output, alpha_output;
@@ -1675,7 +1742,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN ||
 	     e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
-	     e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP) &&
+	     e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ||
+	     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE) &&
 	    validation->fog && !validation->modelview)
 		return -EINVAL;
 
@@ -3168,24 +3236,44 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	case DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN:	/* table's entries 5, 6 */
 	case DRM_WILDCAT_CMD_PRIM_LINE_STRIP:	/* ABI 1.109: entries 3 */
 	case DRM_WILDCAT_CMD_PRIM_LINE_LOOP:	/* and 2 */
+	case DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE:	/* ABI 1.110, see below */
+		/*
+		 * ABI 1.110: the edge-flagged polygon is GL_POLYGON's per-attribute
+		 * stream (wc_cmd_parse_polygon_edge).  Once its framing is checked
+		 * it IS a polygon to every rule below: the begin word is rebuilt
+		 * from what the stream carries -- the routine of its position
+		 * words, the colour width, the count -- and the class is read as
+		 * DRM_WILDCAT_CMD_PRIM_POLYGON.  The extra limits are at the end.
+		 */
+		edge_polygon = e->type == DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE;
+		ptype = edge_polygon ? DRM_WILDCAT_CMD_PRIM_POLYGON : e->type;
 		if (n < 3 ||
-		    hdr != (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? WC_TC_BEGIN_TRIANGLES :
-			   e->type == DRM_WILDCAT_CMD_PRIM_POINTS ? WC_TC_BEGIN_POINTS :
-			   e->type == DRM_WILDCAT_CMD_PRIM_QUADS ? WC_TC_BEGIN_QUADS :
-			   e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ? WC_TC_BEGIN_QUAD_STRIP :
-			   e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ? WC_TC_BEGIN_POLYGON :
-			   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ?
+		    hdr != (ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLES ? WC_TC_BEGIN_TRIANGLES :
+			   ptype == DRM_WILDCAT_CMD_PRIM_POINTS ? WC_TC_BEGIN_POINTS :
+			   ptype == DRM_WILDCAT_CMD_PRIM_QUADS ? WC_TC_BEGIN_QUADS :
+			   ptype == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ? WC_TC_BEGIN_QUAD_STRIP :
+			   ptype == DRM_WILDCAT_CMD_PRIM_POLYGON ? WC_TC_BEGIN_POLYGON :
+			   ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ?
 				WC_TC_BEGIN_TRIANGLE_STRIP :
-			   e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN ?
+			   ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN ?
 				WC_TC_BEGIN_TRIANGLE_FAN :
-			   e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ?
+			   ptype == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ?
 				WC_TC_BEGIN_LINE_STRIP :
-			   e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ?
+			   ptype == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ?
 				WC_TC_BEGIN_LINE_LOOP :
 			   WC_TC_BEGIN_LINES) ||
-		    wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR)
+		    (!edge_polygon &&
+		     wc_cmd_word(cmd, off + n - 1) != WC_TC_PRIMITIVE_TERMINATOR))
 			return -EINVAL;
-		begin = wc_cmd_word(cmd, off + 1);
+		if (edge_polygon) {
+			if (wc_cmd_parse_polygon_edge(cmd, off, n, &count, &exec_fn,
+						      &edge_rgba))
+				return -EINVAL;
+			begin = (exec_fn << 22) |
+				(edge_rgba ? WC_TC_IVA_RGBA_XYZ : WC_TC_IVA_XYZ) | count;
+		} else {
+			begin = wc_cmd_word(cmd, off + 1);
+		}
 		count = begin & WC_TC_BEGIN_COUNT_MASK;
 		top = begin & ~WC_TC_BEGIN_COUNT_MASK;
 		/*
@@ -3317,7 +3405,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 */
 		if (packed &&
 		    (!READ_ONCE(param_packed_vertex) ||
-		     e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+		     ptype != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
 		     (exec_fn != WC_TC_EXEC_TRI && exec_fn != WC_TC_EXEC_CULL &&
 		      exec_fn != WC_TC_EXEC_CULL_TEX) ||
 		     validation->texture_units == 2 ||
@@ -3391,12 +3479,12 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * triangles' routine (__TC3FillVertexExecAddressTable gives
 		 * quads the triangles' word), lit ones included; ABI 1.85:
 		 * texgen ones too. */
-		filled_quads = (e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
-				e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP) &&
+		filled_quads = (ptype == DRM_WILDCAT_CMD_PRIM_QUADS ||
+				ptype == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP) &&
 			       validation->polygon_front == 0x2u &&
 			       validation->polygon_back == 0x2u;
 		if (validation->texgen &&
-		    ((e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES &&
+		    ((ptype != DRM_WILDCAT_CMD_PRIM_TRIANGLES &&
 		      !filled_quads) ||
 		     (validation->fog &&
 		      (lit || !validation->light_function_seen)) ||
@@ -3413,7 +3501,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		if (has_normal != (((lit || validation->texgen) &&
 				    filled_quads) ||
 				   ((lit || validation->texgen) &&
-				    e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES)))
+				    ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLES)))
 			return -EINVAL;
 		/*
 		 * ABI 1.51: the n-gon classes are held to the glwcpoly-measured
@@ -3421,9 +3509,9 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * 2D unit, no multisampling or user clipping.  ABI 1.89: the
 		 * two faces may differ (glwcpoly quadtwosided/polytwosided).
 		 */
-		if ((e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
-		     e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
-		     e->type == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
+		if ((ptype == DRM_WILDCAT_CMD_PRIM_QUADS ||
+		     ptype == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
+		     ptype == DRM_WILDCAT_CMD_PRIM_POLYGON) &&
 		    ((lit && !filled_quads) ||
 		     (validation->texgen && !filled_quads) ||
 		     /* ABI 1.88: routine 0x24 displacing the quads' id, which
@@ -3448,8 +3536,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * untextured or one 2D unit.  The routing chain below then
 		 * holds the routine to the triangles' own.
 		 */
-		strip_fan = e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ||
-			    e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN;
+		strip_fan = ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLE_STRIP ||
+			    ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLE_FAN;
 		if (strip_fan &&
 		    (validation->polygon_front != 0x2u ||
 		     validation->polygon_back != 0x2u ||
@@ -3467,7 +3555,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		 * witnesses only.  ABI 1.89: either face -- the vendor's
 		 * polygon slot takes 0x25 unless both faces are FILL. */
 		validation->ngon_polygon_25 =
-			e->type == DRM_WILDCAT_CMD_PRIM_POLYGON &&
+			ptype == DRM_WILDCAT_CMD_PRIM_POLYGON &&
 			(validation->polygon_front == WC_TC_VERTEX_MODE_LINE ||
 			 validation->polygon_front == WC_TC_VERTEX_MODE_POINT ||
 			 validation->polygon_back == WC_TC_VERTEX_MODE_LINE ||
@@ -3507,17 +3595,17 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		     WC_TC_RASTER_OUTPUT_FN_SMOOTH_POINT_FACE ||
 		     validation->clip_output_front ==
 		     WC_TC_CLIP_OUTPUT_FN_SMOOTH_POINT_FACE) &&
-		    (e->type == DRM_WILDCAT_CMD_PRIM_POINTS ||
-		     e->type == DRM_WILDCAT_CMD_PRIM_LINES ||
-		     e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
-		     e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ||
+		    (ptype == DRM_WILDCAT_CMD_PRIM_POINTS ||
+		     ptype == DRM_WILDCAT_CMD_PRIM_LINES ||
+		     ptype == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
+		     ptype == DRM_WILDCAT_CMD_PRIM_LINE_LOOP ||
 		     (validation->polygon_front != WC_TC_VERTEX_MODE_POINT &&
 		      validation->polygon_back != WC_TC_VERTEX_MODE_POINT)))
 			return -EINVAL;
-		if (e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
-		    e->type == DRM_WILDCAT_CMD_PRIM_QUADS ||
-		    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
-		    e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ||
+		if (ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+		    ptype == DRM_WILDCAT_CMD_PRIM_QUADS ||
+		    ptype == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ||
+		    ptype == DRM_WILDCAT_CMD_PRIM_POLYGON ||
 		    strip_fan) {
 			u32 tri_fn = exec_fn;
 
@@ -3709,11 +3797,11 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 ngon_count:
 			/* ABI 1.51: each class's own vertex quantum inside the
 			 * 9-bit count field. */
-			if (e->type == DRM_WILDCAT_CMD_PRIM_QUADS ?
+			if (ptype == DRM_WILDCAT_CMD_PRIM_QUADS ?
 			    (!count || count % 4 || count > 508) :
-			    e->type == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ?
+			    ptype == DRM_WILDCAT_CMD_PRIM_QUAD_STRIP ?
 			    (count < 4 || count % 2 || count > 510) :
-			    (e->type == DRM_WILDCAT_CMD_PRIM_POLYGON ||
+			    (ptype == DRM_WILDCAT_CMD_PRIM_POLYGON ||
 			     strip_fan) ?
 			    (count < 3 || count > 511) :
 			    (!count || count % 3 || count > 510))
@@ -3795,7 +3883,7 @@ ngon_count:
 		} else if (validation->clip_mode == 0xe4u) {
 			/* ABI 1.42 clips triangles only. */
 			return -EINVAL;
-		} else if (e->type == DRM_WILDCAT_CMD_PRIM_POINTS) {
+		} else if (ptype == DRM_WILDCAT_CMD_PRIM_POINTS) {
 			u32 plain_exec = texcoords == 3 ? 0x20 : 0x10;
 			u32 smooth_exec = texcoords == 3 ? WC_TC_EXEC_STR_PACKED :
 				(validation->texture_bound ? WC_TC_EXEC_CULL_TEX : WC_TC_EXEC_CULL);
@@ -3840,8 +3928,8 @@ ngon_count:
 			 * and single-sampled.
 			 */
 			const bool strip_loop =
-				e->type == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
-				e->type == DRM_WILDCAT_CMD_PRIM_LINE_LOOP;
+				ptype == DRM_WILDCAT_CMD_PRIM_LINE_STRIP ||
+				ptype == DRM_WILDCAT_CMD_PRIM_LINE_LOOP;
 
 			if (!validation->line_raster_seen ||
 			    !validation->line_quality_seen ||
@@ -3884,7 +3972,7 @@ ngon_count:
 			      validation->clip_mode != 0xe4u &&
 			      !(validation->msaa_visual &&
 				validation->multisample_enabled) &&
-			      e->type == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
+			      ptype == DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 				return -EINVAL;
 			/*
 			 * ABI 1.24: two units also require the four register
@@ -3895,7 +3983,7 @@ ngon_count:
 			 */
 			if (validation->texture_units == 2 &&
 			    (!validation->texcoord_seen ||
-			     e->type != DRM_WILDCAT_CMD_PRIM_TRIANGLES))
+			     ptype != DRM_WILDCAT_CMD_PRIM_TRIANGLES))
 				return -EINVAL;
 		} else if (texcoords) {
 			/* ABI 1.48: the untextured complex layout carries
@@ -3951,6 +4039,22 @@ ngon_count:
 		     validation->texture_vertex_mode != WC_TC_VERTEX_MODE_TARGET_2D))
 			return -EINVAL;
 
+		/*
+		 * ABI 1.110: the edge-flagged polygon is held to the state its
+		 * hardware step measured (tests/probe/wc3dedge.c): a non-FILL face
+		 * on routine 0x25 -- ngon_polygon_25, and the routing chain above
+		 * held the routine to it -- untextured, unlit, unfogged, no
+		 * texgen, and the colour width the vertex mode outputs.  Its
+		 * length was fixed by its own parse.
+		 */
+		if (edge_polygon) {
+			if (!validation->ngon_polygon_25 ||
+			    validation->texture_bound || texcoords || has_normal ||
+			    lit || validation->texgen || validation->fog ||
+			    stride != validation->vertex_stride)
+				return -EINVAL;
+			break;
+		}
 		/*
 		 * ABI 1.72: a packed colour stands for the three or four floats
 		 * the vertex mode outputs, and an xy position for xyz.

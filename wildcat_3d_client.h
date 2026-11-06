@@ -68,6 +68,7 @@
 #define WC3C_CMD_PRIM_TRIANGLE_FAN	34u	/* and fans */
 #define WC3C_CMD_PRIM_LINE_STRIP	35u	/* ABI 1.109: native line strips */
 #define WC3C_CMD_PRIM_LINE_LOOP		36u	/* and loops */
+#define WC3C_CMD_PRIM_POLYGON_EDGE	37u	/* ABI 1.110: edge-flagged polygon */
 
 #define WC3C_PRIMITIVE_TRIANGLES	0u
 #define WC3C_PRIMITIVE_POINTS		1u
@@ -4492,6 +4493,106 @@ static inline void wc3c_emit_polygon_iva(struct wc3c_stream *s,
 	wc3c_emit_primitive_iva(s, vertices, n_vertices, floats_per_vertex,
 		iva, exec_function, WC3C_CMD_PRIM_POLYGON, WC_TC_BEGIN_POLYGON,
 		1u, 511u);
+}
+
+/*
+ * ABI 1.110: the edge-flagged non-FILL polygon (DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE)
+ * -- GL_POLYGON as the vendor's per-attribute stream
+ * (__TCDrawArraysGeneric@0016e992: edge flag, colour, position), on routine
+ * 0x25, then the engine's current edge flag back to 1.  `vertices` is the
+ * untextured float layout (r g b [a] x y z, host order) and `flags` one byte a
+ * vertex, any non-zero value a boundary edge.  One packet, 3..511 vertices;
+ * splitting a longer polygon is the caller's (wc3c_polygon_edge_split).
+ */
+static inline uint32_t wc3c_polygon_edge_words(uint32_t n_vertices, int rgba)
+{
+	return 1u + n_vertices * (2u + 1u + (rgba ? 4u : 3u) + 4u) + 3u;
+}
+
+static inline void wc3c_emit_polygon_edge(struct wc3c_stream *s,
+					  const float *vertices,
+					  const uint8_t *flags,
+					  uint32_t n_vertices, int rgba)
+{
+	const uint32_t color_n = rgba ? 4u : 3u;
+	const uint32_t stride = color_n + 3u;
+	const uint32_t need = wc3c_polygon_edge_words(n_vertices, rgba);
+	uint32_t *w;
+	uint32_t v, i;
+
+	if (n_vertices < 3u || n_vertices > WC3C_MAX_PRIM_VERTICES) {
+		s->failed = 1;
+		return;
+	}
+	wc3c_begin(s, WC3C_CMD_PRIM_POLYGON_EDGE);
+	w = wc3c_reserve(s, need);
+	if (!w)
+		return;
+	*w++ = WC_TC_BEGIN_POLYGON;
+	for (v = 0; v < n_vertices; v++) {
+		const float *p = vertices + (size_t)v * stride;
+
+		*w++ = WC_TC_ATTRIBUTE_EDGE_FLAG;
+		*w++ = flags[v] ? 1u : 0u;
+		*w++ = rgba ? WC_TC_ATTRIBUTE_RGBA : WC_TC_ATTRIBUTE_RGB;
+		for (i = 0; i < color_n; i++)
+			*w++ = wc3c_float_bits(p[i]);
+		*w++ = WC_TC_VERTEX_EXEC_WORD(WC_TC_EXEC_POLYGON);
+		for (i = 0; i < 3u; i++)
+			*w++ = wc3c_float_bits(p[color_n + i]);
+	}
+	*w++ = WC_TC_PRIMITIVE_TERMINATOR;
+	*w++ = WC_TC_ATTRIBUTE_EDGE_FLAG;
+	*w++ = 1u;
+	wc3c_commit(s, need);
+	wc3c_end(s);
+}
+
+/*
+ * The vendor's split of a polygon longer than one packet
+ * (__glim_DrawArrays@000a1422, mode 9 under a non-FILL face): packet 0 is
+ * vertices [0, m); every later packet repeats vertex 0 and continues from the
+ * previous packet's LAST vertex.  The repeated vertex and each packet's closing
+ * vertex carry flag 0, because their edges (to the next packet's start, and
+ * back to vertex 0) are interior; every other vertex keeps its own flag, and
+ * the polygon's very last vertex keeps its own for the real closing edge.  So
+ * each original edge is drawn exactly once, and under a POINT face (where GL
+ * draws only flagged vertices) each vertex once too.
+ *
+ * Fills `index`/`flag` for packet `k` of an n-vertex polygon (`in_flags` NULL
+ * meaning every edge a boundary) and returns its vertex count, 0 past the
+ * last packet.  `max` is the packet limit (511; smaller in the probes).
+ */
+static inline uint32_t wc3c_polygon_edge_split(uint32_t n, uint32_t max,
+					       uint32_t k,
+					       const uint8_t *in_flags,
+					       uint32_t *index, uint8_t *flag)
+{
+	uint32_t first, last, m = 0, i;
+
+	if (n < 3u || max < 3u)
+		return 0;
+	/* packet 0 covers [0, max); packet k >= 1 starts at
+	 * (max - 1) + (k - 1) * (max - 2) and adds up to max - 1 vertices */
+	if (k == 0) {
+		first = 0;
+		last = n < max ? n - 1u : max - 1u;
+	} else {
+		first = (max - 1u) + (k - 1u) * (max - 2u);
+		if (first >= n - 1u)
+			return 0;
+		last = first + (max - 2u);
+		if (last > n - 1u)
+			last = n - 1u;
+		index[m] = 0;
+		flag[m++] = 0;
+	}
+	for (i = first; i <= last; i++) {
+		index[m] = i;
+		flag[m++] = (i == last && last != n - 1u) ? 0 :
+			    in_flags ? (in_flags[i] ? 1 : 0) : 1;
+	}
+	return m;
 }
 
 /*

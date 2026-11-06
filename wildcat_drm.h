@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	109	/* ABI 1.109: native line strips and loops
+#define DRM_WILDCAT_ABI_MINOR	110	/* ABI 1.110: edge-flagged unfilled polygons
+					 * (FEATURE2_POLYGON_EDGE).
+					 * 1.109: native line strips and loops
 					 * (FEATURE2_LINE_STRIP_LOOP).
 					 * 1.108: native triangle strips and fans
 					 * (FEATURE2_TRI_STRIP_FAN).
@@ -1002,6 +1004,13 @@
  */
 #define DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP		(1ULL << 21)
 /*
+ * ABI 1.110: DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE, a non-FILL GL_POLYGON on
+ * routine 0x25 whose vertices each carry an edge flag: untextured, unlit,
+ * unfogged, no texgen, user clipping or multisampling.  It is what lets a
+ * client honour glEdgeFlag and split a polygon longer than one packet.
+ */
+#define DRM_WILDCAT_FEATURE2_POLYGON_EDGE		(1ULL << 22)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -1822,6 +1831,30 @@ struct drm_wildcat_2d_upload {
  */
 #define DRM_WILDCAT_CMD_PRIM_LINE_STRIP		35
 #define DRM_WILDCAT_CMD_PRIM_LINE_LOOP		36
+/*
+ * ABI 1.110.  A non-FILL GL_POLYGON as a per-attribute stream with an edge
+ * flag in every vertex, transcribed from the vendor's per-attribute producer
+ * __TCDrawArraysGeneric@0016e992 (edge flag, then colour, then position):
+ *
+ *   0x62019252                      begin GL_POLYGON
+ *     per vertex:
+ *       0x30003001  flag            edge flag, 0 or 1
+ *       0x30004003  r g b           colour, or 0x30004004 + r g b a
+ *       0x79400401  x y z           position on routine 0x25
+ *   0x61c00000                      end
+ *   0x30003001  1                   the engine's current edge flag back to 1
+ *
+ * 3..511 vertices, all of one colour width.  The edge flag is current-attribute
+ * state that outlives the primitive (__TCSetCurrentInVertex@001b8fbc sends it
+ * between primitives), so the entry must hand it back as GL's default.  GL's
+ * rule is that the flag of vertex i governs the edge from vertex i to the next
+ * (tests/probe/wc3dedge.c measures the engine against it).  A polygon
+ * longer than one packet is the client's to split the way
+ * __glim_DrawArrays@000a1422 does: each later packet repeats the first vertex,
+ * and the repeated vertex and every packet's closing vertex carry flag 0.
+ * See DRM_WILDCAT_FEATURE2_POLYGON_EDGE.
+ */
+#define DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE	37
 
 /*
  * Typed entries one DRAW may carry.

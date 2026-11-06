@@ -1065,6 +1065,10 @@ static_assert(WC_CG_INIT_SYSTEM_GROUP == 0x64083fffu, "bank group");
 #define WC_TC_ATTRIBUTE_TEXCOORD1		0x3000f002u
 #define WC_TC_ATTRIBUTE_RGB			0x30004003u
 #define WC_TC_ATTRIBUTE_RGBA			0x30004004u
+/* The edge flag, one word 0 or 1: __TCEdgeFlag@0021a3b2 inside Begin,
+ * __TCSetCurrentInVertex@001b8fbc between primitives, and per vertex in
+ * __TCDrawArraysGeneric@0016e992 (ABI 1.110). */
+#define WC_TC_ATTRIBUTE_EDGE_FLAG		0x30003001u
 #define WC_TC_MATERIAL_BOTH_AMBIENT		0x30005603u
 #define WC_TC_MATERIAL_BOTH_DIFFUSE		0x30006604u
 #define WC_TC_MATERIAL_BOTH_SPECULAR		0x30007603u
