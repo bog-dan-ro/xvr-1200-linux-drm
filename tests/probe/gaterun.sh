@@ -525,8 +525,9 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		# glwclight (ABI 1.44): one directional light, colour material,
 		# glMaterial, specular and emission, all on the lit routines.
 		# glwcpoly's pointsmooth arm compares the smooth POINT face with
-		# smooth GL_POINTS, which are not triangles and always take the
-		# draw module; its twosided3d / twosided2u arms are differing faces
+		# smooth GL_POINTS, which take the draw module (since handoff 02
+		# task 4 points are engine draws, but a smooth one is refused by
+		# name); its twosided3d / twosided2u arms are differing faces
 		# beside a 3D target and two units, which the draw module serves
 		# (the engine's 0x22 draws them nondeterministically).  Those are
 		# the fallback reasons it may show, and the second must be there.
@@ -536,7 +537,7 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 			   ! grep -aq 'fell back [0-9]* x: differing polygon modes beside a 3D/cube target or two units' "$log" ||
 			   grep -a 'fell back [0-9]* x:' "$log" |
 			   grep -av 'differing polygon modes beside a 3D/cube target or two units' |
-			   grep -avq 'not a triangle-producing primitive'; then
+			   grep -avq 'a smooth point (the draw module'; then
 				echo "### GATE FAILED: glwcpoly pixels passed without clean native statistics -- see $log"
 				grep -aE 'wildcat: .*batches submitted|wildcat: hardware T.L|fell back' "$log" || true
 				exit 1
