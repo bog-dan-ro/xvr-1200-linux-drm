@@ -376,7 +376,9 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # points and lines on the geometry engine (and ABI 1.109's native line strips
 # and loops) with WILDCAT_HWTL_POINTS_LINES=0; wc3dline is the raw-ioctl
 # first execution of the line strip and loop headers, X down.  wc3dedge is the
-# raw-ioctl first execution of the edge-flagged polygon (ABI 1.110), X down.
+# raw-ioctl first execution of the edge-flagged polygon (ABI 1.110), X down;
+# glwcedge checks GL edge flags and long unfilled polygons through Mesa
+# against exact same-run references, with WILDCAT_NATIVE_EDGES=0 as control.
 # glwcclamp measures where the engine clamps an out-of-range vertex colour
 # (per vertex, as GL requires, or after interpolation); WILDCAT_COLOR_CLAMP=0
 # drops the host clamp so the engine's own answer is what it reads.
@@ -393,7 +395,7 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcwindows glwcocclude glwcpresent glwcscene glwcoffdepth \
-	      glwcpushback glwcpacked glwcclamp glwcquads glwcstrips glwclines glwcflat glwcoffset \
+	      glwcpushback glwcpacked glwcclamp glwcquads glwcstrips glwclines glwcedge glwcflat glwcoffset \
 	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
 	      glwcbitmap glwcfrontread glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha
 probe-deploy:

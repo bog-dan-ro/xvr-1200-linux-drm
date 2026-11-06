@@ -28,6 +28,8 @@
 #   4g' X up   -> glwcstrips twice: native strips and fans against lists
 #   4g'' X up  -> glwclines twice: points and lines on the engine (and native
 #                 line strips/loops) against the draw module
+#   4g''' X up -> glwcedge twice: GL edge flags and long unfilled polygons on
+#                 the engine against the draw module
 #   4h X up    -> glwcflat twice: GL_FLAT by default, then every arm on the
 #                 Cougar flat bit (WILDCAT_HW_FLAT=2)
 #   5. X up    -> glwcscene                    the same scene through GL
@@ -857,6 +859,48 @@ if [ -x /root/wildcat/probe/glwclines ]; then
 	echo "== PASS: points and lines on the engine match the draw module inside the budget =="
 else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwclines is absent (make probe-deploy)"
+fi
+
+# ABI 1.110: an unfilled GL_POLYGON with GL edge flags, or longer than one
+# packet, as the edge-flagged polygon class.  WILDCAT_NATIVE_EDGES=0 is the
+# draw module's unfilled stage.  Each run judges its regions against exact
+# references drawn in the same run; across the runs the LIT MASK of every
+# region must agree (the two paths' line colours differ by 1 LSB on a few
+# pixels, so the colour hashes are not compared).  The native run must report
+# edge-flagged polygons carrying GL edge flags and may fall back only for the
+# GL_QUADS region, whose edge flags stay with the draw module.
+if [ -x /root/wildcat/probe/glwcedge ]; then
+	echo
+	echo "### glwcedge (X up, edge flags and long polygons on the engine against the draw module)"
+	elog0=/tmp/gate_glwcedge_drawmod_$TAG.log
+	elog1=/tmp/gate_glwcedge_native_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_EDGES=0 \
+		DISPLAY=:1 /root/wildcat/probe/glwcedge >"$elog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+		DISPLAY=:1 /root/wildcat/probe/glwcedge >"$elog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$elog0" || ! grep -aq "^== PASS" "$elog1"; then
+		echo "### GATE FAILED: glwcedge -- see $elog0 and $elog1"
+		grep -a "FAIL" "$elog0" "$elog1" || true
+		exit 1
+	fi
+	grep -a '^region' "$elog0" | awk '{print $2, $6, $8}' >"$elog0.masks"
+	grep -a '^region' "$elog1" | awk '{print $2, $6, $8}' >"$elog1.masks"
+	if [ ! -s "$elog1.masks" ] || ! cmp -s "$elog0.masks" "$elog1.masks"; then
+		echo "### GATE FAILED: edge-flagged polygons lit different pixels from the draw module"
+		diff "$elog0.masks" "$elog1.masks" || true
+		exit 1
+	fi
+	if ! grep -aqE 'wildcat: [1-9][0-9]* unfilled polygon draws native as edge-flagged polygons \([1-9][0-9]* packets\), [1-9][0-9]* of them with GL edge flags' "$elog1" ||
+	   grep -aqE 'draws native as edge-flagged polygons' "$elog0" ||
+	   grep -a 'fell back' "$elog1" | grep -avq 'an unfilled polygon has edge flags'; then
+		echo "### GATE FAILED: glwcedge did not compare native edge-flagged polygons with the draw module"
+		grep -aE 'edge-flagged polygons|fell back|hardware T.L' "$elog0" "$elog1" || true
+		exit 1
+	fi
+	grep -aE 'edge-flagged polygons' "$elog1"
+	echo "== PASS: edge-flagged polygons light the draw module's pixels region for region =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcedge is absent (make probe-deploy)"
 fi
 
 # ABI 1.75: GL_FLAT on the Cougar (geometry-mode bit 0).  The default run puts
