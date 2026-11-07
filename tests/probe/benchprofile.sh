@@ -52,7 +52,7 @@ matrix) COMM=matrix_square_r; WARM=${4:-15}; DUR=${5:-40}; SWAPS=1 ;;
 planet) COMM=planet_asteroid; WARM=${4:-15}; DUR=${5:-40}; SWAPS=1 ;;
 scene)  COMM=glwcscene;       WARM=${4:-8};  DUR=${5:-20}; SWAPS=0 ;;
 q2)     COMM=quake2;          WARM=${4:-4};  DUR=${5:-12}; SWAPS=1 ;;
-q3)     COMM=ioquake3;        WARM=${4:-8};  DUR=${5:-25}; SWAPS=1 ;;
+q3)     COMM=ioquake3;        WARM=${4:-4};  DUR=${5:-18}; SWAPS=1 ;;
 *) echo "unknown bench $BENCH"; exit 2 ;;
 esac
 # The self-timed benches (matrix -t, planet --seconds, scene -T) are told to run
@@ -114,7 +114,10 @@ scene)
 q3)
 	# EXACTLY the gate's Vogons configuration (q3vogons.sh -> q3baseline.sh):
 	# the HQ cvar set, 1024x768, demo four, native game dlls, no fps cap.
-	# The demo lasts ~43 s at ~29 fps, so the q3 defaults are warm 8 / dur 25.
+	# Demo four is 1260 frames: ~32 s at ~40 fps (2026-11-07; it was ~43 s at
+	# ~29 fps).  Rendering is steady ~10 s after launch, so warm 4 / dur 18 ends
+	# the interval ~8 s before the demo does.  A client that exits early ends
+	# the interval with it, and the "not alive" check below says so.
 	# The packaged client and data, exactly as q3baseline.sh (the gate) runs them.
 	Q3DIR=${Q3DIR:-/usr/lib/ioquake3}
 	Q3DATADIR=${Q3DATADIR:-/usr/share/games/quake3}
@@ -165,11 +168,13 @@ sleep "$WARM"
 # the wall-time instrument (a sleeping wait never shows up in perf).
 cp $STATE $OUT.state0 2>/dev/null || true
 S0=$(swaps); T0=$(date +%s)
+# perf ends early, non-zero, when the client exits mid-interval: not a reason
+# to abort here (set -e) before the "not alive" check below can say so.
 case "$MODE" in
-task) perf stat -e task-clock,context-switches -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr ;;
-cg)   perf record -e cycles -F 499 --call-graph fp -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr ;;
-flat) perf record -e cycles -F 997 -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr ;;
-stat) perf stat -e cycles,instructions -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr ;;
+task) perf stat -e task-clock,context-switches -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr || true ;;
+cg)   perf record -e cycles -F 499 --call-graph fp -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr || true ;;
+flat) perf record -e cycles -F 997 -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr || true ;;
+stat) perf stat -e cycles,instructions -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr || true ;;
 *)    echo "unknown mode $MODE"; stop_client; exit 2 ;;
 esac
 T1=$(date +%s); S1=$(swaps)
