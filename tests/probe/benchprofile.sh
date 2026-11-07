@@ -28,6 +28,9 @@
 # start mid-profile and vice versa.
 
 set -e
+# q3run1.sh and q3kill.sh are deployed beside this script (make probe-deploy),
+# as q3baseline.sh finds them; /root no longer holds copies.
+HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
 TAG=${1:?usage: benchprofile.sh <tag> <bench> [mode] [warm] [dur]}
 BENCH=${2:?bench = matrix | planet | scene | q2}
 MODE=${3:-task}
@@ -62,7 +65,7 @@ swaps() { awk '/^swap_count/{print $2}' $STATE 2>/dev/null || echo 0; }
 alive() { pgrep -x "$COMM" >/dev/null; }
 stop_client() {
 	if [ "$BENCH" = q2 ]; then /root/wildcat/bench/q2kill.sh >/dev/null 2>&1 || true; return; fi
-	if [ "$BENCH" = q3 ]; then /root/q3kill.sh >/dev/null 2>&1 || true; return; fi
+	if [ "$BENCH" = q3 ]; then "$HERE"/q3kill.sh >/dev/null 2>&1 || true; return; fi
 	pkill -x "$COMM" 2>/dev/null || true
 	sleep 1
 	pkill -KILL -x "$COMM" 2>/dev/null || true
@@ -120,7 +123,7 @@ q3)
 	cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
 	Q3DIR="$Q3DIR" Q3W=${Q3W:-1024} Q3H=${Q3H:-768} \
 		Q3GAME="+set timedemo 1 $HQ ${Q3CVARS:-} +set nextdemo quit +demo ${Q3DEMO:-four}" WCENV="$WCENV" \
-		setsid /root/q3run1.sh >"$LOG" 2>&1 </dev/null &
+		setsid "$HERE"/q3run1.sh >"$LOG" 2>&1 </dev/null &
 	;;
 q2)
 	cat /root/games/yquake2/build/release/baseq2/*.pak >/dev/null 2>&1 || true

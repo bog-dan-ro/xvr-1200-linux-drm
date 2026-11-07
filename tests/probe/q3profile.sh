@@ -24,6 +24,9 @@
 # scales the result, so the modes above never request more than two.
 
 set -e
+# q3run1.sh and q3kill.sh are deployed beside this script (make probe-deploy),
+# as q3baseline.sh finds them; /root no longer holds copies.
+HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
 TAG=${1:-p}
 MODE=${2:-cg}
 WARM=${3:-25}
@@ -48,7 +51,7 @@ cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
 rm -f "$LOG"
 Q3DIR="$Q3DIR" Q3W="$W" Q3H="$H" \
 	Q3GAME="+set timedemo 1 ${Q3CVARS:-} +demo ${Q3DEMO:-four}" \
-	setsid /root/q3run1.sh >"$LOG" 2>&1 </dev/null &
+	setsid "$HERE"/q3run1.sh >"$LOG" 2>&1 </dev/null &
 
 # Wait for STEADY rendering: swap_count has to advance by a real frame's worth
 # over a 2 s window.  Map load does no swaps, and the brief menu does far
@@ -64,7 +67,7 @@ while :; do
 	n=$((n + 2))
 	[ "$d" -ge 15 ] && break
 	if [ $n -gt 240 ]; then echo "### TIMEOUT waiting for steady 3D"; \
-		/root/q3kill.sh; exit 1; fi
+		"$HERE"/q3kill.sh; exit 1; fi
 	if pgrep -x ioquake3 >/dev/null; then
 		seen=1
 	elif [ "$seen" = "1" ]; then
@@ -94,7 +97,7 @@ task) perf stat -e task-clock,context-switches -p "$PID" \
 	-o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr ;;
 sysw) perf record -e cycles -F 499 -a -o $OUT.data -- sleep "$DUR" \
 	2>$OUT.perferr ;;
-*)    echo "unknown mode $MODE"; /root/q3kill.sh; exit 2 ;;
+*)    echo "unknown mode $MODE"; "$HERE"/q3kill.sh; exit 2 ;;
 esac
 T1=$(date +%s)
 S1=$(swaps)
@@ -113,7 +116,7 @@ if grep -aq "frames.*seconds" "$LOG"; then
 	echo "### -> this profile is NOT purely steady-state; discard it"
 fi
 
-/root/q3kill.sh
+"$HERE"/q3kill.sh
 echo "### perf stderr:"; cat $OUT.perferr 2>/dev/null | grep -v "bpf_prog_info\|btf" || true
 [ -f $OUT.stat ] && { echo "### perf stat:"; cat $OUT.stat; }
 # task mode: CPU milliseconds per frame, against the 13.33 ms vblank period.
