@@ -31,7 +31,9 @@ TAG=${1:-p}
 MODE=${2:-cg}
 WARM=${3:-25}
 DUR=${4:-60}
-Q3DIR=${Q3DIR:-/root/games/ioqauke3/ioq3/b/RelWithDebInfo}
+# The packaged client and data, exactly as q3baseline.sh (the gate) runs them.
+Q3DIR=${Q3DIR:-/usr/lib/ioquake3}
+Q3DATADIR=${Q3DATADIR:-/usr/share/games/quake3}
 W=${Q3W:-1280}
 H=${Q3H:-720}
 STATE=/sys/kernel/debug/dri/0/wildcat_state
@@ -46,7 +48,7 @@ pgrep -x Xorg >/dev/null || { echo "REFUSED: no X server"; exit 1; }
 pgrep -x perf >/dev/null && { echo "REFUSED: a perf session is running"; exit 1; }
 
 echo "### warming the page cache"
-cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
+cat "$Q3DATADIR"/baseq3/*.pk3 "$Q3DIR"/ioquake3 >/dev/null 2>&1 || true
 
 rm -f "$LOG"
 Q3DIR="$Q3DIR" Q3W="$W" Q3H="$H" \

@@ -115,12 +115,14 @@ q3)
 	# EXACTLY the gate's Vogons configuration (q3vogons.sh -> q3baseline.sh):
 	# the HQ cvar set, 1024x768, demo four, native game dlls, no fps cap.
 	# The demo lasts ~43 s at ~29 fps, so the q3 defaults are warm 8 / dur 25.
-	Q3DIR=${Q3DIR:-/root/games/ioqauke3/ioq3/b/RelWithDebInfo}
+	# The packaged client and data, exactly as q3baseline.sh (the gate) runs them.
+	Q3DIR=${Q3DIR:-/usr/lib/ioquake3}
+	Q3DATADIR=${Q3DATADIR:-/usr/share/games/quake3}
 	HQ="+set r_colorbits 32 +set r_texturebits 32 +set r_depthbits 24 \
 +set r_picmip 0 +set r_vertexLight 0 +set r_lodbias 0 +set r_subdivisions 4 \
 +set r_detailtextures 1 +set r_fastsky 0 +set com_maxfps 0 +set r_textureMode GL_LINEAR_MIPMAP_LINEAR \
 +set vm_cgame 0 +set vm_game 0 +set vm_ui 0"
-	cat "$Q3DIR"/baseq3/*.pk3 >/dev/null 2>&1 || true
+	cat "$Q3DATADIR"/baseq3/*.pk3 "$Q3DIR"/ioquake3 >/dev/null 2>&1 || true
 	Q3DIR="$Q3DIR" Q3W=${Q3W:-1024} Q3H=${Q3H:-768} \
 		Q3GAME="+set timedemo 1 $HQ ${Q3CVARS:-} +set nextdemo quit +demo ${Q3DEMO:-four}" WCENV="$WCENV" \
 		setsid "$HERE"/q3run1.sh >"$LOG" 2>&1 </dev/null &
