@@ -24,6 +24,8 @@
 #                 glwctexenv, glxnativepbuffer, glwcmsaa, glwcaccum,
 #                 glwcfcalpha, glwcpushback, glwcpacked,
 #                 glwcclamp                                hardware PIXEL gates
+#                 (and glwcdbswitch: partial draws after a windowed
+#                 draw-buffer switch, native then the software control)
 #   4g X up    -> glwcquads twice: native quads against triangle lists
 #   4g' X up   -> glwcstrips twice: native strips and fans against lists
 #   4g'' X up  -> glwclines twice: points and lines on the engine (and native
@@ -385,7 +387,8 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
 	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \
 	     glwcpushback glwcpacked glwcclamp glwcbitmap glwcfrontread \
-	     glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha; do
+	     glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha \
+	     glwcdbswitch; do
 	if [ ! -x /root/wildcat/probe/$probe ]; then
 		echo "### GATE SKIPPED: /root/wildcat/probe/$probe is absent"
 		echo "###   (make probe-deploy)"
@@ -442,6 +445,18 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		     ! grep -aqE 'hw-stencil-copies=[1-9]' "$log" ||
 		     ! grep -aqE 'hw-stencil-drawpixels=[1-9]' "$log"; }; then
 			echo "### GATE FAILED: glwczscopy passed without hardware Z and S paths -- see $log"
+			exit 1
+		fi
+		# One glass serves both attachments of a window: the incoming
+		# buffer must be reloaded onto it at a mid-frame switch, or a
+		# partial draw lands on the other buffer's pixels.  The same
+		# pixels come from softpipe, so require native batches and the
+		# reload counter with no failure.
+		if [ "$probe" = glwcdbswitch ] &&
+		   { ! grep -aqE 'wildcat: [1-9][0-9]* batches submitted' "$log" ||
+		     ! grep -aqE 'reloaded onto the glass at a draw-buffer switch: [1-9][0-9]* \(0 failed\)' "$log"; }; then
+			echo "### GATE FAILED: glwcdbswitch passed without native batches and reloads -- see $log"
+			grep -aE 'wildcat: .*batches submitted|reloaded onto the glass' "$log" || true
 			exit 1
 		fi
 		if [ "$probe" = glwcfrontread ] &&
@@ -711,6 +726,25 @@ if ! /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=0 DISPLAY=:1 \
 	exit 1
 fi
 grep -a '^== PASS' "$log"
+
+# glwcdbswitch's explicit software control: the same nine checks without the
+# native renderer, so a failure in the native arm is ours and not the probe's.
+echo
+echo "### glwcdbswitch software (X up, explicit control)"
+log=/tmp/gate_glwcdbswitch_software_$TAG.log
+if [ -x /root/wildcat/probe/glwcdbswitch ]; then
+	if ! /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=0 DISPLAY=:1 \
+	     /root/wildcat/probe/glwcdbswitch >"$log" 2>&1 ||
+	   ! grep -aq '^== PASS' "$log" ||
+	   ! grep -aq 'explicit software control' "$log"; then
+		echo "### GATE FAILED: glwcdbswitch software -- see $log"
+		tail -20 "$log"
+		exit 1
+	fi
+	grep -a '^== PASS' "$log"
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwcdbswitch is absent (make probe-deploy)"
+fi
 
 # The same depth/stencil writes must retain exact pixels on the explicit
 # software path. The main probe loop above still requires all four native
