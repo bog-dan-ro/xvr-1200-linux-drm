@@ -14,7 +14,7 @@ or nearly lost once:
 | `piglit_triage.py` | groups a result set's failures by cause |
 | `*.txt` | iteration subsets: small named test lists for fast loops |
 
-## piglit-local.diff -- eight fixes to piglit, not to the driver
+## piglit-local.diff -- eleven fixes to piglit, not to the driver
 
 **`tests/texturing/streaming-texture-leak.c` -- big-endian.**  The texture is
 filled by storing the host int `0x0000ff00` and uploaded as
@@ -96,6 +96,30 @@ and die on the same correct `GL_INVALID_VALUE`, cascading into
 NPOT sizes when the extension is absent, printing a per-size `skip` line; the
 POT 16x32 iterations still run for all four depth formats and PASS on both
 arms.
+
+**`tests/spec/arb_framebuffer_object/framebuffer-blit-levels.c`,
+`negative-readpixels-no-rb.c` -- depth/stencil-only FBOs before GL 4.1.**  Both use
+framebuffers whose only attachment is depth or depth/stencil while the draw and read
+selectors still name `COLOR_ATTACHMENT0`.  Without GL 4.1 or `ARB_ES2_compatibility`
+Mesa applies the older rule: such a framebuffer is `INCOMPLETE_DRAW_BUFFER`/`_READ_BUFFER`,
+so `framebuffer-blit-levels {draw,read} {depth,stencil}` blitted and read nothing
+(`GL_INVALID_FRAMEBUFFER_OPERATION`) and `negative-readpixels-no-rb` got that error
+instead of the `GL_INVALID_OPERATION` it tests for.  The patch sets both selectors to
+`GL_NONE` on every depth/stencil-only framebuffer `framebuffer-blit-levels` binds
+(including the one the test names with its texture id), and on
+`negative-readpixels-no-rb`'s depth-only phase when the old rule applies, restoring
+`COLOR_ATTACHMENT0` before its colour phase.
+
+**`tests/spec/arb_framebuffer_object/framebuffer-blit-oblong.c` -- NPOT without requiring
+NPOT.**  It sizes the blit to 3/4 of `GL_MAX_TEXTURE_SIZE` -- 1536 here, never a power of
+two -- and without `ARB_texture_non_power_of_two` that texture is `GL_INVALID_VALUE`.  The
+work-around it tests is about precision at a large n, so without NPOT the patch takes the
+largest legal size, the maximum itself (1x2048 and 2048x1 here).
+
+The three are the seven failures `findings/final_push/fbo_groups_2026-11-07.md` section 3
+measured in both modes.  Verified on the blade with piglit `-1+sparc64.2` (Debian patch
+`fbo-gl13-depth-only-npot.patch`, the same hunks): all nine variants of the three tests
+PASS natively and on `WILDCAT_NATIVE=0` (2026-11-08).
 
 The committed diff now also carries the `tests/general/CMakeLists.gl.txt` hunk that builds the
 three `wc-*` executables below, reconciling the blade tree's previously uncommitted edit.

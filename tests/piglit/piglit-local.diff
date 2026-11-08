@@ -95,6 +95,97 @@ index 7738743d2..04a708121 100644
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, g_indices3);
  
     /* Pop blue off the attrib stack (back to red) */
+diff --git a/tests/spec/arb_framebuffer_object/framebuffer-blit-levels.c b/tests/spec/arb_framebuffer_object/framebuffer-blit-levels.c
+index 2f37ab5..11475ff 100644
+--- a/tests/spec/arb_framebuffer_object/framebuffer-blit-levels.c
++++ b/tests/spec/arb_framebuffer_object/framebuffer-blit-levels.c
+@@ -205,6 +205,24 @@ create_test_data(GLfloat *data, GLenum format,
+ 	}
+ }
+ 
++/**
++ * A depth- or stencil-only framebuffer is complete before GL 4.1, and without
++ * ARB_ES2_compatibility, only with both buffer selectors at GL_NONE (the
++ * INCOMPLETE_DRAW_BUFFER/READ_BUFFER rules): without them the blits and the
++ * readback raise GL_INVALID_FRAMEBUFFER_OPERATION and the test reads its
++ * untouched destination.  Selectors are framebuffer state, so once per
++ * framebuffer, as fbo-depth-* and fbo-clear-formats do.
++ */
++static void
++select_no_color_buffers(GLuint framebuffer)
++{
++	if (blit_mask == GL_COLOR_BUFFER_BIT)
++		return;
++	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++	glDrawBuffer(GL_NONE);
++	glReadBuffer(GL_NONE);
++}
++
+ static void
+ print_usage_and_exit(char *prog_name)
+ {
+@@ -269,6 +287,9 @@ piglit_init(int argc, char **argv)
+ 	 */
+ 	glGenFramebuffers(1, &test_framebuffer);
+ 	glGenTextures(1, &test_texture);
++	select_no_color_buffers(test_framebuffer);
++	/* "draw" mode reads back through a framebuffer named test_texture. */
++	select_no_color_buffers(test_texture);
+ 	glBindTexture(GL_TEXTURE_2D, test_texture);
+ 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+ 			GL_NEAREST);
+@@ -294,6 +315,7 @@ piglit_init(int argc, char **argv)
+ 		     texture_internal_format, SIZE, SIZE,
+ 		     0 /* border */, texture_format,
+ 		     texture_type, NULL /* data */);
++	select_no_color_buffers(aux_framebuffer);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, aux_framebuffer);
+ 	glFramebufferTexture2D(GL_FRAMEBUFFER, framebuffer_attachment,
+ 			       GL_TEXTURE_2D, aux_texture, 0 /* level */);
+diff --git a/tests/spec/arb_framebuffer_object/framebuffer-blit-oblong.c b/tests/spec/arb_framebuffer_object/framebuffer-blit-oblong.c
+index be9b04f..7f9cf06 100644
+--- a/tests/spec/arb_framebuffer_object/framebuffer-blit-oblong.c
++++ b/tests/spec/arb_framebuffer_object/framebuffer-blit-oblong.c
+@@ -108,6 +108,13 @@ piglit_init(int argc, char **argv)
+      */
+     GLint size = (maxsize * 3) / 4;
+ 
++    /* Without NPOT textures that size is GL_INVALID_VALUE (GL 1.x sizes are
++     * 2^n + 2*border).  The work-around under test is about precision at a
++     * large n, so take the largest legal one, the maximum size itself. */
++    if (piglit_get_gl_version() < 20 &&
++        !piglit_is_extension_supported("GL_ARB_texture_non_power_of_two"))
++        size = maxsize;
++
+     if (strcmp(argv[1], "wide") == 0)
+         width = size;
+     else if (strcmp(argv[1], "tall") == 0)
+diff --git a/tests/spec/arb_framebuffer_object/negative-readpixels-no-rb.c b/tests/spec/arb_framebuffer_object/negative-readpixels-no-rb.c
+index 5f93936..df2dc2f 100644
+--- a/tests/spec/arb_framebuffer_object/negative-readpixels-no-rb.c
++++ b/tests/spec/arb_framebuffer_object/negative-readpixels-no-rb.c
+@@ -70,9 +70,21 @@ void piglit_init(int argc, char **argv)
+ 	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT, 1, 1);
+ 	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+ 				  GL_RENDERBUFFER, rb);
++	/* Before GL 4.1, and without ARB_ES2_compatibility, a depth-only
++	 * framebuffer whose selectors name the missing COLOR_ATTACHMENT0 is
++	 * incomplete, so glReadPixels raises GL_INVALID_FRAMEBUFFER_OPERATION
++	 * before it looks for a colour buffer.  GL_NONE selectors make it
++	 * complete with no colour read buffer, which is the case under test. */
++	if (!piglit_is_gles() && piglit_get_gl_version() < 41 &&
++	    !piglit_is_extension_supported("GL_ARB_ES2_compatibility")) {
++		glDrawBuffer(GL_NONE);
++		glReadBuffer(GL_NONE);
++	}
+ 	pass = test_bad_readpixels(GL_RGBA, GL_FLOAT) && pass;
+ 	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+ 				  GL_RENDERBUFFER, 0);
++	glDrawBuffer(GL_COLOR_ATTACHMENT0);
++	glReadBuffer(GL_COLOR_ATTACHMENT0);
+ 
+ 	glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA, 1, 1);
+ 	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 diff --git a/tests/spec/gl-1.1/xor-copypixels.c b/tests/spec/gl-1.1/xor-copypixels.c
 index 93a382a57..7819115fb 100644
 --- a/tests/spec/gl-1.1/xor-copypixels.c
