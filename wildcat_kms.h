@@ -213,6 +213,11 @@ struct wc_i2c_bus {
 	 * core's adapter lock, or before the adapter is registered; the ISR
 	 * never touches it. */
 	u32 sticky;
+	/* Another adapter whose bus lock this one takes instead of its own:
+	 * head 1's DDC nibble lives in head 0's register, and each bit-bang
+	 * write stores the whole word, so the two must never interleave.  Set
+	 * before registering; NULL for an adapter with its own lock. */
+	struct i2c_adapter *lock_with;
 };
 
 struct wc_ucode_segment {
@@ -557,7 +562,10 @@ struct wildcat_device {
 
 	struct wc_i2c_bus i2c_sensor;	/* LM75 thermal (WC_I2C_SENSOR) */
 	struct wc_i2c_bus i2c_ddc;	/* head-0 monitor DDC (WC_I2C_DDC) */
-	bool have_sensor, have_ddc;
+	/* Head-1 DDC, nibble 7:4 of WC_I2C_DDC: read-only (EDID reads from 0x50
+	 * only), sharing head 0's bus lock.  No connector uses it. */
+	struct wc_i2c_bus i2c_ddc1;
+	bool have_sensor, have_ddc, have_ddc1;
 	bool mem_info_sysfs;		/* standard DRM VRAM attributes registered */
 	struct delayed_work thermal_work;
 	bool thermal_monitor_active;
@@ -1138,6 +1146,9 @@ extern const struct drm_mode_config_funcs wildcat_mode_config_funcs;
 int wc_i2c_register(struct device *parent, struct wc_i2c_bus *bus,
 		    const char *name, void __iomem *ctl, int shift,
 		    bool scl_sense);
+int wc_ddc1_register(struct device *parent, struct wildcat_device *wc);
+int wc_ddc1_read_edid(struct wildcat_device *wc, u8 *buf, size_t size,
+		      size_t *len);
 int wc_lm75_read16(struct wc_i2c_bus *bus, u8 reg, s32 *mdeg);
 void wc_thermal_monitor_start(struct wildcat_device *wc);
 void wc_thermal_monitor_stop(struct wildcat_device *wc, bool hardware_ok);

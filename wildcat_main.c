@@ -8644,6 +8644,29 @@ static int wildcat_debugfs_display(struct seq_file *m, void *unused)
 	return 0;
 }
 
+/*
+ * Head 1's EDID, raw (edid-decode reads it as is): block 0 and its first
+ * extension, over the read-only head-1 DDC adapter.  ENXIO when 0x31c0 says
+ * no display is present on head 1.  Every read is a fresh DDC transfer.
+ */
+static int wildcat_debugfs_head1_edid(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+	size_t len;
+	u8 *edid;
+	int ret;
+
+	edid = kmalloc(256, GFP_KERNEL);
+	if (!edid)
+		return -ENOMEM;
+	ret = wc_ddc1_read_edid(wc, edid, 256, &len);
+	if (!ret)
+		seq_write(m, edid, len);
+	kfree(edid);
+	return ret;
+}
+
 static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_display", wildcat_debugfs_display, 0 },
 	{ "wildcat_state", wildcat_debugfs_state, 0 },
@@ -8655,6 +8678,7 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
 	{ "wildcat_recover", wildcat_debugfs_recover, 0 },
 	{ "wildcat_health", wildcat_debugfs_health, 0 },
+	{ "wildcat_head1_edid", wildcat_debugfs_head1_edid, 0 },
 };
 
 /* Primary-plane scanout formats (used only here, at pipe init). */
@@ -8894,6 +8918,15 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 		dev_warn(&pdev->dev, "ddc i2c bus failed (%d), no EDID\n",
 			 ret);
 	wc->have_ddc = !ret;
+	/* Head 1's DDC: read-only, on demand (wildcat_head1_edid), no connector.
+	 * It shares head 0's register and lock, so it needs head 0's adapter. */
+	if (wc->have_ddc) {
+		ret = wc_ddc1_register(&pdev->dev, wc);
+		if (ret)
+			dev_warn(&pdev->dev, "head-1 ddc i2c bus failed (%d)\n",
+				 ret);
+		wc->have_ddc1 = !ret;
+	}
 
 	if (wc->have_sensor) {
 		struct device *hdev;

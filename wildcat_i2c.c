@@ -81,6 +81,174 @@ int wc_i2c_register(struct device *parent, struct wc_i2c_bus *bus,
 	return devm_add_action_or_reset(parent, wc_i2c_unregister, &bus->adap);
 }
 
+/* ---- head-1 DDC: a read-only adapter on nibble 7:4 of WC_I2C_DDC --------
+ *
+ * Head 1's DDC lines are bits [7:4] of head 0's register (docs/04-display-and-
+ * modeset.md section 4.15.1 [VENDOR]).  Two things follow from sharing it:
+ *
+ *  - every bit-bang edge stores the whole word.  The vendor writes zero
+ *    outside the driven nibble, so its head-0 reads drive head 1's lines low,
+ *    and this driver's head-0 adapter does the same.  Here the other way round
+ *    holds head 0's nibble RELEASED (3, its idle state) instead, through
+ *    bus->sticky: a head-1 read must not pull the main monitor's DDC lines
+ *    low.
+ *  - the two adapters must never interleave edges, so this one takes head 0's
+ *    bus lock (bus->lock_with) instead of its own.
+ *
+ * Read-only in fact, not just by use: the algorithm passes only what an EDID
+ * read is made of -- a one-byte offset write to 0x50, the E-DDC segment
+ * pointer at 0x30, and reads from 0x50 -- so nothing through i2c-dev can write
+ * a monitor's EEPROM.  No connector uses it, and nothing reads it at probe:
+ * registration writes nothing to the register.
+ */
+#define WC_DDC_HEAD0_RELEASED	0x3	/* head 0's nibble at rest */
+#define WC_DDC_EDID_ADDR	0x50
+#define WC_DDC_SEGMENT_ADDR	0x30
+#define WC_DDC1_HALF_CYCLE_US	40	/* the vendor's fixed DDC delay (4.15.1) */
+
+static void wc_i2c_shared_lock_bus(struct i2c_adapter *adap,
+				   unsigned int flags)
+{
+	struct wc_i2c_bus *bus = container_of(adap, struct wc_i2c_bus, adap);
+
+	i2c_lock_bus(bus->lock_with, flags);
+}
+
+static int wc_i2c_shared_trylock_bus(struct i2c_adapter *adap,
+				     unsigned int flags)
+{
+	struct wc_i2c_bus *bus = container_of(adap, struct wc_i2c_bus, adap);
+
+	return i2c_trylock_bus(bus->lock_with, flags);
+}
+
+static void wc_i2c_shared_unlock_bus(struct i2c_adapter *adap,
+				     unsigned int flags)
+{
+	struct wc_i2c_bus *bus = container_of(adap, struct wc_i2c_bus, adap);
+
+	i2c_unlock_bus(bus->lock_with, flags);
+}
+
+static const struct i2c_lock_operations wc_i2c_shared_lock_ops = {
+	.lock_bus = wc_i2c_shared_lock_bus,
+	.trylock_bus = wc_i2c_shared_trylock_bus,
+	.unlock_bus = wc_i2c_shared_unlock_bus,
+};
+
+static int wc_ddc1_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
+			int num)
+{
+	struct wc_i2c_bus *bus = container_of(adap, struct wc_i2c_bus, adap);
+	int i;
+
+	for (i = 0; i < num; i++) {
+		const struct i2c_msg *msg = &msgs[i];
+		bool ok;
+
+		if (msg->flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
+			return -EPERM;
+		if (msg->flags & I2C_M_RD)
+			ok = msg->addr == WC_DDC_EDID_ADDR && msg->len;
+		else
+			ok = (msg->addr == WC_DDC_EDID_ADDR ||
+			      msg->addr == WC_DDC_SEGMENT_ADDR) && msg->len == 1;
+		if (!ok)
+			return -EPERM;
+	}
+	/* A head-0 transfer since our last one left this nibble at 0, both
+	 * lines driven low.  Release SCL, then SDA: a STOP, so the far end
+	 * starts from an idle bus before i2c-algo-bit's START. */
+	bus->out = 2;
+	wc_i2c_write(bus);
+	udelay(WC_DDC1_HALF_CYCLE_US);
+	bus->out = 3;
+	wc_i2c_write(bus);
+	udelay(WC_DDC1_HALF_CYCLE_US);
+	return i2c_bit_algo.master_xfer(adap, msgs, num);
+}
+
+static u32 wc_ddc1_func(struct i2c_adapter *adap)
+{
+	return I2C_FUNC_I2C;
+}
+
+static const struct i2c_algorithm wc_ddc1_algo = {
+	.master_xfer = wc_ddc1_xfer,
+	.functionality = wc_ddc1_func,
+};
+
+int wc_ddc1_register(struct device *parent, struct wildcat_device *wc)
+{
+	struct wc_i2c_bus *bus = &wc->i2c_ddc1;
+	int ret;
+
+	bus->ctl = wc->regs + WC_I2C_DDC;
+	bus->shift = 4;
+	bus->out = 3;
+	bus->sticky = WC_DDC_HEAD0_RELEASED;
+	bus->lock_with = &wc->i2c_ddc.adap;
+
+	bus->algo.data = bus;
+	bus->algo.setsda = wc_i2c_setsda;
+	bus->algo.setscl = wc_i2c_setscl;
+	bus->algo.getsda = wc_i2c_getsda;
+	bus->algo.getscl = wc_i2c_getscl;
+	bus->algo.udelay = WC_DDC1_HALF_CYCLE_US;
+	bus->algo.timeout = usecs_to_jiffies(2200);
+
+	bus->adap.owner = THIS_MODULE;
+	bus->adap.algo = &wc_ddc1_algo;
+	bus->adap.algo_data = &bus->algo;
+	bus->adap.lock_ops = &wc_i2c_shared_lock_ops;
+	bus->adap.retries = 3;
+	bus->adap.dev.parent = parent;
+	snprintf(bus->adap.name, sizeof(bus->adap.name), "wildcat ddc head1");
+
+	ret = i2c_add_adapter(&bus->adap);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(parent, wc_i2c_unregister, &bus->adap);
+}
+
+/*
+ * Head 1's EDID: block 0 and, if it announces one, block 1 (offsets 0 and 128,
+ * no segment pointer).  Gated on head 1's display-present bit, as the
+ * vendor's read_edid is (0x31c0 bit 5, a Python-block register every mode set
+ * reads).  Returns the bytes read in *len; the checksum is the caller's.
+ */
+int wc_ddc1_read_edid(struct wildcat_device *wc, u8 *buf, size_t size,
+		      size_t *len)
+{
+	u8 offset;
+	struct i2c_msg msgs[2] = {
+		{ .addr = WC_DDC_EDID_ADDR, .flags = 0, .len = 1,
+		  .buf = &offset },
+		{ .addr = WC_DDC_EDID_ADDR, .flags = I2C_M_RD, .len = 128 },
+	};
+	unsigned int blocks = 1, block;
+	int ret;
+
+	*len = 0;
+	if (!wc->have_ddc1 || size < 128)
+		return -ENODEV;
+	if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
+		return -EIO;
+	if (!(readl(wc->regs + WC_PY_CLKSRC) & WC_PY_CLKSRC_DISP1))
+		return -ENXIO;
+	for (block = 0; block < blocks; block++) {
+		offset = block * 128;
+		msgs[1].buf = buf + block * 128;
+		ret = i2c_transfer(&wc->i2c_ddc1.adap, msgs, 2);
+		if (ret != 2)
+			return ret < 0 ? ret : -EIO;
+		*len += 128;
+		if (!block && buf[126] && size >= 256)
+			blocks = 2;
+	}
+	return 0;
+}
+
 /* ---- LM75 thermal sensor -> hwmon (temp via `sensors` / sysfs) ----------
  * LM75 register map (vendor jfb_getthermal reads the same): 0 = temperature
  * (s16, 9 significant bits, 0.5°C/LSB in the top bits), 2 = T_hyst,
