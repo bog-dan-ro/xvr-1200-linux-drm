@@ -1476,6 +1476,7 @@ int wc_3d_build_tex_close(__le32 *dst, u32 capacity_words, u32 *out_words);
 
 /* ---- wildcat_ucode.c ---------------------------------------------------- */
 void wc_ucode_load(struct wildcat_device *wc);
+int wc_ucode_load_passthrough(struct wildcat_device *wc);
 void wc_ucode_clear_geometry(struct wildcat_device *wc);
 
 /* ---- wildcat_cursor.c --------------------------------------------------- */

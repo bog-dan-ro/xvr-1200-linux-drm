@@ -372,6 +372,17 @@ bad:
 	return -EINVAL;
 }
 
+/* The pass-through image alone, as jfb_change_pipe_config@0x00119f98 loads it
+ * after a topology change (jfb_load_pt_ucode(sc, 0)).  Lab use: the two-pipe
+ * instrument; the normal load path is wc_ucode_load(). */
+int wc_ucode_load_passthrough(struct wildcat_device *wc)
+{
+	wc->raw_dma_blocked = true;
+	if (!wc->dma_ok)
+		return -ENODEV;
+	return wc_ucode_load_pt(wc);
+}
+
 void wc_ucode_load(struct wildcat_device *wc)
 {
 	int ret;

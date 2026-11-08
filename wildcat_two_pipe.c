@@ -20,6 +20,12 @@
  *   echo 2 > wildcat_two_pipe   repaint the console into Cougar 1 (head 1)
  *                               alone, under pipe 1's Main route 0x010f0202
  *   echo 3 > wildcat_two_pipe   the same into Cougar 0 alone (0x010f0101)
+ *   echo 4 > wildcat_two_pipe   E2, the engine: what jfb_change_pipe_config
+ *                               does after the mode sets -- bus mastering,
+ *                               the pass-through microcode -- then the 2D
+ *                               machine state (pipeline routing to both
+ *                               Cougars) and a console repaint, which now
+ *                               takes the DMA image-write path
  *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
  *
  * Every register value comes from /solaris9/jfb; the two-pipe deltas are
@@ -378,6 +384,7 @@ static int wc_2p_leave(struct wildcat_device *wc)
 	mutex_lock(&wc->dma_mutex);
 	wc_engine_lock(wc);
 	ret = -EIO;
+	wc_ring_drain(wc);	/* E2 may have left image writes in the ring */
 	if (wc_engine_is_wedged(wc) || wc_2p_wait_each(wc))
 		goto unlock_resources;
 
@@ -446,6 +453,55 @@ static int wc_2p_repaint(struct wildcat_device *wc, u32 pipe)
 	wildcat_restore_scanout(wc);
 	wc_gsr_unpark(wc);
 	return 0;
+}
+
+/*
+ * E2.  Run 2 showed CPU stores through BAR0 reach Cougar 0 only.  The Solaris
+ * X server never draws that way in two-pipe mode: sunifbDriverInit emits
+ * SetPipelineRouting 0x54000000 | mask << 8 | 0xff0000 | mask with the mask of
+ * both pipes' Cougars (3), so every engine primitive lands in both Cougars,
+ * and each pipe shows its own window through jfb_display_offset.  After the
+ * topology change jfb_change_pipe_config reloads the pass-through microcode
+ * (jfb_load_pt_ucode(sc, 0)).  Do the same, install our 2D machine state
+ * (wc_2d_machine_state_jfb: colour routing 0x54ff03ff, load routing all), and
+ * repaint: with raw DMA unblocked the upload is the image-write DMA path, whose
+ * packets carry no routing of their own and follow the state just installed.
+ */
+static int wc_2p_engine(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	int ret;
+
+	drm_modeset_lock_all(&wc->drm);
+	ret = -EINVAL;
+	if (!READ_ONCE(wc->two_pipe) || wc_engine_is_wedged(wc))
+		goto unlock_modeset;
+	pci_set_master(pdev);
+	ret = wc_ucode_load_passthrough(wc);
+	if (ret || wc->ucode_mode != DRM_WILDCAT_UCODE_PASSTHROUGH ||
+	    wc->raw_dma_blocked || wc_engine_is_wedged(wc)) {
+		drm_err(&wc->drm, "two-pipe: pass-through microcode did not load (%d, mode %u)\n",
+			ret, wc->ucode_mode);
+		ret = ret ?: -EIO;
+		goto unlock_modeset;
+	}
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_2p_wait_each(wc);
+	if (!ret) {
+		wc_2d_machine_state_jfb(wc->regs);
+		ret = wc_2p_wait_each(wc);
+	}
+	wc_dma_unlock(wc);
+	if (!ret)
+		drm_info(&wc->drm, "two-pipe: engine on (pass-through microcode, 2D routing to both Cougars)\n");
+unlock_modeset:
+	drm_modeset_unlock_all(&wc->drm);
+	if (!ret)
+		wildcat_restore_scanout(wc);	/* DMA image writes now */
+	return ret;
 }
 
 /* One Cougar's display registers and MISR, under its own route.  Only offsets
@@ -552,6 +608,9 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 	case 2:
 	case 3:
 		ret = wc_2p_repaint(wc, v == 2 ? 1 : 0);
+		break;
+	case 4:
+		ret = wc_2p_engine(wc);
 		break;
 	default:
 		return -EINVAL;
