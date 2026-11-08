@@ -17,6 +17,11 @@ struct wc_reinit_state {
 	int error;
 	u32 saved[13];
 	u32 ddr[2][6];
+	/* The vendor's two-pipe topology (jfb_change_pipe_config@0x00119f98:
+	 * dwNumPipes = 2, dwNumCougars = 1), and the words it changes.  Filled
+	 * by wc_reinit_two_pipe_words() from the verified board header. */
+	bool two_pipe;
+	u32 dual_6080, dual_4090, dual_4490;
 };
 
 #ifdef SPARC64_HAVE_GUARDED_MMIO
@@ -41,6 +46,65 @@ static const u32 expected_header[20] = {
 	0x352a3308, 0xa78e0002, 0x8060f6c6, 0x00c00006,
 	0x10002337, 0x00000800, 0xbc045553, 0x3eb43e00,
 };
+
+/* Board-header byte at BAR1 byte offset `off` (0x32a0..0x32ef), taken from
+ * the header the snapshot has already matched word for word.  readl() is
+ * little-endian on this platform, so the byte at off sits in bits
+ * 8 * (off & 3) of its word -- the same reading that gives the probe's
+ * readb(0x32b2) = 91 and readb(0x32a4) & 0xf = 2. */
+static u8 __maybe_unused wc_reinit_hdr(u32 off)
+{
+	return expected_header[(off - WC_PY_CONFIG_HEADER_REGION) / 4] >>
+	       (8 * (off & 3));
+}
+
+/*
+ * The two-pipe memory words, from DetermineConfiguration3@0x001180f4 with the
+ * vendor's formulas.  The single-pipe words come from the same accessor and
+ * must reproduce the snapshot's live values, or the byte order is wrong and
+ * nothing is derived.  ProgramClocks3 G4/G5 install one or the other set on
+ * dwSinglePipeConfig.
+ */
+static int __maybe_unused wc_reinit_two_pipe_words(struct wc_reinit_state *s)
+{
+	u8 c4 = wc_reinit_hdr(0x32c4), c5 = wc_reinit_hdr(0x32c5);
+	u8 c6 = wc_reinit_hdr(0x32c6), c7 = wc_reinit_hdr(0x32c7);
+	u8 c9 = wc_reinit_hdr(0x32c9), ca = wc_reinit_hdr(0x32ca);
+	u8 cb = wc_reinit_hdr(0x32cb), e9 = wc_reinit_hdr(0x32e9);
+	u8 ea = wc_reinit_hdr(0x32ea), eb = wc_reinit_hdr(0x32eb);
+	u8 ec = wc_reinit_hdr(0x32ec);
+	u32 single_1820, single_1024, single_1124;
+
+	/* dwMemReg1820Single / 1024Single / 1124Single */
+	single_1820 = (c5 & 7) | ((c5 >> 3) & 7) << 4 | (c6 & 0xf) << 8 |
+		      (c7 | ((c4 >> 2) & 3) << 8) << 12;
+	single_1024 = (c9 & 1) | ((c9 >> 1) & 1) << 4 | ((c9 >> 2) & 3) << 8 |
+		      ((c9 >> 4) & 3) << 12 | (cb & 3) << 16;
+	single_1124 = (ca & 1) | ((ca >> 1) & 1) << 4 | ((ca >> 2) & 3) << 8 |
+		      ((ca >> 4) & 3) << 12 | ((cb >> 2) & 3) << 16;
+	/* dwMemReg1820Dual / 1024Dual / 1124Dual */
+	s->dual_6080 = (e9 & 7) | ((e9 >> 3) & 7) << 4 | (ea & 0xf) << 8 |
+		       (eb | (e9 >> 6) << 8) << 12;
+	s->dual_4090 = (c9 & 1) | ((c9 >> 1) & 1) << 4 | (ec & 1) << 8 |
+		       ((ec >> 1) & 1) << 12 | (cb & 3) << 16;
+	s->dual_4490 = (ca & 1) | ((ca >> 1) & 1) << 4 | ((ec >> 2) & 3) << 8 |
+		       ((ec >> 4) & 3) << 12 | ((cb >> 2) & 3) << 16;
+	if (single_1820 != s->saved[MEM6080] || single_1024 != s->saved[MEM4090] ||
+	    single_1124 != s->saved[MEM4490]) {
+		pr_err("Wildcat reinit: header-derived single-pipe words %08x/%08x/%08x do not match live %08x/%08x/%08x\n",
+		       single_1820, single_1024, single_1124, s->saved[MEM6080],
+		       s->saved[MEM4090], s->saved[MEM4490]);
+		return -ENODEV;
+	}
+	/* dwClockChannelCRuntimeMultiPipe: the 83 MHz word below was solved for
+	 * this byte; refuse a header that asks for anything else. */
+	if (wc_reinit_hdr(0x32e8) != 83) {
+		pr_err("Wildcat reinit: multi-pipe core clock %u MHz, expected 83\n",
+		       wc_reinit_hdr(0x32e8));
+		return -ENODEV;
+	}
+	return 0;
+}
 
 static u32 wc_reinit_rd(struct wc_reinit_state *s, u32 offset)
 {
@@ -195,10 +259,15 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 	wc_reinit_rmw(s, WC_PY_TBUSCTL, ~WC_REINIT_TBUS_CLOCK_22, 0);
 	wc_reinit_rmw(s, WC_BAR1_3184, ~2U, 0);
 	msleep(100);
-	wc_reinit_wr(s, (WC_PLL_DATA + WC_TC_CBUS_STRIDE), s->saved[PLL44B0]);
-	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), WC_REINIT_PLL_LOAD_VIDEO);
-	udelay(10);
-	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), 0);
+	/* Phase E (0x001173dc): the shared video-PLL bank pre-load runs only
+	 * when dwStrapSharedVideoPllBank && dwSinglePipeConfig; the 0xc68
+	 * write after it is unconditional (0x0011742c). */
+	if (!s->two_pipe) {
+		wc_reinit_wr(s, (WC_PLL_DATA + WC_TC_CBUS_STRIDE), s->saved[PLL44B0]);
+		wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), WC_REINIT_PLL_LOAD_VIDEO);
+		udelay(10);
+		wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), 0);
+	}
 	wc_reinit_wr(s, WC_PY_MODE_ACK, 0);
 	msleep(10);
 	wc_reinit_wr(s, WC_CG_GSR, ROUTE_ALL);
@@ -210,9 +279,12 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 	wc_reinit_wr(s, WC_BAR1_6050, s->saved[MEM6050]);
 	wc_reinit_wr(s, WC_BAR1_40A0, s->saved[PLL40A0]);
 	wc_reinit_wr(s, (WC_BAR1_40A0 + WC_TC_CBUS_STRIDE), s->saved[PLL44A0]);
-	wc_reinit_wr(s, WC_BAR1_6080, s->saved[MEM6080]);
-	wc_reinit_wr(s, WC_BAR1_4090, s->saved[MEM4090]);
-	wc_reinit_wr(s, (WC_BAR1_4090 + WC_TC_CBUS_STRIDE), s->saved[MEM4490]);
+	/* G4/G5 (0x00117538/0x00117564): dwMemReg1820/1024/1124, Single or
+	 * Dual on dwSinglePipeConfig */
+	wc_reinit_wr(s, WC_BAR1_6080, s->two_pipe ? s->dual_6080 : s->saved[MEM6080]);
+	wc_reinit_wr(s, WC_BAR1_4090, s->two_pipe ? s->dual_4090 : s->saved[MEM4090]);
+	wc_reinit_wr(s, (WC_BAR1_4090 + WC_TC_CBUS_STRIDE),
+		     s->two_pipe ? s->dual_4490 : s->saved[MEM4490]);
 	wc_reinit_wr(s, WC_BAR1_60C0, WC_REINIT_PLL_LOAD_ALL);
 	udelay(10);
 	wc_reinit_wr(s, WC_BAR1_60C0, 0);
@@ -235,14 +307,21 @@ static int wc_reinit_clocks(struct wc_reinit_state *s)
 	wc_reinit_rmw(s, WC_BAR1_3184, ~1U, 0);
 	msleep(11);
 	wc_reinit_pll(s, WC_REINIT_ICS9161_BUS_85MHZ);
-	wc_reinit_pll(s, WC_REINIT_ICS9161_CORE_91MHZ);
+	/* I1b (0x00117a50/0x00117a9c): dwClockChannelCRuntime{Single,Multi}Pipe */
+	wc_reinit_pll(s, s->two_pipe ? WC_REINIT_ICS9161_CORE_83MHZ :
+				       WC_REINIT_ICS9161_CORE_91MHZ);
 	wc_reinit_pll(s, WC_REINIT_ICS9161_RUNTIME);
-	wc_reinit_route(s, ROUTE_ALL);
-	wc_reinit_wr(s, WC_CG_VIDEO_CLK_CTRL, 0);
-	wc_reinit_wr(s, (WC_PLL_DATA + WC_TC_CBUS_STRIDE), s->saved[PLL44B0]);
-	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), WC_REINIT_PLL_LOAD_VIDEO);
-	udelay(10);
-	wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), 0);
+	/* Phase J (0x00117cc0): routing, CG_VIDEO_CLOCK_CONTROL = 0 and the bank
+	 * re-load are all inside the single-pipe condition; the 100 ms settle
+	 * after it is not. */
+	if (!s->two_pipe) {
+		wc_reinit_route(s, ROUTE_ALL);
+		wc_reinit_wr(s, WC_CG_VIDEO_CLK_CTRL, 0);
+		wc_reinit_wr(s, (WC_PLL_DATA + WC_TC_CBUS_STRIDE), s->saved[PLL44B0]);
+		wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), WC_REINIT_PLL_LOAD_VIDEO);
+		udelay(10);
+		wc_reinit_wr(s, (WC_PLL_STROBE + WC_TC_CBUS_STRIDE), 0);
+	}
 	msleep(100);
 	return s->error;
 }
@@ -283,9 +362,17 @@ static int wc_reinit_startup(struct wc_reinit_state *s)
 	wc_reinit_wr(s, WC_TC_BROADCAST_CSR, 1);
 	for (i = 0; i < ntc; i++)
 		wc_reinit_poll(s, WC_TC_CSR_AT(i), WC_TC_STAT_IDLE, WC_TC_STAT_IDLE, 1000000);
+	/* Init3 step 14 (0x00119318): CG_GCFG carries the Cougars-per-pipe
+	 * term g_dwCGConfigXlate[sc->dwNumCougars] << 4 and i % dwNumCougars
+	 * << 8, so one Cougar per pipe gives 0x1001/0x10001. */
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
-		wc_reinit_wr(s, WC_CG_BYTE(CG_GCFG), i ? WC_REINIT_GCFG_SLAVE_START : WC_REINIT_GCFG_MAIN_START);
+		if (s->two_pipe)
+			wc_reinit_wr(s, WC_CG_BYTE(CG_GCFG), i ? WC_REINIT_GCFG_SLAVE_START_2P :
+								  WC_REINIT_GCFG_MAIN_START_2P);
+		else
+			wc_reinit_wr(s, WC_CG_BYTE(CG_GCFG), i ? WC_REINIT_GCFG_SLAVE_START :
+								  WC_REINIT_GCFG_MAIN_START);
 	}
 	wc_reinit_route(s, ROUTE_ALL);
 	wc_reinit_wr(s, WC_STATUS, 1);
@@ -306,8 +393,12 @@ static int wc_reinit_startup(struct wc_reinit_state *s)
 	wc_reinit_wr(s, WC_CG_BYTE(CG_FRMBUFMEMCTRL), s->saved[FBMEM]);
 	wc_reinit_wr(s, WC_BAR1_8160, s->saved[CG8160]);
 	wc_reinit_wr(s, WC_CG_BYTE(CG_TXTMEMCTRL), s->saved[TEXMEM]);
-	wc_reinit_wr(s, WC_BAR1_31C8, 1);
-	wc_reinit_wr(s, WC_CG_VIDEO_CLK_CTRL, WC_REINIT_VIDEO_CLOCK_START);
+	/* Init3 step 31 (0x00119470): dwNumCougars > 1 ? 1 : 0; step 32
+	 * (0x00119498/0x001194a0): 0x01000000 only for a shared bank on a
+	 * single pipe, else 0x01000002. */
+	wc_reinit_wr(s, WC_BAR1_31C8, s->two_pipe ? 0 : 1);
+	wc_reinit_wr(s, WC_CG_VIDEO_CLK_CTRL, s->two_pipe ? WC_REINIT_VIDEO_CLOCK_START_2P :
+							     WC_REINIT_VIDEO_CLOCK_START);
 	for (i = 0; i < 2; i++) {
 		wc_reinit_route(s, i ? ROUTE_SLAVE : ROUTE_MAIN);
 		for (j = 0; j < 6; j++)

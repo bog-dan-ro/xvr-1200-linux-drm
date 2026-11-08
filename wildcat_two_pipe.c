@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Head-1 first light: experiment E1 (lab instrument, debugfs wildcat_two_pipe).
+ *
+ * The XVR-1200 rests as ONE pipe of two Cougars driving head 0
+ * (ifb_attach@0x00102018 stores dwNumPipes = 1).  Head 1 exists only in the
+ * vendor's other topology, two pipes of one Cougar each, reached in Solaris by
+ * jfb_change_pipe_config@0x00119f98 (ioctl 0x4a4b): dwNumPipes = 2,
+ * dwNumCougars = 1, then jfb_init = ProgramClocks3 + Init3 -- a full
+ * destructive machine start -- and a mode set per pipe.
+ *
+ *   echo 1 > wildcat_two_pipe   quiesce like wc_recovery_worker, replay the
+ *                               start with the two-pipe words, mode-set pipe 0
+ *                               (head 0) and pipe 1 (head 1) at the committed
+ *                               1920x1080@60, upload the console to both
+ *                               Cougars; the engine stays off (no microcode,
+ *                               DMA blocked, bus mastering off)
+ *   echo 0 > wildcat_two_pipe   replay the proven single-pipe start, reload
+ *                               the microcode and redo the normal mode set
+ *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
+ *
+ * Every register value comes from /solaris9/jfb; the two-pipe deltas are
+ * listed in findings/phase6_kms/head1_first_light_2026-11-08.md.  X must be
+ * down: the instrument refuses while a DRM master or any GPU resource exists.
+ *
+ * Head 1 is NOT a DRM CRTC here.  The end state is a second CRTC + connector
+ * any KMS client can drive; this file only establishes what the hardware does.
+ */
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+#include "wildcat_kms.h"
+#include "wildcat_reinit.h"
+
+bool wc_two_pipe_active(const struct wildcat_device *wc)
+{
+	return READ_ONCE(wc->two_pipe);
+}
+
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+
+#define WC_2P_MISR_VALID	0x80000000u
+#define WC_2P_MISR_SIG		0x3fffffffu	/* jfb_get_misr@0x001234ec */
+
+/* aPipes[p] for N = 1 (DetermineConfiguration3@0x00118280):
+ * Main = 0x010f0000 | 1 << (p + 8) | 1 << p, Load = 0x010f0000 | 0x101 << p,
+ * Slave = 0 -- for one Cougar per pipe Main == Load. */
+static u32 wc_2p_route(u32 pipe)
+{
+	return WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_COUGAR(pipe);
+}
+
+static bool wc_2p_owned(struct wildcat_device *wc)
+{
+	bool owned;
+
+	mutex_lock(&wc->drm.master_mutex);
+	owned = wc->drm.master != NULL;
+	mutex_unlock(&wc->drm.master_mutex);
+	return owned;
+}
+
+static bool wc_2p_resources_held(struct wildcat_device *wc)
+{
+	return wc->tex.num_allocs || !list_empty(&wc->render_targets) ||
+	       wc->scanout_lease.active || wc->context3d.target_owner ||
+	       wc->context3d.double_buffer_owner ||
+	       wc->context3d.hidden_draw_count || wc->context3d.msaa_owner ||
+	       wc->context3d.accum_owner || wc->context3d.fastclear_owner;
+}
+
+static int wc_2p_rd(struct wildcat_device *wc, u32 off, u32 *v)
+{
+	if (sparc64_readl_guarded(wc->regs + off, v)) {
+		wc_engine_wedge(wc, "guarded two-pipe register read");
+		return -EIO;
+	}
+	return 0;
+}
+
+/* The same software reset the recovery worker does after a replay. */
+static void wc_2p_reset_software(struct wildcat_device *wc)
+{
+	unsigned long flags;
+
+	wc_ucode_clear_geometry(wc);
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	WRITE_ONCE(wc->submit_seq_failed, wc->submit_seq_next);
+	wc->ring_tail = wc->ring_head;
+	memset(wc->ring_job, 0, sizeof(wc->ring_job));
+	wc->ring_held = false;
+	wc->ring_held_cb = 0;
+	wc->ring_held_seq = 0;
+	wc->ring_held_flushed = false;
+	wc->swap_vrt_armed = false;
+	wc->subsys_stormed = false;
+	wc->subsys_noleaf_run = 0;
+	wc->gsr_park_depth = 0;
+	wc->vblank_polling = false;
+	wc->texcopy_irq_masked = false;
+	wc->texcopy_ring_queued = 0;
+	wc->gsr_shadow = 0;
+	wc->dma_irq_seen = false;
+	wc->context3d = (struct wc_3d_context) { 0 };
+	wc->ucode_mode = DRM_WILDCAT_UCODE_NONE;
+	wc->raw_dma_blocked = true;
+	atomic_set(&wc->engine_wedged, 0);
+	writel(wc_intr_enable_mask(wc), wc->regs + WC_INTR_STATUS);
+	readl(wc->regs + WC_INTR_STATUS);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
+/*
+ * Quiesce and replay ProgramClocks3 + Init3 for the topology in s->two_pipe.
+ * Caller holds the modeset locks, render_target_mutex, dma_mutex and the
+ * engine lock.  On failure the engine is left latched wedged with the
+ * breadcrumb set: the board needs a reboot, as after a failed recovery.
+ */
+static int wc_2p_replay(struct wildcat_device *wc, struct pci_dev *fn1)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc_reinit_state *s = wc->two_pipe_reinit;
+	u32 value;
+	int ret;
+
+	ret = sparc64_readl_guarded(wc->regs + 0x3004, &value);
+	if (!ret)
+		ret = sparc64_readl_guarded(wc->regs + WC_STATUS, &value);
+	if (ret)
+		return ret;
+	/* As in the worker: the latch keeps the IRQ and every producer out of
+	 * MMIO while the machine is restarted under them. */
+	atomic_set(&wc->engine_wedged, 1);
+	wc_thermal_monitor_stop(wc, true);
+	synchronize_irq(pdev->irq);
+	pci_clear_master(pdev);
+	pci_clear_master(fn1);
+	wc_mark_write(pdev, WC_MARK_WEDGED);
+	drm_warn(&wc->drm, "two-pipe: %s machine start (ProgramClocks3 + Init3)\n",
+		 s->two_pipe ? "TWO-PIPE" : "single-pipe");
+	s->error = 0;
+	ret = wc_reinit_clocks(s);
+	if (!ret)
+		ret = wc_reinit_startup(s);
+	if (ret) {
+		drm_err(&wc->drm, "two-pipe: machine start failed (%d); wedge stays latched, reboot\n",
+			ret);
+		return ret;
+	}
+	wc_2p_reset_software(wc);
+	return 0;
+}
+
+/* Poll CG_CSR DONE on each Cougar in turn: wc_rop_wait() alone reads only the
+ * Cougar the resting route selects for reads. */
+static int wc_2p_wait_each(struct wildcat_device *wc)
+{
+	int c, ret = 0;
+
+	for (c = 0; c < 2; c++) {
+		wc_gsr_park(wc, wc_2p_route(c));
+		if (!wc_rop_wait(wc->regs)) {
+			drm_err(&wc->drm, "two-pipe: Cougar %d engine did not go idle\n", c);
+			ret = -ETIMEDOUT;
+		}
+		wc_gsr_unpark(wc);
+	}
+	return ret;
+}
+
+static int wc_2p_enter(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev), *fn1;
+	struct drm_crtc *crtc = &wc->pipe.crtc;
+	struct drm_display_mode mode;
+	struct wc_reinit_state *s;
+	struct wc_pipe_cfg cfg;
+	unsigned long flags;
+	bool thermal;
+	u32 clksrc = 0, obytes;
+	int ret, i;
+
+	if (wc_2p_owned(wc))
+		return -EBUSY;	/* X or another master: stop it first */
+	fn1 = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+	if (!fn1 || fn1->driver) {
+		pci_dev_put(fn1);
+		return -EBUSY;
+	}
+	if (!wc->two_pipe_reinit) {
+		s = devm_kzalloc(wc->drm.dev, sizeof(*s), GFP_KERNEL);
+		if (!s) {
+			pci_dev_put(fn1);
+			return -ENOMEM;
+		}
+		s->pdev = pdev;
+		s->regs = wc->regs;
+		wc->two_pipe_reinit = s;
+	}
+	s = wc->two_pipe_reinit;
+
+	wc_swap_flush_work_cancel(wc);
+	wc_texcopy_witness_cancel(wc);
+	drm_modeset_lock_all(&wc->drm);
+	ret = -EALREADY;
+	if (wc->two_pipe)
+		goto unlock_modeset;
+	ret = -EIO;
+	if (wc_engine_is_wedged(wc))
+		goto unlock_modeset;
+	ret = -EINVAL;
+	if (!crtc->state || !crtc->state->active)
+		goto unlock_modeset;
+	drm_mode_copy(&mode, &crtc->state->adjusted_mode);
+	/* First light runs both heads on one clock, so the question of which
+	 * video-PLL bank pipe 1 really uses cannot change the result (plan
+	 * section 3 item 3).  The TV's EDID prefers exactly this mode. */
+	if (mode.hdisplay != 1920 || mode.vdisplay != 1080 ||
+	    mode.clock != 148500) {
+		drm_err(&wc->drm, "two-pipe: head 0 must be at 1920x1080 148.5 MHz, is " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&mode));
+		goto unlock_modeset;
+	}
+
+	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	ret = -EBUSY;
+	if (wc_2p_resources_held(wc))
+		goto unlock_resources;
+	wc_ring_drain(wc);
+	ret = -EIO;
+	if (wc_engine_is_wedged(wc) || !wc_rop_wait(wc->regs))
+		goto unlock_resources;
+
+	/* The healthy single-pipe snapshot the restore will replay, taken the
+	 * way wc_recovery_init() takes it (it routes to each Cougar). */
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	s->error = 0;
+	ret = wc_reinit_snapshot(s);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (!ret)
+		ret = wc_reinit_two_pipe_words(s);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_PY_CLKSRC, &clksrc);
+	if (ret) {
+		drm_err(&wc->drm, "two-pipe: snapshot refused (%d); nothing written\n", ret);
+		goto unlock_resources;
+	}
+	/* jfb_load_sync_regs gates pipe 1's RAMDAC 0x300000 term (0x001210b8)
+	 * and the 0x31c0 bit-4 write (0x00121340) on head 1's present bit; with
+	 * the monitor asleep the vendor would program head 1 dark. */
+	if (!(clksrc & WC_PY_CLKSRC_DISP1)) {
+		drm_err(&wc->drm, "two-pipe: 0x31c0 %08x: head 1 not present (monitor in standby?); nothing written\n",
+			clksrc);
+		ret = -ENODEV;
+		goto unlock_resources;
+	}
+	drm_info(&wc->drm,
+		 "two-pipe: 0x31c0 %08x (head0 %s, head1 %s); dual words 6080 %08x 4090 %08x 4490 %08x, core 83 MHz, clkC2 %u\n",
+		 clksrc, clksrc & WC_PY_CLKSRC_DISP0 ? "present" : "absent",
+		 clksrc & WC_PY_CLKSRC_DISP1 ? "present" : "absent",
+		 s->dual_6080, s->dual_4090, s->dual_4490,
+		 (u32)wc_reinit_hdr(0x32e8) * 2);
+
+	/* Every refusal is behind us.  Stop vblank delivery and the swap's VRT
+	 * demand: with two pipes the second VTG is not frame-locked to the first,
+	 * and the routed subsystem line is the OR of both Cougars' leaves.
+	 * Neither takes dma_mutex.  The restore's wc_display_recover() turns
+	 * vblank back on. */
+	if (drm_dev_has_vblank(&wc->drm))
+		drm_crtc_vblank_off(crtc);
+	wc_vrt_disarm(wc);
+
+	thermal = READ_ONCE(wc->thermal_monitor_active);
+	s->two_pipe = true;
+	ret = wc_2p_replay(wc, fn1);
+	if (ret)
+		goto unlock_resources;	/* wedge latched: reboot */
+	WRITE_ONCE(wc->two_pipe, true);
+
+	/* jfb_set_default_video_modes: jfb_video_init for pipe 0, then pipe 1.
+	 * DetermineConfiguration3 selects dwClockChannelCRuntimeMultiPipe for
+	 * dwSelectedClkGenCFreqTimes2 once the board is not single-pipe. */
+	wc_vrt_forget_period(wc);
+	for (i = 0; i < 2 && !ret; i++) {
+		cfg = (struct wc_pipe_cfg) {
+			.pipe = i,
+			.n = 1,
+			.main = wc_2p_route(i),
+			.load = wc_2p_route(i),
+			.slave = 0,
+			.clkgen_c2 = ((u32)wc_reinit_hdr(0x32e8) << 1) & ~1u,
+			.two_pipes = true,
+			.adopt = i == 0,
+		};
+		ret = wc_modeset_pipe(wc, &mode, &cfg);
+		if (ret)
+			drm_err(&wc->drm, "two-pipe: mode set of pipe %d failed (%d)\n",
+				i, ret);
+	}
+	if (ret)
+		goto unlock_resources;
+
+	/*
+	 * The display enable of wc_pipe_enable_state(), for both Cougars at once:
+	 * the resting route stays 0x010f0103, which write-enables both and reads
+	 * Cougar 0, so every later CPU upload (raw DMA is blocked) reaches both
+	 * framebuffers -- the plan's inference that both heads then show the same
+	 * console (plan section 3 item 1).  The fast clear is sized for ONE Cougar
+	 * per pipe: each now holds its head's whole width.
+	 */
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_2p_wait_each(wc);
+	if (!ret) {
+		wc_fast_clear(wc->regs, wc->width, wc->height, 1);
+		ret = wc_2p_wait_each(wc);
+	}
+	if (ret)
+		goto unlock_resources;
+	for (i = 0; i < 4; i++)
+		writel(WC_CMC_IMAGE32, wc->regs + WC_COLOR_MODE0 + i * 4);
+	obytes = wc->stride_px * wc->height;
+	memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
+	memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
+	readl(wc->regs + WC_DMA_CTRL);
+	if (thermal)
+		wc_thermal_monitor_start(wc);
+	drm_info(&wc->drm, "two-pipe: both pipes set at " DRM_MODE_FMT "; engine off, console uploads by CPU to both Cougars\n",
+		 DRM_MODE_ARG(&mode));
+	ret = 0;
+
+unlock_resources:
+	wc_dma_unlock(wc);
+	mutex_unlock(&wc->render_target_mutex);
+unlock_modeset:
+	drm_modeset_unlock_all(&wc->drm);
+	pci_dev_put(fn1);
+	if (!ret)
+		wildcat_restore_scanout(wc);	/* full console repaint, CPU path */
+	return ret;
+}
+
+static int wc_2p_leave(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev), *fn1;
+	struct wc_reinit_state *s = wc->two_pipe_reinit;
+	bool thermal;
+	int ret;
+
+	fn1 = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+	if (!fn1 || fn1->driver) {
+		pci_dev_put(fn1);
+		return -EBUSY;
+	}
+	drm_modeset_lock_all(&wc->drm);
+	ret = -EINVAL;
+	if (!wc->two_pipe || !s)
+		goto unlock_modeset;
+	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	ret = -EIO;
+	if (wc_engine_is_wedged(wc) || wc_2p_wait_each(wc))
+		goto unlock_resources;
+
+	thermal = READ_ONCE(wc->thermal_monitor_active);
+	s->two_pipe = false;
+	ret = wc_2p_replay(wc, fn1);	/* the proven single-pipe start */
+	if (ret)
+		goto unlock_resources;
+	WRITE_ONCE(wc->two_pipe, false);
+	wc->recovery_needs_prime = true;
+	pci_set_master(pdev);
+	wc_dma_unlock(wc);
+	mutex_unlock(&wc->render_target_mutex);
+
+	/* From here on exactly the recovery worker's tail. */
+	wc_ucode_load(wc);
+	ret = atomic_read(&wc->engine_wedged) ? -EIO : 0;
+	if (!ret)
+		ret = wc_display_recover(wc);
+	if (!ret && !wc->context3d.target.valid && wc->width && wc->height)
+		wc_3d_target_update(wc);
+	if (!ret && wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY &&
+	    wc->context3d.target.valid && !wc->context3d.bootstrap_emitted)
+		ret = wc_dma_recovery_prime(wc);
+	if (!ret && atomic_read(&wc->engine_wedged))
+		ret = -EIO;
+	if (!ret) {
+		wc_mark_write(pdev, WC_MARK_ACTIVE);
+		drm_info(&wc->drm, "two-pipe: single pipe restored (ucode %u)\n",
+			 wc->ucode_mode);
+	} else {
+		atomic_set(&wc->engine_wedged, 1);
+		pci_clear_master(pdev);
+		wc_mark_write(pdev, WC_MARK_WEDGED);
+		drm_err(&wc->drm, "two-pipe: restore failed (%d); wedge latched, reboot\n",
+			ret);
+	}
+	if (thermal && !ret)
+		wc_thermal_monitor_start(wc);
+	goto unlock_modeset;
+
+unlock_resources:
+	wc_dma_unlock(wc);
+	mutex_unlock(&wc->render_target_mutex);
+unlock_modeset:
+	drm_modeset_unlock_all(&wc->drm);
+	pci_dev_put(fn1);
+	return ret;
+}
+
+/* One Cougar's display registers and MISR, under its own route.  Only offsets
+ * with a prior successful read on this board, all guarded. */
+static int wc_2p_show_cougar(struct seq_file *m, struct wildcat_device *wc,
+			     int c)
+{
+	u32 csr, vtg, ramdac, resolver, line0, line1, misr = 0;
+	int ret, t;
+
+	wc_gsr_park(wc, wc_2p_route(c));
+	ret = wc_2p_rd(wc, WC_STATUS, &csr);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_CG_VTG_CTRL, &vtg);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_CG_RAMDAC_CTRL, &ramdac);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_CG_RESOLVER, &resolver);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_CG_FRAME_LINE, &line0);
+	udelay(250);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_CG_FRAME_LINE, &line1);
+	/* jfb_get_misr: poke 0 to arm, flush through PY_DMACSR, read bit 31 */
+	if (!ret && sparc64_writel_guarded(wc->regs + WC_MISR, 0)) {
+		wc_engine_wedge(wc, "guarded two-pipe MISR arm");
+		ret = -EIO;
+	}
+	if (!ret)
+		readl(wc->regs + WC_DMA_CTRL);
+	for (t = 0; !ret && t < 400; t++) {
+		ret = wc_2p_rd(wc, WC_MISR, &misr);
+		if (ret || (misr & WC_2P_MISR_VALID))
+			break;
+		usleep_range(200, 400);
+	}
+	wc_gsr_unpark(wc);
+	if (ret)
+		return ret;
+	seq_printf(m, "cougar %d: cg_csr %08x vtg %08x ramdac %08x resolver %08x frame_line %08x -> %08x misr %08x sig %08x%s\n",
+		   c, csr, vtg, ramdac, resolver, line0, line1, misr,
+		   misr & WC_2P_MISR_SIG,
+		   (misr & WC_2P_MISR_VALID) ? "" : " (never went valid)");
+	return 0;
+}
+
+static int wc_2p_show(struct seq_file *m, void *unused)
+{
+	struct wildcat_device *wc = m->private;
+	u32 gsr, clksrc;
+	int ret = 0, c;
+
+	seq_printf(m, "two_pipe %u wedged %u ucode %u raw_dma_blocked %u\n",
+		   READ_ONCE(wc->two_pipe), !!atomic_read(&wc->engine_wedged),
+		   wc->ucode_mode, wc->raw_dma_blocked);
+	if (wc_engine_is_wedged(wc))
+		return 0;
+	drm_modeset_lock_all(&wc->drm);
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	if (wc_2p_resources_held(wc) || READ_ONCE(wc->texcopy_irq_masked)) {
+		seq_puts(m, "GPU resources held: per-Cougar reads skipped\n");
+		goto out;
+	}
+	ret = wc_2p_rd(wc, WC_CG_GSR, &gsr);
+	if (!ret)
+		ret = wc_2p_rd(wc, WC_PY_CLKSRC, &clksrc);
+	if (ret)
+		goto out;
+	seq_printf(m, "gsr %08x py_clksrc %08x\n", gsr, clksrc);
+	/* In one pipe a Cougar alone is half a frame and its routed MISR never
+	 * went valid (wildcat_debugfs_misr); only route per Cougar with two. */
+	for (c = 0; c < (READ_ONCE(wc->two_pipe) ? 2 : 0) && !ret; c++)
+		ret = wc_2p_show_cougar(m, wc, c);
+out:
+	wc_dma_unlock(wc);
+	drm_modeset_unlock_all(&wc->drm);
+	return ret;
+}
+
+static int wc_2p_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, wc_2p_show, inode->i_private);
+}
+
+static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
+			   size_t len, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	struct wildcat_device *wc = m->private;
+	unsigned int v;
+	int ret;
+
+	ret = kstrtouint_from_user(ubuf, len, 0, &v);
+	if (ret)
+		return ret;
+	if (v > 1)
+		return -EINVAL;
+	ret = v ? wc_2p_enter(wc) : wc_2p_leave(wc);
+	return ret ? ret : len;
+}
+
+static const struct file_operations wc_2p_fops = {
+	.owner = THIS_MODULE,
+	.open = wc_2p_open,
+	.read = seq_read,
+	.write = wc_2p_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+void wc_two_pipe_init(struct wildcat_device *wc)
+{
+	if (wc->num_cougars != 2 || !wc->dma_ok ||
+	    to_pci_dev(wc->drm.dev)->subsystem_device != 0x1044)
+		return;
+	debugfs_create_file("wildcat_two_pipe", 0600, wc->drm.debugfs_root,
+			    wc, &wc_2p_fops);
+}
+
+#else /* !SPARC64_HAVE_GUARDED_MMIO */
+
+void wc_two_pipe_init(struct wildcat_device *wc)
+{
+	(void)wc;
+}
+
+#endif

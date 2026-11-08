@@ -9027,6 +9027,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 
 	drm_debugfs_add_files(dev, wildcat_debugfs_list,
 			      ARRAY_SIZE(wildcat_debugfs_list));
+	wc_two_pipe_init(wc);	/* lab: head-1 first light, writable */
 
 	ret = drm_dev_register(dev, 0);
 	if (ret)

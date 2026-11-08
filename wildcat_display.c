@@ -412,6 +412,13 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			"refusing modeset on wedged graphics engine\n");
 		return -EIO;
 	}
+	/* The one-pipe mode set on a two-pipe board would program Cougar 0 as
+	 * half of a head it no longer shares (wildcat_two_pipe.c). */
+	if (wc_two_pipe_active(wc)) {
+		drm_err_ratelimited(&wc->drm,
+			"refusing modeset in the two-pipe topology; write 0 to wildcat_two_pipe\n");
+		return -EBUSY;
+	}
 	if (READ_ONCE(wc->context3d.msaa_active) &&
 	    wc_3d_force_msaa_off(wc)) {
 		drm_err(&wc->drm,
@@ -531,7 +538,7 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * The disable callback skips MMIO once the engine is unavailable. */
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_off(&pipe->crtc);
-	if (wc_engine_is_wedged(wc))
+	if (wc_engine_is_wedged(wc) || wc_two_pipe_active(wc))
 		return;
 
 	if (READ_ONCE(wc->context3d.msaa_active) &&

@@ -799,6 +799,11 @@ struct wildcat_device {
 	bool recovery_ready, recovery_active, recovery_needs_prime;
 	u32 recovery_attempts, recovery_successes;
 	int recovery_result;
+	/* Head-1 first light (wildcat_two_pipe.c): the board is in the vendor's
+	 * two-pipe topology while this is set.  Only the instrument writes it,
+	 * under drm_modeset_lock_all + dma_mutex; readers use READ_ONCE. */
+	bool two_pipe;
+	struct wc_reinit_state *two_pipe_reinit;
 
 	/* Chained DMA ring for scanout and geometry jobs. The
 	 * process-context producer appends CBs to a hardware chain the engine
@@ -1172,6 +1177,24 @@ void wc_write_cmc(struct wildcat_device *wc, const u32 cmc[4]);
 bool wc_vblank_window_open(struct wildcat_device *wc, bool may_sleep);
 void wc_vblank_window_close(struct wildcat_device *wc);
 int wc_modeset(struct wildcat_device *wc, const struct drm_display_mode *mode);
+
+/* What jfb keeps per pipe (aPipes[pipe], DetermineConfiguration3@0x001180f4)
+ * and per topology, as wc_modeset_pipe() needs it. */
+struct wc_pipe_cfg {
+	u32 pipe;		/* 0, or 1 = head 1 (two pipes only) */
+	u32 n;			/* Cougars in this pipe (sc->dwNumCougars) */
+	u32 main, load, slave;	/* dwSubsysRouting{Main,Load,Slave} */
+	u32 clkgen_c2;		/* dwSelectedClkGenCFreqTimes2 */
+	bool two_pipes;		/* dwNumPipes == 2: per-pipe PLL bank, DACFG */
+	bool adopt;		/* take this pipe's geometry as wc->width/... */
+};
+int wc_modeset_pipe(struct wildcat_device *wc,
+		    const struct drm_display_mode *mode,
+		    const struct wc_pipe_cfg *cfg);
+
+/* ---- wildcat_two_pipe.c: head-1 first light (lab instrument) ------------ */
+void wc_two_pipe_init(struct wildcat_device *wc);
+bool wc_two_pipe_active(const struct wildcat_device *wc);
 
 /* ---- wildcat_dma.c ------------------------------------------------------ */
 void wc_engine_wedge(struct wildcat_device *wc, const char *where);

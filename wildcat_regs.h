@@ -856,6 +856,14 @@ static inline void wc_read_layout_8bpp(void __iomem *regs, u32 barlow,
 #define WC_REINIT_GCFG_SLAVE_CLOCKS  0x00010001
 #define WC_REINIT_GCFG_MAIN_START    0x00001011
 #define WC_REINIT_GCFG_SLAVE_START   0x00010111
+/* Two pipes of one Cougar each (jfb_change_pipe_config@0x00119f98).  The
+ * ICS9161 word is CalculateICS9161PllParameters@0x0011649c for 83 MHz (header
+ * byte 0x32e8), from an emulator that reproduces the 50/35/85/91 MHz words
+ * above bit for bit. */
+#define WC_REINIT_ICS9161_CORE_83MHZ   0x607409
+#define WC_REINIT_GCFG_MAIN_START_2P   0x00001001
+#define WC_REINIT_GCFG_SLAVE_START_2P  0x00010001
+#define WC_REINIT_VIDEO_CLOCK_START_2P 0x01000002
 
 /* PY_CSR's pending-source byte (probe-init-and-safety 3.9.1). */
 #define WC_INTR_PENDING_MASK       0x00ff0000

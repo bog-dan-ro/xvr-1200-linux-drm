@@ -16,11 +16,14 @@
  * low byte carries c2 (OBP: c1); VTG bit5 stays 0 (OBP sets it); the
  * multiview align reg ends up 0 (OBP leaves it set).
  *
- * Single head (pipe 0) only.  NOTE the "slave" routing pass is NOT a second
- * head: with 2 Cougar rasterizers on one pipe, the second Cougar is brought
- * up through the slave/load routing words (DetermineConfiguration3: slave =
- * (((1<<n)-2) | 0x200) | 0x10f0000 = 0x010f0202 for n=2 — non-zero, so the
- * slave branches below DO run on the XVR-1200).
+ * The resting topology is one pipe of two Cougars driving head 0.  NOTE the
+ * "slave" routing pass is NOT a second head: with 2 Cougar rasterizers on one
+ * pipe, the second Cougar is brought up through the slave/load routing words
+ * (DetermineConfiguration3: slave = (((1<<n)-2) | 0x200) | 0x10f0000 =
+ * 0x010f0202 for n=2 — non-zero, so the slave branches below DO run on the
+ * XVR-1200).  Head 1 needs the vendor's other topology, two pipes of one
+ * Cougar each; wc_modeset_pipe() takes the per-pipe words for that, and the
+ * lab instrument in wildcat_two_pipe.c is its only caller with pipe 1.
  */
 
 /* Wildcat on-chip video PLL ("PLL6s2"/FSC, 67.5MHz reference — strap
@@ -128,13 +131,17 @@ done:
 	return 0;
 }
 
-/* PLL bank load strobe (pipe 0 == the shared bank at the same offset) */
-static void wc_pll_load(struct wildcat_device *wc, u32 word)
+/* PLL bank load strobe.  `bank` is the byte offset of the pipe's bank:
+ * 0 for pipe 0 and for every pipe while the board shares one bank, and
+ * pipe * 0x400 (0x44b0/0x44c0 for pipe 1) when it does not
+ * (jfb_load_sync_regs@0x00121434..0x0012147c: dwUseSharedVideoPllBank ? 0 :
+ * pipe << 10; DetermineConfiguration3 clears that flag with two pipes). */
+static void wc_pll_load(struct wildcat_device *wc, u32 bank, u32 word)
 {
-	writel(word, wc->regs + WC_PLL_DATA);
-	writel(0x1000, wc->regs + WC_PLL_STROBE);
+	writel(word, wc->regs + WC_PLL_DATA + bank);
+	writel(0x1000, wc->regs + WC_PLL_STROBE + bank);
 	udelay(10);
-	writel(0, wc->regs + WC_PLL_STROBE);
+	writel(0, wc->regs + WC_PLL_STROBE + bank);
 }
 
 /* CGWriteSubsystemRoutingRegister: write the GSR; if the 0xff00 field
@@ -415,16 +422,47 @@ enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 	return MODE_OK;
 }
 
-/* The full mode-set.  Caller must have drained the 2D engine (jfb calls
- * ifb_flush_graphics + jfb_wait_piosafe first).  Register write ORDER is
- * preserved from the jfb_load_sync_regs decompile; the udelay(1000)s are
- * the vendor's drv_usecwait guards. */
-int wc_modeset(struct wildcat_device *wc,
-		      const struct drm_display_mode *mode)
+/*
+ * Transcript step 50 reads BAR1 0x3188 (0x001218a0) before the handshake that
+ * rewrites its bits 3:1.  The driver had never read that offset before the
+ * two-pipe instrument, so the read is guarded where the platform allows it: a
+ * bus error becomes an error return and a latched wedge, not a panic.
+ */
+static int wc_modeset_read_mview(struct wildcat_device *wc, u32 *out)
+{
+#ifdef SPARC64_HAVE_GUARDED_MMIO
+	if (sparc64_readl_guarded(wc->regs + WC_PY_MVIEW_MODE, out)) {
+		wc_engine_wedge(wc, "guarded 0x3188 read (multiview handshake)");
+		return -EIO;
+	}
+	return 0;
+#else
+	(void)wc;
+	*out = 0;
+	return -EOPNOTSUPP;	/* only the guarded build may run two pipes */
+#endif
+}
+
+/* The full mode-set of one pipe.  Caller must have drained the 2D engine
+ * (jfb calls ifb_flush_graphics + jfb_wait_piosafe first).  Register write
+ * ORDER is preserved from the jfb_load_sync_regs decompile; the udelay(1000)s
+ * are the vendor's drv_usecwait guards.
+ *
+ * `cfg` carries what jfb keeps per pipe (aPipes[pipe] routing words) and per
+ * topology (Cougars per pipe, the core clock, the pipe count).  With one pipe
+ * of two Cougars this is the mode-set the driver has always done; with two
+ * pipes of one Cougar each it is the vendor's doublewide topology, in which
+ * pipe 1 drives head 1 (jfb_change_pipe_config@0x00119f98). */
+int wc_modeset_pipe(struct wildcat_device *wc,
+		    const struct drm_display_mode *mode,
+		    const struct wc_pipe_cfg *cfg)
 {
 	void __iomem *regs = wc->regs;
 	u32 w = mode->hdisplay, h = mode->vdisplay;
-	u32 n = wc->num_cougars;
+	u32 n = cfg->n;
+	u32 pipe = cfg->pipe;
+	/* jfb_load_sync_regs@0x00121434: the pipe's own bank unless shared */
+	u32 bank = cfg->two_pipes ? pipe * WC_TC_CBUS_STRIDE : 0;
 	/* horizontal positions in half-pixels (2 dots/clock), active-first */
 	u32 hss = (w >> 1) + ((mode->hsync_start - w) >> 1);
 	u32 hse = hss + ((mode->hsync_end - mode->hsync_start) >> 1);
@@ -458,7 +496,7 @@ int wc_modeset(struct wildcat_device *wc,
 
 	/* pixel-FIFO timing bytes (FSC PLL type 3):
 	 * ratio = MHz/(4*nCougars)/ClkGenCFreqTimes2, 16.16 fixed point */
-	ratio = ((achieved / 1000) << 14) / n / wc->clkgen_c2;
+	ratio = ((achieved / 1000) << 14) / n / cfg->clkgen_c2;
 	fa  = (ratio * 24 + 0xffff) >> 16;
 	fb1 = ((ratio * 79 + 0xffff) >> 16) + 6;
 	fb2 = fb1 + fa;
@@ -478,7 +516,10 @@ int wc_modeset(struct wildcat_device *wc,
 	 * vendor.  See docs/04-display-and-modeset.md section 4.15.
 	 */
 	clksrc = readl(regs + WC_PY_CLKSRC);
-	ramdac = (clksrc & WC_PY_CLKSRC_DISP0) ? 0x300000 : 0;	/* head-0 display present */
+	/* jfb_load_sync_regs@0x001210a8..0x001210d8: the present bit of THIS
+	 * pipe's head -- 0x8 for pipe 0, 0x20 for pipe 1 */
+	ramdac = (clksrc & (pipe ? WC_PY_CLKSRC_DISP1 : WC_PY_CLKSRC_DISP0)) ?
+		 0x300000 : 0;
 	ramdac |= n == 1 ? 0x70000 : n == 2 ? 0x30000 : 0x10000;
 	ramdac |= 0x8000000;	/* internal RAMDAC PLL (WC4 never suppresses) */
 
@@ -510,7 +551,7 @@ int wc_modeset(struct wildcat_device *wc,
 	align = (pos >> 1) << 7;
 
 	/* ---- jfb_video_init steps 4+5: route, clear multisample links ---- */
-	wc_write_gsr(wc, wc->gsr_main);
+	wc_write_gsr(wc, cfg->main);
 	writel(0, regs + WC_CG_MSLINK0);
 	writel(0, regs + WC_CG_MSLINK1);
 	writel(0, regs + WC_CG_MSLINK2);
@@ -524,7 +565,7 @@ int wc_modeset(struct wildcat_device *wc,
 	if (v & 0x20)
 		v |= 0x10;
 	writel(v, regs + WC_PY_CLKSRC);
-	wc_write_gsr(wc, wc->gsr_main);
+	wc_write_gsr(wc, cfg->main);
 	writel(vtg_full, regs + WC_CG_VTG_CTRL);
 	writel(vcc, regs + WC_CG_VIDEO_CLK_CTRL);
 
@@ -535,25 +576,25 @@ int wc_modeset(struct wildcat_device *wc,
 
 		while (achieved / div >= 120000 && div < 8)
 			div++;
-		wc_pll_load(wc, (pll & 0xfff8ffff) |
+		wc_pll_load(wc, bank, (pll & 0xfff8ffff) |
 				(u32)wc_pll_pval[div] << 16);
 		boost = true;
 	} else {
-		wc_pll_load(wc, pll);
+		wc_pll_load(wc, bank, pll);
 	}
 	udelay(1000);
 	writel(vcc | 0x1000000, regs + WC_CG_VIDEO_CLK_CTRL);
 	udelay(1000);
-	if (wc->gsr_slave) {
-		wc_write_gsr(wc, wc->gsr_slave);
+	if (cfg->slave) {
+		wc_write_gsr(wc, cfg->slave);
 		writel(vcc | 0x1000001, regs + WC_CG_VIDEO_CLK_CTRL);
 		udelay(1000);
-		wc_write_gsr(wc, wc->gsr_load);
+		wc_write_gsr(wc, cfg->load);
 	}
 	writel(vcc | 0x1000001, regs + WC_CG_VIDEO_CLK_CTRL);
 	udelay(1000);
-	if (wc->gsr_slave)
-		wc_write_gsr(wc, wc->gsr_main);
+	if (cfg->slave)
+		wc_write_gsr(wc, cfg->main);
 	writel(vtg_full, regs + WC_CG_VTG_CTRL);
 	writel(WC_DPMS_ON, regs + WC_DPMS_STATE);
 	writel(vcc | 0x3000001, regs + WC_CG_VIDEO_CLK_CTRL);
@@ -579,9 +620,14 @@ int wc_modeset(struct wildcat_device *wc,
 	writel(0, regs + WC_CG_CLIP_LOW);
 	writel((h - 1) << 16 | (w - 1), regs + WC_CG_CLIP_HIGH);
 
-	/* per-cougar RAMDAC reload, each under its own routing */
+	/* per-cougar RAMDAC reload, each under its own routing.  The route
+	 * takes the GLOBAL Cougar index (pipe * n + i, 0x00121784..0x0012178c)
+	 * but g_dwJfbRamdacPerCougarTbl@0x001291f4 = {0, 0x1000, 0x2000, ...}
+	 * is indexed WITHIN the pipe (l5 from 0, 0x001217a0..0x001217b4), so
+	 * pipe 1 of a two-pipe board writes ramdac | 0. */
 	for (i = 0; i < n; i++) {
-		wc_write_gsr(wc, WC_GSR_ROUTE_COUGAR(i) | WC_GSR_ROUTE_BASE);
+		wc_write_gsr(wc, WC_GSR_ROUTE_COUGAR(pipe * n + i) |
+				 WC_GSR_ROUTE_BASE);
 		writel(ramdac | (u32)i << 12, regs + WC_CG_RAMDAC_CTRL);
 	}
 
@@ -590,8 +636,8 @@ int wc_modeset(struct wildcat_device *wc,
 		vtg_final = ((vtg & ~2u) | shift << 8) | 1;
 	else
 		vtg_final = vtg_full | 1;
-	if (wc->gsr_slave) {
-		wc_write_gsr(wc, wc->gsr_slave);
+	if (cfg->slave) {
+		wc_write_gsr(wc, cfg->slave);
 		writel(vtg_final, regs + WC_CG_VTG_CTRL);
 		writel(0, regs + WC_CG_MVIEW_DONE);
 		udelay(1000);
@@ -600,21 +646,48 @@ int wc_modeset(struct wildcat_device *wc,
 		vtg_final = (vtg_full & ~2u) | 1;
 	vtg_final |= 0xf0000;
 	/* (sync-on-green / composite-sync would clear bits 17/16 here) */
-	wc_write_gsr(wc, wc->gsr_load);
+	wc_write_gsr(wc, cfg->load);
 	writel(vtg_final, regs + WC_CG_VTG_CTRL);
+
+	/* Transcript steps 50-55, pipe != 0 only (0x0012187c..0x001218e4): the
+	 * multiview pixel-align handshake, under this pipe's LOAD routing.  The
+	 * loop at 0x001218c4 runs ten times; its annulled delay slot
+	 * (0x001218dc) re-writes the 0xc pattern on the nine taken branches. */
+	if (pipe) {
+		u32 g, lo, hi;
+
+		ret = wc_modeset_read_mview(wc, &g);
+		if (ret)
+			return ret;
+		lo = (g & 0xe) | 0xc;
+		hi = (g & 0xe) | 0xe;
+		writel(0, regs + WC_CG_BYTE(CG_MVPIXELALGNDLY));
+		writel(align | 0x11, regs + WC_CG_MVIEW_ALIGN);
+		writel(lo, regs + WC_PY_MVIEW_MODE);
+		for (i = 0; i < 10; i++) {
+			writel(hi, regs + WC_PY_MVIEW_MODE);
+			udelay(1000);
+			if (i < 9)
+				writel(lo, regs + WC_PY_MVIEW_MODE);
+		}
+		writel(align, regs + WC_CG_MVIEW_ALIGN);
+		drm_dbg(&wc->drm, "pipe %u multiview handshake: 0x3188 read %08x\n",
+			pipe, g);
+	}
 
 	udelay(1000);
 	writel(0x80000000, regs + WC_CG_MVIEW_DONE);
-	if (wc->gsr_slave)
-		wc_write_gsr(wc, wc->gsr_main);
+	if (cfg->slave)
+		wc_write_gsr(wc, cfg->main);
 	if (boost) {
-		wc_pll_load(wc, pll);
+		wc_pll_load(wc, bank, pll);
 		udelay(1000);
 	}
 	writel(0xffffffff, regs + WC_CG_UNBLANK0);	/* unblank regs are */
 	writel(0x03ffffff, regs + WC_CG_UNBLANK1);	/* enabled on WC4    */
 	wc_write_gsr(wc, WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_ALL);
-	writel(0, regs + WC_PY_INTERLACE);
+	if (!pipe)		/* step 66 is pipe 0's alone (0x001219c4) */
+		writel(0, regs + WC_PY_INTERLACE);
 
 	/* ---- jfb_video_layout: buffer bases + direct-access config ----
 	 * (reproduces the live OBP layout byte-for-byte at 1280x1024) */
@@ -629,7 +702,7 @@ int wc_modeset(struct wildcat_device *wc,
 	depth = ALIGN(ovl1 + bytes, SZ_4K);
 	stencil = ALIGN(depth + imgspan, SZ_4K);
 	invalid = ALIGN(stencil + bytes, SZ_4K);
-	wc_write_gsr(wc, wc->gsr_main);
+	wc_write_gsr(wc, cfg->main);
 	writel(img0, regs + WC_FB32_ADDR0);
 	writel(img1, regs + WC_FB32_ADDR1);
 	writel(ovl0, regs + WC_FB8_ADDR0);
@@ -637,13 +710,26 @@ int wc_modeset(struct wildcat_device *wc,
 	writel(depth, regs + WC_CG_DEPTH_ADDR);
 	writel(stencil, regs + WC_CG_STENCIL_ADDR);
 	writel(invalid, regs + WC_CG_INVALID_ADDR);
-	writel(logw << 16 | 0x1a000088, regs + WC_CONFIG);
+	/* jfb_video_layout@0x001225e4: CG_DACFG |= 0x8000 for every pipe but
+	 * pipe 0 of a multi-pipe board (dwNumPipes != 1 && pipe != 0) */
+	writel(logw << 16 | 0x1a000088 |
+	       (cfg->two_pipes && pipe ? 0x8000 : 0), regs + WC_CONFIG);
 	writel((h - 1) << 16 | (w - 1), regs + WC_RESOLUTION);
 
-	/* ---- jfb_multiview_init, single-head tail ---- */
+	/* ---- jfb_multiview_init@0x001227e4, the tail ----
+	 * The function never reads its pipe argument, and with slave mode off and
+	 * a non-stereo mode its two-pipe branch writes exactly this: broadcast,
+	 * 0x3188 = 0x20, CG_MVPIXELALGNCTRL = 0 -- for pipe 0 and pipe 1 alike. */
 	wc_write_gsr(wc, WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_ALL);
 	writel(0x20, regs + WC_PY_MVIEW_MODE);
 	writel(0, regs + WC_CG_MVIEW_ALIGN);
+
+	drm_dbg(&wc->drm,
+		"modeset pipe %u (%u cougar%s) %ux%u: clk %u->%u kHz pll %08x bank +%x vtg %08x resolver %08x fifo %x/%x ramdac %08x\n",
+		pipe, n, n == 1 ? "" : "s", w, h, mode->clock, achieved, pll,
+		bank, vtg_final, resolver, fb1, fc1, ramdac);
+	if (!cfg->adopt)
+		return 0;
 
 	/* adopt the new scanout geometry */
 	wc->width = w;
@@ -663,6 +749,25 @@ int wc_modeset(struct wildcat_device *wc,
 		w, h, mode->clock, achieved, pll, vtg_final, resolver,
 		fb1, fc1, wc->buf0, wc->buf1, stride);
 	return 0;
+}
+
+/* The one-pipe mode-set: pipe 0 with every Cougar, the board's resting
+ * topology (ifb_attach@0x00102018 stores dwNumPipes = 1). */
+int wc_modeset(struct wildcat_device *wc,
+	       const struct drm_display_mode *mode)
+{
+	const struct wc_pipe_cfg cfg = {
+		.pipe = 0,
+		.n = wc->num_cougars,
+		.main = wc->gsr_main,
+		.load = wc->gsr_load,
+		.slave = wc->gsr_slave,
+		.clkgen_c2 = wc->clkgen_c2,
+		.two_pipes = false,
+		.adopt = true,
+	};
+
+	return wc_modeset_pipe(wc, mode, &cfg);
 }
 /* (The RGB 3-3-2 CLUT ramp wc_load_332_clut lives in wildcat_regs.h; the
  * XRGB8888->RGB332 host-native converter wc_convert_rect lives, with its own
