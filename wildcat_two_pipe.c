@@ -17,6 +17,9 @@
  *                               DMA blocked, bus mastering off)
  *   echo 0 > wildcat_two_pipe   replay the proven single-pipe start, reload
  *                               the microcode and redo the normal mode set
+ *   echo 2 > wildcat_two_pipe   repaint the console into Cougar 1 (head 1)
+ *                               alone, under pipe 1's Main route 0x010f0202
+ *   echo 3 > wildcat_two_pipe   the same into Cougar 0 alone (0x010f0101)
  *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
  *
  * Every register value comes from /solaris9/jfb; the two-pipe deltas are
@@ -268,8 +271,13 @@ static int wc_2p_enter(struct wildcat_device *wc)
 	 * and the routed subsystem line is the OR of both Cougars' leaves.
 	 * Neither takes dma_mutex.  The restore's wc_display_recover() turns
 	 * vblank back on. */
-	if (drm_dev_has_vblank(&wc->drm))
+	if (drm_dev_has_vblank(&wc->drm)) {
 		drm_crtc_vblank_off(crtc);
+		/* vblank_off zeroes the timestamping mode, which only a modeset
+		 * helper restores; every later commit then trips the
+		 * drm_vblank.c "uninitialized mode" WARN (run 2, 2026-11-08). */
+		drm_calc_timestamping_constants(crtc, &mode);
+	}
 	wc_vrt_disarm(wc);
 
 	thermal = READ_ONCE(wc->thermal_monitor_active);
@@ -420,6 +428,26 @@ unlock_modeset:
 	return ret;
 }
 
+/*
+ * Plan step 4: an upload routed to one Cougar.  The CPU upload stores into
+ * BAR0 under whatever route is installed, and run 2 showed that the resting
+ * 0x010f0103 reaches Cougar 0 alone (Cougar 1's MISR never moved).  Park on
+ * the pipe's own Main word -- the route jfb installs for that pipe's
+ * contexts -- and repaint the whole console through the normal dirty-FB
+ * commit, which with raw DMA blocked is the CPU path.
+ */
+static int wc_2p_repaint(struct wildcat_device *wc, u32 pipe)
+{
+	if (!READ_ONCE(wc->two_pipe) || wc_engine_is_wedged(wc))
+		return -EINVAL;
+	drm_info(&wc->drm, "two-pipe: console repaint under route %08x (Cougar %u only)\n",
+		 wc_2p_route(pipe), pipe);
+	wc_gsr_park(wc, wc_2p_route(pipe));
+	wildcat_restore_scanout(wc);
+	wc_gsr_unpark(wc);
+	return 0;
+}
+
 /* One Cougar's display registers and MISR, under its own route.  Only offsets
  * with a prior successful read on this board, all guarded. */
 static int wc_2p_show_cougar(struct seq_file *m, struct wildcat_device *wc,
@@ -514,9 +542,20 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 	ret = kstrtouint_from_user(ubuf, len, 0, &v);
 	if (ret)
 		return ret;
-	if (v > 1)
+	switch (v) {
+	case 0:
+		ret = wc_2p_leave(wc);
+		break;
+	case 1:
+		ret = wc_2p_enter(wc);
+		break;
+	case 2:
+	case 3:
+		ret = wc_2p_repaint(wc, v == 2 ? 1 : 0);
+		break;
+	default:
 		return -EINVAL;
-	ret = v ? wc_2p_enter(wc) : wc_2p_leave(wc);
+	}
 	return ret ? ret : len;
 }
 
