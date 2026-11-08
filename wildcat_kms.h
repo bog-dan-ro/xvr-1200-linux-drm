@@ -578,17 +578,17 @@ struct wildcat_device {
 	bool thermal_irq_pending;
 	u32 thermal_irqs;		/* WC_INTR_TOMCAT passes with the OS leaf set */
 	u32 thermal_irq_spurious;	/* ... with the OS leaf clear */
-	u32 flatpanel_irqs;		/* spurious group passes with 0x31c0 bit 1 */
-	u8 flatpanel_status;		/* last low byte, captured in that IRQ */
+	u32 connect_acks;		/* monitor-connect leaf acknowledgements */
+	u32 connect_polled;		/* ... of which the telemetry pass found */
+	u8 connect_status;		/* 0x31c0 low byte at the last look */
 	u32 thermal_irq_spurious_run;	/* ... consecutively, right now */
 	u32 thermal_irq_rearms;
 	/* Set when the group has asserted WC_THERMAL_IRQ_SPURIOUS_MAX times in a
-	 * row with our leaf clear.  WC_INTR_TOMCAT has at least one other member
-	 * this driver does not service -- the vendor's flat-panel-connect leaf at
-	 * 0x31c0 bit 1 -- and if the group is level-driven from it, acknowledging
-	 * without masking would livelock the shared line.  Sticky: we give the
-	 * interrupt up for the life of the module and fall back to the poll,
-	 * because re-arming into a still-asserted leaf just re-storms. */
+	 * row with neither leaf we service set (the LM75 OS pin, the monitor-
+	 * connect leaf at 0x31c0 bit 1).  Acknowledging a level-driven member we
+	 * do not know without masking it would livelock the shared line.  Sticky:
+	 * we give the interrupt up for the life of the module and fall back to
+	 * the poll, because re-arming into a still-asserted leaf just re-storms. */
 	bool thermal_irq_stormed;
 	u16 thermal_saved_tos, thermal_saved_thyst;
 	u8 thermal_saved_conf;

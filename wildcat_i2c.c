@@ -217,6 +217,7 @@ const struct hwmon_chip_info wc_hwmon_chip = {
  * harmless.
  */
 static void wc_thermal_irq_rearm(struct wildcat_device *wc);
+static void wc_connect_poll(struct wildcat_device *wc);
 
 static void wc_thermal_monitor_work(struct work_struct *work)
 {
@@ -230,6 +231,7 @@ static void wc_thermal_monitor_work(struct work_struct *work)
 	    READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
 		return;
 
+	wc_connect_poll(wc);
 	ret = wc_lm75_read16(&wc->i2c_sensor, 0, &mdeg);
 	if (ret) {
 		wc->thermal_read_errors++;
@@ -279,39 +281,86 @@ static void wc_thermal_monitor_work(struct work_struct *work)
 	}
 }
 
+/*
+ * The monitor-connect leaf, 0x31c0 bit 1.  wc->irq_lock held.
+ *
+ * Any connect or disconnect on either head latches it, and while it is latched
+ * the board sends no video signal at all; it is write-1-to-clear.  This is
+ * RHEL3 WCInterruptRoutine@0003b8e8..0003b922 exactly: clear bits 0 and 4,
+ * re-derive them from the present bits 3 and 5, and write the word back with
+ * bit 1 still set, which is the acknowledge.  A Python-block register, read by
+ * every mode set and DDC probe, never a routed Cougar access.  Returns true if
+ * the leaf was latched.
+ */
+static bool wc_connect_ack_locked(struct wildcat_device *wc)
+{
+	u32 v;
+
+	lockdep_assert_held(&wc->irq_lock);
+	v = readl(wc->regs + WC_PY_CLKSRC);
+	wc->connect_status = v & 0xff;
+	if (!(v & WC_PY_CLKSRC_CONNECT))
+		return false;
+	v &= ~(WC_PY_CLKSRC_BIT0 | WC_PY_CLKSRC_BIT4);
+	if (v & WC_PY_CLKSRC_DISP0)
+		v |= WC_PY_CLKSRC_BIT0;
+	if (v & WC_PY_CLKSRC_DISP1)
+		v |= WC_PY_CLKSRC_BIT4;
+	writel(v, wc->regs + WC_PY_CLKSRC);
+	readl(wc->regs + WC_PY_CLKSRC);		/* posted-write flush, as the vendor */
+	wc->connect_acks++;
+	return true;
+}
+
+/*
+ * The backstop for a connect event no interrupt delivered: thermal_irq=0, a
+ * group given up as stormed, or a module that has not armed it yet.  Run from
+ * the telemetry pass, so the screen comes back within one poll interval.
+ */
+static void wc_connect_poll(struct wildcat_device *wc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_connect_ack_locked(wc))
+		wc->connect_polled++;
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+}
+
 /* Hardirq context, wc->irq_lock held, WC_INTR_TOMCAT seen in PY_CSR.
  *
- * The group is shared, so first discriminate on the leaf.  If the LM75 OS pin
- * is not asserted this pass was something else in the same group and we must
- * not mask anything.  If it is, drop our enable (wc_intr_enable_mask() reads
- * thermal_irq_pending, and the caller's acknowledging write installs the new
- * mask) and hand the sensor read to process context.
+ * The group is shared by two leaves, as in ifb_intr@00105334: the monitor
+ * connect leaf and the LM75 OS pin.  The connect leaf is acknowledged here and
+ * now, because the picture is gone until it is.  If the OS pin is not asserted
+ * the thermal guard has nothing to do and must not mask anything.  If it is,
+ * drop our enable (wc_intr_enable_mask() reads thermal_irq_pending, and the
+ * caller's acknowledging write installs the new mask) and hand the sensor read
+ * to process context.
  */
 bool wc_thermal_irq(struct wildcat_device *wc)
 {
+	bool connect;
+
 	if (!wc->thermal_irq_armed || wc->thermal_irq_stormed)
 		return false;
+	connect = wc_connect_ack_locked(wc);
 	if (!(readl(wc->regs + WC_I2C_SENSOR) & WC_I2C_SENSOR_OS)) {
-		/* Python leaf already read by modeset/DDC, never a routed Cougar
-		 * access. Cache the low byte here so a later diagnostic need not
-		 * sample an event that may already have disappeared.
-		 */
-		wc->flatpanel_status = readl(wc->regs + WC_PY_CLKSRC) & 0xff;
-		if (wc->flatpanel_status & BIT(1))
-			wc->flatpanel_irqs++;
-		/* Some other member of the shared group is asserting.  We do not
-		 * own the vendor's second leaf (flat-panel connect, 0x31c0 bit
-		 * 1), and if the group is level-driven from it then acking
-		 * without masking livelocks the line -- and Linux's spurious-IRQ
-		 * watchdog cannot save us, because wc_irq() legitimately returns
-		 * IRQ_HANDLED on every one of these passes.  Give the source up
-		 * rather than take that risk. */
+		if (connect) {
+			wc->thermal_irq_spurious_run = 0;
+			return false;
+		}
+		/* Neither leaf we know of is set.  If the group is level-driven
+		 * from a third member, acking without masking livelocks the line
+		 * -- and Linux's spurious-IRQ watchdog cannot save us, because
+		 * wc_irq() legitimately returns IRQ_HANDLED on every one of these
+		 * passes.  Give the source up rather than take that risk; the
+		 * telemetry pass still polls both leaves. */
 		wc->thermal_irq_spurious++;
 		if (++wc->thermal_irq_spurious_run >= WC_THERMAL_IRQ_SPURIOUS_MAX &&
 		    !wc->thermal_irq_stormed) {
 			wc->thermal_irq_stormed = true;
 			drm_warn(&wc->drm,
-				 "thermal: WC_INTR_TOMCAT asserted %u times with the LM75 leaf clear; another member of the group owns it. Disabling the thermal interrupt and reverting to the %u ms poll\n",
+				 "thermal: WC_INTR_TOMCAT asserted %u times with neither the LM75 nor the monitor-connect leaf set. Disabling the group interrupt and reverting to the %u ms poll\n",
 				 wc->thermal_irq_spurious_run, WC_THERMAL_POLL_MS);
 		}
 		return false;

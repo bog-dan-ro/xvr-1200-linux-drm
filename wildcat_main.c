@@ -489,11 +489,12 @@ MODULE_PARM_DESC(dma_irq, "1=IRQ-signalled DMA completion + poll fallback (defau
  * the displaced values are restored on unload.  Telemetry drops from 1 Hz to
  * 0.1 Hz, measured.
  *
- * Whether INT_TOMCAT is level-driven or latched remains unproven; the
- * mask-and-defer design makes that distinction irrelevant. A monitor hot-plug
- * on 2026-11-03 exercised the other leaf (0x31c0 bit 1) and the storm latch:
- * the group was masked after 32 OS-clear passes and polling continued.
- * Once latched, unrelated IRQs must not read that leaf again. */
+ * The group's other leaf is the monitor-connect latch, 0x31c0 bit 1.  Until
+ * 2026-11-08 nothing acknowledged it, so every hot-plug held the group up for 32
+ * passes, tripped the storm latch, and left the board sending no video until
+ * the next mode set happened to write the bit back.  The handler now
+ * acknowledges it as the vendor does (wc_connect_ack_locked()); the storm latch
+ * remains for a third member nobody has seen. */
 int param_thermal_irq = 1;
 module_param_named(thermal_irq, param_thermal_irq, int, 0444);
 MODULE_PARM_DESC(thermal_irq, "1=interrupt-driven overtemp trip (default), 0=1 Hz poll");
@@ -7698,7 +7699,7 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   WC_THERMAL_HYST_MDEG);
 	seq_printf(m,
 		   "thermal_irq       %s, OS leaf %s, irqs %u, spurious %u, re-arms %u, pending %s\n",
-		   wc->thermal_irq_stormed ? "GIVEN UP (group held by another leaf)" :
+		   wc->thermal_irq_stormed ? "GIVEN UP (group held by an unknown leaf)" :
 		   wc->thermal_irq_armed ? "armed" : "off",
 		   /* Never an MMIO read on a wedged card: on sparc64 it can be a
 		    * panic, and this file is read by scripts that outlive a wedge. */
@@ -7709,8 +7710,9 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->thermal_irqs, wc->thermal_irq_spurious,
 		   wc->thermal_irq_rearms,
 		   wc->thermal_irq_pending ? "yes" : "no");
-	seq_printf(m, "flatpanel_irq     %u passes with leaf set, last low byte %02x, storm latch %u\n",
-		   wc->flatpanel_irqs, wc->flatpanel_status, wc->thermal_irq_stormed);
+	seq_printf(m, "connect_leaf      %u acknowledged (%u by the poll), last low byte %02x, group storm latch %u\n",
+		   wc->connect_acks, wc->connect_polled, wc->connect_status,
+		   wc->thermal_irq_stormed);
 	seq_printf(m, "vblank_irq        %s\n",
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",

@@ -164,6 +164,19 @@
 #define WC_PY_CLKSRC		0x31c0
 #define WC_PY_CLKSRC_DISP0	0x00000008	/* head-0 display present */
 #define WC_PY_CLKSRC_DISP1	0x00000020	/* head-1 display present */
+/* Bit 1 latches on every monitor connect AND disconnect, on either head, and
+ * is write-1-to-clear.  While it is latched the board sends NO video signal,
+ * and the shared WC_INTR_TOMCAT group stays asserted.  Measured 2026-11-08
+ * (findings/phase6_kms/connect_leaf_2026-11-08.md): a write of 0 leaves it
+ * set; writing it back as 1, with no mode set, restored the picture at once.
+ * jfb_monitor_intr@00124d0c ("detected FP connect") and RHEL3
+ * WCInterruptRoutine@0003b8e8 both acknowledge it that way. */
+#define WC_PY_CLKSRC_CONNECT	0x00000002
+/* Bits 0 and 4: re-derived from bits 3 and 5 by both vendor handlers and by
+ * the mode set.  Their meaning is NOT proved (setting bit 4 by hand changed
+ * nothing on head 0, live or across a mode set); numeric on purpose. */
+#define WC_PY_CLKSRC_BIT0	0x00000001
+#define WC_PY_CLKSRC_BIT4	0x00000010
 /* Video PLL bank (pipe 0 == shared bank; per-pipe stride (pipe<<2)*0x100) */
 #define WC_PLL_DATA		0x40b0	/* 0x102c */
 /*
