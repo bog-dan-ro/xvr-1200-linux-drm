@@ -278,6 +278,13 @@ static int wc_2p_enter(struct wildcat_device *wc)
 	if (ret)
 		goto unlock_resources;	/* wedge latched: reboot */
 	WRITE_ONCE(wc->two_pipe, true);
+	/* Release the producer locks exactly where the recovery worker does
+	 * before wc_display_recover(): the mode set's wc_3d_target_update() takes
+	 * render_target_mutex and dma_mutex itself (holding them here deadlocked
+	 * the first run, 2026-11-08).  Producers stay out: the modeset locks are
+	 * held, raw DMA is blocked, no microcode is resident, no client exists. */
+	wc_dma_unlock(wc);
+	mutex_unlock(&wc->render_target_mutex);
 
 	/* jfb_set_default_video_modes: jfb_video_init for pipe 0, then pipe 1.
 	 * DetermineConfiguration3 selects dwClockChannelCRuntimeMultiPipe for
@@ -300,10 +307,11 @@ static int wc_2p_enter(struct wildcat_device *wc)
 				i, ret);
 	}
 	if (ret)
-		goto unlock_resources;
+		goto unlock_modeset;
 
 	/*
-	 * The display enable of wc_pipe_enable_state(), for both Cougars at once:
+	 * The display enable of wc_pipe_enable_state(), for both Cougars at once,
+	 * under the modeset locks alone, as there:
 	 * the resting route stays 0x010f0103, which write-enables both and reads
 	 * Cougar 0, so every later CPU upload (raw DMA is blocked) reaches both
 	 * framebuffers -- the plan's inference that both heads then show the same
@@ -317,7 +325,7 @@ static int wc_2p_enter(struct wildcat_device *wc)
 		ret = wc_2p_wait_each(wc);
 	}
 	if (ret)
-		goto unlock_resources;
+		goto unlock_modeset;
 	for (i = 0; i < 4; i++)
 		writel(WC_CMC_IMAGE32, wc->regs + WC_COLOR_MODE0 + i * 4);
 	obytes = wc->stride_px * wc->height;
@@ -329,6 +337,7 @@ static int wc_2p_enter(struct wildcat_device *wc)
 	drm_info(&wc->drm, "two-pipe: both pipes set at " DRM_MODE_FMT "; engine off, console uploads by CPU to both Cougars\n",
 		 DRM_MODE_ARG(&mode));
 	ret = 0;
+	goto unlock_modeset;
 
 unlock_resources:
 	wc_dma_unlock(wc);
