@@ -581,6 +581,10 @@ struct wildcat_device {
 	u32 connect_acks;		/* monitor-connect leaf acknowledgements */
 	u32 connect_polled;		/* ... of which the telemetry pass found */
 	u8 connect_status;		/* 0x31c0 low byte at the last look */
+	/* Each acknowledgement schedules one HOTPLUG=1 uevent, sent from process
+	 * context (the group handler runs in hardirq); a burst coalesces. */
+	struct work_struct connect_work;
+	u32 connect_uevents;		/* uevents connect_work has sent */
 	u32 thermal_irq_spurious_run;	/* ... consecutively, right now */
 	u32 thermal_irq_rearms;
 	/* Set when the group has asserted WC_THERMAL_IRQ_SPURIOUS_MAX times in a

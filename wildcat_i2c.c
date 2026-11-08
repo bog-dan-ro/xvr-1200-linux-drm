@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
+#include <drm/drm_sysfs.h>
 
 /* The vendor stores a bare 2-bit value here, so every I2C edge zeroes the rest
  * of the register.  bus->sticky carries the bits that must survive a
@@ -309,7 +310,33 @@ static bool wc_connect_ack_locked(struct wildcat_device *wc)
 	writel(v, wc->regs + WC_PY_CLKSRC);
 	readl(wc->regs + WC_PY_CLKSRC);		/* posted-write flush, as the vendor */
 	wc->connect_acks++;
+	schedule_work(&wc->connect_work);
 	return true;
+}
+
+/*
+ * A connect or disconnect on either head: tell userspace, as any DRM driver
+ * does on a hot-plug, so a compositor or X re-probes the outputs.
+ *
+ * The uevent alone (drm_sysfs_hotplug_event), not drm_kms_helper_hotplug_event:
+ * the latter also hands the event to the fbdev client, which with no master
+ * re-probes and commits a mode set on head 0 -- and a TV on head 1 drops its
+ * hot-plug line whenever it goes to standby, which on this undriven head is
+ * every time it is switched on.  The connector status is left as it is (no
+ * .detect: head 0 always reports connected, and head 1 has no connector), so
+ * a re-probe sees the same outputs; what changes is that it is asked.
+ */
+static void wc_connect_uevent_work(struct work_struct *work)
+{
+	struct wildcat_device *wc = container_of(work, struct wildcat_device,
+						 connect_work);
+	int idx;
+
+	if (!drm_dev_enter(&wc->drm, &idx))
+		return;
+	drm_sysfs_hotplug_event(&wc->drm);
+	wc->connect_uevents++;
+	drm_dev_exit(idx);
 }
 
 /*
@@ -563,6 +590,9 @@ void wc_thermal_monitor_start(struct wildcat_device *wc)
 
 	INIT_DELAYED_WORK(&wc->thermal_work, wc_thermal_monitor_work);
 	INIT_WORK(&wc->thermal_irq_work, wc_thermal_irq_worker);
+	/* Both acknowledgement sites (the group handler and the telemetry pass)
+	 * run only between this start and the stop below. */
+	INIT_WORK(&wc->connect_work, wc_connect_uevent_work);
 	WRITE_ONCE(wc->thermal_monitor_active, true);
 
 	/* Interrupt delivery needs an IRQ we actually own.  Fall back to the
@@ -593,6 +623,7 @@ void wc_thermal_monitor_stop(struct wildcat_device *wc, bool hardware_ok)
 	cancel_delayed_work_sync(&wc->thermal_work);
 	wc_thermal_irq_disarm(wc, hardware_ok);
 	cancel_work_sync(&wc->thermal_irq_work);
+	cancel_work_sync(&wc->connect_work);
 }
 
 /*
