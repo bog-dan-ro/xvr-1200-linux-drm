@@ -409,7 +409,7 @@ enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 		end = ALIGN(end + (u64)spans[i] * bytes, SZ_4K);
 	if (end + bytes > vram)
 		return MODE_MEM;
-	if (wc->num_cougars == 2 &&
+	if (wc->num_cougars == 2 && !wc->dual_head &&
 	    (wc3d_plan_target(&target, mode->hdisplay, mode->vdisplay,
 			      stride, wc->num_cougars, vram, 1) ||
 	     wc3d_plan_target(&target, mode->hdisplay, mode->vdisplay,

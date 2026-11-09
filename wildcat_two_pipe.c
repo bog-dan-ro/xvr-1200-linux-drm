@@ -814,8 +814,183 @@ static const struct file_operations wc_2p_fops = {
 	.release = single_release,
 };
 
+/* ===================== dual_head=1: the topology for good =====================
+ *
+ * The lab sequence above, made permanent: chosen at probe before any mode set,
+ * restored to one pipe at unload so the next load (or the firmware) meets the
+ * board it expects.  Recipe, all proven with the instrument (findings/phase6_kms/
+ * head1_first_light_2026-11-08.md sections 3-7): the two-pipe machine start,
+ * the pass-through microcode (as jfb_change_pipe_config reloads it), our 2D
+ * machine state, a mode set per pipe, the control planes filled per head, and
+ * every pixel through the engine with the head's own pipeline routing.
+ */
+static void wc_dh_fast_clear(void __iomem *regs, u32 mask, u32 w, u32 h)
+{
+	void __iomem *reg = regs + WC_JFB_ENGINE;
+	u32 fifow = w <= 1024 ? 0x400 : w <= 2048 ? 0x800 : 0x1000;
+	u32 tiles = (fifow + 0x1f) >> 5;	/* one Cougar per pipe */
+
+	writel(WC_CG_PACKET_HEADER(17), reg); writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_SET_PIPELINE_ROUTING(0xff0000u | mask << 8 | mask), reg);
+	writel(WC_CG_SET_PIPELINE_LOAD_ROUTING(mask), reg);
+	writel(WC_CG_LOAD(0x61, CG_DEPTH) | WC_CG_LOAD(0x61, CG_PCI_FG_COLOR), reg);
+	writel(0, reg); writel(0, reg);
+	writel(WC_CG_LOAD_RANGE(0x64, CG_PLSCTRL, CG_ACCUMBUFBASE), reg);
+	writel(0x00000098, reg);	/* CG_PLSCTRL: fast-clear mode */
+	writel(tiles << 16, reg);	/* CG_ACCUMBUFBASE: tile pitch */
+	writel(0x11000000, reg); writel(0, reg);
+	writel(h << 16 | tiles * 64, reg);
+	writel(WC_CG_LOAD(0x64, CG_PLSCTRL), reg); writel(0x02000104, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
+}
+
+/* ifbClearScreen's ControlPlanesFill (section 7 of the findings), one head */
+static void wc_dh_control_planes(void __iomem *regs, u32 mask, u32 w, u32 h)
+{
+	void __iomem *reg = regs + WC_JFB_ENGINE;
+	u32 extent = h << 16 | w;
+
+	writel(WC_CG_PACKET_HEADER(12), reg);
+	writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_SET_PIPELINE_ROUTING(0xff0000u | mask << 8 | mask), reg);
+	writel(WC_CG_SET_PIPELINE_LOAD_ROUTING(mask), reg);
+	writel(WC_CG_CONTROL_PLANES_FILL | 0x000f0000, reg); writel(0, reg); writel(extent, reg);
+	writel(WC_CG_CONTROL_PLANES_FILL | 0x00100000, reg); writel(0, reg); writel(extent, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
+}
+
+/* After a head's mode set: its tag and control planes, on its Cougar only.
+ * Takes the producer locks itself; the caller holds the modeset locks. */
+int wc_dual_head_init_planes(struct wildcat_device *wc, unsigned int head,
+			     u32 w, u32 h)
+{
+	u32 mask = BIT(head);
+	int ret;
+
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	ret = -EIO;
+	if (wc_engine_is_wedged(wc))
+		goto out;
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_2p_wait_each(wc);
+	if (ret)
+		goto out;
+	wc_dh_fast_clear(wc->regs, mask, w, h);
+	ret = wc_2p_wait_each(wc);
+	if (ret)
+		goto out;
+	wc_dh_control_planes(wc->regs, mask, w, h);
+	ret = wc_2p_wait_each(wc);
+out:
+	wc_dma_unlock(wc);
+	return ret;
+}
+
+int wc_two_pipe_probe(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev), *fn1;
+	struct wc_reinit_state *s;
+	unsigned long flags;
+	int ret;
+
+	if (wc->num_cougars != 2 || !wc->dma_ok || !wc->truecolor ||
+	    pdev->subsystem_device != 0x1044)
+		return -ENODEV;
+	fn1 = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+	if (!fn1 || fn1->driver) {
+		pci_dev_put(fn1);
+		return -EBUSY;
+	}
+	s = devm_kzalloc(wc->drm.dev, sizeof(*s), GFP_KERNEL);
+	ret = -ENOMEM;
+	if (!s)
+		goto out;
+	s->pdev = pdev;
+	s->regs = wc->regs;
+	wc->two_pipe_reinit = s;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	ret = wc_reinit_snapshot(s);
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (!ret)
+		ret = wc_reinit_two_pipe_words(s);
+	if (ret)
+		goto out;
+
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	s->two_pipe = true;
+	ret = wc_2p_replay(wc, fn1);
+	wc_dma_unlock(wc);
+	if (ret)
+		goto out;		/* wedge latched: the probe goes on dark */
+	WRITE_ONCE(wc->two_pipe, true);
+	wc->dual_head = true;
+	wc->clkgen_c2_dual = ((u32)wc_reinit_hdr(0x32e8) << 1) & ~1u;
+	pci_set_master(pdev);
+	ret = wc_ucode_load_passthrough(wc);
+	if (ret || wc->raw_dma_blocked) {
+		drm_err(&wc->drm, "dual_head: no pass-through microcode (%d): head 1 cannot be drawn\n",
+			ret);
+		ret = 0;		/* head 0 still has the CPU path */
+		goto marked;
+	}
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	wc_write_gsr(wc, wc->gsr_main);
+	if (!wc_2p_wait_each(wc)) {
+		wc_2d_machine_state_jfb(wc->regs);
+		wc_2p_wait_each(wc);
+	}
+	wc_dma_unlock(wc);
+	wc_dma_warmup(wc);		/* absorb the first-image-write drop */
+marked:
+	wc_mark_write(pdev, WC_MARK_ACTIVE);
+	drm_info(&wc->drm, "dual_head: two pipes, one Cougar per head; 2D only, no hardware vblank\n");
+out:
+	pci_dev_put(fn1);
+	return ret;
+}
+
+/* Unload: put the one-pipe board back for the next load or the firmware.  The
+ * caller has shut DMA down; interrupt sources stay disabled.  A failed replay
+ * leaves the breadcrumb at WEDGED, so the next probe refuses: reboot. */
+void wc_two_pipe_teardown(struct wildcat_device *wc)
+{
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc_reinit_state *s = wc->two_pipe_reinit;
+	u32 v;
+	int ret;
+
+	if (!wc->dual_head || !s || wc_engine_is_wedged(wc))
+		return;
+	if (sparc64_readl_guarded(wc->regs + 0x3004, &v) ||
+	    sparc64_readl_guarded(wc->regs + WC_STATUS, &v))
+		return;
+	wc_mark_write(pdev, WC_MARK_WEDGED);
+	s->two_pipe = false;
+	s->error = 0;
+	ret = wc_reinit_clocks(s);
+	if (!ret)
+		ret = wc_reinit_startup(s);
+	if (ret) {
+		drm_err(&wc->drm, "dual_head: one-pipe restore failed (%d); the board stays two-pipe, reboot\n",
+			ret);
+		return;
+	}
+	WRITE_ONCE(wc->two_pipe, false);
+	wc->dual_head = false;
+	wc_mark_write(pdev, WC_MARK_CLEAR);
+	drm_info(&wc->drm, "dual_head: one pipe restored\n");
+}
+
 void wc_two_pipe_init(struct wildcat_device *wc)
 {
+	if (wc->dual_head)
+		return;		/* the lab instrument assumes one CRTC */
 	if (wc->num_cougars != 2 || !wc->dma_ok ||
 	    to_pci_dev(wc->drm.dev)->subsystem_device != 0x1044)
 		return;
@@ -828,6 +1003,24 @@ void wc_two_pipe_init(struct wildcat_device *wc)
 void wc_two_pipe_init(struct wildcat_device *wc)
 {
 	(void)wc;
+}
+
+int wc_two_pipe_probe(struct wildcat_device *wc)
+{
+	(void)wc;
+	return -EOPNOTSUPP;
+}
+
+void wc_two_pipe_teardown(struct wildcat_device *wc)
+{
+	(void)wc;
+}
+
+int wc_dual_head_init_planes(struct wildcat_device *wc, unsigned int head,
+			     u32 w, u32 h)
+{
+	(void)wc; (void)head; (void)w; (void)h;
+	return -EOPNOTSUPP;
 }
 
 #endif

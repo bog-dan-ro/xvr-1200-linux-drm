@@ -75,6 +75,10 @@ MODULE_PARM_DESC(heal, "8bpp fallback only: 1=engine identity-copy heals buf1 fr
  * truecolor=0: the 8bpp RGB332 overlay path (coarse colour, known-good). */
 int param_truecolor = 1;
 module_param_named(truecolor, param_truecolor, int, 0444);
+static bool param_dual_head;
+module_param_named(dual_head, param_dual_head, bool, 0444);
+MODULE_PARM_DESC(dual_head,
+	"two heads: the vendor's two-pipe topology, one Cougar per head, head 1 as a second CRTC; 2D only (no native GL), no hardware vblank (default 0)");
 MODULE_PARM_DESC(truecolor, "1=32bpp IMAGE-plane scanout (default), 0=8bpp RGB332 overlay fallback");
 
 /* DMA engine + interrupts (docs/06-dma-and-memory.md sections 6.2-6.5).
@@ -636,9 +640,11 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 		info->features |= DRM_WILDCAT_FEATURE_DMA;
 	if (wc->geometry_fw)
 		info->features |= DRM_WILDCAT_FEATURE_GEOMETRY_UCODE;
-	if (wc->truecolor)	/* engine FILL/COPY on the IMAGE-plane scanout */
+	/* dual_head: the 2D ioctls route to both Cougars at once, so they are
+	 * not advertised; native 3D drops out below with the geometry program. */
+	if (wc->truecolor && !wc->dual_head)	/* engine FILL/COPY on the IMAGE-plane scanout */
 		info->features |= DRM_WILDCAT_FEATURE_ACCEL_2D;
-	if (wc->truecolor && wc->dma_ok && !wc->raw_dma_blocked &&
+	if (wc->truecolor && !wc->dual_head && wc->dma_ok && !wc->raw_dma_blocked &&
 	    !READ_ONCE(wc->dma_stopping) && !wc_engine_is_wedged(wc))
 		info->features |= DRM_WILDCAT_FEATURE_2D_UPLOAD;
 	/* Native 3D submit is available only when the DMA ring, geometry
@@ -8955,6 +8961,14 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	wc_3d_context_init(wc);
 	wc_tex_pool_init(wc, wc_texmem_usable(wc));
 	wc_recovery_init(wc);
+	if (param_dual_head) {
+		ret = wc_two_pipe_probe(wc);
+		if (ret)
+			drm_warn(dev, "dual_head: two-pipe topology refused (%d); one head\n",
+				 ret);
+		if (wc_engine_is_wedged(wc))
+			return -EIO;	/* the replay failed: reboot */
+	}
 	dev_info(&pdev->dev,
 		 "texture memory: %u MB per cougar x %u = %u MB fitted (mirrored), %u MB usable in %u blocks\n",
 		 wc->tex_mem_bytes >> 20, wc->num_cougars,
@@ -9000,18 +9014,48 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 					   &wc->connector);
 	if (ret)
 		return ret;
-	wc_install_scanout_position(wc);
+	if (!wc->dual_head)
+		wc_install_scanout_position(wc);
 	if (wc->truecolor) {
 		ret = drm_mode_crtc_set_gamma_size(&wc->pipe.crtc, WC_GAMMA_SIZE);
 		if (ret)
 			return ret;
 		drm_crtc_enable_color_mgmt(&wc->pipe.crtc, 0, false, WC_GAMMA_SIZE);
 	}
-	if (wc->irq_requested) {
+	/* dual_head: head 1 is a second simple pipe -- CRTC, primary plane,
+	 * encoder -- and a second connector, so any KMS client can drive it. */
+	if (wc->dual_head) {
+		drm_connector_helper_add(&wc->connector1,
+					 &wildcat_conn1_helper_funcs);
+		ret = drm_connector_init(dev, &wc->connector1,
+					 &wildcat_conn1_funcs,
+					 DRM_MODE_CONNECTOR_DVII);
+		if (ret)
+			return ret;
+		if (wc->dpms_property)
+			drm_object_attach_property(&wc->connector1.base,
+						   wc->dpms_property,
+						   DRM_MODE_DPMS_ON);
+		ret = drm_simple_display_pipe_init(dev, &wc->pipe1,
+						   &wildcat_pipe_funcs,
+						   wildcat_formats,
+						   ARRAY_SIZE(wildcat_formats),
+						   wildcat_modifiers,
+						   &wc->connector1);
+		if (ret)
+			return ret;
+		ret = drm_mode_crtc_set_gamma_size(&wc->pipe1.crtc, WC_GAMMA_SIZE);
+		if (ret)
+			return ret;
+		drm_crtc_enable_color_mgmt(&wc->pipe1.crtc, 0, false,
+					   WC_GAMMA_SIZE);
+		drm_plane_enable_fb_damage_clips(&wc->pipe1.plane);
+	}
+	if (wc->irq_requested && !wc->dual_head) {
 		ret = drm_vblank_init(dev, 1);
 		if (ret)
 			return ret;
-	} else {
+	} else if (!wc->dual_head) {
 		drm_warn(dev, "no IRQ: hardware vblank/page-flip events disabled\n");
 	}
 
@@ -9020,8 +9064,10 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	drm_plane_enable_fb_damage_clips(&wc->pipe.plane);
 
 	/* Hardware cursor plane — stops modesetting from compositing a SW
-	 * cursor into the scanout buffer (the cursor-trace source). */
-	wildcat_cursor_init(wc);
+	 * cursor into the scanout buffer (the cursor-trace source).  Not with
+	 * two heads yet: its registers would reach both Cougars. */
+	if (!wc->dual_head)
+		wildcat_cursor_init(wc);
 
 	drm_mode_config_reset(dev);
 
@@ -9066,11 +9112,15 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * the initial fbdev modeset to have run (stride_px/buf0 valid) AND
 	 * the Tomcat microcode (a DMA'd command stream dies in the ucode-less
 	 * geometry stage — hw-observed), so ucode loads in between. */
-	if (wc->dma_ok && param_dmatest >= 1)
+	if (wc->dma_ok && param_dmatest >= 1 && !wc->dual_head)
 		wc_dma_fence_test(wc);
-	wc_ucode_load(wc);
-	if (wc->dma_ok && !wc->raw_dma_blocked)
-		wc_dma_warmup(wc);	/* absorb the first-image-write drop */
+	/* dual_head loaded the pass-through image at probe, before the first
+	 * mode set; the geometry program and its tests are single-head only. */
+	if (!wc->dual_head) {
+		wc_ucode_load(wc);
+		if (wc->dma_ok && !wc->raw_dma_blocked)
+			wc_dma_warmup(wc);	/* absorb the first-image-write drop */
+	}
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest == 2)
 		wc_dma_fifo_test(wc);
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest >= 3)
@@ -9125,6 +9175,7 @@ static void wildcat_pci_remove(struct pci_dev *pdev)
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);	/* pipe_disable drains the ring */
 	wc_dma_shutdown(wc, pdev);
+	wc_two_pipe_teardown(wc);	/* dual_head: one pipe for the next load */
 	wc_tex_pool_fini(wc);
 }
 
@@ -9139,6 +9190,7 @@ static void wildcat_pci_shutdown(struct pci_dev *pdev)
 	wc_mark_teardown(pdev, wc);
 	drm_atomic_helper_shutdown(dev);
 	wc_dma_shutdown(wc, pdev);
+	wc_two_pipe_teardown(wc);
 }
 
 static const struct pci_device_id wildcat_ids[] = {

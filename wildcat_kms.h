@@ -804,6 +804,18 @@ struct wildcat_device {
 	 * under drm_modeset_lock_all + dma_mutex; readers use READ_ONCE. */
 	bool two_pipe;
 	struct wc_reinit_state *two_pipe_reinit;
+	/*
+	 * dual_head=1: the two-pipe topology chosen at probe (wildcat_two_pipe.c),
+	 * one Cougar per head.  Head 1 is the second simple pipe and connector.
+	 * Every pixel goes through the engine with the head's own pipeline routing
+	 * (CPU stores through BAR0 reach Cougar 0 only); no hardware vblank, no 3D.
+	 */
+	bool dual_head;
+	u32 clkgen_c2_dual;		/* dwSelectedClkGenCFreqTimes2, two pipes */
+	struct drm_simple_display_pipe pipe1;
+	struct drm_connector connector1;
+	u32 h1_width, h1_height;	/* head 1's scanout geometry */
+	u32 display_dpms1;
 
 	/* Chained DMA ring for scanout and geometry jobs. The
 	 * process-context producer appends CBs to a hardware chain the engine
@@ -1145,6 +1157,8 @@ int wc_display_properties_init(struct wildcat_device *wc);
 void wildcat_restore_scanout(struct wildcat_device *wc);
 extern const struct drm_connector_funcs wildcat_conn_funcs;
 extern const struct drm_connector_helper_funcs wildcat_conn_helper_funcs;
+extern const struct drm_connector_funcs wildcat_conn1_funcs;
+extern const struct drm_connector_helper_funcs wildcat_conn1_helper_funcs;
 extern const struct drm_mode_config_funcs wildcat_mode_config_funcs;
 
 /* ---- wildcat_i2c.c ------------------------------------------------------ */
@@ -1195,6 +1209,18 @@ int wc_modeset_pipe(struct wildcat_device *wc,
 /* ---- wildcat_two_pipe.c: head-1 first light (lab instrument) ------------ */
 void wc_two_pipe_init(struct wildcat_device *wc);
 bool wc_two_pipe_active(const struct wildcat_device *wc);
+/* dual_head=1: the two-pipe topology for the life of the module */
+int wc_two_pipe_probe(struct wildcat_device *wc);
+void wc_two_pipe_teardown(struct wildcat_device *wc);
+int wc_dual_head_init_planes(struct wildcat_device *wc, unsigned int head,
+			     u32 w, u32 h);
+
+/* aPipes[head].dwSubsysRoutingMain == Load with one Cougar per pipe
+ * (DetermineConfiguration3@0x00118280): 0x010f0101 / 0x010f0202. */
+static inline u32 wc_head_route(unsigned int head)
+{
+	return WC_GSR_ROUTE_BASE | WC_GSR_ROUTE_COUGAR(head);
+}
 
 /* ---- wildcat_dma.c ------------------------------------------------------ */
 void wc_engine_wedge(struct wildcat_device *wc, const char *where);
@@ -1223,7 +1249,7 @@ void wc_vrt_forget_period(struct wildcat_device *wc);
 void wc_vrt_arm(struct wildcat_device *wc, u32 period_ns);
 void wc_vrt_disarm(struct wildcat_device *wc);
 void wc_ring_poll(struct wildcat_device *wc);
-void wc_flush_rect32_dma(struct wildcat_device *wc,
+void wc_flush_rect32_dma(struct wildcat_device *wc, u32 cougar_mask,
 			 struct drm_plane_state *state,
 			 const struct drm_rect *rect);
 int wc_2d_op(struct wildcat_device *wc, struct drm_file *submit_file,

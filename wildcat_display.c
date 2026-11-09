@@ -27,10 +27,24 @@ int wc_display_properties_init(struct wildcat_device *wc)
 		return -ENOMEM;
 	drm_object_attach_property(&wc->connector.base, wc->dpms_property,
 				   DRM_MODE_DPMS_ON);
-	return 0;
+	return 0;	/* dual_head: connector 1 attaches it once initialised */
 }
 
-static void wildcat_set_dpms(struct wildcat_device *wc, u32 dpms)
+/* dual_head: which head a simple pipe drives (always 0 with one pipe). */
+static unsigned int wc_pipe_head(const struct wildcat_device *wc,
+				 const struct drm_simple_display_pipe *pipe)
+{
+	return wc->dual_head && pipe == &wc->pipe1 ? 1 : 0;
+}
+
+static struct drm_connector *wc_head_connector(struct wildcat_device *wc,
+					       unsigned int head)
+{
+	return head ? &wc->connector1 : &wc->connector;
+}
+
+static void wildcat_set_dpms(struct wildcat_device *wc, unsigned int head,
+			     u32 dpms)
 {
 	u32 vtg;
 
@@ -40,9 +54,9 @@ static void wildcat_set_dpms(struct wildcat_device *wc, u32 dpms)
 	if (wc_engine_is_wedged(wc))
 		goto out;
 	/* jfb_set_dpms@00122234 uses Load2 == Load for this one-head board.
-	 * Do not broadcast the master's VTG word onto the slave Cougar.
-	 */
-	wc_gsr_park(wc, wc->gsr_load);
+	 * Do not broadcast the master's VTG word onto the slave Cougar.  With
+	 * two pipes each head's Load is its own Cougar. */
+	wc_gsr_park(wc, head ? wc_head_route(1) : wc->gsr_load);
 	vtg = readl(wc->regs + WC_CG_VTG_CTRL);
 	if (dpms == DRM_MODE_DPMS_ON)
 		vtg &= ~WC_VTG_CTRL_BASE;
@@ -53,7 +67,10 @@ static void wildcat_set_dpms(struct wildcat_device *wc, u32 dpms)
 	writel(vtg, wc->regs + WC_CG_VTG_CTRL);
 	readl(wc->regs + WC_DMA_CTRL);
 	wc_gsr_unpark(wc);
-	wc->display_dpms = dpms;
+	if (head)
+		wc->display_dpms1 = dpms;
+	else
+		wc->display_dpms = dpms;
 out:
 	wc_dma_unlock(wc);
 }
@@ -104,7 +121,7 @@ static void wc_convert_rect(struct wildcat_device *wc, const void *src,
  * invisible on text/gray content, caught by htop on the console).
  * One row is staged so the aperture write is a single memcpy_toio per row,
  * not 1 PIO store per pixel. Clip-granular: only damaged pixels touched. */
-static void wc_flush_rect32(struct wildcat_device *wc,
+static void wc_flush_rect32(struct wildcat_device *wc, unsigned int head,
 			    struct drm_plane_state *state,
 			    const struct drm_rect *rect)
 {
@@ -122,8 +139,17 @@ static void wc_flush_rect32(struct wildcat_device *wc,
 	 * PassThrough-framed packets (hw-validated byte-exact under both).
 	 * raw_dma_blocked covers ucode=0, a failed upload, or a warmup that
 	 * never verified. */
-	if (param_dma_scanout && wc->dma_ok && !wc->raw_dma_blocked) {
-		wc_flush_rect32_dma(wc, state, rect);
+	/* dual_head: only the engine reaches Cougar 1, so both heads go through
+	 * it with their own routing; head 0 keeps the CPU path as a fallback. */
+	if (wc->dual_head) {
+		if (wc->dma_ok && !wc->raw_dma_blocked) {
+			wc_flush_rect32_dma(wc, BIT(head), state, rect);
+			return;
+		}
+		if (head)
+			return;
+	} else if (param_dma_scanout && wc->dma_ok && !wc->raw_dma_blocked) {
+		wc_flush_rect32_dma(wc, 0, state, rect);
 		return;
 	}
 
@@ -158,7 +184,7 @@ static void wc_flush_rect32(struct wildcat_device *wc,
  *    The engine writes BOTH WID buffers from one source read (hardware-proven).
  *  - heal=0: the proven CPU mirror — memcpy_toio the rows to both buffers.
  */
-static void wildcat_flush_rect(struct wildcat_device *wc,
+static void wildcat_flush_rect(struct wildcat_device *wc, unsigned int head,
 			       struct drm_plane_state *state,
 			       const struct drm_rect *rect)
 {
@@ -201,7 +227,7 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 	}
 
 	if (wc->truecolor) {
-		wc_flush_rect32(wc, state, rect);
+		wc_flush_rect32(wc, head, state, rect);
 		return;
 	}
 
@@ -230,17 +256,26 @@ static void wildcat_flush_rect(struct wildcat_device *wc,
 }
 
 /* Called after releasing exclusive ownership, with no DMA or modeset locks. */
+static void wildcat_restore_plane(struct wildcat_device *wc,
+				  struct drm_plane *plane);
+
 void wildcat_restore_scanout(struct wildcat_device *wc)
 {
-	struct drm_plane *plane = &wc->pipe.plane;
-	struct drm_framebuffer *fb;
-	struct drm_clip_rect full;
-	int ret;
-
 	if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping) ||
 	    READ_ONCE(wc->context3d.double_buffer_owner) ||
 	    READ_ONCE(wc->context3d.msaa_active))
 		return;
+	wildcat_restore_plane(wc, &wc->pipe.plane);
+	if (wc->dual_head)
+		wildcat_restore_plane(wc, &wc->pipe1.plane);
+}
+
+static void wildcat_restore_plane(struct wildcat_device *wc,
+				  struct drm_plane *plane)
+{
+	struct drm_framebuffer *fb;
+	struct drm_clip_rect full;
+	int ret;
 
 	/* Pin the current shadow, then let the atomic helper take its own locks
 	 * and establish the mapping used by wildcat_flush_rect().  A concurrent
@@ -369,7 +404,7 @@ void wc_install_scanout_position(struct wildcat_device *wc)
  * Serialise with every engine producer before touching the routed DAC port.
  * The core translates legacy SETGAMMA into this same atomic GAMMA_LUT state.
  */
-static void wildcat_load_gamma(struct wildcat_device *wc,
+static void wildcat_load_gamma(struct wildcat_device *wc, unsigned int head,
 			       const struct drm_crtc_state *state)
 {
 	const struct drm_color_lut *lut = state->gamma_lut ?
@@ -384,6 +419,24 @@ static void wildcat_load_gamma(struct wildcat_device *wc,
 	wc_ring_drain(wc);
 	if (wc_engine_is_wedged(wc))
 		goto out;
+	if (wc->dual_head) {
+		/* No VRT window with two pipes (no hardware vblank): load the
+		 * head's own Cougar under its route. */
+		wc_gsr_park(wc, wc_head_route(head));
+		if (lut) {
+			writel(0, wc->regs + WC_CMAP_INDEX);
+			for (i = 0; i < WC_GAMMA_SIZE; i++)
+				writel(wc_clut_pack(lut[i].red >> 6,
+						    lut[i].green >> 6,
+						    lut[i].blue >> 6),
+				       wc->regs + WC_CMAP_DATA);
+		}
+		for (i = 0; i < 4; i++)
+			writel(cmc, wc->regs + WC_COLOR_MODE0 + i * 4);
+		readl(wc->regs + WC_DMA_CTRL);
+		wc_gsr_unpark(wc);
+		goto out;
+	}
 	wc_vblank_window_open(wc, false);
 	if (lut) {
 		writel(0, wc->regs + WC_CMAP_INDEX);
@@ -400,6 +453,67 @@ out:
 	wc_dma_unlock(wc);
 }
 
+/*
+ * dual_head: one head's mode set and display enable, on its own Cougar.
+ * The per-pipe mode set of wildcat_two_pipe.c's E1 (wc_modeset_pipe with that
+ * pipe's routing, one Cougar, the two-pipe core clock), then what
+ * wc_pipe_enable_state() does for one pipe, routed: the hidden planes by fast
+ * clear and the X server's ControlPlanesFill, the colour modes, the overlays
+ * (BAR0 reaches Cougar 0 only; Cougar 1's are not composited over IMAGE32,
+ * measured clean), and the first upload through the engine.  No VRT is armed.
+ */
+static int wc_dual_head_enable(struct wildcat_device *wc, unsigned int head,
+			       struct drm_crtc_state *crtc_state,
+			       struct drm_plane_state *plane_state)
+{
+	const struct drm_display_mode *m = &crtc_state->adjusted_mode;
+	const struct wc_pipe_cfg cfg = {
+		.pipe = head,
+		.n = 1,
+		.main = wc_head_route(head),
+		.load = wc_head_route(head),
+		.slave = 0,
+		.clkgen_c2 = wc->clkgen_c2_dual,
+		.two_pipes = true,
+		.adopt = head == 0,
+	};
+	struct drm_connector *conn = wc_head_connector(wc, head);
+	struct drm_rect full;
+
+	wc_ring_drain_unlocked(wc);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc_modeset_pipe(wc, m, &cfg)) {
+		drm_err(&wc->drm, "head %u: modeset %ux%u failed\n", head,
+			m->hdisplay, m->vdisplay);
+		return -EIO;
+	}
+	if (head) {
+		wc->h1_width = m->hdisplay;
+		wc->h1_height = m->vdisplay;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	if (wc_dual_head_init_planes(wc, head, m->hdisplay, m->vdisplay))
+		drm_warn(&wc->drm, "head %u: plane initialisation did not retire\n",
+			 head);
+	wildcat_load_gamma(wc, head, crtc_state);
+	if (!head) {
+		size_t obytes = (size_t)wc->stride_px * wc->height;
+
+		memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
+		memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
+	}
+	drm_rect_init(&full, 0, 0, m->hdisplay, m->vdisplay);
+	wildcat_flush_rect(wc, head, plane_state, &full);
+	if (head)
+		wc->display_dpms1 = DRM_MODE_DPMS_ON;
+	else
+		wc->display_dpms = DRM_MODE_DPMS_ON;
+	if (to_wc_conn_state(conn->state)->dpms != DRM_MODE_DPMS_ON)
+		wildcat_set_dpms(wc, head, to_wc_conn_state(conn->state)->dpms);
+	return 0;
+}
+
 static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 				struct drm_crtc_state *crtc_state,
 				struct drm_plane_state *plane_state)
@@ -412,6 +526,9 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			"refusing modeset on wedged graphics engine\n");
 		return -EIO;
 	}
+	if (wc->dual_head)
+		return wc_dual_head_enable(wc, wc_pipe_head(wc, pipe),
+					   crtc_state, plane_state);
 	/* The one-pipe mode set on a two-pipe board would program Cougar 0 as
 	 * half of a head it no longer shares (wildcat_two_pipe.c). */
 	if (wc_two_pipe_active(wc)) {
@@ -490,7 +607,7 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 		/* All four CMC slots -> 32bpp IMAGE descriptor (per-pixel
 		 * WID becomes irrelevant), then both overlay buffers -> the
 		 * 0xFF transparency key so the IMAGE plane shows through. */
-		wildcat_load_gamma(wc, crtc_state);
+		wildcat_load_gamma(wc, 0, crtc_state);
 		memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
 		memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
 	} else {
@@ -501,10 +618,10 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 	    wc_dma_recovery_prime(wc))
 		return -EIO;
 	drm_rect_init(&full, 0, 0, wc->width, wc->height);
-	wildcat_flush_rect(wc, plane_state, &full);
+	wildcat_flush_rect(wc, 0, plane_state, &full);
 	wc->display_dpms = DRM_MODE_DPMS_ON;
 	if (to_wc_conn_state(wc->connector.state)->dpms != DRM_MODE_DPMS_ON)
-		wildcat_set_dpms(wc, to_wc_conn_state(wc->connector.state)->dpms);
+		wildcat_set_dpms(wc, 0, to_wc_conn_state(wc->connector.state)->dpms);
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_on(&pipe->crtc);
 	return 0;
@@ -538,7 +655,16 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * The disable callback skips MMIO once the engine is unavailable. */
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_off(&pipe->crtc);
-	if (wc_engine_is_wedged(wc) || wc_two_pipe_active(wc))
+	if (wc_engine_is_wedged(wc))
+		return;
+	if (wc->dual_head) {		/* no VRT, no 3D: blank this head only */
+		wc_ring_drain_unlocked(wc);
+		if (!wc_engine_is_wedged(wc))
+			wildcat_set_dpms(wc, wc_pipe_head(wc, pipe),
+					 DRM_MODE_DPMS_OFF);
+		return;
+	}
+	if (wc_two_pipe_active(wc))
 		return;
 
 	if (READ_ONCE(wc->context3d.msaa_active) &&
@@ -553,7 +679,7 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	if (wc_engine_is_wedged(wc))
 		return;
 
-	wildcat_set_dpms(wc, DRM_MODE_DPMS_OFF);
+	wildcat_set_dpms(wc, 0, DRM_MODE_DPMS_OFF);
 
 	/* Put the console/OBP descriptor set back so whatever scans out next
 	 * (8bpp fbdev module, OBP) sees the overlay again. The overlay bytes
@@ -571,15 +697,17 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_crtc *crtc = &pipe->crtc;
 	struct drm_pending_vblank_event *event = crtc->state->event;
 	struct drm_plane_state *state = pipe->plane.state;
+	unsigned int head = wc_pipe_head(wc, pipe);
+	u32 want = to_wc_conn_state(wc_head_connector(wc, head)->state)->dpms;
 	struct drm_rect rect;
 
 	if (!crtc->state->active)
 		goto event;
 	if (crtc->state->color_mgmt_changed &&
 	    !drm_atomic_crtc_needs_modeset(crtc->state))
-		wildcat_load_gamma(wc, crtc->state);
-	if (wc->display_dpms != to_wc_conn_state(wc->connector.state)->dpms)
-		wildcat_set_dpms(wc, to_wc_conn_state(wc->connector.state)->dpms);
+		wildcat_load_gamma(wc, head, crtc->state);
+	if ((head ? wc->display_dpms1 : wc->display_dpms) != want)
+		wildcat_set_dpms(wc, head, want);
 	/* A cursor-plane commit pulls the (unchanged) primary plane into the
 	 * same atomic state. With no damage clips, drm_atomic_helper_damage_merged
 	 * reports a FULL-frame update, so every mouse move would repaint the whole
@@ -591,7 +719,7 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 	    drm_plane_get_damage_clips_count(state) == 0)
 		goto event;
 	if (drm_atomic_helper_damage_merged(old_state, state, &rect))
-		wildcat_flush_rect(wc, state, &rect);
+		wildcat_flush_rect(wc, head, state, &rect);
 
 event:
 	/* The copy into fixed Wildcat IMAGE memory is complete before this point.
@@ -693,6 +821,35 @@ const struct drm_connector_helper_funcs wildcat_conn_helper_funcs = {
 	.mode_valid = wildcat_conn_mode_valid,
 };
 
+/* dual_head: head 1's connector.  Its EDID comes over the head-1 DDC adapter
+ * (wildcat_i2c.c, nibble 7:4 of 0x31b0); without one, the same DMT fallback. */
+static int wildcat_conn1_get_modes(struct drm_connector *connector)
+{
+	struct wildcat_device *wc = to_wildcat(connector->dev);
+	int count;
+
+	if (wc->have_ddc1) {
+		const struct drm_edid *edid =
+			drm_edid_read_ddc(connector, &wc->i2c_ddc1.adap);
+
+		drm_edid_connector_update(connector, edid);
+		if (edid) {
+			count = drm_edid_connector_add_modes(connector);
+			drm_edid_free(edid);
+			if (count)
+				return count;
+		}
+	}
+	count = drm_add_modes_noedid(connector, 1920, 1200);
+	drm_set_preferred_mode(connector, 1920, 1080);
+	return count;
+}
+
+const struct drm_connector_helper_funcs wildcat_conn1_helper_funcs = {
+	.get_modes  = wildcat_conn1_get_modes,
+	.mode_valid = wildcat_conn_mode_valid,
+};
+
 static void wildcat_conn_destroy_state(struct drm_connector *connector,
 				       struct drm_connector_state *state)
 {
@@ -750,6 +907,31 @@ static int wildcat_conn_get_property(struct drm_connector *connector,
 }
 
 const struct drm_connector_funcs wildcat_conn_funcs = {
+	.fill_modes		= drm_helper_probe_single_connector_modes,
+	.destroy		= drm_connector_cleanup,
+	.reset			= wildcat_conn_reset,
+	.atomic_duplicate_state	= wildcat_conn_duplicate_state,
+	.atomic_destroy_state	= wildcat_conn_destroy_state,
+	.atomic_set_property	= wildcat_conn_set_property,
+	.atomic_get_property	= wildcat_conn_get_property,
+};
+
+/* Head 1 present: 0x31c0 bit 5, proved from WCdoDDC@000189b2 (RHEL3 DDX), and
+ * the bit the connect latch's hot-plug uevent follows. */
+static enum drm_connector_status
+wildcat_conn1_detect(struct drm_connector *connector, bool force)
+{
+	struct wildcat_device *wc = to_wildcat(connector->dev);
+
+	(void)force;
+	if (wc_engine_is_wedged(wc))
+		return connector_status_unknown;
+	return (readl(wc->regs + WC_PY_CLKSRC) & WC_PY_CLKSRC_DISP1) ?
+	       connector_status_connected : connector_status_disconnected;
+}
+
+const struct drm_connector_funcs wildcat_conn1_funcs = {
+	.detect			= wildcat_conn1_detect,
 	.fill_modes		= drm_helper_probe_single_connector_modes,
 	.destroy		= drm_connector_cleanup,
 	.reset			= wildcat_conn_reset,

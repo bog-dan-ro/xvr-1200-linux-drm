@@ -986,6 +986,27 @@ static u32 wc_build_rop_fill(void *buf, int x, int y, int w, int h,
  * multiple image-writes under this size. */
 #define WC_IMGWR_MAX_WORDS	0x17f3c		/* 98108 words ≈ 384 KB */
 
+/*
+ * Dual head: route the image write that follows to one Cougar.  These are the
+ * vendor's per-pipe words, DetermineConfiguration3@0x00118280:
+ * dwSprWord = mask << 8 | 0x54ff0000 | mask and dwSplrWord = 0x5c000000 | mask,
+ * in the PassThrough framing every other packet here uses.  The image-write
+ * packets carry no routing of their own; they follow the last one installed.
+ */
+#define WC_ROUTE_PREFIX_WORDS	7
+static unsigned int wc_route_prefix(u32 *b, u32 cougar_mask)
+{
+	b[0] = cpu_to_le32(WC_CG_PACKET_HEADER(6));
+	b[1] = cpu_to_le32(WC_CG_ENVELOPE_OPEN_TOKEN);
+	b[2] = cpu_to_le32(WC_CG_ENVELOPE_OPEN);
+	b[3] = cpu_to_le32(WC_CG_SET_PIPELINE_ROUTING(0xff0000u |
+						     cougar_mask << 8 | cougar_mask));
+	b[4] = cpu_to_le32(WC_CG_SET_PIPELINE_LOAD_ROUTING(cougar_mask));
+	b[5] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
+	b[6] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
+	return WC_ROUTE_PREFIX_WORDS;
+}
+
 /* Emit ROP=copy + planemask=all + the image-write header for a w*h rect at
  * (x,y). Returns the word index where pixel data begins (== WC_IMGWR_HDR_WORDS);
  * the caller writes w*h LE pixel words then the 2 trailer words. */
@@ -1299,6 +1320,7 @@ static int wc_restore_2d_machine_locked(struct wildcat_device *wc)
  * consumes the shadow into our coherent bounce here, so the source fb may be
  * freed as soon as this returns — only our own slot memory is read by DMA. */
 static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
+				     u32 cougar_mask,
 				     struct drm_plane_state *state,
 				     const struct drm_rect *rect)
 {
@@ -1306,7 +1328,8 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	struct drm_framebuffer *fb = state->fb;
 	int x1 = rect->x1, y1 = rect->y1;
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
-	unsigned int cap_px = (WC_RING_SLOT_BYTES / 4) - WC_IMGWR_OVERHEAD;
+	unsigned int cap_px = (WC_RING_SLOT_BYTES / 4) - WC_IMGWR_OVERHEAD -
+			      (cougar_mask ? WC_ROUTE_PREFIX_WORDS : 0);
 	unsigned int rows_per, ry;
 
 	if (!w || !h)
@@ -1342,7 +1365,8 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 
 		/* 2. build the strip's image-write into the slot bounce (CPU) */
 		b = wc->slot_buf[slot];
-		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
+		i = cougar_mask ? wc_route_prefix(b, cougar_mask) : 0;
+		i += wc_image_write_hdr(b + i, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
 		for (r = 0; r < sr; r++) {
 			const u32 *s = (const u32 *)((const u8 *)
 				shadow->data[0].vaddr +
@@ -1937,6 +1961,7 @@ void wc_ring_drain(struct wildcat_device *wc)
  * single-strip updates but it intermittently STALLS the engine on rapid
  * multi-strip flushes (that is what the ring below fixes). Kept for A/B. */
 static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
+				     u32 cougar_mask,
 				     struct drm_plane_state *state,
 				     const struct drm_rect *rect)
 {
@@ -1947,7 +1972,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	/* One image-write stays under the vendor's per-command cap, as in
 	 * wc_2d_upload(); the bounce alone would allow five times that. */
 	unsigned int cap_px = min_t(unsigned int, WC_IMGWR_MAX_WORDS,
-				    WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
+				    WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD -
+			      (cougar_mask ? WC_ROUTE_PREFIX_WORDS : 0);
 	unsigned int rows_per, ry;
 
 	if (!w || !h || wc_engine_is_wedged(wc) ||
@@ -1979,10 +2005,12 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	for (ry = 0; ry < h; ry += rows_per) {
 		unsigned int sr = min(rows_per, h - ry), r, c;
 		u32 *b = wc->dmabuf;
-		unsigned int i;
+		unsigned int i = 0;
 		int ret;
 
-		i = wc_image_write_hdr(b, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
+		if (cougar_mask)
+			i = wc_route_prefix(b, cougar_mask);
+		i += wc_image_write_hdr(b + i, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
 		for (r = 0; r < sr; r++) {
 			const u32 *s = (const u32 *)((const u8 *)
 				shadow->data[0].vaddr +
@@ -2016,14 +2044,16 @@ out:
 
 /* DMA scanout entry (forward-declared before wildcat_flush_rect): the chained
  * ring (default) or the synchronous per-strip path (dma_ring=0, for A/B). */
-void wc_flush_rect32_dma(struct wildcat_device *wc,
+/* `cougar_mask` 0: no routing of its own (one pipe).  Else the Cougars of one
+ * dual-head pipe, routed by wc_route_prefix() before every strip. */
+void wc_flush_rect32_dma(struct wildcat_device *wc, u32 cougar_mask,
 				struct drm_plane_state *state,
 				const struct drm_rect *rect)
 {
 	if (param_dma_ring && wc->ring_ok)
-		wc_flush_rect32_dma_ring(wc, state, rect);
+		wc_flush_rect32_dma_ring(wc, cougar_mask, state, rect);
 	else
-		wc_flush_rect32_dma_sync(wc, state, rect);
+		wc_flush_rect32_dma_sync(wc, cougar_mask, state, rect);
 }
 
 /* ---- accelerated 2D on the active scanout (DRM_IOCTL_WILDCAT_2D) ----------
