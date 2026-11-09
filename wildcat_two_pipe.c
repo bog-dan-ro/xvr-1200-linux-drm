@@ -30,6 +30,7 @@
  *                               the whole framebuffer, then an engine repaint
  *   echo 6 > wildcat_two_pipe   (after 4) the per-mode fast clear with twice
  *                               the rows, then an engine repaint
+ *   echo 8 > wildcat_two_pipe   as 1, but both pipes at CEA 1280x720@60
  *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
  *
  * Every register value comes from /solaris9/jfb; the two-pipe deltas are
@@ -181,7 +182,18 @@ static int wc_2p_wait_each(struct wildcat_device *wc)
 	return ret;
 }
 
-static int wc_2p_enter(struct wildcat_device *wc)
+/* CEA-861 1280x720@60 (74.25 MHz), a mode every television takes. */
+static const struct drm_display_mode wc_2p_mode_720p = {
+	DRM_MODE("1280x720", DRM_MODE_TYPE_DRIVER, 74250, 1280, 1390, 1430,
+		 1650, 0, 720, 725, 730, 750, 0,
+		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
+};
+
+/* `override` NULL: both pipes at the committed head-0 mode (1920x1080 148.5
+ * MHz required).  Else both pipes at *override; the console framebuffer stays
+ * as committed and its top-left shows. */
+static int wc_2p_enter(struct wildcat_device *wc,
+		       const struct drm_display_mode *override)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev), *fn1;
 	struct drm_crtc *crtc = &wc->pipe.crtc;
@@ -228,7 +240,15 @@ static int wc_2p_enter(struct wildcat_device *wc)
 	/* First light runs both heads on one clock, so the question of which
 	 * video-PLL bank pipe 1 really uses cannot change the result (plan
 	 * section 3 item 3).  The TV's EDID prefers exactly this mode. */
-	if (mode.hdisplay != 1920 || mode.vdisplay != 1080 ||
+	if (override) {
+		drm_mode_copy(&mode, override);
+		drm_mode_set_crtcinfo(&mode, 0);
+		if (wc_mode_check(wc, &mode) != MODE_OK) {
+			drm_err(&wc->drm, "two-pipe: " DRM_MODE_FMT " not admitted\n",
+				DRM_MODE_ARG(&mode));
+			goto unlock_modeset;
+		}
+	} else if (mode.hdisplay != 1920 || mode.vdisplay != 1080 ||
 	    mode.clock != 148500) {
 		drm_err(&wc->drm, "two-pipe: head 0 must be at 1920x1080 148.5 MHz, is " DRM_MODE_FMT "\n",
 			DRM_MODE_ARG(&mode));
@@ -674,7 +694,7 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 		ret = wc_2p_leave(wc);
 		break;
 	case 1:
-		ret = wc_2p_enter(wc);
+		ret = wc_2p_enter(wc, NULL);
 		break;
 	case 2:
 	case 3:
@@ -686,6 +706,9 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 	case 5:
 	case 6:
 		ret = wc_2p_clear_variant(wc, v);
+		break;
+	case 8:
+		ret = wc_2p_enter(wc, &wc_2p_mode_720p);
 		break;
 	default:
 		return -EINVAL;
