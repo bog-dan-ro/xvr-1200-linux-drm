@@ -126,6 +126,8 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 		readl(wc->regs + WC_DMA_CTRL);	/* posted-write flush */
 		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 		readl(wc->regs + WC_DMA_CTRL);
+		wc_dmatrace(wc, WC_DT_RELEASE, wc->ring_held_pos & WC_RING_MASK,
+			    cb_bus, from_vrt, wc->ring_held_fresh, 0);
 	}
 
 	/*
@@ -173,6 +175,87 @@ static bool wc_ring_release_held(struct wildcat_device *wc, bool from_vrt)
 	 * take it back explicitly.
 	 */
 	return true;
+}
+
+/* ---- the pre-wedge DMA event trace (see enum wc_dmatrace_kind) ---------- */
+
+static const char *const wc_dmatrace_names[WC_DT_KINDS] = {
+	[WC_DT_NONE]		= "-",
+	[WC_DT_KICK_IDLE]	= "kick-idle",
+	[WC_DT_LINK]		= "link",
+	[WC_DT_KICK_PRODUCER]	= "kick-producer",
+	[WC_DT_LINK_HELD]	= "link-held",
+	[WC_DT_HOLD]		= "hold",
+	[WC_DT_RELEASE]		= "release",
+	[WC_DT_KICK_REAPER]	= "kick-reaper",
+	[WC_DT_KICK_SYNC]	= "kick-sync",
+	[WC_DT_SELECT]		= "select",
+	[WC_DT_SWAP]		= "swap",
+	[WC_DT_MODESET]		= "modeset",
+	[WC_DT_WEDGE]		= "WEDGE",
+};
+
+/* Oldest first; times relative to the newest entry, in microseconds. */
+static void wc_dmatrace_walk(const struct wc_dmatrace_ev *ev, unsigned int pos,
+			     void (*emit)(void *ctx, const char *line),
+			     void *ctx)
+{
+	unsigned int n = min_t(unsigned int, pos, WC_DMATRACE_LEN);
+	const struct wc_dmatrace_ev *last =
+		&ev[(pos - 1) & (WC_DMATRACE_LEN - 1)];
+	char line[128];
+	unsigned int i;
+
+	if (!pos)
+		return;
+	for (i = pos - n; i != pos; i++) {
+		const struct wc_dmatrace_ev *e = &ev[i & (WC_DMATRACE_LEN - 1)];
+		u8 kind = READ_ONCE(e->kind);
+
+		snprintf(line, sizeof(line),
+			 "%6u %+11lld us %-13s slot %3u head %5u tail %5u  %08x %08x %08x %08x",
+			 i, (long long)div_s64((s64)(e->ns - last->ns), 1000),
+			 kind < WC_DT_KINDS ? wc_dmatrace_names[kind] : "?",
+			 e->slot, e->head, e->tail, e->a, e->b, e->c, e->d);
+		emit(ctx, line);
+	}
+}
+
+static void wc_dmatrace_emit_seq(void *ctx, const char *line)
+{
+	seq_printf(ctx, "%s\n", line);
+}
+
+void wc_dmatrace_show(struct seq_file *m, const struct wc_dmatrace_ev *ev,
+		      unsigned int pos)
+{
+	wc_dmatrace_walk(ev, pos, wc_dmatrace_emit_seq, m);
+}
+
+static void wc_dmatrace_emit_log(void *ctx, const char *line)
+{
+	struct wildcat_device *wc = ctx;
+
+	drm_err(&wc->drm, "dmatrace %s\n", line);
+}
+
+static void wc_dmatrace_dump_worker(struct work_struct *work)
+{
+	struct wildcat_device *wc =
+		container_of(work, struct wildcat_device, dmatrace_dump_work);
+
+	drm_err(&wc->drm,
+		"dmatrace: the last %u DMA events before the wedge (a b c d per enum wc_dmatrace_kind):\n",
+		min_t(unsigned int, wc->dmatrace_wedge_pos, WC_DMATRACE_LEN));
+	wc_dmatrace_walk(wc->dmatrace_wedge, wc->dmatrace_wedge_pos,
+			 wc_dmatrace_emit_log, wc);
+}
+
+void wc_dmatrace_init(struct wildcat_device *wc)
+{
+	atomic_set(&wc->dmatrace_pos, 0);
+	wc->dmatrace_wedge_valid = false;
+	INIT_WORK(&wc->dmatrace_dump_work, wc_dmatrace_dump_worker);
 }
 
 void wc_engine_wedge_finish(struct wildcat_device *wc,
@@ -223,6 +306,18 @@ void wc_engine_wedge_finish(struct wildcat_device *wc,
 		drm_err(&wc->drm,
 			"engine wedged after %s; rejecting new DMA/2D/3D work\n",
 			where);
+		/* The pre-wedge trace, frozen now and printed from a work item:
+		 * this may run in hard interrupt context, and on this board's
+		 * 9600-baud console a hundred lines take seconds. */
+		wc_dmatrace(wc, WC_DT_WEDGE, 0, 0, 0, 0, 0);
+		if (!wc->dmatrace_wedge_valid) {
+			memcpy(wc->dmatrace_wedge, wc->dmatrace,
+			       sizeof(wc->dmatrace_wedge));
+			wc->dmatrace_wedge_pos =
+				(unsigned int)atomic_read(&wc->dmatrace_pos);
+			wc->dmatrace_wedge_valid = true;
+			schedule_work(&wc->dmatrace_dump_work);
+		}
 	}
 
 	/* WAIT and ring-space sleepers must observe the terminal error now. */
@@ -296,6 +391,8 @@ static void wc_ring_reap(struct wildcat_device *wc)
 				readl(wc->regs + WC_DMA_CTRL);
 				writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 				readl(wc->regs + WC_DMA_CTRL);
+				wc_dmatrace(wc, WC_DT_KICK_REAPER, slot, link,
+					    curcb, ctrl, nextcb);
 			}
 		}
 		if (job->type == WC_JOB_GEOMETRY && job->sequence) {
@@ -812,6 +909,7 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 	readl(wc->regs + WC_DMA_CTRL);		/* posted-write flush */
 	writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 	readl(wc->regs + WC_DMA_CTRL);
+	wc_dmatrace(wc, WC_DT_KICK_SYNC, 0, (u32)head_bus, 0, 0, 0);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 
 	/* Prefer IRQ-signalled completion: the interrupt is the hardware's ground
@@ -1124,6 +1222,7 @@ static void wc_ring_append_ctrl_locked(struct wildcat_device *wc, u32 len,
 
 		wc->cbring[prev * WC_CB_WORDS + 7] = cpu_to_le32(cb_bus);
 		wmb();
+		wc_dmatrace(wc, WC_DT_LINK_HELD, slot, cb_bus, type, len, 0);
 	} else if (wc->ring_head == wc->ring_tail) {
 		writel(0, wc->regs + WC_DMA_CURCB);
 		writel(0, wc->regs + WC_DMA_STATUS1);
@@ -1131,6 +1230,7 @@ static void wc_ring_append_ctrl_locked(struct wildcat_device *wc, u32 len,
 		readl(wc->regs + WC_DMA_CTRL);		/* posted-write flush */
 		writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 		readl(wc->regs + WC_DMA_CTRL);
+		wc_dmatrace(wc, WC_DT_KICK_IDLE, slot, cb_bus, type, len, 0);
 	} else {
 		unsigned int prev = (wc->ring_head - 1) & WC_RING_MASK;
 		u32 prev_bus = (u32)wc->cbring_bus + prev * WC_CB_BYTES;
@@ -1152,6 +1252,11 @@ static void wc_ring_append_ctrl_locked(struct wildcat_device *wc, u32 len,
 			readl(wc->regs + WC_DMA_CTRL);
 			writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 			readl(wc->regs + WC_DMA_CTRL);
+			wc_dmatrace(wc, WC_DT_KICK_PRODUCER, slot, cb_bus,
+				    nextcb, curcb, ctrl);
+		} else {
+			wc_dmatrace(wc, WC_DT_LINK, slot, cb_bus, nextcb, curcb,
+				    ctrl);
 		}
 	}
 	wc->ring_head++;
@@ -1206,6 +1311,8 @@ static void wc_ring_append_hold_locked(struct wildcat_device *wc, u32 len,
 	 * the worker triplet holds unflushed and its worker sets it. */
 	wc->ring_held_flushed = flushed;
 	wc->ring_held_at = ktime_get();
+	wc_dmatrace(wc, WC_DT_HOLD, slot, cb_bus, wc->ring_held_fresh, len,
+		    flushed);
 	wc->ring_head++;
 	wc->ring_submitted++;
 }
@@ -4583,6 +4690,8 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
 			wc->context3d.front_programmed = false;
 			wc->context3d.target = wc->context3d.explicit_target;
 			wc->target_switch_queued++;
+			wc_dmatrace(wc, WC_DT_SELECT, 0, 1, 0,
+				    (u32)wc->context3d.target_generation, 2);
 			return 0;
 		}
 		start = ktime_get();
@@ -4620,6 +4729,8 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
 		wc->target_switch_finish_ns[want_explicit] +=
 			ktime_to_ns(ktime_sub(ktime_get(), drained));
 		wc->context3d.explicit_programmed = want_explicit;
+		wc_dmatrace(wc, WC_DT_SELECT, 0, want_explicit, want_front,
+			    (u32)wc->context3d.target_generation, 1);
 	} else if (want_front != wc->context3d.front_programmed) {
 		/*
 		 * The other image of the same display target (ABI 1.112).  Every
@@ -4636,6 +4747,9 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
 			return -EIO;
 		wc->front_image_switches++;
 	}
+	if (want_front != wc->context3d.front_programmed)
+		wc_dmatrace(wc, WC_DT_SELECT, 0, want_explicit, want_front,
+			    (u32)wc->context3d.target_generation, 0);
 	wc->context3d.front_programmed = want_front;
 	wc_3d_reprogram_locked(wc);
 	return 0;
@@ -7749,6 +7863,8 @@ sync_done:
 	wc->context3d.display_image = completed_image;
 	wc->context3d.draw_image = next_image;
 	wc_3d_shared_image1_locked(wc, next_image);
+	wc_dmatrace(wc, WC_DT_SWAP, 0, completed_image, next_image, (u32)seq,
+		    queued_async);
 
 	wc->context3d.drawn_images &= ~BIT(next_image);
 
@@ -10294,6 +10410,7 @@ void wc_dma_init(struct wildcat_device *wc, struct pci_dev *pdev)
 	init_waitqueue_head(&wc->ring_wq);
 	wc_swap_flush_work_init(wc);
 	wc_texcopy_witness_init(wc);
+	wc_dmatrace_init(wc);
 	init_waitqueue_head(&wc->submit_wq);	/* native 3D DMA-consumed fence */
 	atomic_set(&wc->engine_wedged, 0);
 
@@ -10392,6 +10509,8 @@ void wc_dma_shutdown(struct wildcat_device *wc, struct pci_dev *pdev)
 	 * before the ring and the dedicated CBs it touches are torn down. */
 	wc_swap_flush_work_cancel(wc);
 	wc_texcopy_witness_cancel(wc);
+	/* A wedge's trace is evidence: let a pending dump finish, never drop it. */
+	flush_work(&wc->dmatrace_dump_work);
 
 	/* Report the wait time actually spent, not a jiffy-based estimate: past
 	 * the short spin, drains sleep on completion IRQs with an hrtimer

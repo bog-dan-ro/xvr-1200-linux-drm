@@ -8099,6 +8099,25 @@ static void wc_lifecycle_save_tier2(struct wildcat_device *wc,
 		 (unsigned int)ARRAY_SIZE(tier2));
 }
 
+/* The pre-wedge DMA event trace (enum wc_dmatrace_kind).  RAM only, so it is
+ * safe to read after a wedge, when nothing may read the card. */
+static int wildcat_debugfs_dmatrace(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *ent = m->private;
+	struct wildcat_device *wc = to_wildcat(ent->dev);
+
+	seq_printf(m, "live, %u events recorded (index, time before the newest, kind, slot, ring head/tail, a b c d):\n",
+		   (unsigned int)atomic_read(&wc->dmatrace_pos));
+	wc_dmatrace_show(m, wc->dmatrace,
+			 (unsigned int)atomic_read(&wc->dmatrace_pos));
+	if (READ_ONCE(wc->dmatrace_wedge_valid)) {
+		seq_puts(m, "frozen at the wedge:\n");
+		wc_dmatrace_show(m, wc->dmatrace_wedge,
+				 wc->dmatrace_wedge_pos);
+	}
+	return 0;
+}
+
 /* RAM-only status for diagnostics with user BAR mappings. In particular, do
  * not add register reads or queue a recovery from this report. */
 static int wildcat_debugfs_health(struct seq_file *m, void *unused)
@@ -8725,6 +8744,7 @@ static const struct drm_debugfs_info wildcat_debugfs_list[] = {
 	{ "wildcat_thermal_probe", wildcat_debugfs_thermal_probe, 0 },
 	{ "wildcat_recover", wildcat_debugfs_recover, 0 },
 	{ "wildcat_health", wildcat_debugfs_health, 0 },
+	{ "wildcat_dmatrace", wildcat_debugfs_dmatrace, 0 },
 	{ "wildcat_head1_edid", wildcat_debugfs_head1_edid, 0 },
 };
 

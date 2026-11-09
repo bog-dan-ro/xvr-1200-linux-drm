@@ -429,6 +429,43 @@ struct wc_scanout_lease {
 };
 
 /* Hidden IMAGE1 is shared scratch space, not an allocation per window. */
+/*
+ * The pre-wedge DMA event trace (RAM only).  Every start of the DMA engine,
+ * every ring append with the engine registers the producer already reads,
+ * and the transitions the ring-wedge record correlates with (target
+ * switches, swaps, mode sets) go into a 128-entry ring.  It is read through
+ * debugfs wildcat_dmatrace, which touches no register, and a copy taken at
+ * the moment of a wedge is printed from a work item, so it reaches the
+ * journal even when nothing may read the card any more.
+ * findings/phase4_memory_dma/ring_wedge_nextcb_equals_curcb_2026-09-19.md.
+ */
+enum wc_dmatrace_kind {
+	WC_DT_NONE = 0,
+	WC_DT_KICK_IDLE,	/* append to an idle ring: NEXTCB := a, GO; b type, c bytes */
+	WC_DT_LINK,		/* append behind a busy chain: a CB, b NEXTCB, c CURCB, d ctrl */
+	WC_DT_KICK_PRODUCER,	/* ... the engine had parked: NEXTCB := a, GO */
+	WC_DT_LINK_HELD,	/* append behind a held swap FILL: a CB */
+	WC_DT_HOLD,		/* swap FILL appended as a held boundary: a CB, b fresh */
+	WC_DT_RELEASE,		/* held FILL started: a CB, b from VRT, c fresh */
+	WC_DT_KICK_REAPER,	/* parked-chain restart: NEXTCB := a; b CURCB, c ctrl */
+	WC_DT_KICK_SYNC,	/* synchronous chain: NEXTCB := a, GO */
+	WC_DT_SELECT,		/* programmed destination: a explicit, b front, c gen */
+	WC_DT_SWAP,		/* a displayed image, b next drawn image, c seq */
+	WC_DT_MODESET,		/* target re-plan: a width, b height */
+	WC_DT_WEDGE,		/* the wedge itself */
+	WC_DT_KINDS
+};
+
+struct wc_dmatrace_ev {
+	u64 ns;			/* ktime_get_ns() */
+	u32 a, b, c, d;
+	u16 head, tail;		/* ring_head / ring_tail, low 16 bits */
+	u8 kind, slot;
+	u16 pad;
+};
+
+#define WC_DMATRACE_LEN	128	/* a power of two */
+
 struct wildcat_file {
 	bool hidden_draw;	/* protected by dma_mutex */
 	/* ABI 1.112 TARGET_DISPLAY_IMAGE FRONT: while this file is the exclusive
@@ -877,6 +914,14 @@ struct wildcat_device {
 	u32 ring_restart_addr;		/* the last value written to NEXTCB */
 	u32 ring_restart_slot;		/* the ring slot it was kicked for */
 	ktime_t ring_restart_at;	/* when, so the drain can say "N ms ago" */
+	/* The pre-wedge trace (wc_dmatrace()): the live ring, and the copy taken
+	 * when the engine wedged, printed by dmatrace_dump_work. */
+	struct wc_dmatrace_ev dmatrace[WC_DMATRACE_LEN];
+	atomic_t dmatrace_pos;
+	struct wc_dmatrace_ev dmatrace_wedge[WC_DMATRACE_LEN];
+	unsigned int dmatrace_wedge_pos;
+	bool dmatrace_wedge_valid;
+	struct work_struct dmatrace_dump_work;
 	u32 ring_full_waits, ring_timeouts;
 	u32 tex_ring_uploads;		/* uploads that went through the ring */
 	/* DRAW rejections by site, for debugfs: the per-entry validator, the
@@ -1018,6 +1063,25 @@ struct wildcat_device {
 };
 
 #define to_wildcat(dev) container_of(dev, struct wildcat_device, drm)
+
+/* Record one pre-wedge trace event.  Lock-free: concurrent recorders take
+ * distinct entries, and a reader may see one torn entry. */
+static inline void wc_dmatrace(struct wildcat_device *wc, u8 kind, u8 slot,
+			       u32 a, u32 b, u32 c, u32 d)
+{
+	unsigned int i = (unsigned int)atomic_inc_return(&wc->dmatrace_pos) - 1;
+	struct wc_dmatrace_ev *e = &wc->dmatrace[i & (WC_DMATRACE_LEN - 1)];
+
+	e->ns = ktime_get_ns();
+	e->a = a;
+	e->b = b;
+	e->c = c;
+	e->d = d;
+	e->head = (u16)wc->ring_head;
+	e->tail = (u16)wc->ring_tail;
+	e->slot = slot;
+	WRITE_ONCE(e->kind, kind);
+}
 
 static inline bool wc_engine_is_wedged(struct wildcat_device *wc)
 {
@@ -1251,6 +1315,9 @@ static inline u32 wc_head_route(unsigned int head)
 
 /* ---- wildcat_dma.c ------------------------------------------------------ */
 void wc_engine_wedge(struct wildcat_device *wc, const char *where);
+void wc_dmatrace_init(struct wildcat_device *wc);
+void wc_dmatrace_show(struct seq_file *m, const struct wc_dmatrace_ev *ev,
+		      unsigned int pos);
 void wc_engine_wedge_finish(struct wildcat_device *wc, const char *where,
 			    bool newly_wedged);
 int wc_dma_submit_sync(struct wildcat_device *wc, dma_addr_t bus,

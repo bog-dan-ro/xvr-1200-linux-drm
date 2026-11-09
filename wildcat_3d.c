@@ -202,6 +202,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 		wc->context3d.double_buffered ? 1 : 0;
 	/* Both images were re-laid out: neither holds an undisplayed frame. */
 	wc->context3d.drawn_images = 0;
+	wc_dmatrace(wc, WC_DT_MODESET, 0, wc->width, wc->height,
+		    wc->context3d.double_buffered, keep_bound);
 	/* An incompatible object survives logically but loses its binding. */
 	if (!keep_bound)
 		wc->bound_render_target = NULL;
