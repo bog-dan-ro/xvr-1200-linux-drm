@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	110	/* ABI 1.110: edge-flagged unfilled polygons
+#define DRM_WILDCAT_ABI_MINOR	111	/* ABI 1.111: a target bind keeps the
+					 * display buffering of the exclusive
+					 * owner and of a hidden-image holder
+					 * (FEATURE2_KEEP_BUFFERING).
+					 * 1.110: edge-flagged unfilled polygons
 					 * (FEATURE2_POLYGON_EDGE).
 					 * 1.109: native line strips and loops
 					 * (FEATURE2_LINE_STRIP_LOOP).
@@ -1010,6 +1014,19 @@
  * client honour glEdgeFlag and split a polygon longer than one packet.
  */
 #define DRM_WILDCAT_FEATURE2_POLYGON_EDGE		(1ULL << 22)
+/*
+ * ABI 1.111: DRM_IOCTL_WILDCAT_TARGET never changes the display buffering of
+ * the file that holds it.  The exclusive double-buffer owner and a
+ * hidden-image (DOUBLE_BUFFER HIDDEN) holder may bind an OFFSCREEN target
+ * without first giving up their buffering, and the DISPLAY bind that ends the
+ * excursion returns them to the image they were drawing into: the displayed
+ * image, the drawn image and the record of which image was drawn since the
+ * last swap all survive.  Unbinding one's own offscreen target never resets
+ * the buffering of anybody.  A swap presents an image only when something
+ * was drawn into that image since it became the drawn one.
+ * docs/12-buffers-and-presentation.md section 12.3.8.
+ */
+#define DRM_WILDCAT_FEATURE2_KEEP_BUFFERING		(1ULL << 23)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

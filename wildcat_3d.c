@@ -173,6 +173,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.target_owner_render_node =
 		keep_bound && bound->owner->minor &&
 		bound->owner->minor->type == DRM_MINOR_RENDER;
+	wc->context3d.target_owner_coexists =
+		wc->context3d.target_owner_render_node;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
 	wc->context3d.execute_table_function = 0;
@@ -197,6 +199,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.display_image = 0;
 	wc->context3d.draw_image =
 		wc->context3d.double_buffered ? 1 : 0;
+	/* Both images were re-laid out: neither holds an undisplayed frame. */
+	wc->context3d.drawn_images = 0;
 	/* An incompatible object survives logically but loses its binding. */
 	if (!keep_bound)
 		wc->bound_render_target = NULL;

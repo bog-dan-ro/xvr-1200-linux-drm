@@ -717,7 +717,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET |
 					   DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN |
 					   DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP |
-					   DRM_WILDCAT_FEATURE2_POLYGON_EDGE;
+					   DRM_WILDCAT_FEATURE2_POLYGON_EDGE |
+					   DRM_WILDCAT_FEATURE2_KEEP_BUFFERING;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -7449,6 +7450,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 				wc_3d_trace_target_locked(wc, file, "postclose-drop", target_ret);
 				wc->context3d.target_owner = NULL;
 				wc->context3d.target_owner_render_node = false;
+				wc->context3d.target_owner_coexists = false;
 				/* The shared descriptor, which is the display
 				 * target only when that is what unbound files
 				 * draw into; no boundary is possible here. */
@@ -7615,6 +7617,7 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "double_buffered   %u\n", wc->context3d.double_buffered);
 	seq_printf(m, "display_image     %u\n", wc->context3d.display_image);
 	seq_printf(m, "draw_image        %u\n", wc->context3d.draw_image);
+	seq_printf(m, "drawn_images      %#x\n", wc->context3d.drawn_images);
 	seq_printf(m, "double_buf_owner  %s\n",
 		   wc->context3d.double_buffer_owner ? "held" : "none");
 	seq_printf(m, "hidden_draw_files %u\n",
@@ -7649,6 +7652,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_skipped_undrawn);
 	seq_printf(m, "swap_after_expl   %u (switched back from an explicit target)\n",
 		   wc->swap_after_explicit);
+	seq_printf(m, "target_keep_buf   %u (binds that kept the display buffering)\n",
+		   wc->target_keep_buffering);
 	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
 	seq_printf(m,
 		   "swap_stream_wait  %u swaps: finish %llu us avg, %llu us max; beam in blank %u, first eighth %u, mid-frame %u (last vpos %d)\n",

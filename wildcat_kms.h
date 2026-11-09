@@ -476,6 +476,15 @@ struct wc_3d_context {
 	 * from the display one; a primary-node owner still does. */
 	bool target_owner_render_node;
 	/*
+	 * The binding is a per-file selection that other files draw beside:
+	 * a render node's, or an ABI 1.111 bind that kept the display
+	 * buffering of the exclusive owner or a hidden-image holder.  Every
+	 * other file keeps drawing into the shared target, which the bind
+	 * left as it was.  False only for the legacy primary-node bind, which
+	 * replaced the device's buffering and so holds the sole binding.
+	 */
+	bool target_owner_coexists;
+	/*
 	 * Hardware fast clear (docs/10-fragment-pipeline.md section 10.17).  An
 	 * armed tag means the colour (and optionally
 	 * depth) of the whole target exists ONLY as control-plane tags -- nothing
@@ -501,9 +510,13 @@ struct wc_3d_context {
 	/* Quotability: a run only counts if these say the path was taken. */
 	u64 fastclear_armed_count;
 	u64 fastclear_retired_count;
-	/* Set by DRAW and CLEAR, cleared by SWAP: a swap with this false has no
-	 * new frame to present, so it keeps showing the current one. */
-	bool drawn_since_swap;
+	/* Bit n: IMAGEn was drawn into (DRAW, CLEAR, a present copy, a lease
+	 * frame) since it last became the drawn image.  A swap whose drawn
+	 * image has no bit has no new frame to present, so it keeps showing the
+	 * current one.  Per image, and untouched by a target bind (ABI 1.111):
+	 * an excursion into an explicit target draws into neither image, and a
+	 * single-buffered draw into IMAGE0 is not a frame in IMAGE1. */
+	u8 drawn_images;
 	u8 display_image;
 	u8 draw_image;
 	u64 target_generation;
@@ -784,6 +797,8 @@ struct wildcat_device {
 	u32 swap_vblank_hits, swap_vblank_misses;
 	/* Swaps short-circuited because nothing was drawn into the back buffer. */
 	u32 swap_skipped_undrawn;
+	/* ABI 1.111 binds and unbinds that kept the display buffering. */
+	u32 target_keep_buffering;
 	/* Swaps that found another file's explicit target programmed and had to
 	 * switch back to the shared display target before the display FILL. */
 	u32 swap_after_explicit;

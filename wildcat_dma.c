@@ -4271,6 +4271,16 @@ static int wc_scanout_lease_draw_allowed_locked(struct wildcat_device *wc,
 	return 0;
 }
 
+/*
+ * The physical IMAGE the programmed display descriptor writes: colour-mode
+ * bit 24 (docs/12-buffers-and-presentation.md section 12.3.3).  Meaningful
+ * only while no explicit target is programmed.  Caller holds dma_mutex.
+ */
+static unsigned int wc_3d_programmed_image_locked(const struct wildcat_device *wc)
+{
+	return (wc->context3d.target.color_mode & WC3D_COLOR_MODE_IMAGE1) ? 1 : 0;
+}
+
 void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 			     struct drm_file *file)
 {
@@ -4295,7 +4305,7 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 					   lease->target->attached_obj);
 			lease->state = WC_SCANOUT_FRAME_DRAWING;
 		}
-		wc->context3d.drawn_since_swap = true;
+		wc->context3d.drawn_images |= BIT(wc->context3d.draw_image & 1);
 		return;
 	}
 	/* Once a retired object is reused for an explicit frame, its old display
@@ -4308,7 +4318,8 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 		lease->retired_target = (struct wc3d_target) { 0 };
 	}
 	if (!wc->context3d.explicit_programmed)
-		wc->context3d.drawn_since_swap = true;
+		wc->context3d.drawn_images |=
+			BIT(wc_3d_programmed_image_locked(wc));
 }
 
 int wc_3d_fastclear_retire_locked(struct wildcat_device *wc)
@@ -4403,10 +4414,11 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 		 * pbuffer reservation, disjoint from both display images.  A
 		 * render-node owner can never select the display target
 		 * (the arm above), so its binding does not bar the presenting
-		 * file from it; a primary-node owner holds the sole binding the
-		 * way it always has.
+		 * file from it.  Nor does an ABI 1.111 keep-bind, which left
+		 * the shared target and its buffering as they were; only a
+		 * legacy primary-node bind holds the sole binding.
 		 */
-		if (!wc->context3d.target_owner_render_node)
+		if (!wc->context3d.target_owner_coexists)
 			return false;
 	}
 	if (wc->context3d.double_buffer_owner)
@@ -4952,7 +4964,7 @@ int wc_3d_accum(struct wildcat_device *wc, struct drm_file *file,
 	 * bound it may alter either its colour or accumulation half.
 	 */
 	if (wc->context3d.target_owner && wc->context3d.target_owner != file &&
-	    !wc->context3d.target_owner_render_node) {
+	    !wc->context3d.target_owner_coexists) {
 		ret = -EBUSY;
 		goto failed;
 	}
@@ -6093,7 +6105,18 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	wc_engine_lock(wc);
-	ret = wc_3d_select_target_locked(wc, file);
+	/*
+	 * A hidden-image window's snapshot is its band in the hidden image, even
+	 * while the same file has an offscreen target bound (ABI 1.111 lets it
+	 * keep its lease across that excursion).  Only a render-target object's
+	 * owner snapshots its explicit target.
+	 */
+	if (wc_3d_hidden_draw_has(wc, file) &&
+	    (!wc->bound_render_target ||
+	     wc->bound_render_target->owner != file))
+		ret = wc_3d_select_shared_locked(wc);
+	else
+		ret = wc_3d_select_target_locked(wc, file);
 	if (ret)
 		goto out;
 	source = &wc->context3d.target;
@@ -6275,7 +6298,7 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 	}
 	if (!ret) {
 		finished = ktime_get();
-		wc->context3d.drawn_since_swap = true;
+		wc->context3d.drawn_images |= BIT(wc->context3d.draw_image & 1);
 		wc->present_copy_count++;
 		wc->present_copy_lock_ns += ktime_to_ns(ktime_sub(locked, entry));
 		wc->present_copy_select_ns += ktime_to_ns(ktime_sub(selected, locked));
@@ -6396,7 +6419,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 	lease->state = WC_SCANOUT_FRAME_IDLE;
 	lease->presented_image = wc->context3d.display_image;
 	wc_scanout_obj_replace(&lease->presented_obj, obj);
-	wc->context3d.drawn_since_swap = false;
+	wc->context3d.drawn_images &= ~BIT(wc->context3d.draw_image & 1);
 	wc->context3d.target_generation++;
 	lease->acquired++;
 	ret = 0;
@@ -7262,9 +7285,20 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 	 *
 	 * Presenting the same image again is both cheaper and closer to what the
 	 * application meant: no new frame, no change on screen.
+	 *
+	 * Per image (ABI 1.111): only a draw into the image this swap would
+	 * present counts.  A target bind does not clear it, so a hidden-image
+	 * frame that ended with an FBO excursion still presents at the
+	 * handover swap that makes its file the exclusive owner.
 	 */
-	if (!wc->context3d.drawn_since_swap) {
+	if (!(wc->context3d.drawn_images & BIT(wc->context3d.draw_image))) {
 		wc->swap_skipped_undrawn++;
+		drm_dbg(&wc->drm,
+			"SWAP skipped: nothing drawn into IMAGE%u (drawn %#x), IMAGE%u stays displayed\n",
+			wc->context3d.draw_image, wc->context3d.drawn_images,
+			wc->context3d.display_image);
+		completed_image = wc->context3d.display_image;
+		next_image = wc->context3d.draw_image;
 		ret = 0;
 		goto publish;
 	}
@@ -7637,7 +7671,7 @@ sync_done:
 	wc->context3d.draw_image = next_image;
 	wc_3d_shared_image1_locked(wc, next_image);
 
-	wc->context3d.drawn_since_swap = false;
+	wc->context3d.drawn_images &= ~BIT(next_image);
 
 	/*
 	 * A swap_queue swap does NOT publish: its sequence publishes from
@@ -7886,6 +7920,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	struct wc3d_target target;
 	unsigned long irq_flags;
 	u64 generation, seq;
+	bool keep;
 	int ret;
 
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
@@ -7899,12 +7934,32 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	mutex_lock(&wc->dma_mutex);
 	wc_3d_trace_target_locked(wc, file,
 				  offscreen ? "bind-enter" : "unbind-enter", 0);
+	/*
+	 * ABI 1.111: a bind that must not change the display buffering.  The
+	 * file that holds it -- the exclusive owner, or a hidden-image holder --
+	 * keeps it across an excursion into its own explicit target, and the
+	 * file that ends its own excursion never resets anybody's.  Selecting
+	 * an explicit target is a per-file choice (section 12.2.6), so nothing
+	 * about the display images has to change for it.
+	 *
+	 * Before, the bind reset the device to single buffering and cleared
+	 * the drawn-since-swap record, so Mesa gave its buffering up first: the
+	 * exclusive owner's release put IMAGE0 on the display mid-frame (on
+	 * alternate frames that was the half-drawn back), the return drew into
+	 * the image holding the previous front, and a handover swap after the
+	 * excursion was skipped as "nothing drawn".  See
+	 * docs/12-buffers-and-presentation.md section 12.3.8.
+	 */
+	keep = !render_node &&
+	       (wc->context3d.double_buffer_owner == file ||
+		wc_3d_hidden_draw_has(wc, file) ||
+		(!offscreen && wc->context3d.target_owner == file));
 	/* Target and IMAGE selection are device-global.  A competing file must
 	 * not reset an owner's target during the claim-to-enable interval, and
 	 * no file may reset a hidden lease's IMAGE1 routing.  Check before
 	 * retiring its tag;
 	 * see docs/12-buffers-and-presentation.md section 12.10.5. */
-	if (!render_node &&
+	if (!render_node && !keep &&
 	    ((wc->context3d.double_buffer_owner &&
 	      wc->context3d.double_buffer_owner != file) ||
 	     wc->context3d.hidden_draw_count)) {
@@ -7937,6 +7992,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		}
 		wc->context3d.target_owner = NULL;
 		wc->context3d.target_owner_render_node = false;
+		wc->context3d.target_owner_coexists = false;
 		ret = wc_3d_select_target_locked(wc, file);
 		if (ret)
 			goto out;
@@ -7976,7 +8032,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	if (offscreen) {
 		u64 reservation_end;
 
-		if (!render_node && wc->context3d.double_buffered) {
+		if (!render_node && !keep && wc->context3d.double_buffered) {
 			ret = -EBUSY;
 			goto out;
 		}
@@ -8023,6 +8079,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		wc->context3d.explicit_target = target;
 		wc->context3d.target_owner = file;
 		wc->context3d.target_owner_render_node = true;
+		wc->context3d.target_owner_coexists = true;
 		generation = ++wc->context3d.target_generation;
 		drm_dbg(&wc->drm,
 			"3D target gen %llu: render node bound offscreen %ux%u, BAR0 +%08x, per-Cougar +%08x, PB %08x\n",
@@ -8051,6 +8108,44 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		wake_up_all(&wc->submit_wq);
 	}
 
+	/*
+	 * Accumulation addresses are derived from the target.  The owning Mesa
+	 * context invalidates its mirror on the corresponding framebuffer bind.
+	 */
+	wc->context3d.accum_owner = NULL;
+	wc->context3d.accum_cookie = 0;
+	if (keep) {
+		/*
+		 * The boundary above finished the outgoing destination.  The
+		 * shared descriptor still carries the IMAGE1 routing of the
+		 * drawn image, so the return draws where the file drew before;
+		 * double_buffered, display_image, draw_image and drawn_images
+		 * are the display's and stay as they are.
+		 */
+		if (offscreen) {
+			wc->context3d.explicit_target = target;
+			wc->context3d.target_owner = file;
+		} else if (wc->context3d.target_owner == file) {
+			wc->context3d.target_owner = NULL;
+		}
+		wc->context3d.target_owner_render_node = false;
+		wc->context3d.target_owner_coexists = offscreen;
+		wc->context3d.explicit_programmed = offscreen;
+		wc->context3d.target = offscreen ? target :
+					wc->context3d.shared_target;
+		wc->target_keep_buffering++;
+		generation = ++wc->context3d.target_generation;
+		drm_dbg(&wc->drm,
+			"3D target gen %llu: bound %s %ux%u keeping %s buffering (display IMAGE%u, draw IMAGE%u, drawn %#x)\n",
+			(unsigned long long)generation,
+			offscreen ? "offscreen" : "display",
+			wc->context3d.target.width, wc->context3d.target.height,
+			wc->context3d.double_buffered ? "double" : "single",
+			wc->context3d.display_image, wc->context3d.draw_image,
+			wc->context3d.drawn_images);
+		ret = 0;
+		goto out;
+	}
 	wc->context3d.target = target;
 	if (offscreen) {
 		wc->context3d.explicit_target = target;
@@ -8061,16 +8156,10 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	}
 	wc->context3d.target_owner = offscreen ? file : NULL;
 	wc->context3d.target_owner_render_node = false;
-	/*
-	 * Accumulation addresses are derived from the target.  The owning Mesa
-	 * context invalidates its mirror on the corresponding framebuffer bind.
-	 */
-	wc->context3d.accum_owner = NULL;
-	wc->context3d.accum_cookie = 0;
+	wc->context3d.target_owner_coexists = false;
 	wc->context3d.double_buffered = false;
 	wc->context3d.display_image = 0;
 	wc->context3d.draw_image = 0;
-	wc->context3d.drawn_since_swap = false;
 	generation = ++wc->context3d.target_generation;
 	drm_dbg(&wc->drm,
 		 "3D target gen %llu: bound %s %ux%u, BAR0 +%08x, per-Cougar +%08x, PB %08x\n",
@@ -9594,7 +9683,7 @@ retry_lease:
 	    (!drm_is_current_master(file) ||
 	     wc->context3d.double_buffer_owner || wc->context3d.msaa_active ||
 	     (wc->context3d.target_owner &&
-	      !wc->context3d.target_owner_render_node)) :
+	      !wc->context3d.target_owner_coexists)) :
 	    !wc_3d_display_write_allowed_locked(wc, file)) {
 		ret = -EBUSY;
 		goto out;
