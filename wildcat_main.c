@@ -7756,9 +7756,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->thermal_irqs, wc->thermal_irq_spurious,
 		   wc->thermal_irq_rearms,
 		   wc->thermal_irq_pending ? "yes" : "no");
-	seq_printf(m, "connect_leaf      %u acknowledged (%u by the poll), %u hot-plug uevents, last low byte %02x, group storm latch %u\n",
+	seq_printf(m, "connect_leaf      %u acknowledged (%u by the poll), %u hot-plug uevents (%u head-0 status changes), last low byte %02x, group storm latch %u\n",
 		   wc->connect_acks, wc->connect_polled, wc->connect_uevents,
-		   wc->connect_status, wc->thermal_irq_stormed);
+		   wc->connect_head0_changes, wc->connect_status,
+		   wc->thermal_irq_stormed);
 	seq_printf(m, "vblank_irq        %s\n",
 		   wc->vblank_irq_enabled ? "armed" : "disarmed");
 	seq_printf(m, "wait_count        %u (sleeps %u)\n",

@@ -906,7 +906,26 @@ static int wildcat_conn_get_property(struct drm_connector *connector,
 	return 0;
 }
 
+/*
+ * Head 0 present: 0x31c0 bit 3.  WCdoDDC@000189b2 (RHEL3 DDX) selects mask 8
+ * for monitor 0 and 0x20 for monitor 1 and skips EDID when the bit is clear,
+ * as Solaris read_edid does (docs/04-display-and-modeset.md section 4.8.6).
+ * A disconnected head also skips get_modes, so its DDC is no longer read.
+ */
+static enum drm_connector_status
+wildcat_conn_detect(struct drm_connector *connector, bool force)
+{
+	struct wildcat_device *wc = to_wildcat(connector->dev);
+
+	(void)force;
+	if (wc_engine_is_wedged(wc))
+		return connector_status_unknown;
+	return (readl(wc->regs + WC_PY_CLKSRC) & WC_PY_CLKSRC_DISP0) ?
+	       connector_status_connected : connector_status_disconnected;
+}
+
 const struct drm_connector_funcs wildcat_conn_funcs = {
+	.detect			= wildcat_conn_detect,
 	.fill_modes		= drm_helper_probe_single_connector_modes,
 	.destroy		= drm_connector_cleanup,
 	.reset			= wildcat_conn_reset,

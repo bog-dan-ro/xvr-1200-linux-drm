@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "wildcat_kms.h"
+#include <drm/drm_probe_helper.h>
 #include <drm/drm_sysfs.h>
+
+/* How long a connect latch must stay quiet before its hot-plug event: the
+ * contact bounces, and a monitor's DDC answers some time after the plug. */
+#define WC_CONNECT_SETTLE_MS	1000
 
 /* The vendor stores a bare 2-bit value here, so every I2C edge zeroes the rest
  * of the register.  bus->sticky carries the bits that must survive a
@@ -478,7 +483,10 @@ static bool wc_connect_ack_locked(struct wildcat_device *wc)
 	writel(v, wc->regs + WC_PY_CLKSRC);
 	readl(wc->regs + WC_PY_CLKSRC);		/* posted-write flush, as the vendor */
 	wc->connect_acks++;
-	schedule_work(&wc->connect_work);
+	/* Every further latch of a bouncing contact pushes the event out again,
+	 * so one event follows the last edge (wc_connect_uevent_work). */
+	mod_delayed_work(system_wq, &wc->connect_work,
+			 msecs_to_jiffies(WC_CONNECT_SETTLE_MS));
 	return true;
 }
 
@@ -486,23 +494,45 @@ static bool wc_connect_ack_locked(struct wildcat_device *wc)
  * A connect or disconnect on either head: tell userspace, as any DRM driver
  * does on a hot-plug, so a compositor or X re-probes the outputs.
  *
- * The uevent alone (drm_sysfs_hotplug_event), not drm_kms_helper_hotplug_event:
- * the latter also hands the event to the fbdev client, which with no master
- * re-probes and commits a mode set on head 0 -- and a TV on head 1 drops its
- * hot-plug line whenever it goes to standby, which on this undriven head is
- * every time it is switched on.  The connector status is left as it is (no
- * .detect: head 0 always reports connected, and head 1 has no connector), so
- * a re-probe sees the same outputs; what changes is that it is asked.
+ * Usually the uevent alone (drm_sysfs_hotplug_event), not
+ * drm_kms_helper_hotplug_event: the latter also hands the event to the fbdev
+ * client, which with no master re-probes and commits a mode set on head 0 --
+ * and a TV on head 1 drops its hot-plug line whenever it goes to standby,
+ * which on this undriven head is every time it is switched on.
+ *
+ * Head 0 has a .detect (0x31c0 bit 3).  When the present bit disagrees with
+ * what head 0's connector last probed, its status changed, and then the full event goes out, so the console follows a monitor
+ * plugged into or pulled out of head 0.  A head-1 flap never changes head 0,
+ * so it stays a bare uevent.  connector.status is read unlocked: a stale value
+ * costs one extra or one missing fbdev re-probe, and the uevent goes out
+ * either way.
+ *
+ * Debounced by WC_CONNECT_SETTLE_MS after the last latch.  Measured on head 0:
+ * pulling the cable latched 10 times within a second, and a re-probe run as
+ * the cable went back in read no EDID (the 23-mode fallback list) where one a
+ * little later read all 256 bytes (28 modes).
  */
 static void wc_connect_uevent_work(struct work_struct *work)
 {
-	struct wildcat_device *wc = container_of(work, struct wildcat_device,
+	struct wildcat_device *wc = container_of(to_delayed_work(work),
+						 struct wildcat_device,
 						 connect_work);
+	bool probed = READ_ONCE(wc->connector.status) ==
+		      connector_status_connected;
+	bool present;
 	int idx;
 
 	if (!drm_dev_enter(&wc->drm, &idx))
 		return;
-	drm_sysfs_hotplug_event(&wc->drm);
+	/* Live, as .detect reads it: the bit may settle after the latch. */
+	present = !wc_engine_is_wedged(wc) &&
+		  (readl(wc->regs + WC_PY_CLKSRC) & WC_PY_CLKSRC_DISP0);
+	if (present != probed) {
+		drm_kms_helper_hotplug_event(&wc->drm);
+		wc->connect_head0_changes++;
+	} else {
+		drm_sysfs_hotplug_event(&wc->drm);
+	}
 	wc->connect_uevents++;
 	drm_dev_exit(idx);
 }
@@ -760,7 +790,7 @@ void wc_thermal_monitor_start(struct wildcat_device *wc)
 	INIT_WORK(&wc->thermal_irq_work, wc_thermal_irq_worker);
 	/* Both acknowledgement sites (the group handler and the telemetry pass)
 	 * run only between this start and the stop below. */
-	INIT_WORK(&wc->connect_work, wc_connect_uevent_work);
+	INIT_DELAYED_WORK(&wc->connect_work, wc_connect_uevent_work);
 	WRITE_ONCE(wc->thermal_monitor_active, true);
 
 	/* Interrupt delivery needs an IRQ we actually own.  Fall back to the
@@ -791,7 +821,7 @@ void wc_thermal_monitor_stop(struct wildcat_device *wc, bool hardware_ok)
 	cancel_delayed_work_sync(&wc->thermal_work);
 	wc_thermal_irq_disarm(wc, hardware_ok);
 	cancel_work_sync(&wc->thermal_irq_work);
-	cancel_work_sync(&wc->connect_work);
+	cancel_delayed_work_sync(&wc->connect_work);
 }
 
 /*

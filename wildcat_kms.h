@@ -611,8 +611,10 @@ struct wildcat_device {
 	u8 connect_status;		/* 0x31c0 low byte at the last look */
 	/* Each acknowledgement schedules one HOTPLUG=1 uevent, sent from process
 	 * context (the group handler runs in hardirq); a burst coalesces. */
-	struct work_struct connect_work;
+	struct delayed_work connect_work;	/* debounced: WC_CONNECT_SETTLE_MS */
 	u32 connect_uevents;		/* uevents connect_work has sent */
+	u32 connect_head0_changes;	/* of them, full hot-plug events: head 0's
+					 * present bit changed */
 	u32 thermal_irq_spurious_run;	/* ... consecutively, right now */
 	u32 thermal_irq_rearms;
 	/* Set when the group has asserted WC_THERMAL_IRQ_SPURIOUS_MAX times in a
