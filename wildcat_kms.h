@@ -431,6 +431,10 @@ struct wc_scanout_lease {
 /* Hidden IMAGE1 is shared scratch space, not an allocation per window. */
 struct wildcat_file {
 	bool hidden_draw;	/* protected by dma_mutex */
+	/* ABI 1.112 TARGET_DISPLAY_IMAGE FRONT: while this file is the exclusive
+	 * double-buffer owner its display draws go to the displayed image
+	 * (GL_FRONT).  Protected by dma_mutex. */
+	bool draw_front;
 	bool x11_client;
 	bool x11_granted;
 	u32 x11_cookie;
@@ -484,6 +488,9 @@ struct wc_3d_context {
 	 * replaced the device's buffering and so holds the sole binding.
 	 */
 	bool target_owner_coexists;
+	/* The programmed display descriptor routes to the displayed image (a
+	 * TARGET_DISPLAY_IMAGE FRONT owner's): never with an explicit one. */
+	bool front_programmed;
 	/*
 	 * Hardware fast clear (docs/10-fragment-pipeline.md section 10.17).  An
 	 * armed tag means the colour (and optionally
@@ -799,6 +806,9 @@ struct wildcat_device {
 	u32 swap_skipped_undrawn;
 	/* ABI 1.111 binds and unbinds that kept the display buffering. */
 	u32 target_keep_buffering;
+	/* ABI 1.112 switches of the programmed display image between the
+	 * drawn image and the displayed one. */
+	u32 front_image_switches;
 	/* Swaps that found another file's explicit target programmed and had to
 	 * switch back to the shared display target before the display FILL. */
 	u32 swap_after_explicit;
@@ -1299,8 +1309,8 @@ int wc_3d_force_msaa_off(struct wildcat_device *wc);
 int wc_3d_set_double_buffer(struct wildcat_device *wc, bool enable);
 bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 			   const struct drm_file *file);
-const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
-						  struct drm_file *file);
+struct wc3d_target wc_3d_target_for_locked(struct wildcat_device *wc,
+					   struct drm_file *file);
 u32 wc_gem_render_target_cookie(struct drm_gem_object *obj);
 void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie);
 struct wc_tex_alloc *wc_gem_snapshot(struct drm_gem_object *obj);

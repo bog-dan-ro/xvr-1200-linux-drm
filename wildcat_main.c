@@ -718,7 +718,8 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 					   DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN |
 					   DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP |
 					   DRM_WILDCAT_FEATURE2_POLYGON_EDGE |
-					   DRM_WILDCAT_FEATURE2_KEEP_BUFFERING;
+					   DRM_WILDCAT_FEATURE2_KEEP_BUFFERING |
+					   DRM_WILDCAT_FEATURE2_FRONT_IMAGE;
 		if (size == sizeof(*info) && READ_ONCE(param_tex_formats))
 			info->features2 |= DRM_WILDCAT_FEATURE2_TEXEL_FORMATS;
 		if (size == sizeof(*info) && READ_ONCE(param_texenv_combine))
@@ -4434,7 +4435,7 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	/* The caller's own destination, not whichever is programmed right now:
 	 * another file may hold the engine between here and wc_3d_submit(),
 	 * which re-selects under the same generation. */
-	target = *wc_3d_target_for_locked(wc, file);
+	target = wc_3d_target_for_locked(wc, file);
 	if (a->flags & DRM_WILDCAT_SUBMIT_X11_FRONT)
 		target = wc->context3d.display_target;
 	target_generation = wc->context3d.target_generation;
@@ -5952,8 +5953,27 @@ static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 	bool offscreen;
 	int ret;
 
-	if (a->size != sizeof(*a) || a->flags || a->reserved[0] ||
+	if (a->size != sizeof(*a) || a->reserved[0] ||
 	    a->reserved[1] || a->reserved[2])
+		return -EINVAL;
+	if (a->op == DRM_WILDCAT_TARGET_DISPLAY_IMAGE) {
+		struct wildcat_file *priv = file->driver_priv;
+
+		/*
+		 * ABI 1.112: GL_FRONT or GL_BACK for the exclusive owner's
+		 * display draws.  Only recorded: the file's next operation
+		 * selects it (wc_3d_select_target_locked), and it applies only
+		 * while this file owns exclusive double buffering.
+		 */
+		if ((a->flags & ~DRM_WILDCAT_TARGET_FRONT) || a->width ||
+		    a->height)
+			return -EINVAL;
+		mutex_lock(&wc->dma_mutex);
+		priv->draw_front = a->flags & DRM_WILDCAT_TARGET_FRONT;
+		wc_dma_unlock(wc);
+		return 0;
+	}
+	if (a->flags)
 		return -EINVAL;
 	switch (a->op) {
 	case DRM_WILDCAT_TARGET_DISPLAY:
@@ -6733,7 +6753,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
 	bool stencil = a->flags & DRM_WILDCAT_READBACK_STENCIL;
 	bool front = a->flags & DRM_WILDCAT_READBACK_FRONT;
-	u32 stride, row_bytes, y, base;
+	bool back = a->flags & DRM_WILDCAT_READBACK_BACK;
+	u32 stride, row_bytes, y, base, image;
 	bool engine;
 	u32 *row;
 	int ret = 0;
@@ -6741,10 +6762,12 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	if (a->size != sizeof(*a) ||
 	    (a->flags & ~(DRM_WILDCAT_READBACK_DEPTH |
 			  DRM_WILDCAT_READBACK_STENCIL |
-			  DRM_WILDCAT_READBACK_FRONT)) || a->pad0)
+			  DRM_WILDCAT_READBACK_FRONT |
+			  DRM_WILDCAT_READBACK_BACK)) || a->pad0)
 		return -EINVAL;
 	/* Two buffers, two reads.  The render command selects exactly one. */
-	if ((depth && stencil) || (front && (depth || stencil)))
+	if ((depth && stencil) || (front && back) ||
+	    ((front || back) && (depth || stencil)))
 		return -EINVAL;
 	if (!a->width || !a->height)
 		return -EINVAL;
@@ -6782,9 +6805,10 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EOPNOTSUPP;
 	}
 	/* A front image has meaning only for the fullscreen double-buffer
-	 * owner.  The selector is relative to its current draw image, so a
+	 * owner, and so (ABI 1.112) does naming the back while its draws go to
+	 * the front.  The selector is relative to the programmed image, so a
 	 * competing file cannot name that other image. */
-	if (front && (wc->context3d.target.explicit_base ||
+	if ((front || back) && (wc->context3d.target.explicit_base ||
 		      (!drm_is_current_master(file) &&
 		       (!wc->context3d.double_buffered ||
 			wc->context3d.double_buffer_owner != file)))) {
@@ -6812,10 +6836,18 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	engine = !depth && !stencil && READ_ONCE(param_readback_engine) &&
 		 a->width <= WC_READBACK_MAX_WIDTH;
-	if (front && !engine) {
+	if ((front || back) && !engine) {
 		wc_dma_unlock(wc);
 		return -EOPNOTSUPP;
 	}
+	/* The image a read names: FRONT the displayed one, BACK the drawn one
+	 * (absolute since ABI 1.112, when draws can go to either), otherwise
+	 * whichever the programmed descriptor draws into. */
+	image = (wc->context3d.target.color_mode & WC3D_COLOR_MODE_IMAGE1) ? 1 : 0;
+	if (front && wc->context3d.double_buffered)
+		image = wc->context3d.display_image & 1;
+	else if (back && wc->context3d.double_buffered)
+		image = wc->context3d.draw_image & 1;
 	/* Only colour has a CPU-aperture fallback. ZS always uses the engine
 	 * read path and has already passed its owner/diagnostic gate. */
 	if (wc->context3d.target.explicit_base && !depth && !stencil && !engine) {
@@ -6861,9 +6893,9 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 */
 	if (engine) {
 		ret = wc_color_readback_locked(wc, a->x, a->y, a->width,
-				       a->height, row, front &&
-				       wc->context3d.display_image !=
-				       wc->context3d.draw_image);
+				       a->height, row, image !=
+				       ((wc->context3d.target.color_mode &
+					 WC3D_COLOR_MODE_IMAGE1) ? 1u : 0u));
 		if (ret)
 			goto out;
 		for (y = 0; y < a->height; y++) {
@@ -6887,8 +6919,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * a frame that was on the glass.  Single-buffered, draw_image is 0 and this
 	 * is exactly the old behaviour.
 	 */
-	base = (wc->context3d.double_buffered && wc->context3d.draw_image) ?
-		wc->img1 : wc->img0;
+	base = (wc->context3d.double_buffered && image) ? wc->img1 : wc->img0;
 	for (y = 0; y < a->height; y++) {
 		size_t row_off = base +
 				 (size_t)(a->y + y) * wc->stride_px * 4;
@@ -7455,6 +7486,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 				 * target only when that is what unbound files
 				 * draw into; no boundary is possible here. */
 				wc->context3d.explicit_programmed = false;
+				wc->context3d.front_programmed = false;
 				wc->context3d.target =
 					wc->context3d.shared_target;
 				wc->context3d.target_generation++;
@@ -7654,6 +7686,9 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->swap_after_explicit);
 	seq_printf(m, "target_keep_buf   %u (binds that kept the display buffering)\n",
 		   wc->target_keep_buffering);
+	seq_printf(m, "front_switches    %u (display image switches, GL_FRONT %s)\n",
+		   wc->front_image_switches,
+		   wc->context3d.front_programmed ? "programmed" : "not programmed");
 	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
 	seq_printf(m,
 		   "swap_stream_wait  %u swaps: finish %llu us avg, %llu us max; beam in blank %u, first eighth %u, mid-frame %u (last vpos %d)\n",

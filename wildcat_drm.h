@@ -9,7 +9,12 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	111	/* ABI 1.111: a target bind keeps the
+#define DRM_WILDCAT_ABI_MINOR	112	/* ABI 1.112: the exclusive owner may
+					 * draw into, and read back, the
+					 * displayed image -- GL_FRONT --
+					 * (TARGET_DISPLAY_IMAGE, READBACK_BACK,
+					 * FEATURE2_FRONT_IMAGE).
+					 * 1.111: a target bind keeps the
 					 * display buffering of the exclusive
 					 * owner and of a hidden-image holder
 					 * (FEATURE2_KEEP_BUFFERING).
@@ -1028,6 +1033,14 @@
  */
 #define DRM_WILDCAT_FEATURE2_KEEP_BUFFERING		(1ULL << 23)
 /*
+ * ABI 1.112: DRM_WILDCAT_TARGET_DISPLAY_IMAGE and DRM_WILDCAT_READBACK_BACK.
+ * The exclusive double-buffer owner's two window buffers are the two IMAGEs:
+ * GL_BACK is the drawn image and GL_FRONT the displayed one, so a front draw
+ * shows at once and a front read returns what is on the glass.
+ * docs/12-buffers-and-presentation.md section 12.3.9.
+ */
+#define DRM_WILDCAT_FEATURE2_FRONT_IMAGE		(1ULL << 24)
+/*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *
  * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
@@ -1972,17 +1985,30 @@ struct drm_wildcat_wait {
  * crosses this interface: OFFSCREEN chooses width/height, the kernel derives
  * pitch and the proved non-zero DRAW/READ base from its reserved VRAM range.
  *
- * Target selection is file-owned and globally exclusive.  Closing the owner
- * or binding DISPLAY restores the live single-buffer display target.  A client
- * must disable double buffering before selecting OFFSCREEN.
+ * Target selection is file-owned.  Closing the owner or binding DISPLAY
+ * returns it to the display target.  Before ABI 1.111 a client had to disable
+ * double buffering before selecting OFFSCREEN, and the bind reset the display
+ * to single buffering; since then the exclusive owner and a hidden-image
+ * holder keep their buffering across the excursion (FEATURE2_KEEP_BUFFERING).
+ *
+ * ABI 1.112 DISPLAY_IMAGE (width, height 0): which display image this file's
+ * draws, clears, copies and plain readbacks go to while it is the exclusive
+ * double-buffer owner -- the displayed one with DRM_WILDCAT_TARGET_FRONT
+ * (GL_FRONT), otherwise the drawn one (GL_BACK, the default).  It changes no
+ * binding and no buffering, and it is applied by the file's next operation.
+ * Any other file draws into the drawn image whatever it asked: a single
+ * buffered display has one image, and a hidden-image window's front is X's.
  */
 #define DRM_WILDCAT_TARGET_DISPLAY	0
 #define DRM_WILDCAT_TARGET_OFFSCREEN	1
+#define DRM_WILDCAT_TARGET_DISPLAY_IMAGE	2
+
+#define DRM_WILDCAT_TARGET_FRONT	(1u << 0)	/* DISPLAY_IMAGE */
 
 struct drm_wildcat_target {
 	__u32 size;		/* = sizeof(struct drm_wildcat_target) */
 	__u32 op;		/* DRM_WILDCAT_TARGET_* */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* DISPLAY_IMAGE: 0 or TARGET_FRONT; else 0 */
 	__u32 width;		/* OFFSCREEN: 1..current display width; DISPLAY: 0 */
 	__u32 height;		/* OFFSCREEN: 1..current display height; DISPLAY: 0 */
 	__u32 reserved[3];	/* must be 0 */
@@ -2343,7 +2369,15 @@ struct drm_wildcat_fb_transfer {
  */
 #define DRM_WILDCAT_READBACK_DEPTH	(1u << 0)
 #define DRM_WILDCAT_READBACK_STENCIL	(1u << 1)
+/*
+ * FRONT reads the displayed image and (ABI 1.112) BACK the drawn image,
+ * whichever image the file's draws are routed to: colour only, for the
+ * fullscreen double-buffer owner.  Before ABI 1.112 FRONT meant "the image
+ * the draws do not go to", which was the same thing while draws could only
+ * go to the drawn image.
+ */
 #define DRM_WILDCAT_READBACK_FRONT	(1u << 2) /* colour, fullscreen owner only */
+#define DRM_WILDCAT_READBACK_BACK	(1u << 3) /* colour, fullscreen owner only */
 
 struct drm_wildcat_readback {
 	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */

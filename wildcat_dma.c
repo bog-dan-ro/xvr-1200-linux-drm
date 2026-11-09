@@ -4439,6 +4439,59 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
  *
  * Caller holds dma_mutex.
  */
+/*
+ * The shared display descriptor routed to the DISPLAYED image instead of the
+ * drawn one: GL_FRONT of the exclusive double-buffer owner (ABI 1.112).  The
+ * IMAGE1 bit is the only difference -- colour-mode bit 24 selects the image a
+ * draw, a clear and a read frame address (section 12.3.3).
+ *
+ * Caller holds dma_mutex.
+ */
+static struct wc3d_target wc_3d_front_target_locked(const struct wildcat_device *wc)
+{
+	struct wc3d_target target = wc->context3d.shared_target;
+
+	target.color_mode &= ~WC3D_COLOR_MODE_IMAGE1;
+	target.clear_mode &= ~WC3D_COLOR_MODE_IMAGE1;
+	if (wc->context3d.display_image) {
+		target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
+		target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
+	}
+	return target;
+}
+
+/* Refresh the programmed copy of whichever descriptor is selected. */
+static void wc_3d_reprogram_locked(struct wildcat_device *wc)
+{
+	if (wc->context3d.explicit_programmed)
+		wc->context3d.target = wc->context3d.explicit_target;
+	else if (wc->context3d.front_programmed)
+		wc->context3d.target = wc_3d_front_target_locked(wc);
+	else
+		wc->context3d.target = wc->context3d.shared_target;
+}
+
+/*
+ * Does `file` draw into the displayed image (ABI 1.112)?  Only the exclusive
+ * owner of a double-buffered display with two distinct images, outside MSAA
+ * (whose resolver writes the drawn image) and outside a scanout lease.
+ *
+ * Caller holds dma_mutex.
+ */
+static bool wc_3d_draws_front_locked(const struct wildcat_device *wc,
+				     const struct drm_file *file)
+{
+	const struct wildcat_file *priv = file ? file->driver_priv : NULL;
+
+	return priv && priv->draw_front &&
+	       wc->context3d.double_buffer_owner == file &&
+	       wc->context3d.double_buffered && !wc->context3d.msaa_active &&
+	       wc->context3d.display_image <= 1 &&
+	       wc->context3d.draw_image <= 1 &&
+	       wc->context3d.display_image != wc->context3d.draw_image &&
+	       !(wc->scanout_lease.active && wc->scanout_lease.producer == file);
+}
+
 static void wc_3d_shared_image1_locked(struct wildcat_device *wc, bool image1)
 {
 	wc->context3d.shared_target.color_mode &= ~WC3D_COLOR_MODE_IMAGE1;
@@ -4447,8 +4500,7 @@ static void wc_3d_shared_image1_locked(struct wildcat_device *wc, bool image1)
 		wc->context3d.shared_target.color_mode |= WC3D_COLOR_MODE_IMAGE1;
 		wc->context3d.shared_target.clear_mode |= WC3D_COLOR_MODE_IMAGE1;
 	}
-	if (!wc->context3d.explicit_programmed)
-		wc->context3d.target = wc->context3d.shared_target;
+	wc_3d_reprogram_locked(wc);
 }
 
 /*
@@ -4458,14 +4510,16 @@ static void wc_3d_shared_image1_locked(struct wildcat_device *wc, bool image1)
  *
  * Caller holds dma_mutex.
  */
-const struct wc3d_target *wc_3d_target_for_locked(struct wildcat_device *wc,
-						  struct drm_file *file)
+struct wc3d_target wc_3d_target_for_locked(struct wildcat_device *wc,
+					   struct drm_file *file)
 {
 	if (wc->scanout_lease.active && wc->scanout_lease.producer == file)
-		return &wc->context3d.shared_target;
+		return wc->context3d.shared_target;
 	if (wc->context3d.target_owner && wc->context3d.target_owner == file)
-		return &wc->context3d.explicit_target;
-	return &wc->context3d.shared_target;
+		return wc->context3d.explicit_target;
+	if (wc_3d_draws_front_locked(wc, file))
+		return wc_3d_front_target_locked(wc);
+	return wc->context3d.shared_target;
 }
 
 /* Caller holds dma_mutex. */
@@ -4513,16 +4567,20 @@ static bool wc_3d_can_select_behind_swap_locked(struct wildcat_device *wc)
  * reaches the builders. See docs/12-buffers-and-presentation.md section 12.2.6.
  * Caller holds dma_mutex.
  */
-static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit)
+static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
+				 bool want_front)
 {
 	unsigned long irq_flags;
 	ktime_t start, drained;
 	u64 seq;
 	int ret;
 
+	if (want_explicit)
+		want_front = false;
 	if (want_explicit != wc->context3d.explicit_programmed) {
 		if (want_explicit && wc_3d_can_select_behind_swap_locked(wc)) {
 			wc->context3d.explicit_programmed = true;
+			wc->context3d.front_programmed = false;
 			wc->context3d.target = wc->context3d.explicit_target;
 			wc->target_switch_queued++;
 			return 0;
@@ -4562,20 +4620,38 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit)
 		wc->target_switch_finish_ns[want_explicit] +=
 			ktime_to_ns(ktime_sub(ktime_get(), drained));
 		wc->context3d.explicit_programmed = want_explicit;
+	} else if (want_front != wc->context3d.front_programmed) {
+		/*
+		 * The other image of the same display target (ABI 1.112).  Every
+		 * DRAW, CLEAR and read frame carries its own colour mode, and the
+		 * ring keeps them in order, so nothing has to drain -- a swap
+		 * re-routes the next draw the same way.  Only an armed fast-clear
+		 * tag names the outgoing image's planes and is materialized
+		 * there first.
+		 */
+		wc_3d_fastclear_retire_locked(wc);
+		if (READ_ONCE(wc->dma_stopping))
+			return -ENODEV;
+		if (wc_engine_is_wedged(wc))
+			return -EIO;
+		wc->front_image_switches++;
 	}
-	wc->context3d.target = want_explicit ? wc->context3d.explicit_target :
-					       wc->context3d.shared_target;
+	wc->context3d.front_programmed = want_front;
+	wc_3d_reprogram_locked(wc);
 	return 0;
 }
 
 int wc_3d_select_target_locked(struct wildcat_device *wc,
 			       struct drm_file *file)
 {
-	return __wc_3d_select_locked(wc,
-		wc->context3d.target_owner &&
-		wc->context3d.target_owner == file &&
-		(!wc->scanout_lease.active ||
-		 wc->scanout_lease.producer != file));
+	bool want_explicit = wc->context3d.target_owner &&
+			     wc->context3d.target_owner == file &&
+			     (!wc->scanout_lease.active ||
+			      wc->scanout_lease.producer != file);
+
+	return __wc_3d_select_locked(wc, want_explicit,
+				     !want_explicit &&
+				     wc_3d_draws_front_locked(wc, file));
 }
 
 /*
@@ -4590,7 +4666,7 @@ int wc_3d_select_target_locked(struct wildcat_device *wc,
  */
 int wc_3d_select_shared_locked(struct wildcat_device *wc)
 {
-	return __wc_3d_select_locked(wc, false);
+	return __wc_3d_select_locked(wc, false, false);
 }
 
 int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
@@ -8131,6 +8207,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		wc->context3d.target_owner_render_node = false;
 		wc->context3d.target_owner_coexists = offscreen;
 		wc->context3d.explicit_programmed = offscreen;
+		wc->context3d.front_programmed = false;
 		wc->context3d.target = offscreen ? target :
 					wc->context3d.shared_target;
 		wc->target_keep_buffering++;
@@ -8147,6 +8224,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	wc->context3d.target = target;
+	wc->context3d.front_programmed = false;
 	if (offscreen) {
 		wc->context3d.explicit_target = target;
 		wc->context3d.explicit_programmed = true;

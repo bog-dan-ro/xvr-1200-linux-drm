@@ -168,6 +168,7 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.shared_target = target;
 	wc->context3d.explicit_target = keep_bound ? rebound : target;
 	wc->context3d.explicit_programmed = false;
+	wc->context3d.front_programmed = false;
 	wc->context3d.target = target;
 	wc->context3d.target_owner = keep_bound ? bound->owner : NULL;
 	wc->context3d.target_owner_render_node =
