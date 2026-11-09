@@ -30,6 +30,9 @@
  *                               the whole framebuffer, then an engine repaint
  *   echo 6 > wildcat_two_pipe   (after 4) the per-mode fast clear with twice
  *                               the rows, then an engine repaint
+ *   echo 7 > wildcat_two_pipe   (after 4) the X server's ControlPlanesFill of
+ *                               planes 0x0f and 0x10 over the screen, repaint
+ *   echo 11 > wildcat_two_pipe  as 7, inside its colour mode 0x2200040d
  *   echo 8 > wildcat_two_pipe   as 1, but both pipes at CEA 1280x720@60
  *   echo 9 > wildcat_two_pipe   as 1, but both pipes at CEA 1920x1080@30
  *   echo 10 > wildcat_two_pipe  as 1, but both pipes at DMT 1280x1024@60
@@ -574,6 +577,65 @@ static void wc_2p_fast_clear(struct wildcat_device *wc, u32 w, u32 rows,
 	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
 }
 
+/*
+ * The Solaris X server never uses that fast clear.  ifbClearScreen@0001911c
+ * (/solaris9/ddxSUNWjfb.so.1_32) initialises a screen with ControlPlanesFill
+ * (Cougar opcode 0x13: enable mask 23:16, data 15:8, then origin and extent)
+ * of planes 0x0f and 0x10 with data 0 over the WHOLE screen rectangle in
+ * pixels -- 0x130f0000 / 0x13100000 at 000192b8 / 000192c4 -- with its context
+ * colour mode at 0x2200040d, then three RectangleFills.  No pitch, no tile
+ * arithmetic, so nothing for a one-Cougar pipe to get wrong.  Framing as
+ * wc3d_build_fastclear_quiesce(); `plsctrl` additionally brackets the fills
+ * with the X server's colour mode and restores the normal 0x02000104.
+ */
+static void wc_2p_control_planes_fill(struct wildcat_device *wc, bool plsctrl)
+{
+	void __iomem *reg = wc->regs + WC_JFB_ENGINE;
+	u32 extent = (u32)wc->height << 16 | wc->width;
+
+	/* body words: framing 4 + two fills x 3 + closing 2 = 12, +4 bracket */
+	writel(WC_CG_PACKET_HEADER(plsctrl ? 16 : 12), reg);
+	writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_ROUTING_BROADCAST, reg); writel(WC_CG_LOAD_ROUTING_ALL, reg);
+	if (plsctrl) {
+		writel(WC_CG_LOAD(0x64, CG_PLSCTRL), reg); writel(0x2200040d, reg);
+	}
+	writel(WC_CG_CONTROL_PLANES_FILL | 0x000f0000, reg); writel(0, reg); writel(extent, reg);
+	writel(WC_CG_CONTROL_PLANES_FILL | 0x00100000, reg); writel(0, reg); writel(extent, reg);
+	if (plsctrl) {
+		writel(WC_CG_LOAD(0x64, CG_PLSCTRL), reg); writel(0x02000104, reg);
+	}
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
+}
+
+static int wc_2p_planes_variant(struct wildcat_device *wc, bool plsctrl)
+{
+	int ret;
+
+	drm_modeset_lock_all(&wc->drm);
+	ret = -EINVAL;
+	if (!READ_ONCE(wc->two_pipe) || wc_engine_is_wedged(wc) ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_PASSTHROUGH)
+		goto unlock_modeset;
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_2p_wait_each(wc);
+	if (!ret) {
+		drm_info(&wc->drm, "two-pipe: ControlPlanesFill 0x0f/0x10 data 0 over %ux%u%s\n",
+			 wc->width, wc->height, plsctrl ? ", colour mode 0x2200040d" : "");
+		wc_2p_control_planes_fill(wc, plsctrl);
+		ret = wc_2p_wait_each(wc);
+	}
+	wc_dma_unlock(wc);
+unlock_modeset:
+	drm_modeset_unlock_all(&wc->drm);
+	if (!ret)
+		wildcat_restore_scanout(wc);	/* engine repaint */
+	return ret;
+}
+
 static int wc_2p_clear_variant(struct wildcat_device *wc, unsigned int v)
 {
 	u32 fifow = wc->width <= 1024 ? 0x400 : wc->width <= 2048 ? 0x800 : 0x1000;
@@ -723,6 +785,10 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 	case 5:
 	case 6:
 		ret = wc_2p_clear_variant(wc, v);
+		break;
+	case 7:
+	case 11:
+		ret = wc_2p_planes_variant(wc, v == 11);
 		break;
 	case 8:
 		ret = wc_2p_enter(wc, &wc_2p_mode_720p);
