@@ -4940,8 +4940,11 @@ retry_lease:
 	 * long is ~140 ms of synchronous output INSIDE the ioctl.  See the SWAP
 	 * line in wc_3d_swap() for the measurement. */
 	drm_dbg(&wc->drm,
-		"CLEAR seq %llu: buffers %#x draw IMAGE%u colour %08x mask %08x depth %08x stencil %04x alpha %u%s\n",
-		(unsigned long long)seq, buffers, wc->context3d.draw_image,
+		"CLEAR seq %llu: buffers %#x %s IMAGE%u colour %08x mask %08x depth %08x stencil %04x alpha %u%s\n",
+		(unsigned long long)seq, buffers,
+		wc->context3d.explicit_programmed ? "explicit target, mode" :
+		wc->context3d.front_programmed ? "front" : "draw",
+		wc_3d_programmed_image_locked(wc),
 		clear_color, color_write_mask, clear_depth, stencil_word,
 		alpha_buffer, first_use ? " (context bootstrap)" : "");
 	ret = 0;
