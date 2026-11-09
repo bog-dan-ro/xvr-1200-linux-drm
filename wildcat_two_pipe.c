@@ -26,6 +26,10 @@
  *                               machine state (pipeline routing to both
  *                               Cougars) and a console repaint, which now
  *                               takes the DMA image-write path
+ *   echo 5 > wildcat_two_pipe   (after 4) RHEL3's first-call fast clear of
+ *                               the whole framebuffer, then an engine repaint
+ *   echo 6 > wildcat_two_pipe   (after 4) the per-mode fast clear with twice
+ *                               the rows, then an engine repaint
  *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
  *
  * Every register value comes from /solaris9/jfb; the two-pipe deltas are
@@ -504,6 +508,73 @@ unlock_modeset:
 	return ret;
 }
 
+/*
+ * Both heads show stray pixels in their lower half after the two-pipe start,
+ * and neither a CPU nor an engine repaint removes them, so a hidden plane is
+ * involved.  The fast clear is the one writer of those planes, and the driver
+ * only ever ran it for two Cougars on one head.  RHEL3's WCClearFrameBuffer
+ * @0x1bab3 (findings/phase5_display/phase5_truecolor_re.md) has two branches
+ * the port did not take: a first-call clear of the WHOLE framebuffer,
+ * W = 0x2000 / (n * 64) and rows = linearFramebufferSize >> 16, and a
+ * dual-vertical one that doubles the rows.  Same packet as wc_fast_clear(),
+ * explicit pitch and extent.  The caller waits for idle before and after.
+ */
+static void wc_2p_fast_clear(struct wildcat_device *wc, u32 w, u32 rows,
+			     u32 extent_w)
+{
+	void __iomem *reg = wc->regs + WC_JFB_ENGINE;
+
+	writel(WC_CG_PACKET_HEADER(17), reg); writel(WC_CG_ENVELOPE_OPEN_TOKEN, reg); writel(WC_CG_ENVELOPE_OPEN, reg);
+	writel(WC_CG_SET_PIPELINE_ROUTING(0xff0303u), reg); writel(WC_CG_LOAD_ROUTING_ALL, reg);
+	writel(WC_CG_LOAD(0x61, CG_DEPTH) | WC_CG_LOAD(0x61, CG_PCI_FG_COLOR), reg);
+	writel(0, reg); writel(0, reg);
+	writel(WC_CG_LOAD_RANGE(0x64, CG_PLSCTRL, CG_ACCUMBUFBASE), reg);
+	writel(0x00000098, reg);	/* CG_PLSCTRL: fast-clear mode */
+	writel(w << 16, reg);		/* CG_ACCUMBUFBASE: tile pitch */
+	writel(0x11000000, reg); writel(0, reg);
+	writel(rows << 16 | extent_w, reg);
+	writel(WC_CG_LOAD(0x64, CG_PLSCTRL), reg); writel(0x02000104, reg);
+	writel(WC_CG_ENVELOPE_CLOSE, reg); writel(WC_CG_ENVELOPE_CLOSE_TOKEN, reg);
+}
+
+static int wc_2p_clear_variant(struct wildcat_device *wc, unsigned int v)
+{
+	u32 fifow = wc->width <= 1024 ? 0x400 : wc->width <= 2048 ? 0x800 : 0x1000;
+	u32 w, rows, extent_w;
+	int ret;
+
+	if (v == 5) {		/* the whole framebuffer, n = 1 */
+		w = 0x2000 / 64;
+		rows = (u32)(pci_resource_len(to_pci_dev(wc->drm.dev), 0) >> 16);
+	} else {		/* per mode, n = 1, twice the rows */
+		w = (fifow + 0x1f) >> 5;
+		rows = wc->height * 2;
+	}
+	extent_w = w * 64;
+	drm_modeset_lock_all(&wc->drm);
+	ret = -EINVAL;
+	if (!READ_ONCE(wc->two_pipe) || wc_engine_is_wedged(wc) ||
+	    wc->ucode_mode != DRM_WILDCAT_UCODE_PASSTHROUGH || rows > 0xffff)
+		goto unlock_modeset;
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_2p_wait_each(wc);
+	if (!ret) {
+		drm_info(&wc->drm, "two-pipe: fast clear variant %u: pitch %u tiles, extent %08x\n",
+			 v, w, rows << 16 | extent_w);
+		wc_2p_fast_clear(wc, w, rows, extent_w);
+		ret = wc_2p_wait_each(wc);
+	}
+	wc_dma_unlock(wc);
+unlock_modeset:
+	drm_modeset_unlock_all(&wc->drm);
+	if (!ret)
+		wildcat_restore_scanout(wc);	/* engine repaint */
+	return ret;
+}
+
 /* One Cougar's display registers and MISR, under its own route.  Only offsets
  * with a prior successful read on this board, all guarded. */
 static int wc_2p_show_cougar(struct seq_file *m, struct wildcat_device *wc,
@@ -611,6 +682,10 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 		break;
 	case 4:
 		ret = wc_2p_engine(wc);
+		break;
+	case 5:
+	case 6:
+		ret = wc_2p_clear_variant(wc, v);
 		break;
 	default:
 		return -EINVAL;
