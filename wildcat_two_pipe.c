@@ -31,6 +31,7 @@
  *   echo 6 > wildcat_two_pipe   (after 4) the per-mode fast clear with twice
  *                               the rows, then an engine repaint
  *   echo 8 > wildcat_two_pipe   as 1, but both pipes at CEA 1280x720@60
+ *   echo 9 > wildcat_two_pipe   as 1, but both pipes at CEA 1920x1080@30
  *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
  *
  * Every register value comes from /solaris9/jfb; the two-pipe deltas are
@@ -186,6 +187,14 @@ static int wc_2p_wait_each(struct wildcat_device *wc)
 static const struct drm_display_mode wc_2p_mode_720p = {
 	DRM_MODE("1280x720", DRM_MODE_TYPE_DRIVER, 74250, 1280, 1390, 1430,
 		 1650, 0, 720, 725, 730, 750, 0,
+		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
+};
+
+/* CEA-861 VIC 34, 1920x1080@30 (74.25 MHz): 1080p60's geometry and blanking at
+ * half the pixel rate. */
+static const struct drm_display_mode wc_2p_mode_1080p30 = {
+	DRM_MODE("1920x1080", DRM_MODE_TYPE_DRIVER, 74250, 1920, 2008, 2052,
+		 2200, 0, 1080, 1084, 1089, 1125, 0,
 		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
 };
 
@@ -709,6 +718,9 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 		break;
 	case 8:
 		ret = wc_2p_enter(wc, &wc_2p_mode_720p);
+		break;
+	case 9:
+		ret = wc_2p_enter(wc, &wc_2p_mode_1080p30);
 		break;
 	default:
 		return -EINVAL;
