@@ -34,6 +34,8 @@
 #                 the engine against the draw module
 #   4h X up    -> glwcflat twice: GL_FLAT by default, then every arm on the
 #                 Cougar flat bit (WILDCAT_HW_FLAT=2)
+#   4i X up    -> run_glwcexclusive.sh: the exclusive window's FBO excursions,
+#                 GL_FRONT/GL_BACK, and a BAR0 grab of the displayed IMAGE
 #   5. X up    -> glwcscene                    the same scene through GL
 #   6. X up    -> q3vogons.sh <tag>            Quake III
 #   7. X up    -> q2baseline.sh <tag>          yquake2, unless Q2=0
@@ -1386,6 +1388,21 @@ for mode in double late single windowed windowed-late; do
 	fi
 	tail -4 "$log"
 done
+
+# The exclusive fullscreen window's two buffers: an FBO excursion at both
+# swap parities keeps the back in its IMAGE (ABI 1.111), GL_FRONT is the
+# displayed IMAGE (ABI 1.112), and a BAR0 grab of the displayed IMAGE shows
+# the front alone.  No window manager may run here: a reparented window is
+# never granted exclusive presentation.
+echo
+echo "### glwcexclusive (X up, exclusive front/back and FBO excursions)"
+log=/tmp/gate_glwcexclusive_$TAG.log
+if ! /root/wildcat/probe/run_glwcexclusive.sh "$TAG" >"$log" 2>&1; then
+	echo "### GATE FAILED: glwcexclusive -- see $log"
+	tail -25 "$log"
+	exit 1
+fi
+tail -4 "$log"
 
 if [ "${SCENE:-1}" = "1" ]; then
 	echo
