@@ -32,6 +32,7 @@
  *                               the rows, then an engine repaint
  *   echo 8 > wildcat_two_pipe   as 1, but both pipes at CEA 1280x720@60
  *   echo 9 > wildcat_two_pipe   as 1, but both pipes at CEA 1920x1080@30
+ *   echo 10 > wildcat_two_pipe  as 1, but both pipes at DMT 1280x1024@60
  *   cat wildcat_two_pipe        state, and per-Cougar registers + MISR
  *
  * Every register value comes from /solaris9/jfb; the two-pipe deltas are
@@ -195,6 +196,13 @@ static const struct drm_display_mode wc_2p_mode_720p = {
 static const struct drm_display_mode wc_2p_mode_1080p30 = {
 	DRM_MODE("1920x1080", DRM_MODE_TYPE_DRIVER, 74250, 1920, 2008, 2052,
 		 2200, 0, 1080, 1084, 1089, 1125, 0,
+		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
+};
+
+/* VESA DMT 1280x1024@60 (108 MHz). */
+static const struct drm_display_mode wc_2p_mode_1280x1024 = {
+	DRM_MODE("1280x1024", DRM_MODE_TYPE_DRIVER, 108000, 1280, 1328, 1440,
+		 1688, 0, 1024, 1025, 1028, 1066, 0,
 		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
 };
 
@@ -721,6 +729,9 @@ static ssize_t wc_2p_write(struct file *file, const char __user *ubuf,
 		break;
 	case 9:
 		ret = wc_2p_enter(wc, &wc_2p_mode_1080p30);
+		break;
+	case 10:
+		ret = wc_2p_enter(wc, &wc_2p_mode_1280x1024);
 		break;
 	default:
 		return -EINVAL;
