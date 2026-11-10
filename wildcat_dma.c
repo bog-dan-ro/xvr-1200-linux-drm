@@ -10069,20 +10069,23 @@ void wc_dma_bench(struct wildcat_device *wc)
 	ktime_t t0, t1;
 	s64 cpu_us, dma_us;
 	s64 cpu_conv_ns = 0, cpu_io_ns = 0, dma_conv_ns = 0, dma_xfer_ns = 0;
-	u32 *src;
+	u32 *src, *line;
+	int ret;
 
 	if (!wc->truecolor || !wc->dma_ok || !wc->stride_px || iter < 1)
 		return;
 	if ((size_t)h * dst_pitch > wc->cpu_vram_bytes)	/* keep writes in-window */
 		return;
 	src = vmalloc((size_t)w * h * 4);
-	if (!src)
-		return;
+	line = kmalloc_array(w, sizeof(*line), GFP_KERNEL);
+	if (!src || !line)
+		goto out;
 	for (i = 0; i < w * h; i++)
 		src[i] = 0x00204060 + i * 7;
 
 	/*
-	 * CPU path: R/B swap -> linebuf -> memcpy_toio per row.
+	 * CPU path: R/B swap -> private line -> memcpy_toio per row.
+	 * fbcon already runs and owns wc->linebuf under dma_mutex.
 	 *
 	 * Split the row into its two halves.  The whole point of the A/B is to
 	 * know whether the pixel conversion or the transport is the cost, and
@@ -10097,14 +10100,18 @@ void wc_dma_bench(struct wildcat_device *wc)
 			const u32 *s = src + (size_t)y * w;
 			size_t off = wc->img0 + (size_t)y * dst_pitch;
 
+			if (wc_engine_is_wedged(wc) ||
+			    READ_ONCE(wc->dma_stopping))
+				goto out;
 			t1 = ktime_get();
 			for (x = 0; x < w; x++)
-				wc->linebuf[x] = wc_xrgb_to_dma(s[x]);
+				line[x] = wc_xrgb_to_dma(s[x]);
 			cpu_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 
 			t1 = ktime_get();
-			memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
+			memcpy_toio(wc->fb + off, line, (size_t)w * 4);
 			cpu_io_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
+			cond_resched();
 		}
 	cpu_us = ktime_us_delta(ktime_get(), t0) / iter;
 	cpu_conv_ns /= iter;
@@ -10114,11 +10121,29 @@ void wc_dma_bench(struct wildcat_device *wc)
 	cap_px = min_t(unsigned int, WC_IMGWR_MAX_WORDS,
 		       WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD;
 	rows_per = cap_px / w;
+	if (!rows_per)
+		goto out;
 	t0 = ktime_get();
 	for (k = 0; k < iter; k++)
 		for (ry = 0; ry < h; ry += rows_per) {
 			unsigned int sr = min(rows_per, h - ry);
 			u32 *b = wc->dmabuf;
+
+			/* Own construction through completion, like the fbcon flush.
+			 * Keep the public sync wrapper's drain before EVERY transfer;
+			 * holding the buffers must not bypass that ordering boundary. */
+			mutex_lock(&wc->dma_mutex);
+			if (wc_engine_is_wedged(wc) ||
+			    READ_ONCE(wc->dma_stopping)) {
+				wc_dma_unlock(wc);
+				goto out;
+			}
+			wc_engine_lock(wc);
+			wc_ring_drain(wc);
+			if (wc_engine_is_wedged(wc)) {
+				wc_dma_unlock(wc);
+				goto out;
+			}
 
 			t1 = ktime_get();
 			i = wc_image_write_hdr(b, 0, ry, w, sr, U32_MAX);
@@ -10133,15 +10158,22 @@ void wc_dma_bench(struct wildcat_device *wc)
 			dma_conv_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
 
 			t1 = ktime_get();
-			wc_dma_submit_sync(wc, wc->dmabuf_bus, i * 4,
-					   WC_TBUS_FIFO, 0);
+			ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, i * 4,
+					 WC_TBUS_FIFO, 0);
 			dma_xfer_ns += ktime_to_ns(ktime_sub(ktime_get(), t1));
+			wc_dma_unlock(wc);
+			if (ret) {
+				drm_err(&wc->drm,
+					"dmabench stopped: frame %u strip %u error %d; no throughput result\n",
+					k, ry, ret);
+				goto out;
+			}
+			cond_resched();
 		}
 	dma_us = ktime_us_delta(ktime_get(), t0) / iter;
 	dma_conv_ns /= iter;
 	dma_xfer_ns /= iter;
 
-	vfree(src);
 	drm_info(&wc->drm,
 		 "dmabench full-frame %ux%u (%d iters): CPU %lld us, DMA %lld us -> %s %lld%%\n",
 		 w, h, iter, cpu_us, dma_us,
@@ -10156,6 +10188,9 @@ void wc_dma_bench(struct wildcat_device *wc)
 		 dma_conv_ns / 1000, dma_conv_ns / 10 / max_t(s64, dma_us, 1),
 		 dma_xfer_ns / 1000, dma_xfer_ns / 10 / max_t(s64, dma_us, 1),
 		 dma_conv_ns / max_t(s64, (s64)w * h, 1));
+out:
+	kfree(line);
+	vfree(src);
 }
 
 /* dmatest=1: the vendor's own no-op DMA — 4 bytes from a zeroed host page to
