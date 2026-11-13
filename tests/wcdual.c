@@ -338,6 +338,16 @@ static void discover(void)
 	drmModeFreePlaneResources(planes);
 	drmModeFreeResources(res);
 }
+static void pan_viewport(unsigned h, const char *axis, unsigned pixels)
+{
+	drmModeAtomicReq *req = drmModeAtomicAlloc();
+	require(req != NULL, "allocate viewport move");
+	add(req, heads[h].plane, DRM_MODE_OBJECT_PLANE, axis, (uint64_t)pixels << 16);
+	healthy(); sync();
+	/* No mode or FB change, and no damage supplied by this client. */
+	require(!drmModeAtomicCommit(fd, req, 0, NULL), "atomic viewport move without modeset");
+	drmModeAtomicFree(req);
+}
 static void shared_viewports(struct sample base, int vertical)
 {
 	struct buffer b = buffer(vertical ? 1920 : 3840, vertical ? 2160 : 1080);
@@ -353,6 +363,18 @@ static void shared_viewports(struct sample base, int vertical)
 	require(s.sig[0] == base.sig[0] && s.sig[1] == base.sig[1],
 		vertical ? "double-high source offsets preserve per-head references" :
 			   "double-wide source offsets preserve per-head references");
+	pan_viewport(1, vertical ? "SRC_Y" : "SRC_X", 0);
+	s = sample(1);
+	require(s.sig[0] == base.sig[0] && s.sig[1] == base.sig[0], "head 1 pans to head 0 reference on unchanged framebuffer");
+	pan_viewport(1, vertical ? "SRC_Y" : "SRC_X", vertical ? oy : ox);
+	s = sample(1);
+	require(s.sig[0] == base.sig[0] && s.sig[1] == base.sig[1], "head 1 pan back restores references");
+	pan_viewport(0, vertical ? "SRC_Y" : "SRC_X", vertical ? oy : ox);
+	s = sample(1);
+	require(s.sig[0] == base.sig[1] && s.sig[1] == base.sig[1], "head 0 pans to head 1 reference on unchanged framebuffer");
+	pan_viewport(0, vertical ? "SRC_Y" : "SRC_X", 0);
+	s = sample(1);
+	require(s.sig[0] == base.sig[0] && s.sig[1] == base.sig[1], "head 0 pan back restores references");
 	for (unsigned y = 0; y < 1080; y++)
 		for (unsigned x = 0; x < 1920; x++)
 			b.map[(y + oy) * (b.pitch / 4) + ox + x] ^= 0xffffff;
