@@ -524,16 +524,22 @@ static void wc_connect_uevent_work(struct work_struct *work)
 
 	if (!drm_dev_enter(&wc->drm, &idx))
 		return;
+	if (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))
+		goto out;
 	/* Live, as .detect reads it: the bit may settle after the latch. */
 	present = !wc_engine_is_wedged(wc) &&
 		  (readl(wc->regs + WC_PY_CLKSRC) & WC_PY_CLKSRC_DISP0);
-	if (present != probed) {
+	if (wc->dual_head) {
+		wc_display_hotplug(wc);
+		drm_kms_helper_hotplug_event(&wc->drm);
+	} else if (present != probed) {
 		drm_kms_helper_hotplug_event(&wc->drm);
 		wc->connect_head0_changes++;
 	} else {
 		drm_sysfs_hotplug_event(&wc->drm);
 	}
 	wc->connect_uevents++;
+out:
 	drm_dev_exit(idx);
 }
 

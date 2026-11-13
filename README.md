@@ -174,3 +174,35 @@ fences. It waits for GPU resource owners to release or close before resetting.
 The operation that encountered the wedge returns an error; applications must
 recreate their work. Default is off, and poisoned-aperture wedges still require
 reboot recovery. See [recovery experiments](tests/recovery/README.md).
+
+### Opt-in dual head (ABI 1.113)
+
+`dual_head=1` selects two independent KMS heads, one Cougar per head. The
+parameter defaults to zero. Use the normal development module parameters plus
+`dual_head=1`; do not combine it with `auto_recover=1` (module insertion is
+refused before PCI binding). Each head's descriptor ladder must fit 64 MiB.
+
+Dual head supports **2D scanout only**. Use a software-rendered Wayland DRM
+compositor, or Xorg's `modesetting` driver with `Option "AccelMethod" "none"`.
+The `wildcat` Xorg DDX requires the single-head private engine API and refuses
+this topology with a configuration message. `GET_INFO.features2` reports
+`DRM_WILDCAT_FEATURE2_DUAL_HEAD`; consumers should use this bit to recognize the
+topology. Native GL on two heads requires separate driver work.
+
+Dumb buffers, PRIME, framebuffer damage, gamma, all four `WILDCAT_DPMS` states
+and a hardware cursor are available per head. Vblank and flip events are paced
+by separate software timers at each mode's refresh rate; these events do not
+promise hardware synchronization or tear-free uploads. Private ioctls other
+than GET_INFO and the two RAM GEM operations return `EOPNOTSUPP` on primary,
+render and compat fds, even when their arguments are malformed.
+
+`wcdual` requires both monitors connected and no display server. It checks
+independent measured pixel clocks and per-Cougar MISR references, private ioctl
+rejection, mode admission, upload isolation, gamma, DPMS, cursor isolation and
+per-head event pacing. Its only hardware diagnostics are the read-only,
+guarded and serialized `wildcat_heads` debugfs file. Always check RAM-only
+`wildcat_health` first; never access hardware diagnostics after a wedge.
+
+`tests/probe/dualrun.sh` runs the controlled trial under the benchmark lock and
+restores dual head off on every healthy exit. The full development gate adds
+this arm before its single-head workloads, while the TV is awake. Both monitors must stay connected.

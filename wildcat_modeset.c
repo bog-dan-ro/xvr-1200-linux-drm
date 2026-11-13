@@ -232,6 +232,10 @@ void wc_gsr_unpark(struct wildcat_device *wc)
 	u32 csr, ack;
 
 	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_engine_is_wedged(wc)) {
+		wc->gsr_park_depth = 0;
+		goto out;
+	}
 	if (WARN_ON(!wc->gsr_park_depth))
 		goto out;
 	if (--wc->gsr_park_depth)
@@ -382,6 +386,11 @@ enum drm_mode_status wc_mode_check(struct wildcat_device *wc,
 	u32 bytes, stride;
 	u32 khz, word;
 	unsigned int i;
+
+	/* The aperture covers both Cougars. With one Cougar per pipe each
+	 * complete descriptor ladder must fit its own 64 MiB memory. */
+	if (wc->dual_head)
+		vram /= wc->num_cougars;
 
 	if (mode->hdisplay <= 0 || mode->hdisplay > WC_MAX_WIDTH ||
 	    mode->vdisplay <= 0 || mode->vdisplay > WC_MAX_HEIGHT ||
@@ -740,7 +749,8 @@ int wc_modeset_pipe(struct wildcat_device *wc,
 	wc->buf0 = ovl0 - img0;
 	wc->buf1 = ovl1 - img0;
 	wc->cpu_vram_bytes = invalid - img0;
-	wc_3d_target_update(wc);
+	if (!cfg->two_pipes)
+		wc_3d_target_update(wc);
 	if (wc->scratch)
 		memset(wc->scratch, 0, WC_SCRATCH_SIZE);
 

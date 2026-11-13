@@ -243,7 +243,7 @@ mesa-stream-gate:
 ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wcsnapwide wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3dtexsub wc3ddepth \
 		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec wc3dlights \
 		   wcauth wcreadback wcx11policy \
-		   wcswapmisr wcvblank wcdisplay wc3dscene wc3dbatch
+		   wcswapmisr wcvblank wcdisplay wcdual wc3dscene wc3dbatch
 # Needs EGL/GBM/GL, so it cannot join the plain loop below.  The group includes
 # the real EGL window double-buffer gate and the ABI 1.36 staged FBO gate;
 # every member runs inside the Mesa devenv with explicit native mode.

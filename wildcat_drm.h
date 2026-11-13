@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	112	/* ABI 1.112: the exclusive owner may
+#define DRM_WILDCAT_ABI_MINOR	113	/* ABI 1.113: FEATURE2_DUAL_HEAD; private
+					 * engine ioctls refused in dual mode.
+					 * 1.112: the exclusive owner may
 					 * draw into, and read back, the
 					 * displayed image -- GL_FRONT --
 					 * (TARGET_DISPLAY_IMAGE, READBACK_BACK,
@@ -1040,6 +1042,12 @@
  * docs/12-buffers-and-presentation.md section 12.3.9.
  */
 #define DRM_WILDCAT_FEATURE2_FRONT_IMAGE		(1ULL << 24)
+/* Two independent KMS heads, one Cougar each. 2D scanout only: all private
+ * ioctls except GET_INFO, GEM_CREATE and GEM_MMAP_OFFSET return EOPNOTSUPP.
+ * KMS dumb buffers, PRIME, damage, per-head colour and cursor remain usable.
+ * Vblank events are software paced, not synchronized to the raster.
+ */
+#define DRM_WILDCAT_FEATURE2_DUAL_HEAD		(1ULL << 25)
 /*
  * ABI 1.26 carries no new feature bit: it FIXES the two above.
  *

@@ -34,6 +34,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/hwmon.h>
+#include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
 #include <linux/vmalloc.h>
@@ -589,6 +590,12 @@ struct wc_3d_context {
 	struct wc3d_target target;
 };
 
+struct wc_soft_vblank {
+	struct hrtimer timer;
+	struct drm_crtc *crtc;
+	ktime_t period;
+};
+
 struct wildcat_device {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
@@ -597,6 +604,9 @@ struct wildcat_device {
 	u32 display_dpms;		/* applied DRM_MODE_DPMS_* state */
 	struct drm_plane cursor;	/* hardware cursor sprite (32x32 4bpp) */
 	u32 cursor_shape[WC_CURSOR_SHAPE_DWORDS];	/* ARGB->nibble build buffer */
+	struct drm_plane cursor1;
+	u32 cursor_shape1[WC_CURSOR_SHAPE_DWORDS];
+	struct wc_soft_vblank soft_vblank[2];
 
 	void __iomem *regs;		/* BAR1 register block */
 	void __iomem *fb;		/* BAR0 aperture */
@@ -1123,6 +1133,7 @@ void wc_engine_assert_held(struct wildcat_device *wc, const char *where);
 #define WC_ENGINE_ASSERT(wc)	wc_engine_assert_held((wc), __func__)
 
 void wc_recovery_init(struct wildcat_device *wc);
+bool wc_recovery_requested(void);
 void wc_recovery_start(struct wildcat_device *wc);
 void wc_recovery_queue(struct wildcat_device *wc);
 void wc_recovery_stop(struct wildcat_device *wc);
@@ -1329,6 +1340,10 @@ void wc_swap_flush_work_cancel(struct wildcat_device *wc);
 void wc_texcopy_witness_init(struct wildcat_device *wc);
 void wc_texcopy_witness_cancel(struct wildcat_device *wc);
 int wc_enable_vblank(struct drm_simple_display_pipe *pipe);
+int wc_soft_vblank_enable(struct drm_simple_display_pipe *pipe);
+void wc_soft_vblank_disable(struct drm_simple_display_pipe *pipe);
+void wc_soft_vblank_init(struct wildcat_device *wc);
+void wc_display_hotplug(struct wildcat_device *wc);
 void wc_disable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_dma_fence_test(struct wildcat_device *wc);
 void wc_dma_warmup(struct wildcat_device *wc);

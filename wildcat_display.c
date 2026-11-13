@@ -43,6 +43,84 @@ static struct drm_connector *wc_head_connector(struct wildcat_device *wc,
 	return head ? &wc->connector1 : &wc->connector;
 }
 
+/* Each head has its own refresh period. These timers pace completion after
+ * the upload; they make no claim of tear-free, hardware-synchronized flips.
+ * There is no Cougar MMIO in timer context, including after a wedge.
+ */
+static enum hrtimer_restart wc_soft_vblank_tick(struct hrtimer *timer)
+{
+	struct wc_soft_vblank *v = container_of(timer, struct wc_soft_vblank, timer);
+	struct wildcat_device *wc = to_wildcat(v->crtc->dev);
+
+	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(timer, v->period);
+	drm_crtc_handle_vblank(v->crtc);
+	return HRTIMER_RESTART;
+}
+
+void wc_soft_vblank_init(struct wildcat_device *wc)
+{
+	unsigned int h;
+
+	for (h = 0; h < 2; h++) {
+		struct wc_soft_vblank *v = &wc->soft_vblank[h];
+
+		v->crtc = h ? &wc->pipe1.crtc : &wc->pipe.crtc;
+		hrtimer_init(&v->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+		v->timer.function = wc_soft_vblank_tick;
+	}
+}
+
+int wc_soft_vblank_enable(struct drm_simple_display_pipe *pipe)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+	struct wc_soft_vblank *v = &wc->soft_vblank[wc_pipe_head(wc, pipe)];
+	const struct drm_display_mode *m = &pipe->crtc.state->adjusted_mode;
+
+	if (!m->clock || READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
+		return -EINVAL;
+	v->period = ns_to_ktime(div_u64((u64)m->htotal * m->vtotal * 1000000,
+					m->clock));
+	hrtimer_start(&v->timer, v->period, HRTIMER_MODE_REL);
+	return 0;
+}
+
+void wc_soft_vblank_disable(struct drm_simple_display_pipe *pipe)
+{
+	struct wildcat_device *wc = to_wildcat(pipe->crtc.dev);
+
+	hrtimer_cancel(&wc->soft_vblank[wc_pipe_head(wc, pipe)].timer);
+}
+
+/* A late monitor needs the same present-bit RAMDAC terms as a mode set,
+ * even when a userspace client retains the existing active mode. */
+void wc_display_hotplug(struct wildcat_device *wc)
+{
+	unsigned int h;
+	u32 present, ramdac;
+
+	drm_modeset_lock_all(&wc->drm);
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		goto out;
+	present = readl(wc->regs + WC_PY_CLKSRC);
+	for (h = 0; h < 2; h++) {
+		wc_gsr_park(wc, wc_head_route(h));
+		ramdac = readl(wc->regs + WC_CG_RAMDAC_CTRL) & ~0x00300000u;
+		if (present & (h ? WC_PY_CLKSRC_DISP1 : WC_PY_CLKSRC_DISP0))
+			ramdac |= 0x00300000;
+		writel(ramdac, wc->regs + WC_CG_RAMDAC_CTRL);
+		readl(wc->regs + WC_DMA_CTRL);
+		wc_gsr_unpark(wc);
+	}
+out:
+	wc_dma_unlock(wc);
+	drm_modeset_unlock_all(&wc->drm);
+}
+
 static void wildcat_set_dpms(struct wildcat_device *wc, unsigned int head,
 			     u32 dpms)
 {
@@ -56,7 +134,7 @@ static void wildcat_set_dpms(struct wildcat_device *wc, unsigned int head,
 	/* jfb_set_dpms@00122234 uses Load2 == Load for this one-head board.
 	 * Do not broadcast the master's VTG word onto the slave Cougar.  With
 	 * two pipes each head's Load is its own Cougar. */
-	wc_gsr_park(wc, head ? wc_head_route(1) : wc->gsr_load);
+	wc_gsr_park(wc, wc->dual_head ? wc_head_route(head) : wc->gsr_load);
 	vtg = readl(wc->regs + WC_CG_VTG_CTRL);
 	if (dpms == DRM_MODE_DPMS_ON)
 		vtg &= ~WC_VTG_CTRL_BASE;
@@ -157,8 +235,9 @@ static void wc_flush_rect32(struct wildcat_device *wc, unsigned int head,
 		const u32 *s = (const u32 *)((const u8 *)shadow->data[0].vaddr +
 			(size_t)(rect->y1 + y) * fb->pitches[0] +
 			(size_t)rect->x1 * 4);
-		size_t off = wc->img0 + (size_t)(rect->y1 + y) * dst_pitch +
-			     (size_t)rect->x1 * 4;
+		size_t off = wc->img0 +
+			(size_t)(rect->y1 - (state->src_y >> 16) + y) * dst_pitch +
+			(size_t)(rect->x1 - (state->src_x >> 16)) * 4;
 
 		for (x = 0; x < w; x++)
 			wc->linebuf[x] = wc_fb_pixel_to_dma(s[x],
@@ -479,11 +558,20 @@ static int wc_dual_head_enable(struct wildcat_device *wc, unsigned int head,
 	};
 	struct drm_connector *conn = wc_head_connector(wc, head);
 	struct drm_rect full;
+	int ret;
 
-	wc_ring_drain_unlocked(wc);
-	if (wc_engine_is_wedged(wc))
+	mutex_lock(&wc->dma_mutex);
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc)) {
+		wc_dma_unlock(wc);
 		return -EIO;
-	if (wc_modeset_pipe(wc, m, &cfg)) {
+	}
+	wc_gsr_park(wc, cfg.main);
+	ret = wc_modeset_pipe(wc, m, &cfg);
+	wc_gsr_unpark(wc);
+	wc_dma_unlock(wc);
+	if (ret) {
 		drm_err(&wc->drm, "head %u: modeset %ux%u failed\n", head,
 			m->hdisplay, m->vdisplay);
 		return -EIO;
@@ -492,7 +580,6 @@ static int wc_dual_head_enable(struct wildcat_device *wc, unsigned int head,
 		wc->h1_width = m->hdisplay;
 		wc->h1_height = m->vdisplay;
 	}
-	wc_write_gsr(wc, wc->gsr_main);
 	if (wc_dual_head_init_planes(wc, head, m->hdisplay, m->vdisplay))
 		drm_warn(&wc->drm, "head %u: plane initialisation did not retire\n",
 			 head);
@@ -503,7 +590,8 @@ static int wc_dual_head_enable(struct wildcat_device *wc, unsigned int head,
 		memset_io(wc->fb + wc->buf0, WC_OVERLAY_TRANSPARENT, obytes);
 		memset_io(wc->fb + wc->buf1, WC_OVERLAY_TRANSPARENT, obytes);
 	}
-	drm_rect_init(&full, 0, 0, m->hdisplay, m->vdisplay);
+	drm_rect_init(&full, plane_state->src_x >> 16, plane_state->src_y >> 16,
+		      m->hdisplay, m->vdisplay);
 	wildcat_flush_rect(wc, head, plane_state, &full);
 	if (head)
 		wc->display_dpms1 = DRM_MODE_DPMS_ON;
@@ -526,9 +614,17 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			"refusing modeset on wedged graphics engine\n");
 		return -EIO;
 	}
-	if (wc->dual_head)
-		return wc_dual_head_enable(wc, wc_pipe_head(wc, pipe),
-					   crtc_state, plane_state);
+	if (wc->dual_head) {
+		int ret = wc_dual_head_enable(wc, wc_pipe_head(wc, pipe),
+					      crtc_state, plane_state);
+
+		if (!ret) {
+			drm_calc_timestamping_constants(&pipe->crtc,
+						       &crtc_state->adjusted_mode);
+			drm_crtc_vblank_on(&pipe->crtc);
+		}
+		return ret;
+	}
 	/* The one-pipe mode set on a two-pipe board would program Cougar 0 as
 	 * half of a head it no longer shares (wildcat_two_pipe.c). */
 	if (wc_two_pipe_active(wc)) {

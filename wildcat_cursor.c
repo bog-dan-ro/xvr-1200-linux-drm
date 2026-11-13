@@ -11,6 +11,48 @@
  * both cougars); we never emit the vendor's broadcast 0x10f01ff (fatal-with-
  * FIFO on XVR-1200). Serialized against the scanout register path by irq_lock. */
 
+/* The two-pipe RAMDACs are independent. Drain uploads before changing the
+ * route and keep the IRQ away from routed registers until it is restored.
+ * The established single-head cursor fast path still takes irq_lock only.
+ */
+static unsigned int wc_cursor_head(struct wildcat_device *wc,
+				   struct drm_plane *plane)
+{
+	return wc->dual_head && plane == &wc->cursor1;
+}
+
+static bool wc_cursor_lock(struct wildcat_device *wc, struct drm_plane *plane,
+			   unsigned long *flags)
+{
+	if (wc->dual_head) {
+		mutex_lock(&wc->dma_mutex);
+		wc_engine_lock(wc);
+		wc_ring_drain(wc);
+		if (wc_engine_is_wedged(wc)) {
+			wc_dma_unlock(wc);
+			return false;
+		}
+		wc_gsr_park(wc, wc_head_route(wc_cursor_head(wc, plane)));
+		return true;
+	}
+	spin_lock_irqsave(&wc->irq_lock, *flags);
+	if (wc_engine_is_wedged(wc)) {
+		spin_unlock_irqrestore(&wc->irq_lock, *flags);
+		return false;
+	}
+	return true;
+}
+
+static void wc_cursor_unlock(struct wildcat_device *wc, unsigned long flags)
+{
+	if (wc->dual_head) {
+		wc_gsr_unpark(wc);
+		wc_dma_unlock(wc);
+	} else {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	}
+}
+
 /* Convert an ARGB8888 cursor image (host-native u32, like the scanout source)
  * into the 128-dword nibble sprite: alpha<0x80 -> 0 (transparent); else
  * luma>=384 -> 1 (fg), else -> 2 (bg). Column c,row r -> dword r*4+c/8,
@@ -89,49 +131,41 @@ static void wildcat_cursor_update(struct drm_plane *plane,
 	struct drm_plane_state *old =
 		drm_atomic_get_old_plane_state(state, plane);
 	struct drm_shadow_plane_state *shadow;
-	unsigned long flags;
+	u32 *shape = wc_cursor_head(wc, plane) ? wc->cursor_shape1 : wc->cursor_shape;
+	unsigned long flags = 0;
 
 	if (!new->fb || !new->visible) {
-		spin_lock_irqsave(&wc->irq_lock, flags);
-		if (wc_engine_is_wedged(wc)) {
-			spin_unlock_irqrestore(&wc->irq_lock, flags);
+		if (!wc_cursor_lock(wc, plane, &flags))
 			return;
-		}
 		writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
-		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc_cursor_unlock(wc, flags);
 		return;
 	}
 	shadow = to_drm_shadow_plane_state(new);
-	spin_lock_irqsave(&wc->irq_lock, flags);
-	if (wc_engine_is_wedged(wc)) {
-		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (!wc_cursor_lock(wc, plane, &flags))
 		return;
-	}
 	/* New image (fb identity changed) -> rebuild + reload the sprite RAM;
 	 * a pure move keeps the shape and only rewrites CTRL/POSITION. */
 	if (!old || old->fb != new->fb) {
-		wc_cursor_build(wc->cursor_shape, shadow->data[0].vaddr,
+		wc_cursor_build(shape, shadow->data[0].vaddr,
 				new->fb->pitches[0],
 				new->fb->width, new->fb->height);
-		wc_cursor_load(wc, wc->cursor_shape, 0x00ffffff, 0x00000000);
+		wc_cursor_load(wc, shape, 0x00ffffff, 0x00000000);
 	}
 	wc_cursor_move(wc, new->crtc_x, new->crtc_y);
-	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_cursor_unlock(wc, flags);
 }
 
 static void wildcat_cursor_disable(struct drm_plane *plane,
 				   WC_ATOMIC_STATE *state)
 {
 	struct wildcat_device *wc = to_wildcat(plane->dev);
-	unsigned long flags;
+	unsigned long flags = 0;
 
-	spin_lock_irqsave(&wc->irq_lock, flags);
-	if (wc_engine_is_wedged(wc)) {
-		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (!wc_cursor_lock(wc, plane, &flags))
 		return;
-	}
 	writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
-	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_cursor_unlock(wc, flags);
 }
 
 /* Async plane update: a cursor MOVE (position only, same fb) applies in place
@@ -172,7 +206,7 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 	struct wildcat_device *wc = to_wildcat(plane->dev);
 	struct drm_plane_state *new =
 		drm_atomic_get_new_plane_state(state, plane);
-	unsigned long flags;
+	unsigned long flags = 0;
 
 	/* drm_atomic_helper_async_commit() does not swap plane states.  Its helper
 	 * contract requires the driver to update the live state in place, including
@@ -191,11 +225,8 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 	plane->state->visible = new->visible;
 	swap(plane->state->fb, new->fb);
 
-	spin_lock_irqsave(&wc->irq_lock, flags);
-	if (wc_engine_is_wedged(wc)) {
-		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	if (!wc_cursor_lock(wc, plane, &flags))
 		return;
-	}
 	/* async_check only guarantees visibility is UNCHANGED, so a move between
 	 * two off-screen positions arrives here with new->visible==false. Match
 	 * the sync path (wildcat_cursor_update) and hide, rather than let
@@ -204,7 +235,7 @@ static void wildcat_cursor_async_update(struct drm_plane *plane,
 		wc_cursor_move(wc, new->crtc_x, new->crtc_y);
 	else
 		writel(WC_CURSOR_OFF, wc->regs + WC_CG_CURSOR_POS);
-	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	wc_cursor_unlock(wc, flags);
 }
 
 static const struct drm_plane_helper_funcs wildcat_cursor_helper_funcs = {
@@ -238,30 +269,33 @@ const u64 wildcat_modifiers[] = {
 };
 
 /* Attach a HW cursor plane to the simple-pipe CRTC. Soft-fails to SW cursor. */
-void wildcat_cursor_init(struct wildcat_device *wc)
+static void wc_cursor_init_head(struct wildcat_device *wc, unsigned int head)
 {
 	struct drm_device *dev = &wc->drm;
+	struct drm_crtc *crtc = head ? &wc->pipe1.crtc : &wc->pipe.crtc;
+	struct drm_plane *plane = head ? &wc->cursor1 : &wc->cursor;
 	int ret;
 
-	ret = drm_universal_plane_init(dev, &wc->cursor,
-			drm_crtc_mask(&wc->pipe.crtc),
+	ret = drm_universal_plane_init(dev, plane, drm_crtc_mask(crtc),
 			&wildcat_cursor_plane_funcs, wildcat_cursor_formats,
 			ARRAY_SIZE(wildcat_cursor_formats), wildcat_modifiers,
-			DRM_PLANE_TYPE_CURSOR, "cursor");
+			DRM_PLANE_TYPE_CURSOR, "cursor-%u", head);
 	if (ret) {
-		drm_warn(dev, "cursor plane init failed (%d); SW cursor\n", ret);
+		drm_warn(dev, "head %u cursor plane init failed (%d); SW cursor\n",
+			 head, ret);
 		return;
 	}
-	drm_plane_helper_add(&wc->cursor, &wildcat_cursor_helper_funcs);
-	/* drm_simple_display_pipe_init created the CRTC with cursor=NULL, so the
-	 * legacy cursor ioctl path (drm_mode_cursor_universal) can't find our
-	 * plane. Link it explicitly (done before drm_dev_register, so nothing
-	 * reads crtc->cursor yet). */
-	wc->pipe.crtc.cursor = &wc->cursor;
-	dev->mode_config.cursor_width  = WC_CURSOR_SIZE;
-	dev->mode_config.cursor_height = WC_CURSOR_SIZE;
-	drm_info(dev, "hardware cursor plane (%ux%u)\n",
-		 WC_CURSOR_SIZE, WC_CURSOR_SIZE);
+	drm_plane_helper_add(plane, &wildcat_cursor_helper_funcs);
+	crtc->cursor = plane;
+}
+
+void wildcat_cursor_init(struct wildcat_device *wc)
+{
+	wc_cursor_init_head(wc, 0);
+	if (wc->dual_head)
+		wc_cursor_init_head(wc, 1);
+	wc->drm.mode_config.cursor_width = WC_CURSOR_SIZE;
+	wc->drm.mode_config.cursor_height = WC_CURSOR_SIZE;
 }
 
 /* Caller holds all modeset locks; shape is cached independently of the FB. */

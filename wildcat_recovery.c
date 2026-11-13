@@ -7,6 +7,11 @@ static bool auto_recover;
 module_param(auto_recover, bool, 0444);
 MODULE_PARM_DESC(auto_recover, "Opt-in full vendor reinitialization after a DMA wedge; requires guarded MMIO and released GPU resources");
 
+bool wc_recovery_requested(void)
+{
+	return auto_recover;
+}
+
 #ifdef SPARC64_HAVE_GUARDED_MMIO
 static void wc_recovery_worker(struct work_struct *work)
 {
@@ -19,7 +24,7 @@ static void wc_recovery_worker(struct work_struct *work)
 	bool thermal;
 	int ret;
 
-	if (!READ_ONCE(wc->recovery_ready) || READ_ONCE(wc->dma_stopping) ||
+	if (wc->dual_head || !READ_ONCE(wc->recovery_ready) || READ_ONCE(wc->dma_stopping) ||
 	    !atomic_read(&wc->engine_wedged))
 		return;
 	fn1 = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));

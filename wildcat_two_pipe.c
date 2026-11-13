@@ -679,7 +679,8 @@ unlock_modeset:
 static int wc_2p_show_cougar(struct seq_file *m, struct wildcat_device *wc,
 			     int c)
 {
-	u32 csr, vtg, ramdac, resolver, line0, line1, misr = 0;
+	u32 csr, vtg, ramdac, resolver, line0, line1, sync, misr = 0;
+	u64 elapsed_ns = 0, start;
 	int ret, t;
 
 	wc_gsr_park(wc, wc_2p_route(c));
@@ -691,10 +692,17 @@ static int wc_2p_show_cougar(struct seq_file *m, struct wildcat_device *wc,
 	if (!ret)
 		ret = wc_2p_rd(wc, WC_CG_RESOLVER, &resolver);
 	if (!ret)
+		ret = wc_2p_rd(wc, WC_DPMS_STATE, &sync);
+	if (!ret)
 		ret = wc_2p_rd(wc, WC_CG_FRAME_LINE, &line0);
-	udelay(250);
+	start = ktime_get_ns();
+	if (wc->dual_head)
+		usleep_range(100000, 101000);
+	else
+		udelay(250);
 	if (!ret)
 		ret = wc_2p_rd(wc, WC_CG_FRAME_LINE, &line1);
+	elapsed_ns = ktime_get_ns() - start;
 	/* jfb_get_misr: poke 0 to arm, flush through PY_DMACSR, read bit 31 */
 	if (!ret && sparc64_writel_guarded(wc->regs + WC_MISR, 0)) {
 		wc_engine_wedge(wc, "guarded two-pipe MISR arm");
@@ -715,6 +723,15 @@ static int wc_2p_show_cougar(struct seq_file *m, struct wildcat_device *wc,
 		   c, csr, vtg, ramdac, resolver, line0, line1, misr,
 		   misr & WC_2P_MISR_SIG,
 		   (misr & WC_2P_MISR_VALID) ? "" : " (never went valid)");
+	seq_printf(m, "sync %d: %u\n", c, sync);
+	if (wc->dual_head) {
+		struct drm_crtc *crtc = c ? &wc->pipe1.crtc : &wc->pipe.crtc;
+		const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+
+		seq_printf(m, "timing %d: elapsed_ns %llu clock_khz %d htotal %d vtotal %d active %u dpms %u\n",
+			   c, elapsed_ns, mode->clock, mode->htotal, mode->vtotal,
+			   crtc->state->active, c ? wc->display_dpms1 : wc->display_dpms);
+	}
 	return 0;
 }
 
@@ -732,6 +749,9 @@ static int wc_2p_show(struct seq_file *m, void *unused)
 	drm_modeset_lock_all(&wc->drm);
 	mutex_lock(&wc->dma_mutex);
 	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		goto out;
 	if (wc_2p_resources_held(wc) || READ_ONCE(wc->texcopy_irq_masked)) {
 		seq_puts(m, "GPU resources held: per-Cougar reads skipped\n");
 		goto out;
@@ -810,6 +830,14 @@ static const struct file_operations wc_2p_fops = {
 	.open = wc_2p_open,
 	.read = seq_read,
 	.write = wc_2p_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static const struct file_operations wc_heads_fops = {
+	.owner = THIS_MODULE,
+	.open = wc_2p_open,
+	.read = seq_read,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -989,8 +1017,11 @@ void wc_two_pipe_teardown(struct wildcat_device *wc)
 
 void wc_two_pipe_init(struct wildcat_device *wc)
 {
-	if (wc->dual_head)
-		return;		/* the lab instrument assumes one CRTC */
+	if (wc->dual_head) {
+		debugfs_create_file("wildcat_heads", 0400, wc->drm.debugfs_root,
+				    wc, &wc_heads_fops);
+		return;		/* never expose topology-changing lab writes */
+	}
 	if (wc->num_cougars != 2 || !wc->dma_ok ||
 	    to_pci_dev(wc->drm.dev)->subsystem_device != 0x1044)
 		return;

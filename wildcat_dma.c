@@ -754,6 +754,8 @@ int wc_enable_vblank(struct drm_simple_display_pipe *pipe)
 	u32 csr;
 	int ret = -EIO;
 
+	if (wc->dual_head)
+		return wc_soft_vblank_enable(pipe);
 	if (!READ_ONCE(wc->irq_requested) || READ_ONCE(wc->dma_stopping))
 		return -EINVAL;
 
@@ -794,6 +796,10 @@ void wc_disable_vblank(struct drm_simple_display_pipe *pipe)
 	unsigned long flags;
 	u32 csr;
 
+	if (wc->dual_head) {
+		wc_soft_vblank_disable(pipe);
+		return;
+	}
 	if (!READ_ONCE(wc->irq_requested))
 		return;
 
@@ -1434,6 +1440,8 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
 	struct drm_framebuffer *fb = state->fb;
 	int x1 = rect->x1, y1 = rect->y1;
+	int dx = x1 - (state->src_x >> 16);
+	int dy = y1 - (state->src_y >> 16);
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
 	unsigned int cap_px = (WC_RING_SLOT_BYTES / 4) - WC_IMGWR_OVERHEAD -
 			      (cougar_mask ? WC_ROUTE_PREFIX_WORDS : 0);
@@ -1473,7 +1481,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 		/* 2. build the strip's image-write into the slot bounce (CPU) */
 		b = wc->slot_buf[slot];
 		i = cougar_mask ? wc_route_prefix(b, cougar_mask) : 0;
-		i += wc_image_write_hdr(b + i, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
+		i += wc_image_write_hdr(b + i, dx, dy + ry, w, sr, WC_2D_PLANEMASK);
 		for (r = 0; r < sr; r++) {
 			const u32 *s = (const u32 *)((const u8 *)
 				shadow->data[0].vaddr +
@@ -2075,6 +2083,8 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
 	struct drm_framebuffer *fb = state->fb;
 	int x1 = rect->x1, y1 = rect->y1;
+	int dx = x1 - (state->src_x >> 16);
+	int dy = y1 - (state->src_y >> 16);
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
 	/* One image-write stays under the vendor's per-command cap, as in
 	 * wc_2d_upload(); the bounce alone would allow five times that. */
@@ -2117,7 +2127,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 
 		if (cougar_mask)
 			i = wc_route_prefix(b, cougar_mask);
-		i += wc_image_write_hdr(b + i, x1, y1 + ry, w, sr, WC_2D_PLANEMASK);
+		i += wc_image_write_hdr(b + i, dx, dy + ry, w, sr, WC_2D_PLANEMASK);
 		for (r = 0; r < sr; r++) {
 			const u32 *s = (const u32 *)((const u8 *)
 				shadow->data[0].vaddr +

@@ -78,7 +78,7 @@ module_param_named(truecolor, param_truecolor, int, 0444);
 static bool param_dual_head;
 module_param_named(dual_head, param_dual_head, bool, 0444);
 MODULE_PARM_DESC(dual_head,
-	"two heads: the vendor's two-pipe topology, one Cougar per head, head 1 as a second CRTC; 2D only (no native GL), no hardware vblank (default 0)");
+	"two heads: one Cougar per head, 2D only (no native GL), software-paced vblank; incompatible with auto_recover (default 0)");
 MODULE_PARM_DESC(truecolor, "1=32bpp IMAGE-plane scanout (default), 0=8bpp RGB332 overlay fallback");
 
 /* DMA engine + interrupts (docs/06-dma-and-memory.md sections 6.2-6.5).
@@ -636,6 +636,12 @@ static int wildcat_get_info_ioctl(struct drm_device *dev, void *data,
 	info->resident_group_b = wc->ucode_resident[2];
 	info->vram_bytes = pci_resource_len(pdev, 0);
 	info->features |= DRM_WILDCAT_FEATURE_RENDER_GEM;
+	if (wc->dual_head) {
+		info->features2 |= DRM_WILDCAT_FEATURE2_DUAL_HEAD;
+		if (wc->dma_ok)
+			info->features |= DRM_WILDCAT_FEATURE_DMA;
+		return 0;
+	}
 	if (wc->dma_ok)
 		info->features |= DRM_WILDCAT_FEATURE_DMA;
 	if (wc->geometry_fw)
@@ -7374,7 +7380,43 @@ static const struct drm_ioctl_desc wildcat_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT_ACCUM, wildcat_accum_ioctl, DRM_AUTH),
 };
 
-DEFINE_DRM_GEM_FOPS(wildcat_fops);
+/* Dual-head KMS owns both Cougars. The private engine ABI assumes that they
+ * cooperate on one screen, including the ostensibly read-only operations.
+ * Reject before copying arguments or entering any handler, on both native
+ * and compat fds. Only RAM-backed GEM and topology discovery are independent
+ * of that assumption. Unknown future private commands fail closed too.
+ */
+static bool wildcat_ioctl_single_head(struct file *filp, unsigned int cmd)
+{
+	struct drm_file *file = filp->private_data;
+	unsigned int nr = DRM_IOCTL_NR(cmd);
+
+	if (!to_wildcat(file->minor->dev)->dual_head ||
+	    DRM_IOCTL_TYPE(cmd) != DRM_IOCTL_BASE ||
+	    nr < DRM_COMMAND_BASE || nr >= DRM_COMMAND_END)
+		return false;
+	return nr != DRM_COMMAND_BASE + DRM_WILDCAT_GET_INFO &&
+	       nr != DRM_COMMAND_BASE + DRM_WILDCAT_GEM_CREATE &&
+	       nr != DRM_COMMAND_BASE + DRM_WILDCAT_GEM_MMAP_OFFSET;
+}
+
+static long wildcat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	if (wildcat_ioctl_single_head(filp, cmd))
+		return -EOPNOTSUPP;
+	return drm_ioctl(filp, cmd, arg);
+}
+
+static long wildcat_compat_ioctl(struct file *filp, unsigned int cmd,
+				 unsigned long arg)
+{
+	if (wildcat_ioctl_single_head(filp, cmd))
+		return -EOPNOTSUPP;
+	return drm_compat_ioctl(filp, cmd, arg);
+}
+
+DEFINE_DRM_GEM_FOPS(wildcat_gem_fops);
+static struct file_operations wildcat_fops;
 
 static void wc_render_targets_release_file(struct wildcat_device *wc,
 					   struct drm_file *file)
@@ -9112,8 +9154,10 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 					   WC_GAMMA_SIZE);
 		drm_plane_enable_fb_damage_clips(&wc->pipe1.plane);
 	}
-	if (wc->irq_requested && !wc->dual_head) {
-		ret = drm_vblank_init(dev, 1);
+	if (wc->dual_head)
+		wc_soft_vblank_init(wc);
+	if (wc->irq_requested || wc->dual_head) {
+		ret = drm_vblank_init(dev, wc->dual_head ? 2 : 1);
 		if (ret)
 			return ret;
 	} else if (!wc->dual_head) {
@@ -9124,11 +9168,7 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * (else every update reports full-frame and we repaint the whole screen) */
 	drm_plane_enable_fb_damage_clips(&wc->pipe.plane);
 
-	/* Hardware cursor plane — stops modesetting from compositing a SW
-	 * cursor into the scanout buffer (the cursor-trace source).  Not with
-	 * two heads yet: its registers would reach both Cougars. */
-	if (!wc->dual_head)
-		wildcat_cursor_init(wc);
+	wildcat_cursor_init(wc);
 
 	drm_mode_config_reset(dev);
 
@@ -9268,7 +9308,27 @@ static struct pci_driver wildcat_kms_pci_driver = {
 	.shutdown = wildcat_pci_shutdown,
 };
 
-module_pci_driver(wildcat_kms_pci_driver);
+static int __init wildcat_init(void)
+{
+	/* Refuse before binding PCI or touching the aperture. Recovery replays
+	 * the one-pipe machine start and cannot restore this topology. */
+	if (param_dual_head && wc_recovery_requested()) {
+		pr_err("wildcat: dual_head and auto_recover cannot be combined\n");
+		return -EINVAL;
+	}
+	/* Keep the kernel-version-specific GEM defaults, replacing only dispatch. */
+	wildcat_fops = wildcat_gem_fops;
+	wildcat_fops.unlocked_ioctl = wildcat_ioctl;
+	wildcat_fops.compat_ioctl = wildcat_compat_ioctl;
+	return pci_register_driver(&wildcat_kms_pci_driver);
+}
+module_init(wildcat_init);
+
+static void __exit wildcat_exit(void)
+{
+	pci_unregister_driver(&wildcat_kms_pci_driver);
+}
+module_exit(wildcat_exit);
 
 MODULE_AUTHOR("BogDan Vatra");
 MODULE_DESCRIPTION("3DLabs Wildcat 4 / Sun XVR-1200 DRM/KMS driver");

@@ -91,6 +91,7 @@ require_param() {
 # B.QS game arm is specifically a scanout-lease test.  Discovering either
 # missing parameter after minutes of otherwise-valid tests wastes a full gate
 # and makes the later symptom look like a rendering regression.
+require_param dual_head N
 require_param indirect_exec Y
 require_param zs_readback_explicit 1
 # The module default.  Gates once ran at 0 as a precaution after a panic; the
@@ -248,6 +249,22 @@ gate() {
 		exit 1
 	fi
 }
+
+# Exercise both heads while the TV is awake: this TV drops HPD in standby
+# after a long single-head run. Restore the topology off before all existing
+# single-head gates and measurements. GATE=0 remains a pure timing run.
+if [ "${GATE:-1}" = 1 ] && [ "${DUAL_HEAD:-1}" = 1 ]; then
+	echo
+	echo "### dual head (mixed clocks, isolated KMS pixels and private ABI guards)"
+	x_down
+	log=/tmp/gate_dual_$TAG.log
+	if ! /root/wildcat/bench/dualrun.sh "$TAG" >"$log" 2>&1; then
+		cat "$log"
+		echo "### GATE FAILED: dual head"
+		exit 1
+	fi
+	tail -2 "$log"
+fi
 
 if [ "${GATE:-1}" = "1" ]; then
 	# X's mode setup invalidates the first-use geometry image. MSAA must
@@ -1499,3 +1516,4 @@ if [ "${Q2:-1}" = "1" ]; then
 	DISPLAY=:1 xrandr --output DVI-I-1 --mode 1024x768 >/dev/null 2>&1 || true
 fi
 wm_down
+
