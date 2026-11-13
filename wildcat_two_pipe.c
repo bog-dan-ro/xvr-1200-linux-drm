@@ -187,6 +187,45 @@ static int wc_2p_wait_each(struct wildcat_device *wc)
 	return ret;
 }
 
+/* Ring retirement covers source DMA; the resting GSR reads Cougar 0.
+ * Mode programming changes timing and descriptors, so wait for both engines
+ * under the producer locks. All routed reads here are guarded. A busy timeout
+ * refuses the mode change without attempting a reset or clearing a wedge.
+ */
+int wc_dual_head_wait_idle(struct wildcat_device *wc)
+{
+	unsigned int head;
+	int ret;
+	u32 csr;
+
+	WC_ENGINE_ASSERT(wc);
+	for (head = 0; head < 2; head++) {
+		ktime_t deadline = ktime_add_ms(ktime_get(), 2000);
+
+		if (wc_engine_is_wedged(wc))
+			return -EIO;
+		wc_gsr_park(wc, wc_2p_route(head));
+		for (;;) {
+			ret = wc_engine_is_wedged(wc) ? -EIO :
+				wc_2p_rd(wc, WC_STATUS, &csr);
+			if (ret || (csr & WC_STATUS_DONE))
+				break;
+			if (ktime_compare(ktime_get(), deadline) >= 0) {
+				ret = -ETIMEDOUT;
+				break;
+			}
+			usleep_range(100, 300);
+		}
+		wc_gsr_unpark(wc);
+		if (ret) {
+			drm_err(&wc->drm, "head %u: engine not idle before modeset (%d)\n",
+				head, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
 /* CEA-861 1280x720@60 (74.25 MHz), a mode every television takes. */
 static const struct drm_display_mode wc_2p_mode_720p = {
 	DRM_MODE("1280x720", DRM_MODE_TYPE_DRIVER, 74250, 1280, 1390, 1430,
@@ -1030,6 +1069,12 @@ void wc_two_pipe_init(struct wildcat_device *wc)
 }
 
 #else /* !SPARC64_HAVE_GUARDED_MMIO */
+
+int wc_dual_head_wait_idle(struct wildcat_device *wc)
+{
+	(void)wc;
+	return -EOPNOTSUPP;
+}
 
 void wc_two_pipe_init(struct wildcat_device *wc)
 {

@@ -206,3 +206,9 @@ guarded and serialized `wildcat_heads` debugfs file. Always check RAM-only
 `tests/probe/dualrun.sh` runs the controlled trial under the benchmark lock and
 restores dual head off on every healthy exit. The full development gate adds
 this arm before its single-head workloads, while the TV is awake. Both monitors must stay connected.
+
+Atomic changes to a primary plane's source viewport repaint the new view even
+when the framebuffer and damage blob are unchanged. Mode changes wait for both
+Cougars to finish under the producer locks, using guarded status reads. Uploads
+resume after the mode is successfully installed; ordinary plane updates defer
+to the mode-enable upload while descriptors are being changed.

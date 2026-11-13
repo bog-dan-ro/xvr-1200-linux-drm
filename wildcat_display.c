@@ -560,12 +560,14 @@ static int wc_dual_head_enable(struct wildcat_device *wc, unsigned int head,
 	struct drm_rect full;
 	int ret;
 
+	wc->head_mode_ready[head] = false;
 	mutex_lock(&wc->dma_mutex);
 	wc_engine_lock(wc);
 	wc_ring_drain(wc);
-	if (wc_engine_is_wedged(wc)) {
+	ret = wc_engine_is_wedged(wc) ? -EIO : wc_dual_head_wait_idle(wc);
+	if (ret) {
 		wc_dma_unlock(wc);
-		return -EIO;
+		return ret;
 	}
 	wc_gsr_park(wc, cfg.main);
 	ret = wc_modeset_pipe(wc, m, &cfg);
@@ -599,6 +601,7 @@ static int wc_dual_head_enable(struct wildcat_device *wc, unsigned int head,
 		wc->display_dpms = DRM_MODE_DPMS_ON;
 	if (to_wc_conn_state(conn->state)->dpms != DRM_MODE_DPMS_ON)
 		wildcat_set_dpms(wc, head, to_wc_conn_state(conn->state)->dpms);
+	wc->head_mode_ready[head] = !wc_engine_is_wedged(wc);
 	return 0;
 }
 
@@ -751,6 +754,8 @@ static void wildcat_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * The disable callback skips MMIO once the engine is unavailable. */
 	if (drm_dev_has_vblank(&wc->drm))
 		drm_crtc_vblank_off(&pipe->crtc);
+	if (wc->dual_head)
+		wc->head_mode_ready[wc_pipe_head(wc, pipe)] = false;
 	if (wc_engine_is_wedged(wc))
 		return;
 	if (wc->dual_head) {		/* no VRT, no 3D: blank this head only */
@@ -799,6 +804,12 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 
 	if (!crtc->state->active)
 		goto event;
+	/* enable installs the new descriptors and uploads the complete view.
+	 * Plane updates precede it in the commit tail; leave the old layout
+	 * alone while a mode change is pending or a dual mode set was refused. */
+	if (drm_atomic_crtc_needs_modeset(crtc->state) ||
+	    (wc->dual_head && !wc->head_mode_ready[head]))
+		goto event;
 	if (crtc->state->color_mgmt_changed &&
 	    !drm_atomic_crtc_needs_modeset(crtc->state))
 		wildcat_load_gamma(wc, head, crtc->state);
@@ -808,10 +819,14 @@ static void wildcat_pipe_update(struct drm_simple_display_pipe *pipe,
 	 * same atomic state. With no damage clips, drm_atomic_helper_damage_merged
 	 * reports a FULL-frame update, so every mouse move would repaint the whole
 	 * screen (pointer crawls at pixels/sec, the box goes unresponsive). Skip
-	 * when the framebuffer is unchanged and this commit supplied no damage —
-	 * i.e. the primary wasn't really updated. Real updates change the fb
-	 * (flip) or carry damage clips (Xorg DirtyFB / fbcon), so they still flush. */
+	 * when both the framebuffer and its source viewport are unchanged and
+	 * this commit supplied no damage. A source-only atomic pan needs a full
+	 * upload of the new view even when the client supplied no damage. */
 	if (state->fb == old_state->fb &&
+	    state->src_x == old_state->src_x &&
+	    state->src_y == old_state->src_y &&
+	    state->src_w == old_state->src_w &&
+	    state->src_h == old_state->src_h &&
 	    drm_plane_get_damage_clips_count(state) == 0)
 		goto event;
 	if (drm_atomic_helper_damage_merged(old_state, state, &rect))

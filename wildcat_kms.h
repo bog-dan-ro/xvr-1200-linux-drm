@@ -890,6 +890,7 @@ struct wildcat_device {
 	struct drm_connector connector1;
 	u32 h1_width, h1_height;	/* head 1's scanout geometry */
 	u32 display_dpms1;
+	bool head_mode_ready[2];	/* prevent uploads after a refused mode set */
 
 	/* Chained DMA ring for scanout and geometry jobs. The
 	 * process-context producer appends CBs to a hardware chain the engine
@@ -1314,6 +1315,7 @@ bool wc_two_pipe_active(const struct wildcat_device *wc);
 /* dual_head=1: the two-pipe topology for the life of the module */
 int wc_two_pipe_probe(struct wildcat_device *wc);
 void wc_two_pipe_teardown(struct wildcat_device *wc);
+int wc_dual_head_wait_idle(struct wildcat_device *wc);
 int wc_dual_head_init_planes(struct wildcat_device *wc, unsigned int head,
 			     u32 w, u32 h);
 
