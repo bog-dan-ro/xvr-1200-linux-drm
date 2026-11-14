@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.114-1) unstable; urgency=medium
+
+  * Package native strip, fan, line and edge-flag primitive support.
+  * Add opt-in dual-head isolation and atomic viewport handling.
+  * Preserve presentation snapshots with bounded damage and ownership checks.
+  * Ship ABI 1.114 headers and recommend the current Blade LTS headers.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 14 Nov 2026 13:37:16 +0200
+
 xvr-1200-linux-drm (1.107.1-1) unstable; urgency=medium
 
   * Support the Linux 7.4 simple-pipe shadow plane creation callback.
