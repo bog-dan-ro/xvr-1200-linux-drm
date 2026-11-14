@@ -205,6 +205,22 @@ int main(int argc, char **argv)
 	draw(w - 9, h - 13, 9, 13, 2);
 	present();
 	verify("resize replaces backing generation");
+	GLXContext sibling = glXCreateContext(d, v, ctx, True);
+	if (!sibling)
+		return 2;
+	before = area();
+	draw(17, 19, 7, 11, 3);
+	present();
+	if (native && area() - before < (unsigned long long)w * h)
+		failures++;
+	verify("shared-file contexts conservatively use full snapshots");
+	glXDestroyContext(d, sibling);
+	before = area();
+	draw(19, 23, 11, 13, 0);
+	present();
+	if (native && area() - before < (unsigned long long)w * h)
+		failures++;
+	verify("context retirement changes backing generation");
 	GLuint fbo, rb;
 	glGenFramebuffers(1, &fbo);
 	glGenRenderbuffers(1, &rb);
