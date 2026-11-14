@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	113	/* ABI 1.113: FEATURE2_DUAL_HEAD; private
+#define DRM_WILDCAT_ABI_MINOR	114	/* ABI 1.114: bounded snapshot damage and
+					 * generation-checked preservation.
+					 * 1.113: FEATURE2_DUAL_HEAD; private
 					 * engine ioctls refused in dual mode.
 					 * 1.112: the exclusive owner may
 					 * draw into, and read back, the
@@ -1413,6 +1415,19 @@ struct drm_wildcat_scanout_lease {
 #define DRM_WILDCAT_SNAPSHOT_BIND	2
 #define DRM_WILDCAT_SNAPSHOT_COPY	3
 #define DRM_WILDCAT_SNAPSHOT_INVALIDATE	4
+/* ABI 1.114, same request size. COPY_DAMAGE: width/height are the drawable
+ * extent; tex_address is the expected previous serial (0 forces a full copy),
+ * reserved[] is one top-origin x,y,width,height box, already coalesced/clipped.
+ * A mismatched serial, source generation or extent takes a full-copy fallback.
+ * Success returns the new serial in tex_address, the previous serial in flags,
+ * and the actual copied box. Empty damage is allowed only with valid lineage.
+ * BIND_DAMAGE grants exactly as BIND, additionally returning current serial in
+ * flags, previous serial in grants and the last copied box in reserved[].
+ * Consumers must fall back to full composition unless their preserved pixels
+ * are at that previous serial (or already at the current serial).
+ * All other operations retain their ABI 1.66 zero-field requirements. */
+#define DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE 5
+#define DRM_WILDCAT_SNAPSHOT_BIND_DAMAGE 6
 #define DRM_WILDCAT_SNAPSHOT_MAX_GRANTS	4
 
 struct drm_wildcat_snapshot {

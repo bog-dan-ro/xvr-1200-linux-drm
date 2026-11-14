@@ -4404,6 +4404,17 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 	struct wc_scanout_lease *lease = &wc->scanout_lease;
 	struct wc_render_target *target = wc->bound_render_target;
 
+	/* All render writes meet here. A different producer invalidates the
+	 * previous producer's partial-copy lineage, even on the shared IMAGE. */
+	{
+		unsigned int image = wc->context3d.target.explicit_base ? 2 :
+			wc_3d_programmed_image_locked(wc);
+		if (wc->snapshot_writer[image] != file) {
+			wc->snapshot_writer[image] = file;
+			wc->snapshot_generation[image]++;
+		}
+	}
+
 	/*
 	 * The completed-frame token describes the private target before this write.
 	 * Consume it while holding the same mutex that serializes TEXCOPY: if the
@@ -5949,6 +5960,7 @@ out:
 static int wc_tex_copy_ring_locked(struct wildcat_device *wc,
 				   const struct wc3d_target *source,
 				   u32 address, u32 tex_w, u32 tex_h,
+				   u32 x, u32 y, u32 dx, u32 dy,
 				   u32 w, u32 h, u64 *out_seq)
 {
 	unsigned long flags;
@@ -5961,7 +5973,7 @@ static int wc_tex_copy_ring_locked(struct wildcat_device *wc,
 		return ret;
 	words = wc_tex_copy_build((__le32 *)wc->slot_buf[slot],
 				  WC_RING_SLOT_BYTES / sizeof(__le32),
-				  source, address, tex_w, tex_h, 0, 0, 0, 0,
+				  source, address, tex_w, tex_h, x, y, dx, dy,
 				  w, h);
 	if (words < 0)
 		return words;
@@ -6258,12 +6270,13 @@ out:
  */
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			struct drm_gem_object *obj, u32 width, u32 height,
-			u32 *out_grants)
+			u32 *out_grants, struct drm_wildcat_snapshot *damage)
 {
 	const struct wc3d_target *source;
 	struct wc_tex_alloc *al = NULL;
 	unsigned int i;
-	u32 w, h;
+	u32 w, h, x = 0, y = 0, cw, ch, image;
+	bool partial = false;
 	int ret;
 
 	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping))
@@ -6328,6 +6341,7 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
+	image = source->explicit_base ? 2 : wc_3d_programmed_image_locked(wc);
 	w = min(source->width, al->width);
 	h = min(source->height, al->height);
 	if (width || height) {
@@ -6337,6 +6351,36 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		}
 		w = width;
 		h = height;
+	}
+	cw = w;
+	ch = h;
+	if (damage) {
+		x = damage->reserved[0];
+		y = damage->reserved[1];
+		cw = damage->reserved[2];
+		ch = damage->reserved[3];
+		if (x > w || y > h || cw > w - x || ch > h - y ||
+		    (!cw != !ch)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		partial = al->snapshot_filled && damage->tex_address &&
+			  al->snapshot_serial != U32_MAX &&
+			  al->snapshot_serial == damage->tex_address &&
+			  al->snapshot_width == w && al->snapshot_height == h &&
+			  al->snapshot_source == image &&
+			  al->snapshot_generation == wc->snapshot_generation[image] &&
+			  al->snapshot_target_generation == wc->context3d.target_generation;
+		if (!partial) {
+			x = y = 0;
+			cw = w;
+			ch = h;
+			wc->snapshot_fallback++;
+		}
+	}
+	if (!cw || !ch) {
+		ret = 0;
+		goto copied;
 	}
 	/*
 	 * texcopy_ring=1: queue the copy behind the frame instead of waiting for
@@ -6358,7 +6402,8 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			goto out;
 		}
 		ret = wc_tex_copy_ring_locked(wc, source, al->address,
-					      al->width, al->height, w, h, &seq);
+					      al->width, al->height, x, y, x, h - y - ch,
+					      cw, ch, &seq);
 		if (!ret && source->explicit_base)
 			wc->bound_render_target->snapshot_seq = seq;
 		goto copied;
@@ -6376,10 +6421,40 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 	 * texture load. */
 	wc_3d_fastclear_retire_locked(wc);
 	ret = wc_tex_copy_locked(wc, source, al->address, al->width, al->height,
-				 0, 0, 0, 0, w, h);
+				 x, y, x, h - y - ch, cw, ch);
 copied:
 	if (!ret) {
 		wc->snapshot_copies++;
+		wc->snapshot_pixels += (u64)cw * ch;
+		wc->snapshot_full_pixels += (u64)w * h;
+		wc->snapshot_partial += partial;
+		if (cw && ch) {
+			al->snapshot_previous = al->snapshot_serial;
+			/* Saturation makes old tokens unusable; a new allocation starts over. */
+			if (wc->snapshot_serial_next < U32_MAX - 1)
+				al->snapshot_serial = ++wc->snapshot_serial_next;
+			else {
+				al->snapshot_serial = 0;
+				al->snapshot_previous = 0;
+			}
+			al->snapshot_width = w;
+			al->snapshot_height = h;
+			al->snapshot_source = image;
+			al->snapshot_generation = wc->snapshot_generation[image];
+			al->snapshot_target_generation = wc->context3d.target_generation;
+			al->snapshot_box[0] = x;
+			al->snapshot_box[1] = y;
+			al->snapshot_box[2] = cw;
+			al->snapshot_box[3] = ch;
+		}
+		if (damage) {
+			damage->tex_address = al->snapshot_serial;
+			damage->flags = al->snapshot_previous;
+			damage->reserved[0] = x;
+			damage->reserved[1] = y;
+			damage->reserved[2] = cw;
+			damage->reserved[3] = ch;
+		}
 		*out_grants = 0;
 		for (i = 0; i < ARRAY_SIZE(al->grants); i++)
 			*out_grants += al->grants[i] != NULL;

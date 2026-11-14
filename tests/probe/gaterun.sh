@@ -287,6 +287,17 @@ if [ "${GATE:-1}" = "1" ]; then
 	gate multitex /root/wildcat/tests/run-suite.sh multitex
 fi
 
+if [ "${GATE:-1}" = 1 ]; then
+	x_down
+	echo "### P7 snapshot damage (generation, region and invalidation)"
+	log=/tmp/gate_wcsnapdamage_$TAG.log
+	if ! /root/wildcat/wcsnapdamage >"$log" 2>&1; then
+		cat "$log"
+		exit 1
+	fi
+	tail -1 "$log"
+fi
+
 # wc3dscene needs DRM master, so it has to be measured while X is down.
 if [ "${SCENE:-1}" = "1" ]; then
 	x_down
@@ -402,6 +413,24 @@ x_up || { echo "### GATE FAILED: X did not come up"; exit 1; }
 #
 # They were hand-run through ABI 1.33 and that is exactly how a gate rots: the
 # session that adds a feature remembers, the session that regresses it does not.
+if [ "${GATE:-1}" = 1 ]; then
+	echo "### P7 partial presentation and back-buffer validity (native and software pixels)"
+	log=/tmp/gate_glwcpartial_$TAG.log
+	: >"$log"
+	for native in 1 0; do
+		for buffering in single double; do
+			args=""
+			[ "$buffering" = single ] || args="--double"
+			if ! /root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=$native DISPLAY=:1 \
+				/root/wildcat/probe/glwcpartial $args >>"$log" 2>&1; then
+				cat "$log"
+				exit 1
+			fi
+		done
+	done
+	grep '^PASS: P7' "$log"
+fi
+
 for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	     glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly \
 	     glwctexgen glwclight glwccopy glwcla glwccube glwcwindow \

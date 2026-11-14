@@ -332,6 +332,10 @@ struct wc_tex_alloc {
 	 * (COPY or TEX_UPLOAD), not since INVALIDATE or a failed COPY.  BIND
 	 * requires it.  Under dma_mutex. */
 	bool snapshot_filled;
+	u32 snapshot_serial, snapshot_previous;
+	u32 snapshot_width, snapshot_height, snapshot_box[4];
+	u64 snapshot_generation;
+	u32 snapshot_target_generation, snapshot_source;
 };
 
 /* A free extent of the pool.  Sorted by address so coalescing is O(1) against
@@ -752,6 +756,10 @@ struct wildcat_device {
 	struct list_head x11_clients;	/* dma_mutex */
 	u32 x11_cookie_next;
 	u64 x11_front_draws;
+	u64 snapshot_pixels, snapshot_full_pixels, snapshot_partial, snapshot_fallback;
+	struct drm_file *snapshot_writer[3];
+	u64 snapshot_generation[3];
+	u32 snapshot_serial_next;
 	u32 snapshot_copies;		/* successful SNAPSHOT COPY operations */
 	/*
 	 * SNAPSHOT COPY as a RING job (texcopy_ring=1).  While a copy may be
@@ -1416,7 +1424,7 @@ unsigned int wc_engine_copy_max_width(void);
 
 int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			struct drm_gem_object *obj, u32 width, u32 height,
-			u32 *out_grants);
+			u32 *out_grants, struct drm_wildcat_snapshot *damage);
 struct wc_tex_alloc *wc_tex_find(struct wildcat_device *wc,
 				 struct drm_file *file, u32 address);
 int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,

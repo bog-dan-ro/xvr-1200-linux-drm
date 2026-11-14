@@ -5705,8 +5705,10 @@ static void wc_tex_mark_filled(struct wildcat_device *wc,
 
 	mutex_lock(&wc->dma_mutex);
 	al = wc_tex_find(wc, file, address);
-	if (al)
+	if (al) {
 		al->snapshot_filled = true;
+		al->snapshot_width = al->snapshot_height = 0;
+	}
 	wc_dma_unlock(wc);
 }
 
@@ -6333,13 +6335,20 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 	int ret = 0;
 
 	if (a->size != sizeof(*a) || a->flags || !a->gem_handle ||
-	    ((a->width || a->height) && a->op != DRM_WILDCAT_SNAPSHOT_COPY) ||
+	    ((a->width || a->height) && a->op != DRM_WILDCAT_SNAPSHOT_COPY &&
+	     a->op != DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE) ||
 	    a->grants ||
-	    memchr_inv(a->reserved, 0, sizeof(a->reserved)))
+	    (a->op != DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE &&
+	     memchr_inv(a->reserved, 0, sizeof(a->reserved))))
 		return -EINVAL;
 	switch (a->op) {
+	case DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE:
+		if (!a->width || !a->height)
+			return -EINVAL;
+		break;
 	case DRM_WILDCAT_SNAPSHOT_ATTACH:
 		break;
+	case DRM_WILDCAT_SNAPSHOT_BIND_DAMAGE:
 	case DRM_WILDCAT_SNAPSHOT_BIND:
 	case DRM_WILDCAT_SNAPSHOT_COPY:
 	case DRM_WILDCAT_SNAPSHOT_INVALIDATE:
@@ -6353,11 +6362,12 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 	if (!obj)
 		return -ENOENT;
 
-	if (a->op == DRM_WILDCAT_SNAPSHOT_COPY) {
+	if (a->op == DRM_WILDCAT_SNAPSHOT_COPY ||
+	    a->op == DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE) {
 		/* Lock order: render_target_mutex -> dma_mutex, as TEXCOPY. */
 		mutex_lock(&wc->render_target_mutex);
 		ret = wc_3d_snapshot_copy(wc, file, obj, a->width, a->height,
-					 &a->grants);
+					 &a->grants, a->op == DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE ? a : NULL);
 		mutex_unlock(&wc->render_target_mutex);
 		drm_gem_object_put(obj);
 		return ret;
@@ -6439,6 +6449,11 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 	a->tex_address = al->address;
 	a->width = al->width;
 	a->height = al->height;
+	if (a->op == DRM_WILDCAT_SNAPSHOT_BIND_DAMAGE) {
+		a->flags = al->snapshot_width ? al->snapshot_serial : 0;
+		a->grants = al->snapshot_previous;
+		memcpy(a->reserved, al->snapshot_box, sizeof(al->snapshot_box));
+	}
 out:
 	wc_dma_unlock(wc);
 	drm_gem_object_put(obj);
@@ -7488,6 +7503,14 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 	/* fastclear=2 history is per process in spirit but device-wide in
 	 * storage: a fresh client starts with the tag path available. */
 	wc->context3d.fastclear_draw_retired = false;
+	{
+		unsigned int image;
+		for (image = 0; image < ARRAY_SIZE(wc->snapshot_writer); image++)
+			if (wc->snapshot_writer[image] == file) {
+				wc->snapshot_writer[image] = NULL;
+				wc->snapshot_generation[image]++;
+			}
+	}
 	wc_dma_unlock(wc);
 
 	/* The resolver/store uses the display target and double-buffer routing, so
@@ -7732,6 +7755,9 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   wc->front_image_switches,
 		   wc->context3d.front_programmed ? "programmed" : "not programmed");
 	seq_printf(m, "snapshot_copies   %u\n", wc->snapshot_copies);
+	seq_printf(m, "snapshot_area     %llu copied / %llu full, %llu partial, %llu fallback\n",
+		   wc->snapshot_pixels, wc->snapshot_full_pixels,
+		   wc->snapshot_partial, wc->snapshot_fallback);
 	seq_printf(m,
 		   "swap_stream_wait  %u swaps: finish %llu us avg, %llu us max; beam in blank %u, first eighth %u, mid-frame %u (last vpos %d)\n",
 		   wc->swap_wait_runs,

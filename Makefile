@@ -240,7 +240,7 @@ mesa-stream-gate:
 # fails and XPASS -- which fails the gate -- if it starts passing again.  The
 # list is empty today.
 
-ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wcsnapwide wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3dtexsub wc3ddepth \
+ON_TARGET_TESTS := wildcat_info wcrendernode wcrendertarget wcrendersubmit wcpresentcopy wctexcopy wcsnapwide wcsnapdamage wc2dtest wc2dupload wc3dtest wc3dfog wc3dtex wc3dtexsub wc3ddepth \
 		   wc3dstipple wc3dlogicop wc3dstencil wc3dngon wc3dspec wc3dlights \
 		   wcauth wcreadback wcx11policy \
 		   wcswapmisr wcvblank wcdisplay wcdual wc3dscene wc3dbatch
@@ -399,7 +399,7 @@ GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glwcpushback glwcpacked glwcclamp glwcquads glwcstrips glwclines glwcedge glwcflat glwcoffset \
 	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
 	      glwcbitmap glwcfrontread glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha \
-	      glwcdbswitch glwcexclusive
+	      glwcdbswitch glwcexclusive glwcpartial
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
