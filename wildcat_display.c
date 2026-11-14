@@ -67,8 +67,8 @@ void wc_soft_vblank_init(struct wildcat_device *wc)
 		struct wc_soft_vblank *v = &wc->soft_vblank[h];
 
 		v->crtc = h ? &wc->pipe1.crtc : &wc->pipe.crtc;
-		hrtimer_init(&v->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-		v->timer.function = wc_soft_vblank_tick;
+		wc_hrtimer_setup(&v->timer, wc_soft_vblank_tick, CLOCK_MONOTONIC,
+				 HRTIMER_MODE_REL);
 	}
 }
 

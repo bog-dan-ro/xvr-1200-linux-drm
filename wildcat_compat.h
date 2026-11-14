@@ -27,10 +27,24 @@
 #ifndef WILDCAT_COMPAT_H
 #define WILDCAT_COMPAT_H
 
+#include <linux/hrtimer.h>
 #include <linux/version.h>
 
 #define WC_KERNEL_AT_LEAST(a, b, c) \
 	(LINUX_VERSION_CODE >= KERNEL_VERSION(a, b, c))
+
+/* hrtimer_setup() gained the callback argument in 6.13. */
+static inline void wc_hrtimer_setup(struct hrtimer *timer,
+				   enum hrtimer_restart (*function)(struct hrtimer *),
+				   clockid_t clock_id, enum hrtimer_mode mode)
+{
+#if WC_KERNEL_AT_LEAST(6, 13, 0)
+	hrtimer_setup(timer, function, clock_id, mode);
+#else
+	hrtimer_init(timer, clock_id, mode);
+	timer->function = function;
+#endif
+}
 
 /* DRM renamed the atomic callback argument in 7.2. */
 #if WC_KERNEL_AT_LEAST(7, 2, 0)
