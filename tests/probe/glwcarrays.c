@@ -13,7 +13,8 @@
  * Each arm draws into its own cell of a grid under glOrtho(-1,1,-1,1) and
  * reads the cell centre; colours are chosen so a dropped or unfogged draw
  * reads wrong.  The gate requires the default run to be wholly native except
- * the one arm that must fall back (vec4w2), and no draw dropped.
+ * the one arm that must fall back (vec4w2's fan/current-colour layout is
+ * outside the native XYZW triangle-list envelope), and no draw dropped.
  *
  * Arms (GLWCARRAYS_ARM=, default all):
  *   short3     glVertexPointer(3, GL_SHORT)

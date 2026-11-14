@@ -1265,8 +1265,8 @@ fi
 # short, int and double arrays, vec4 positions, multi-draws (immediate mode's
 # glBegin groups too, and a fogged one, which lost its fog on the draw
 # module), primitive restart and instancing.  Every arm must be pixel-right
-# and on the engine, except vec4w2 (a w of 2), which must fall back -- and no
-# draw may be dropped.
+# and on the engine, except vec4w2 (a w of 2), whose fan/current-colour layout
+# is outside the native XYZW triangle-list envelope. No draw may be dropped.
 if [ -x /root/wildcat/probe/glwcarrays ]; then
 	echo
 	echo "### glwcarrays (X up, vertex formats and multi-draws on the engine)"
@@ -1280,7 +1280,7 @@ if [ -x /root/wildcat/probe/glwcarrays ]; then
 	fi
 	if ! grep -aqE 'wildcat: hardware T.L: [1-9][0-9]* draws' "$alog" ||
 	   ! grep -aq ' 0 dropped for an undecodable vertex format' "$alog" ||
-	   ! grep -aqE 'fell back [0-9]+ x: a four-component position whose w is not 1' "$alog" ||
+	   ! grep -aqE 'fell back [0-9]+ x: non-unit position w outside the native XYZW envelope' "$alog" ||
 	   [ "$(grep -ac 'fell back [0-9]* x:' "$alog")" != 1 ] ||
 	   ! grep -aqE 'projective texture coordinates: [1-9][0-9]* vertices with q != 1 sent as' "$alog" ||
 	   grep -aq 'diverted to softpipe:.*fog=[1-9]' "$alog"; then
