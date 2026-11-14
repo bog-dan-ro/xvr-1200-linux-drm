@@ -2,6 +2,7 @@
 /* P7: sparse/front presentation against a CPU image, with no readbacks in the
  * measured loop. Odd bounds, coalesced boxes, occlusion, move/resize, backing
  * replacement, software diversion, FBO excursion and front/back reuse. */
+#define _POSIX_C_SOURCE 200809L
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -9,6 +10,7 @@
 #include <GL/glxext.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
