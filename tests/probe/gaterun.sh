@@ -10,6 +10,7 @@
 #   usage: gaterun.sh <tag> [WCENV assignments...]
 #
 #   1. X down  -> tests/run-suite.sh regression   (needs DRM master)
+#   opt-in    -> DUAL_HEAD=1 adds the dual-head check (both displays awake)
 #   2. X down  -> WILDCAT_MESA=1 run-suite.sh mesa
 #   3. X down  -> run-suite.sh multitex
 #   4. X down  -> wc3dscene                    triangle rate, unless SCENE=0
@@ -250,10 +251,10 @@ gate() {
 	fi
 }
 
-# Exercise both heads while the TV is awake: this TV drops HPD in standby
-# after a long single-head run. Restore the topology off before all existing
-# single-head gates and measurements. GATE=0 remains a pure timing run.
-if [ "${GATE:-1}" = 1 ] && [ "${DUAL_HEAD:-1}" = 1 ]; then
+# Exercise both heads on request while both displays are awake: the TV drops
+# HPD in standby. Restore the topology off before the single-head gates and
+# measurements. GATE=0 remains a pure timing run.
+if [ "${GATE:-1}" = 1 ] && [ "${DUAL_HEAD:-0}" = 1 ]; then
 	echo
 	echo "### dual head (mixed clocks, isolated KMS pixels and private ABI guards)"
 	x_down
