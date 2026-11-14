@@ -30,6 +30,17 @@ static void draw(int x,int y,int bw,int bh,int c)
 }
 static void present(void){glFlush();XSync(d,False);}
 static double seconds(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec*1e-9;}
+static unsigned long long area(void)
+{
+ FILE *f=fopen("/sys/kernel/debug/dri/0/wildcat_health","r");char line[512];
+ if(!f)return 0;
+ int wedged=1;fgets(line,sizeof(line),f);sscanf(line,"wedged %d",&wedged);fclose(f);
+ if(wedged)exit(2);
+ f=fopen("/sys/kernel/debug/dri/0/wildcat_state","r");if(!f)return 0;
+ unsigned long long copied=0;
+ while(fgets(line,sizeof(line),f))if(sscanf(line,"snapshot_area %llu copied",&copied)==1)break;
+ fclose(f);return copied;
+}
 static void verify(const char *name)
 {
  XImage *im=XGetImage(d,win,0,0,w,h,AllPlanes,ZPixmap);int bad=0;
@@ -60,15 +71,17 @@ int main(int argc,char **argv)
  const char *env=getenv("WILDCAT_NATIVE");if((env && !strcmp(env,"0"))?native:!native)return 2;
  glDisable(GL_DITHER);glViewport(0,0,w,h);glDrawBuffer(GL_FRONT);
  draw(0,0,w,h,0);present();verify("initial full frame");
+ unsigned long long before=area();
  double t=seconds();
  for(int i=0;i<120;i++){
   draw((i*17)%(w-13),(i*31)%(h-9),13,9,i%4);present();
  }
  printf("MEASURE sparse frames=120 ms=%.3f requested_pixels=%d damage_pixels=%d\n",(seconds()-t)*1000,120*w*h,120*13*9);
+ printf("AREA sparse copied_pixels=%llu\n",area()-before);
  verify("sparse updates preserve every outside pixel");
  draw(1,2,3,5,2);draw(w-7,h-11,7,11,1);present();verify("disjoint damage coalescing and odd edges");
- t=seconds();for(int i=0;i<60;i++){draw(0,0,w,h,i%4);present();}
- printf("MEASURE full frames=60 ms=%.3f pixels=%d\n",(seconds()-t)*1000,60*w*h);verify("full-frame fallback");
+ before=area();t=seconds();for(int i=0;i<60;i++){draw(0,0,w,h,i%4);present();}
+ printf("MEASURE full frames=60 ms=%.3f pixels=%d\n",(seconds()-t)*1000,60*w*h);printf("AREA full copied_pixels=%llu\n",area()-before);verify("full-frame fallback");
  /* A real X writer invalidates destination validity independently of source. */
  GC gc=XCreateGC(d,win,0,NULL);XSetForeground(d,gc,0);XFillRectangle(d,win,gc,0,0,w,h);XSync(d,False);
  draw(7,11,17,13,2);present();verify("external X write forces restoration outside damage");

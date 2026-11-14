@@ -13,7 +13,12 @@
 #include "../wildcat_bar_guard.h"
 static int fd, failures, checks;
 static uint32_t gem,address,serial;
-static int io(unsigned long op,void *a){return drmIoctl(fd,op,a)?-errno:0;}
+static int io(unsigned long op,void *a)
+{
+ int ret=drmIoctl(fd,op,a)?-errno:0;
+ if(ret==-EIO||ret==-ETIMEDOUT){sync();fprintf(stderr,"device loss; stopping before any further hardware access\n");exit(2);}
+ return ret;
+}
 static void check(int ok,const char *what){checks++;if(!ok)failures++;printf("%s: %s\n",ok?"PASS":"FAIL",what);}
 static int fill(uint32_t c){struct drm_wildcat_clear a={.size=sizeof(a),.buffers=DRM_WILDCAT_CLEAR_COLOR,.color=c};return io(DRM_IOCTL_WILDCAT_CLEAR,&a);}
 static int copy(uint32_t expected,unsigned x,unsigned y,unsigned w,unsigned h,unsigned dw,unsigned dh,int full)
