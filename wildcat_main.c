@@ -6419,6 +6419,15 @@ static int wildcat_snapshot_ioctl(struct drm_device *dev, void *data,
 		ret = -ENOENT;
 		goto out;
 	}
+	/* A RAM association must not advertise valid contents after device loss.
+	 * This check itself never reads the failed hardware. */
+	if ((a->op == DRM_WILDCAT_SNAPSHOT_BIND ||
+	     a->op == DRM_WILDCAT_SNAPSHOT_BIND_DAMAGE) &&
+	    (wc_engine_is_wedged(wc) || READ_ONCE(wc->dma_stopping))) {
+		al->snapshot_filled = false;
+		ret = -EIO;
+		goto out;
+	}
 	if (a->op == DRM_WILDCAT_SNAPSHOT_INVALIDATE) {
 		if (al->owner != file)
 			ret = -EACCES;
