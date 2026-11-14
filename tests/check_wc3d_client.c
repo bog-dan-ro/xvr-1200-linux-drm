@@ -96,6 +96,19 @@ static void check(int condition, const char *what)
 
 int main(void)
 {
+	{
+		uint32_t words, iva;
+
+		check(wc3c_vertex_layout_packed4(0, &words, &iva) &&
+		      words == 5 && iva == 0x70007600u,
+		      "XYZW packed colour layout is the vendor's five words");
+		check(wc3c_vertex_layout_packed4(2, &words, &iva) &&
+		      words == 7 && iva == 0x70017600u,
+		      "XYZW ST packed colour layout is the vendor's seven words");
+		check(!wc3c_vertex_layout_packed4(4, &words, &iva),
+		      "XYZW refuses a two-unit packed layout");
+	}
+
 	uint32_t words[256];
 	struct wc3c_entry entries[WC3C_MAX_ENTRIES];
 	struct wc3c_stream stream = {

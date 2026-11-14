@@ -396,14 +396,14 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcwindows glwcocclude glwcpresent glwcscene glwcoffdepth \
-	      glwcpushback glwcpacked glwcclamp glwcquads glwcstrips glwclines glwcedge glwcflat glwcoffset \
+	      glwcpushback glwcpacked glwcxyzw glwcclamp glwcquads glwcstrips glwclines glwcedge glwcflat glwcoffset \
 	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
 	      glwcbitmap glwcfrontread glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha \
 	      glwcdbswitch glwcexclusive glwcpartial
 probe-deploy:
 	ssh $(SSH_OPTS) $(BLADE) 'mkdir -p /root/wildcat/tests/probe'
 	scp $(SSH_OPTS) $(addprefix tests/probe/,$(addsuffix .c,$(PROBES) $(GL_PROBES) $(GLX_PROBES))) \
-		tests/probe/wcfbgrab.c tests/probe/wccrtcprobe.c \
+		tests/probe/wcfbgrab.c tests/probe/wccrtcprobe.c tests/probe/compare_glwcxyzw.py \
 		$(BLADE):/root/wildcat/tests/probe/
 	scp $(SSH_OPTS) tests/run-suite.sh $(BLADE):/root/wildcat/tests/
 	scp $(SSH_OPTS) $(TEST_HDRS) $(BLADE):/root/wildcat/

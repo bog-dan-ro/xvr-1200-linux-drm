@@ -3402,6 +3402,20 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 			texcoords = 2;
 			packed = true;
 			break;
+		/* ABI 1.115: V4f/C4ub[/T2f], vendor 001fec2a. */
+		case WC_TC_IVA_C_XYZW:
+		case WC_TC_IVA_ST_C_XYZW:
+			if (ptype != DRM_WILDCAT_CMD_PRIM_TRIANGLES ||
+			    validation->fog || validation->texgen ||
+			    validation->clip_mode == 0xe4u ||
+			    validation->polygon_front != 0x2u ||
+			    validation->polygon_back != 0x2u)
+				return -EINVAL;
+			texcoords = (top & ~WC_TC_VERTEX_EXEC_FUNCTION_MASK) ==
+				WC_TC_IVA_ST_C_XYZW ? 2u : 0u;
+			stride = texcoords + 5u;
+			packed = true;
+			break;
 		case WC_TC_IVA_ST_C_XYZ:
 			stride = 6;	/* ST2 + RGBA8 + XYZ3 */
 			texcoords = 2;

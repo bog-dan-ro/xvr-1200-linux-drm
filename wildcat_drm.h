@@ -9,7 +9,10 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	114	/* ABI 1.114: bounded snapshot damage and
+#define DRM_WILDCAT_ABI_MINOR	115	/* ABI 1.115: packed RGBA8 + XYZW triangle
+					 * positions, unlit and unfogged, with
+					 * zero or one 2D texture.
+					 * 1.114: bounded snapshot damage and
 					 * generation-checked preservation.
 					 * 1.113: FEATURE2_DUAL_HEAD; private
 					 * engine ioctls refused in dual mode.

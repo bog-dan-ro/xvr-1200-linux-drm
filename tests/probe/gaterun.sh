@@ -1435,6 +1435,17 @@ for mode in double late single windowed windowed-late; do
 	tail -4 "$log"
 done
 
+echo
+echo "### glwcxyzw (X up, homogeneous positions and pixel controls)"
+# ABI 1.115: projective positions through native T&L, and both controls.
+xyzwlog=/tmp/gate_glwcxyzw_$TAG.log
+if ! /root/wildcat/probe/run_glwcxyzw.sh "$TAG" >"$xyzwlog" 2>&1; then
+	echo "### GATE FAILED: glwcxyzw -- see $xyzwlog"
+	tail -20 "$xyzwlog"
+	exit 1
+fi
+echo "### glwcxyzw passed (native, software vertices, full software)"
+
 # The exclusive fullscreen window's two buffers: an FBO excursion at both
 # swap parities keeps the back in its IMAGE (ABI 1.111), GL_FRONT is the
 # displayed IMAGE (ABI 1.112), and a BAR0 grab of the displayed IMAGE shows

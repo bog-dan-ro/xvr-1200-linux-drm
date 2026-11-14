@@ -4728,6 +4728,23 @@ static inline int wc3c_vertex_layout_packed(uint32_t texcoords, int xy,
 	return 0;
 }
 
+/* ABI 1.115: the vendor's [s,t,] RGBA8 + XYZW layout. */
+static inline int wc3c_vertex_layout_packed4(uint32_t texcoords,
+                                          uint32_t *words, uint32_t *iva)
+{
+	if (texcoords == 0) {
+		*words = 5u;
+		*iva = WC_TC_IVA_C_XYZW;
+		return 1;
+	}
+	if (texcoords == 2) {
+		*words = 7u;
+		*iva = WC_TC_IVA_ST_C_XYZW;
+		return 1;
+	}
+	return 0;
+}
+
 /*
  * One triangle-list packet in whichever packed layout the active target and
  * alpha state select, with the execution function the cull state selects.

@@ -661,6 +661,10 @@ static_assert(WC_CG_LOAD_ROUTING_ALL == 0x5c0000ffu, "load routing, all");
 #define WC_TC_IVA_COLOR_PACKED		0x00007000u
 #define WC_TC_IVA_POSITION_XY		0x00000200u
 #define WC_TC_IVA_POSITION_XYZ		0x00000400u
+#define WC_TC_IVA_POSITION_XYZW		0x00000600u
+/* __TCDrawElementsV4fC4ubT2fUS@001fec2a: preserve homogeneous w. */
+#define WC_TC_IVA_C_XYZW			0x70007600u
+#define WC_TC_IVA_ST_C_XYZW		0x70017600u
 
 /* Packed-colour layouts the vendor's array paths emit as literals. */
 #define WC_TC_IVA_C_XY			0x70007200u	/* [rgba8, x,y]: __TCDrawArraysV2fC4ub@00172090 */
