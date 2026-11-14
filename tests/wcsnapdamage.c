@@ -174,10 +174,18 @@ int main(void)
 	competing = (struct drm_wildcat_render_target){.size = sizeof(competing),
 						       .op = DRM_WILDCAT_RENDER_TARGET_BIND,
 						       .cookie = other_cookie};
+	check(io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &competing) == -EBUSY,
+	      "live backing refuses a competing target owner");
+	fd = original;
+	rt.op = DRM_WILDCAT_RENDER_TARGET_UNBIND;
+	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt))
+		return 2;
+	fd = other;
 	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &competing) || fill(0xff0000ff))
 		return 2;
 	close(other);
 	fd = original;
+	rt.op = DRM_WILDCAT_RENDER_TARGET_BIND;
 	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt) || fill(0xff00ff00))
 		return 2;
 	check(!copy(serial, 1, 1, 3, 3, 65, 47, 1),
