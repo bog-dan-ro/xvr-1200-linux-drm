@@ -57,6 +57,9 @@
 #include <drm/drm_debugfs.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_auth.h>
+#ifdef CONFIG_SPARC64
+#include <asm/asi.h>
+#endif
 
 /* heal=1 (default): after writing the converted rows to physical buffer 0,
  * broadcast them into buffer 1 with ONE JFB engine copy instead of a second
@@ -936,12 +939,33 @@ out_free:
 
 static inline u32 wc_cmd_word(const u32 *cmd, u32 idx)
 {
+#ifdef CONFIG_SPARC64
+	const u32 *p = &cmd[idx];
+	u32 value;
+
+	/* cmd is the aligned, kernel-owned RAM copy, not a user/MMIO pointer.
+	 * Fuse its little-endian decode into the load. The memory operand names
+	 * this word; volatile keeps the load behind the caller's bounds checks. */
+	asm volatile("lduwa [%1] %2, %0"
+		     : "=r" (value)
+		     : "r" (p), "i" (ASI_PL), "m" (*p));
+	return value;
+#else
 	return le32_to_cpu(*(const __le32 *)&cmd[idx]);
+#endif
 }
 
 static inline void wc_cmd_set_word(u32 *cmd, u32 idx, u32 value)
 {
+#ifdef CONFIG_SPARC64
+	u32 *p = &cmd[idx];
+
+	asm volatile("stwa %1, [%2] %3"
+		     : "=m" (*p)
+		     : "r" (value), "r" (p), "i" (ASI_PL));
+#else
 	*(__le32 *)&cmd[idx] = cpu_to_le32(value);
+#endif
 }
 
 static const u32 wc_flush_trailer[] = {
@@ -1728,7 +1752,7 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 	if (validation->expected_vertex_mode &&
 	    e->type != DRM_WILDCAT_CMD_STATE_VMODES)
 		return -EINVAL;
-	hdr = le32_to_cpu(*(const __le32 *)&cmd[off]);
+	hdr = wc_cmd_word(cmd, off);
 
 	/*
 	 * ABI 1.32.  A fogged primitive needs the modelview, because without it
