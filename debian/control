@@ -9,7 +9,7 @@ Rules-Requires-Root: no
 Package: xvr-1200-dkms
 Architecture: all
 Depends: ${misc:Depends}, dkms, firmware-xvr-1200
-Recommends: linux-headers-6.12.117-smp-blade | linux-headers-6.12.115-smp-blade | linux-headers-6.12.111-smp-blade | linux-headers-sparc64-smp | linux-headers-sparc64
+Recommends: linux-headers-lts-sparc64-sun-blade | linux-headers-bleeding-sparc64-sun-blade | linux-headers-sparc64
 Description: DRM/KMS driver for the Sun XVR-1200 (DKMS)
  Kernel driver for the Sun XVR-1200 / XVR-600 (3Dlabs Wildcat 4) graphics
  accelerator: modesetting, a hardware cursor, 2D acceleration, DMA, and the
