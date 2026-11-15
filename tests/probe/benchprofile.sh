@@ -26,14 +26,19 @@
 #
 # Holds the bench lock (the gate's flock) for the whole run, so a gate cannot
 # start mid-profile and vice versa.
+# Failed perf runs, finished demos and empty swapping intervals return nonzero.
 
 set -e
 # q3run1.sh and q3kill.sh are deployed beside this script (make probe-deploy),
 # as q3baseline.sh finds them; /root no longer holds copies.
 HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
 TAG=${1:?usage: benchprofile.sh <tag> <bench> [mode] [warm] [dur]}
-BENCH=${2:?bench = matrix | planet | scene | q2}
+BENCH=${2:?bench = matrix | planet | scene | q2 | q3}
 MODE=${3:-task}
+case "$MODE" in
+task|cg|flat|stat) ;;
+*) echo "unknown mode $MODE"; exit 2 ;;
+esac
 LOCK=/var/lock/wildcat-bench.lock
 if [ -z "$BENCHPROF_LOCKED" ]; then
 	BENCHPROF_LOCKED=1 flock -n "$LOCK" "$0" "$@"
@@ -55,6 +60,9 @@ q2)     COMM=quake2;          WARM=${4:-4};  DUR=${5:-12}; SWAPS=1 ;;
 q3)     COMM=ioquake3;        WARM=${4:-4};  DUR=${5:-18}; SWAPS=1 ;;
 *) echo "unknown bench $BENCH"; exit 2 ;;
 esac
+case "$WARM" in ''|*[!0-9]*) echo "warm must be a nonnegative integer"; exit 2 ;; esac
+case "$DUR" in ''|*[!0-9]*) echo "dur must be a positive integer"; exit 2 ;; esac
+[ "$DUR" -gt 0 ] || { echo "dur must be a positive integer"; exit 2; }
 # The self-timed benches (matrix -t, planet --seconds, scene -T) are told to run
 # just past the sampled interval so they EXIT ON THEIR OWN afterwards and their
 # atexit driver report (batches, fallbacks, wall split) lands in the log; a
@@ -70,6 +78,16 @@ stop_client() {
 	sleep 1
 	pkill -KILL -x "$COMM" 2>/dev/null || true
 }
+CLIENT_STARTED=0
+cleanup() {
+	if [ "$CLIENT_STARTED" = 1 ]; then
+		stop_client
+		"$HERE"/screenmode.sh || true
+	fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "### benchprofile tag=$TAG bench=$BENCH mode=$MODE warm=${WARM}s dur=${DUR}s run=${RUN}s WCENV='$WCENV'"
 alive && { echo "REFUSED: a $COMM is already running"; exit 1; }
@@ -137,6 +155,7 @@ q2)
 		WCENV="$WCENV" setsid /root/wildcat/bench/q2run1.sh >"$LOG" 2>&1 </dev/null &
 	;;
 esac
+CLIENT_STARTED=1
 
 # Wait for STEADY rendering: for the swapping clients swap_count must advance
 # by a real frame's worth over a 2 s window (load and menus do not swap).  The
@@ -159,34 +178,56 @@ while :; do
 	elif [ "$seen" = 1 ]; then echo "### client died after ${n}s"; tail -5 "$LOG"; exit 1; fi
 done
 echo "### steady after ${n}s (${d} swaps in the last 2 s)"
-PID=$(pgrep -x "$COMM" | head -1)
+PID=$(pgrep -x "$COMM" || true)
+case "$PID" in
+''|*[!0-9]*) echo "### INVALID: expected exactly one $COMM pid"; exit 1 ;;
+esac
 echo "### client pid $PID; warming ${WARM}s before sampling"
 sleep "$WARM"
+if ! kill -0 "$PID" 2>/dev/null ||
+   { { [ "$BENCH" = q2 ] || [ "$BENCH" = q3 ]; } &&
+     grep -aq "frames.*seconds" "$LOG"; }; then
+	echo "### INVALID: client exited or timedemo finished before sampling"
+	exit 1
+fi
+# Preserve the actual client's runtime identity, rather than the devenv wrapper.
+cat /proc/"$PID"/maps > "$OUT.maps"
+tr '\000' ' ' < /proc/"$PID"/cmdline > "$OUT.cmdline"
+readlink /proc/"$PID"/exe > "$OUT.exe"
 
 # ---- the measured interval -------------------------------------------------
 # wildcat_state at both boundaries: the swap hold / drain / wait counters are
 # the wall-time instrument (a sleeping wait never shows up in perf).
 cp $STATE $OUT.state0 2>/dev/null || true
-S0=$(swaps); T0=$(date +%s)
-# perf ends early, non-zero, when the client exits mid-interval: not a reason
-# to abort here (set -e) before the "not alive" check below can say so.
+S0=$(swaps); T0=$(date +%s%N)
+# Retain perf's status, then collect the end snapshot even on failure.
+PERF_RC=0
 case "$MODE" in
-task) perf stat -e task-clock,context-switches -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr || true ;;
-cg)   perf record -e cycles -F 499 --call-graph fp -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr || true ;;
-flat) perf record -e cycles -F 997 -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr || true ;;
-stat) perf stat -e cycles,instructions -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr || true ;;
-*)    echo "unknown mode $MODE"; stop_client; exit 2 ;;
+task) perf stat -e task-clock,context-switches -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr || PERF_RC=$? ;;
+cg)   perf record -e cycles -F 499 --call-graph fp -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr || PERF_RC=$? ;;
+flat) perf record -e cycles -F 997 -p "$PID" -o $OUT.data -- sleep "$DUR" 2>$OUT.perferr || PERF_RC=$? ;;
+stat) perf stat -e cycles,instructions,task-clock,context-switches -p "$PID" -o $OUT.stat -- sleep "$DUR" 2>$OUT.perferr || PERF_RC=$? ;;
 esac
-T1=$(date +%s); S1=$(swaps)
+T1=$(date +%s%N); S1=$(swaps)
 cp $STATE $OUT.state1 2>/dev/null || true
 # ----------------------------------------------------------------------------
-ELAPSED=$((T1 - T0)); FRAMES=$((S1 - S0))
+ELAPSED_NS=$((T1 - T0)); FRAMES=$((S1 - S0))
+ELAPSED=$(awk -v ns="$ELAPSED_NS" 'BEGIN { printf "%.6f", ns / 1e9 }')
+INVALID=0
 echo "### interval: $FRAMES swaps in ${ELAPSED}s"
 [ "$FRAMES" -gt 0 ] && echo "$FRAMES $ELAPSED" | awk '{printf "### %.2f fps during the sampled interval\n", $1/$2}'
-if ! alive; then echo "### WARNING: the client was not alive at the end of the interval -- discard"; fi
-if [ "$BENCH" = q2 ] || [ "$BENCH" = q3 ] && grep -aq "frames.*seconds" "$LOG"; then
-	echo "### WARNING: the timedemo finished during or before the interval -- discard:"
-	grep -a "frames,.*seconds:.*fps" "$LOG"
+if [ "$PERF_RC" != 0 ]; then echo "### INVALID: perf exited $PERF_RC"; INVALID=1; fi
+if ! kill -0 "$PID" 2>/dev/null; then
+	echo "### INVALID: the client exited during the interval"; INVALID=1
+fi
+if { [ "$BENCH" = q2 ] || [ "$BENCH" = q3 ]; } &&
+   grep -aq "frames.*seconds" "$LOG"; then
+	echo "### INVALID: the timedemo finished during or before the interval"
+	grep -a "frames.*seconds" "$LOG"
+	INVALID=1
+fi
+if [ "$SWAPS" = 1 ] && [ "$FRAMES" -le 0 ]; then
+	echo "### INVALID: no frames were observed during the interval"; INVALID=1
 fi
 
 # Give a self-timed bench the chance to exit by itself (atexit report), then
@@ -195,13 +236,14 @@ if [ "$SWAPS" = 1 ] && [ "$BENCH" != q2 ] && [ "$BENCH" != q3 ] || [ "$BENCH" = 
 	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do alive || break; sleep 1; done
 fi
 stop_client
+CLIENT_STARTED=0
 /root/wildcat/bench/screenmode.sh || true
 echo "### renderer:"; grep -a "GL_RENDERER\|native draw submission\|softpipe\|scanout\|refusing native" "$LOG" | head -3
 echo "### driver report (atexit, self-timed benches only):"
 grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|fell back\|arena\|stall" "$LOG" | cut -c1-220 | head -8
 echo "### perf stderr:"; grep -v "bpf_prog_info\|btf" $OUT.perferr 2>/dev/null || true
 [ -f $OUT.stat ] && { echo "### perf stat:"; cat $OUT.stat; }
-if [ "$MODE" = task ] && [ -f $OUT.stat ] && [ "$FRAMES" -gt 0 ]; then
+if { [ "$MODE" = task ] || [ "$MODE" = stat ]; } && [ -f $OUT.stat ] && [ "$FRAMES" -gt 0 ]; then
 	awk -v f="$FRAMES" -v e="$ELAPSED" '/task-clock/ { gsub(",", "", $1);
 		ms = $1; printf "### CPU %.2f ms/frame of %.2f ms/frame wall = %.0f%% busy (%.2f vblank periods of CPU)\n",
 		ms / f, e * 1000 / f, 100 * ms / (e * 1000), ms / f / 13.333 }' $OUT.stat
@@ -227,3 +269,4 @@ if [ -f $OUT.state0 ] && [ -f $OUT.state1 ] && [ "$FRAMES" -gt 0 ]; then
 	grep -E "^(swap_async|hold_waiters|swap_isr|wait_count|swap_ns)" $OUT.state1 | sed 's/^/###   now: /'
 fi
 echo "### client log: $LOG   output: $OUT.*"
+exit "$INVALID"
