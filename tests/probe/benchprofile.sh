@@ -230,8 +230,14 @@ if [ "$SWAPS" = 1 ] && [ "$FRAMES" -le 0 ]; then
 	echo "### INVALID: no frames were observed during the interval"; INVALID=1
 fi
 
+# Quake III already has nextdemo=quit. Let it finish naturally after counters
+# stop: SIGTERM can interrupt a GL call and re-enter GL from signal teardown,
+# producing an unrelated EBUSY submission after the measured interval.
+if [ "$BENCH" = q3 ]; then
+	for i in $(seq 1 45); do alive || break; sleep 1; done
+fi
 # Give a self-timed bench the chance to exit by itself (atexit report), then
-# make sure nothing is left.
+# make sure nothing is left. Quake II returns to its menu rather than exiting.
 if [ "$SWAPS" = 1 ] && [ "$BENCH" != q2 ] && [ "$BENCH" != q3 ] || [ "$BENCH" = scene ]; then
 	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do alive || break; sleep 1; done
 fi
@@ -239,7 +245,7 @@ stop_client
 CLIENT_STARTED=0
 /root/wildcat/bench/screenmode.sh || true
 echo "### renderer:"; grep -a "GL_RENDERER\|native draw submission\|softpipe\|scanout\|refusing native" "$LOG" | head -3
-echo "### driver report (atexit, self-timed benches only):"
+echo "### driver report (atexit; unavailable after a forced kill):"
 grep -a "wildcat: .*frames\|wildcat: of .*wall\|between flushes\|hardware T&L\|batches submitted\|fell back\|arena\|stall" "$LOG" | cut -c1-220 | head -8
 echo "### perf stderr:"; grep -v "bpf_prog_info\|btf" $OUT.perferr 2>/dev/null || true
 [ -f $OUT.stat ] && { echo "### perf stat:"; cat $OUT.stat; }
