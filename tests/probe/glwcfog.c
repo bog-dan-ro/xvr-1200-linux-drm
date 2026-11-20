@@ -293,16 +293,29 @@ int main(void)
 		} else if (!strcmp(arm, "litexp")) {
 			arm_first = 20;
 			arm_end = 21;
-		} else if (!strcmp(arm, "twounitexp2"))
+		} else if (!strcmp(arm, "twounitexp2")) {
 			arm_first = 21;
-		else {
+			arm_end = 22;
+		/*
+		 * Opt-in only, never in the default run: fog with culling on the
+		 * SIMPLE routines.  A raw stream of exactly that hung the engine
+		 * (tests/probe/wc3dfogcull.c, 2026-11-20); these say what Mesa
+		 * emits for it -- run them under WILDCAT_NO_SUBMIT=1 first.
+		 */
+		} else if (!strcmp(arm, "cull")) {
+			arm_first = 22;
+			arm_end = 23;
+		} else if (!strcmp(arm, "texcull")) {
+			arm_first = 23;
+			arm_end = 24;
+		} else {
 			fprintf(stderr,
 				"GLWCFOG_ARM must be untextured, textured, "
 				"textured-varying, tex3d, texcube, twounit, "
 				"lit, littex, litpos, litcull, litrot, "
 				"littwo, texturedrgb, littexrgb, twounitcull, "
 				"tex3dcull, littwotexcull, exp, exp2, texexp2, "
-				"litexp or twounitexp2\n");
+				"litexp, twounitexp2, cull or texcull\n");
 			return 2;
 		}
 	}
@@ -496,7 +509,10 @@ int main(void)
 		const int twounitcull = arm_index == 14;
 		const int tex3dcull = arm_index == 15;
 		const int littwotexcull = arm_index == 16;
-		const int cullarm = twounitcull || tex3dcull || littwotexcull;
+		const int simplecull = arm_index == 22;
+		const int texcull = arm_index == 23;
+		const int cullarm = twounitcull || tex3dcull || littwotexcull ||
+				    simplecull || texcull;
 		const int texexp2 = arm_index == 19;
 		const int litexp = arm_index == 20;
 		const int twounitexp2 = arm_index == 21;
@@ -516,7 +532,7 @@ int main(void)
 		const int rgbtex = texturedrgb || littexrgb;
 		const int textured = (arm_index >= 1 && arm_index <= 5) || littex ||
 				     texturedrgb || twounitcull || tex3dcull ||
-				     texexp2 || twounitexp2;
+				     texexp2 || twounitexp2 || texcull;
 		const int varying_color = arm_index == 2;
 		const int tex3d = arm_index == 3 || tex3dcull;
 		const int texcube = arm_index == 4;
@@ -535,6 +551,10 @@ int main(void)
 		};
 
 		printf("\n-- %s fog arm --\n",
+		       texcull ?
+			"single 2D textured, CULLED (simple routine 0x1b) -- opt-in" :
+		       simplecull ?
+			"untextured, CULLED (simple routine 0x1b) -- opt-in" :
 		       twounitexp2 ?
 			"GL_EXP2, TWO 2D units" :
 		       litexp ?

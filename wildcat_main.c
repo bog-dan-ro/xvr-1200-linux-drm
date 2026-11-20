@@ -4081,15 +4081,19 @@ ngon_count:
 		/*
 		 * ABI 1.41: register 50 follows fog exactly (0x88 with, 0 without)
 		 * when the client sent it.  A client that did not is a pre-1.41
-		 * emitter, which may fog only through the simple routine -- never
-		 * beside a 3D/cube target, where the complex routine fogs at a
-		 * constant without this register (measured).
+		 * emitter, which may fog only through routine 0x10 -- the one
+		 * routine that ignores the register.  Register 50 is sticky and
+		 * nothing else loads it, so every other routine reads whatever is
+		 * left there: the complex routine beside a 3D/cube target fogs at
+		 * a constant, and a culling routine -- 0x1a, 0x1b, 0x22, textured
+		 * or not -- HANGS the engine before the first triangle is
+		 * rasterised.  The same streams with register 50 = 0x88 draw,
+		 * fogged and culled (tests/probe/wc3dfogcull.c, 2026-11-20).
 		 */
 		if (validation->light_function_seen ?
 		    (!lit && validation->light_function !=
 			    (validation->fog ? 0x88u : 0u)) :
-		    (validation->fog && validation->texture_bound &&
-		     validation->texture_vertex_mode != WC_TC_VERTEX_MODE_TARGET_2D))
+		    (validation->fog && exec_fn != WC_TC_EXEC_TRI))
 			return -EINVAL;
 
 		/*
