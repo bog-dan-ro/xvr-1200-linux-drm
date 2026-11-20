@@ -297,10 +297,10 @@ int main(void)
 			arm_first = 21;
 			arm_end = 22;
 		/*
-		 * Opt-in only, never in the default run: fog with culling on the
-		 * SIMPLE routines.  A raw stream of exactly that hung the engine
-		 * (tests/probe/wc3dfogcull.c, 2026-11-20); these say what Mesa
-		 * emits for it -- run them under WILDCAT_NO_SUBMIT=1 first.
+		 * Opt-in, outside the default run: fog with culling on the SIMPLE
+		 * routines.  A raw stream of that shape hung the engine when it
+		 * never loaded register 50 (tests/probe/wc3dfogcull.c, 2026-11-20);
+		 * Mesa always loads it, and these arms are the native proof.
 		 */
 		} else if (!strcmp(arm, "cull")) {
 			arm_first = 22;
