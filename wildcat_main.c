@@ -4088,7 +4088,8 @@ ngon_count:
 		 * a constant, and a culling routine -- 0x1a, 0x1b, 0x22, textured
 		 * or not -- HANGS the engine before the first triangle is
 		 * rasterised.  The same streams with register 50 = 0x88 draw,
-		 * fogged and culled (tests/probe/wc3dfogcull.c, 2026-11-20).
+		 * fogged and culled (docs/09-geometry-engine.md section 9.13.2;
+		 * tests/probe/wc3dfogcull.c).
 		 */
 		if (validation->light_function_seen ?
 		    (!lit && validation->light_function !=
