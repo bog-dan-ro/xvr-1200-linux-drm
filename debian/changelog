@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.115.1-1) unstable; urgency=medium
+
+  * Refuse a fogged stream that never loaded register 50 on every
+    geometry routine but 0x10: a culling routine without it hung the
+    engine. Userspace ABI remains 1.115.
+  * Deploy the wc3dfogcull probe with the regression probes.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 21 Nov 2026 17:21:07 +0200
+
 xvr-1200-linux-drm (1.115-1) unstable; urgency=medium
 
   * Package ABI 1.115 packed RGBA8/XYZW triangle positions and the SPARC
