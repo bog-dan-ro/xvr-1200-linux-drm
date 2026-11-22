@@ -1445,6 +1445,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect);
 	unsigned int cap_px = (WC_RING_SLOT_BYTES / 4) - WC_IMGWR_OVERHEAD -
 			      (cougar_mask ? WC_ROUTE_PREFIX_WORDS : 0);
+	const u32 format = fb->format->format;
 	unsigned int rows_per, ry;
 
 	if (!w || !h)
@@ -1468,7 +1469,7 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 	if (wc_engine_is_wedged(wc) || wc_restore_2d_machine_locked(wc))
 		goto out;
 	for (ry = 0; ry < h; ry += rows_per) {
-		unsigned int sr = min(rows_per, h - ry), r, c, slot, i;
+		unsigned int sr = min(rows_per, h - ry), r, slot, i;
 		unsigned long flags;
 		u32 *b;
 		int ret;
@@ -1487,9 +1488,9 @@ static void wc_flush_rect32_dma_ring(struct wildcat_device *wc,
 				shadow->data[0].vaddr +
 				(size_t)(y1 + ry + r) * fb->pitches[0] +
 				(size_t)x1 * 4);
-			for (c = 0; c < w; c++)
-				b[i++] = wc_fb_pixel_to_dma(s[c],
-							       fb->format->format);
+
+			wc_fb_row_to_dma(b + i, s, w, format);
+			i += w;
 		}
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
@@ -2091,6 +2092,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	unsigned int cap_px = min_t(unsigned int, WC_IMGWR_MAX_WORDS,
 				    WC_DMABUF_SIZE / 4) - WC_IMGWR_OVERHEAD -
 			      (cougar_mask ? WC_ROUTE_PREFIX_WORDS : 0);
+	const u32 format = fb->format->format;
 	unsigned int rows_per, ry;
 
 	if (!w || !h || wc_engine_is_wedged(wc) ||
@@ -2120,7 +2122,7 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 	}
 
 	for (ry = 0; ry < h; ry += rows_per) {
-		unsigned int sr = min(rows_per, h - ry), r, c;
+		unsigned int sr = min(rows_per, h - ry), r;
 		u32 *b = wc->dmabuf;
 		unsigned int i = 0;
 		int ret;
@@ -2133,9 +2135,9 @@ static void wc_flush_rect32_dma_sync(struct wildcat_device *wc,
 				shadow->data[0].vaddr +
 				(size_t)(y1 + ry + r) * fb->pitches[0] +
 				(size_t)x1 * 4);
-			for (c = 0; c < w; c++)
-				b[i++] = wc_fb_pixel_to_dma(s[c],
-							       fb->format->format);
+
+			wc_fb_row_to_dma(b + i, s, w, format);
+			i += w;
 		}
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
 		b[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);
@@ -4205,7 +4207,7 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 
 	for (ry = 0; ry < h; ry += rows_per) {
 		unsigned int strip_rows = min(rows_per, h - ry);
-		unsigned int i, row, column;
+		unsigned int i, row;
 		u32 *bounce = wc->dmabuf;
 
 		i = wc_image_write_hdr(bounce, dx, dy + ry, w, strip_rows,
@@ -4213,8 +4215,9 @@ int wc_2d_upload(struct wildcat_device *wc, u32 dx, u32 dy, u32 w, u32 h,
 		for (row = 0; row < strip_rows; row++) {
 			const u32 *source = pixels + (size_t)(ry + row) * w;
 
-			for (column = 0; column < w; column++)
-				bounce[i++] = wc_xrgb_to_dma(source[column]);
+			wc_fb_row_to_dma(bounce + i, source, w,
+					 DRM_FORMAT_HOST_XRGB8888);
+			i += w;
 		}
 		bounce[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE);
 		bounce[i++] = cpu_to_le32(WC_CG_ENVELOPE_CLOSE_TOKEN);

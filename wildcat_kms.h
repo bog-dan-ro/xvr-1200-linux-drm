@@ -50,6 +50,7 @@
 #include <asm/unaligned.h>
 #endif
 #include <linux/workqueue.h>
+#include <linux/prefetch.h>
 #include <linux/sched.h>
 
 #include <linux/aperture.h>
@@ -1191,6 +1192,76 @@ static inline u32 wc_fb_pixel_to_dma(u32 v, u32 format)
 	(void)format;
 #endif
 	return wc_xrgb_to_dma(v);
+}
+
+#ifdef __BIG_ENDIAN
+/*
+ * Two pixels per 64-bit load.  On a big-endian host the first pixel of the
+ * pair is the high word, so each half gets exactly the per-pixel conversion:
+ * the host-order word [X,R,G,B] rotates to [R,G,B,X], and canonical
+ * XRGB8888 bytes [B,G,R,X] swap bytes 0 and 2 to give the same [R,G,B,X].
+ */
+static inline u64 wc_host_xrgb_pair_to_dma(u64 q)
+{
+	return ((q << 8) & 0xffffff00ffffff00ULL) |
+	       ((q >> 24) & 0x000000ff000000ffULL);
+}
+
+static inline u64 wc_xrgb8888_pair_to_dma(u64 q)
+{
+	return (q & 0x00ff00ff00ff00ffULL) |
+	       ((q >> 16) & 0x0000ff000000ff00ULL) |
+	       ((q << 16) & 0xff000000ff000000ULL);
+}
+#endif
+
+/*
+ * Convert one row of primary-plane pixels into image-write words.  The format
+ * is decided once per row: in the per-pixel loop `fb->format->format` was
+ * reloaded for every pixel, because the store into the slot may alias it.
+ *
+ * The loop is memory-bound, not arithmetic-bound.  X wrote the shadow a
+ * window or a frame earlier and the ring cycles 64 slots of 256 KiB, so both
+ * streams are cold; 79% of the per-pixel loop's samples waited on the source
+ * load.  Each stream is prefetched one 256-byte step ahead, once per 64-byte
+ * line, the source with 64-bit loads.  Prefetches may run past either
+ * buffer: a prefetch never faults, which U3memcpy relies on as well.  See
+ * docs/06-dma-and-memory.md section 6.8.3.
+ */
+static inline void wc_fb_row_to_dma(u32 *dst, const u32 *src, unsigned int n,
+				    u32 format)
+{
+#ifdef __BIG_ENDIAN
+	const bool canonical = format == DRM_FORMAT_XRGB8888;
+	const u64 *pair;
+	unsigned int i, pairs;
+
+	if (n && ((unsigned long)src & 4)) {
+		*dst++ = wc_fb_pixel_to_dma(*src++, format);
+		n--;
+	}
+	pair = (const u64 *)src;
+	pairs = n / 2;
+	for (i = 0; i < pairs; i++) {
+		u64 v;
+
+		if (!(i & 7)) {
+			prefetch(pair + i + 32);
+			prefetchw(dst + 2 * i + 64);
+		}
+		v = canonical ? wc_xrgb8888_pair_to_dma(pair[i]) :
+				wc_host_xrgb_pair_to_dma(pair[i]);
+		dst[2 * i] = v >> 32;
+		dst[2 * i + 1] = v;
+	}
+	if (n & 1)
+		dst[n - 1] = wc_fb_pixel_to_dma(src[n - 1], format);
+#else
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		dst[i] = wc_fb_pixel_to_dma(src[i], format);
+#endif
 }
 
 /* ---- module parameters (defined in wildcat_main.c) ---------------------- */

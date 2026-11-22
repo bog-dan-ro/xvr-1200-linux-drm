@@ -205,7 +205,7 @@ static void wc_flush_rect32(struct wildcat_device *wc, unsigned int head,
 {
 	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
 	struct drm_framebuffer *fb = state->fb;
-	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), x, y;
+	unsigned int w = drm_rect_width(rect), h = drm_rect_height(rect), y;
 	unsigned int dst_pitch = wc->stride_px * 4;
 
 	/* Counted because this writes IMAGE0 underneath a double-buffered GL
@@ -239,9 +239,7 @@ static void wc_flush_rect32(struct wildcat_device *wc, unsigned int head,
 			(size_t)(rect->y1 - (state->src_y >> 16) + y) * dst_pitch +
 			(size_t)(rect->x1 - (state->src_x >> 16)) * 4;
 
-		for (x = 0; x < w; x++)
-			wc->linebuf[x] = wc_fb_pixel_to_dma(s[x],
-							     fb->format->format);
+		wc_fb_row_to_dma(wc->linebuf, s, w, fb->format->format);
 		memcpy_toio(wc->fb + off, wc->linebuf, (size_t)w * 4);
 	}
 }
