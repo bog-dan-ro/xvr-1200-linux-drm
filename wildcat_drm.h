@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	115	/* ABI 1.115: packed RGBA8 + XYZW triangle
+#define DRM_WILDCAT_ABI_MINOR	116	/* ABI 1.116: X master may suspend a
+					 * client's display and hidden leases.
+					 * 1.115: packed RGBA8 + XYZW triangle
 					 * positions, unlit and unfogged, with
 					 * zero or one 2D texture.
 					 * 1.114: bounded snapshot damage and
@@ -1465,15 +1467,18 @@ struct drm_wildcat_snapshot {
 #define DRM_WILDCAT_X11_GRANT	2
 #define DRM_WILDCAT_X11_REVOKE	3
 #define DRM_WILDCAT_X11_QUERY	4
+#define DRM_WILDCAT_X11_SUSPEND	5
+#define DRM_WILDCAT_X11_RESUME	6
 #define DRM_WILDCAT_X11_REGISTERED	(1u << 0)
 #define DRM_WILDCAT_X11_GRANTED	(1u << 1)
 #define DRM_WILDCAT_X11_EXCLUSIVE	(1u << 2)
+#define DRM_WILDCAT_X11_SUSPENDED	(1u << 3)
 
 struct drm_wildcat_x11 {
 	__u32 size;
 	__u32 op;
 	__u32 client_fd;	/* REGISTER only, in the server's fd table */
-	__u32 cookie;		/* REGISTER: out; GRANT/REVOKE: in */
+	__u32 cookie;		/* REGISTER: out; master operations: in */
 	__u32 flags;		/* QUERY: out; zero on entry */
 	__u32 gem_handle;	/* master QUERY: owner of this snapshot */
 	__u32 reserved[2];

@@ -4690,10 +4690,12 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 				       wc_xrgb_to_rlow(a->clear_color), &seq);
 		break;
 	case DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER: {
+		struct wildcat_file *priv = file->driver_priv;
 		bool enable = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_ENABLE;
 		bool hidden = a->flags & DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN;
 		bool claimed = false;
 		bool released = false;
+		bool revoked_during_enable = false;
 		bool was_hidden;
 
 		if (a->flags & ~(DRM_WILDCAT_DOUBLE_BUFFER_ENABLE |
@@ -4709,6 +4711,12 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (!enable)
 			wc_scanout_lease_drop_file(wc, file);
 		mutex_lock(&wc->dma_mutex);
+		if (priv->x11_suspended) {
+			if (!enable)
+				wc_3d_hidden_draw_remove(wc, file);
+			wc_dma_unlock(wc);
+			return enable ? -EACCES : 0;
+		}
 		if ((wc->context3d.msaa_active &&
 		     wc->context3d.msaa_owner != file) ||
 		    (wc->context3d.accum_owner &&
@@ -4717,9 +4725,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			return -EBUSY;
 		}
 		was_hidden = wc_3d_hidden_draw_has(wc, file);
-		if (enable && !hidden &&
-		    ((struct wildcat_file *)file->driver_priv)->x11_client &&
-		    !((struct wildcat_file *)file->driver_priv)->x11_granted) {
+		if (enable && !hidden && priv->x11_client && !priv->x11_granted) {
 			wc_dma_unlock(wc);
 			return -EACCES;
 		}
@@ -4807,8 +4813,13 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			ret = wc_3d_settle_buffering(wc);
 		}
 		mutex_lock(&wc->dma_mutex);
+		if (!ret && enable && wc->context3d.double_buffer_owner != file) {
+			/* The X master revoked the claim while the hardware
+			 * transition ran unlocked. Do not reinstate it. */
+			revoked_during_enable = true;
+			ret = -EACCES;
+		}
 		if (!ret) {
-			wc->context3d.double_buffer_owner = enable ? file : NULL;
 			/*
 			 * A buffering-policy change selects a different colour image;
 			 * Mesa's framebuffer bind invalidates the matching mirror.
@@ -4821,6 +4832,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			wc->context3d.double_buffer_owner = NULL;
 		}
 		wc_dma_unlock(wc);
+		if (revoked_during_enable && !wc_3d_settle_buffering(wc))
+			wildcat_restore_scanout(wc);
 		if (!ret && released)
 			wildcat_restore_scanout(wc);
 		break;
@@ -6823,6 +6836,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_readback *a = data;
+	const struct wildcat_file *priv = file->driver_priv;
 	bool depth = a->flags & DRM_WILDCAT_READBACK_DEPTH;
 	bool stencil = a->flags & DRM_WILDCAT_READBACK_STENCIL;
 	bool front = a->flags & DRM_WILDCAT_READBACK_FRONT;
@@ -6862,7 +6876,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * then covers every file.  Explicit depth/stencil readback additionally
 	 * honours the fail-closed diagnostic parameter below.
 	 */
-	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
+	if (((file->minor && file->minor->type == DRM_MINOR_RENDER) ||
+	     priv->x11_suspended) &&
 	    wc->context3d.target_owner != file) {
 		wc_dma_unlock(wc);
 		return -EACCES;
@@ -7264,6 +7279,7 @@ static int wildcat_x11_ioctl(struct drm_device *dev, void *data,
 	struct drm_file *client;
 	bool released = false;
 	bool release_msaa = false;
+	bool hidden_changed = false;
 	int ret = 0;
 
 	if (a->size != sizeof(*a) || a->flags ||
@@ -7317,6 +7333,7 @@ static int wildcat_x11_ioctl(struct drm_device *dev, void *data,
 		a->cookie = priv->x11_cookie;
 		a->flags = (priv->x11_client ? DRM_WILDCAT_X11_REGISTERED : 0) |
 			(priv->x11_granted ? DRM_WILDCAT_X11_GRANTED : 0) |
+			(priv->x11_suspended ? DRM_WILDCAT_X11_SUSPENDED : 0) |
 			(wc->context3d.double_buffer_owner == priv->file ?
 			 DRM_WILDCAT_X11_EXCLUSIVE : 0);
 query_out:
@@ -7347,7 +7364,9 @@ query_out:
 		}
 		priv = client->driver_priv;
 	} else if ((a->op != DRM_WILDCAT_X11_GRANT &&
-		    a->op != DRM_WILDCAT_X11_REVOKE) ||
+		    a->op != DRM_WILDCAT_X11_REVOKE &&
+		    a->op != DRM_WILDCAT_X11_SUSPEND &&
+		    a->op != DRM_WILDCAT_X11_RESUME) ||
 		   a->client_fd || !a->cookie) {
 		return -EINVAL;
 	}
@@ -7380,6 +7399,33 @@ query_out:
 		ret = -ENOENT;
 		goto unlock;
 	}
+	if (a->op == DRM_WILDCAT_X11_SUSPEND && !priv->x11_suspended) {
+		/* Retain the request so contexts sharing this fd can resume it
+		 * without rebuilding their per-file lease bookkeeping. */
+		if (priv->hidden_draw) {
+			wc->context3d.hidden_draw_count--;
+			hidden_changed = true;
+		}
+		priv->x11_suspended = true;
+	}
+	if (a->op == DRM_WILDCAT_X11_RESUME) {
+		if (!priv->x11_suspended)
+			goto unlock;
+		if (priv->hidden_draw && wc->context3d.double_buffer_owner) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+		if (priv->hidden_draw) {
+			wc->context3d.hidden_draw_count++;
+			hidden_changed = true;
+		}
+		priv->x11_suspended = false;
+		goto unlock;
+	}
+	if (a->op == DRM_WILDCAT_X11_GRANT && priv->x11_suspended) {
+		ret = -EACCES;
+		goto unlock;
+	}
 	priv->x11_granted = a->op == DRM_WILDCAT_X11_GRANT;
 	if (!priv->x11_granted && wc->context3d.msaa_owner == priv->file)
 		release_msaa = true;
@@ -7392,9 +7438,9 @@ unlock:
 	wc_dma_unlock(wc);
 	if (release_msaa)
 		ret = wc_3d_force_msaa_off(wc);
-	if (released && !ret) {
+	if ((released || hidden_changed) && !ret) {
 		ret = wc_3d_settle_buffering(wc);
-		if (!ret)
+		if (released && !ret)
 			wildcat_restore_scanout(wc);
 	}
 put:

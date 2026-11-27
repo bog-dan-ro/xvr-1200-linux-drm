@@ -4637,6 +4637,8 @@ int wc_3d_fastclear_retire(struct wildcat_device *wc)
 bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 					struct drm_file *file)
 {
+	const struct wildcat_file *priv = file->driver_priv;
+
 	/*
 	 * A render-node file is never allowed to select the display target.  Its
 	 * only writable destination is an explicit private target that the same
@@ -4644,6 +4646,8 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 	 */
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER)
 		return wc->context3d.target_owner == file;
+	if (priv->x11_suspended)
+		return false;
 	if (wc->context3d.target_owner) {
 		if (wc->context3d.target_owner == file)
 			return true;
@@ -4661,7 +4665,7 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 	}
 	if (wc->context3d.double_buffer_owner)
 		return wc->context3d.double_buffer_owner == file;
-	if (((struct wildcat_file *)file->driver_priv)->x11_client)
+	if (priv->x11_client)
 		return wc_3d_hidden_draw_has(wc, file);
 	if (wc->context3d.hidden_draw_count)
 		return wc_3d_hidden_draw_has(wc, file);
@@ -8232,7 +8236,7 @@ bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 {
 	const struct wildcat_file *priv = file->driver_priv;
 
-	return priv && priv->hidden_draw;
+	return priv && priv->hidden_draw && !priv->x11_suspended;
 }
 
 int wc_3d_hidden_draw_add(struct wildcat_device *wc, struct drm_file *file)
@@ -8250,12 +8254,15 @@ bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
 			      const struct drm_file *file)
 {
 	struct wildcat_file *priv = file->driver_priv;
+	bool active;
 
-	if (!wc_3d_hidden_draw_has(wc, file))
+	if (!priv || !priv->hidden_draw)
 		return false;
+	active = !priv->x11_suspended;
 	priv->hidden_draw = false;
-	wc->context3d.hidden_draw_count--;
-	return true;
+	if (active)
+		wc->context3d.hidden_draw_count--;
+	return active;
 }
 
 /*
@@ -8324,6 +8331,10 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	mutex_lock(&wc->dma_mutex);
 	wc_3d_trace_target_locked(wc, file,
 				  offscreen ? "bind-enter" : "unbind-enter", 0);
+	if (offscreen && ((struct wildcat_file *)file->driver_priv)->x11_suspended) {
+		ret = -EBUSY;
+		goto out;
+	}
 	/*
 	 * ABI 1.111: a bind that must not change the display buffering.  The
 	 * file that holds it -- the exclusive owner, or a hidden-image holder --

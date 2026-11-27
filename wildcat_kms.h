@@ -482,6 +482,7 @@ struct wildcat_file {
 	bool draw_front;
 	bool x11_client;
 	bool x11_granted;
+	bool x11_suspended;
 	u32 x11_cookie;
 	struct drm_file *file;
 	struct drm_file *x11_master;
