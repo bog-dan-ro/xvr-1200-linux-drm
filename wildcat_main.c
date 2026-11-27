@@ -1090,6 +1090,7 @@ struct wc_cmd_validation {
 	bool point_tomcat_seen;
 	bool raster_output_seen;
 	bool clip_output_seen;
+	bool color_only;
 	bool msaa_visual;
 	u32 msaa_samples;
 	bool msaa_state_seen;
@@ -1214,6 +1215,8 @@ static int wc_cmd_validate_msaa_primitive(
 	u32 function = 0x10;
 	bool alpha_to_coverage;
 
+	if (validation->color_only && !validation->fragment_state_seen)
+		return -EACCES;
 	if (!validation->msaa_visual)
 		goto required;
 	if (!validation->msaa_state_seen)
@@ -3032,6 +3035,8 @@ static int wc_check_cmd_entry(const struct drm_wildcat_cmd_entry *e,
 		validation->fog = fog;
 
 		depth_test = geometry_mode & WC_CG_GEOMETRY_MODE_DEPTH_TEST;
+		if (validation->color_only && (depth_test || stencil))
+			return -EACCES;
 		alpha_test = geometry_mode & WC_CG_GEOMETRY_MODE_ALPHA_TEST;
 		depth_func = (alpha_depth >> 16) & 7;
 		alpha_func = (alpha_depth >> 8) & 7;
@@ -4488,6 +4493,7 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	if (a->flags & DRM_WILDCAT_SUBMIT_X11_FRONT)
 		target = wc->context3d.display_target;
 	target_generation = wc->context3d.target_generation;
+	validation.color_only = wc_3d_target_color_only_locked(wc, file);
 	validation.msaa_visual =
 		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
 	validation.msaa_samples = validation.msaa_visual ?
@@ -4679,6 +4685,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		if (a->commands || a->command_words ||
 		    a->num_entries || a->entries)
 			return -EINVAL;
+		if (READ_ONCE(((struct wildcat_file *)file->driver_priv)->x11_suspended))
+			return -EACCES;
 		if (READ_ONCE(wc->context3d.double_buffered))
 			ret = wc_3d_clear(wc, file, WC3D_CLEAR_COLOR,
 					  wc_xrgb_to_rlow(WC_RGBA8_A_MASK |
@@ -6050,7 +6058,7 @@ static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 	mutex_lock(&wc->render_target_mutex);
-	ret = wc_3d_set_target(wc, file, offscreen, a->width, a->height);
+	ret = wc_3d_set_target(wc, file, offscreen, a->width, a->height, false);
 	if (!ret)
 		wc->bound_render_target = NULL;
 	mutex_unlock(&wc->render_target_mutex);
@@ -6184,7 +6192,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		iter->snapshot_seq = 0;
 		wc_dma_unlock(wc);
 		ret = wc_3d_set_target(wc, file, true,
-				       iter->width, iter->height);
+				       iter->width, iter->height, true);
 		if (!ret)
 			wc->bound_render_target = iter;
 		break;
@@ -6209,7 +6217,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		iter->frame_ready = false;
 		iter->snapshot_seq = 0;
 		wc_dma_unlock(wc);
-		ret = wc_3d_set_target(wc, file, false, 0, 0);
+		ret = wc_3d_set_target(wc, file, false, 0, 0, true);
 		if (!ret)
 			wc->bound_render_target = NULL;
 		break;
@@ -6882,6 +6890,11 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		wc_dma_unlock(wc);
 		return -EACCES;
 	}
+	if ((depth || stencil) &&
+	    (priv->x11_suspended || wc_3d_target_color_only_locked(wc, file))) {
+		wc_dma_unlock(wc);
+		return -EACCES;
+	}
 	wc_engine_lock(wc);
 	ret = wc_3d_select_target_locked(wc, file);
 	if (ret) {
@@ -7201,6 +7214,10 @@ static int wildcat_zs_write_ioctl(struct drm_device *dev, void *data,
 	}
 
 	mutex_lock(&wc->dma_mutex);
+	if (wc_3d_target_color_only_locked(wc, file)) {
+		ret = -EACCES;
+		goto out;
+	}
 	if (!wc_3d_display_write_allowed_locked(wc, file)) {
 		ret = -EBUSY;
 		goto out;
@@ -7630,7 +7647,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 		int target_ret;
 
 		mutex_lock(&wc->render_target_mutex);
-		target_ret = wc_3d_set_target(wc, file, false, 0, 0);
+		target_ret = wc_3d_set_target(wc, file, false, 0, 0, false);
 		if (!target_ret)
 			wc->bound_render_target = NULL;
 		mutex_unlock(&wc->render_target_mutex);
@@ -7645,6 +7662,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 				wc->context3d.target_owner = NULL;
 				wc->context3d.target_owner_render_node = false;
 				wc->context3d.target_owner_coexists = false;
+				wc->context3d.target_owner_color_only = false;
 				/* The shared descriptor, which is the display
 				 * target only when that is what unbound files
 				 * draw into; no boundary is possible here. */
@@ -7782,7 +7800,8 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 		   "target programmed %s owner=%s%s\n",
 		   wc->context3d.explicit_programmed ? "explicit" : "shared",
 		   wc->context3d.target_owner ? "held" : "none",
-		   wc->context3d.target_owner_render_node ? " (render node)" : "");
+		   wc->context3d.target_owner_render_node ? " (render node)" :
+		   wc->context3d.target_owner_color_only ? " (X11 colour only)" : "");
 	seq_printf(m,
 		   "  shared   %ux%u base +%08x percougar +%08x colour %08x clear %08x expl=%u\n",
 		   wc->context3d.shared_target.width,

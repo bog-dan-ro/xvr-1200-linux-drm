@@ -9,7 +9,9 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	116	/* ABI 1.116: X master may suspend a
+#define DRM_WILDCAT_ABI_MINOR	117	/* ABI 1.117: a suspended X client
+					 * can bind a colour-only target.
+					 * 1.116: X master may suspend a
 					 * client's display and hidden leases.
 					 * 1.115: packed RGBA8 + XYZW triangle
 					 * positions, unlit and unfogged, with

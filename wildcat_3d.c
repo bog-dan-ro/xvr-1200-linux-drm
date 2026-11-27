@@ -171,11 +171,14 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.front_programmed = false;
 	wc->context3d.target = target;
 	wc->context3d.target_owner = keep_bound ? bound->owner : NULL;
+	wc->context3d.target_owner_color_only =
+		keep_bound && wc->context3d.target_owner_color_only;
 	wc->context3d.target_owner_render_node =
 		keep_bound && bound->owner->minor &&
 		bound->owner->minor->type == DRM_MINOR_RENDER;
 	wc->context3d.target_owner_coexists =
-		wc->context3d.target_owner_render_node;
+		wc->context3d.target_owner_render_node ||
+		wc->context3d.target_owner_color_only;
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
 	wc->context3d.execute_table_function = 0;

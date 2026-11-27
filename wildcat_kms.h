@@ -534,6 +534,7 @@ struct wc_3d_context {
 	 * replaced the device's buffering and so holds the sole binding.
 	 */
 	bool target_owner_coexists;
+	bool target_owner_color_only;
 	/* The programmed display descriptor routes to the displayed image (a
 	 * TARGET_DISPLAY_IMAGE FRONT owner's): never with an explicit one. */
 	bool front_programmed;
@@ -1526,7 +1527,9 @@ bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
 			      const struct drm_file *file);
 int wc_3d_settle_buffering(struct wildcat_device *wc);
 int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
-		     bool offscreen, u32 width, u32 height);
+		     bool offscreen, u32 width, u32 height, bool object);
+bool wc_3d_target_color_only_locked(const struct wildcat_device *wc,
+				  const struct drm_file *file);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
 		    u32 width, u32 height, u32 depth, u32 address,
 		    u32 map_format, u32 host_format, void *buffer);
