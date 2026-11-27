@@ -440,6 +440,13 @@
  */
 #define WC_TC_STAT		0x4010
 #define WC_TC_STAT_IDLE		0x4u
+/* Further TC_CSR bits and the unit's header register, named by the RHEL3
+ * kernel's WCReadProcStatus (docs/02-register-map.md section 2.7.1).  Read
+ * only through the guarded accessor, and only after a wait has timed out. */
+#define WC_TC_STAT_REQ_ERR	0x100u		/* "REQ error" */
+#define WC_TC_LAST_VAL_HDR	0x4020		/* LAST_VAL_HDR, Tomcat 0 */
+#define WC_TC1_STAT		0x4410		/* TC_CSR, Tomcat 1 */
+#define WC_TC1_LAST_VAL_HDR	0x4420		/* LAST_VAL_HDR, Tomcat 1 */
 
 #define WC_DMA_CTRL		0x3040	/* write WC_DMA_GO to start; bit2 = busy */
 #define WC_DMA_CURCB		0x3044	/* executing/last CB bus addr (:=0 pre-GO) */

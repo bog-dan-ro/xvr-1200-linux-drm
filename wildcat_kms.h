@@ -459,6 +459,8 @@ enum wc_dmatrace_kind {
 	WC_DT_SWAP,		/* a displayed image, b next drawn image, c seq */
 	WC_DT_MODESET,		/* target re-plan: a width, b height */
 	WC_DT_WEDGE,		/* the wedge itself */
+	WC_DT_STUCK,		/* a wait timed out (slot = site): a PY_GRFSTAT, b TC_CSR, c CG_CSR, d PY_CSR */
+	WC_DT_STUCK_TC,		/* ... and the Tomcats: a LAST_VAL_HDR, b TC_CSR(1), c LAST_VAL_HDR(1) */
 	WC_DT_KINDS
 };
 
@@ -832,6 +834,9 @@ struct wildcat_device {
 	u32 drain_idle_spins;		/* rasterizer DONE spins (was wc_rop_wait) */
 	u32 drain_idle_sleeps;		/* rasterizer DONE polling fallback */
 	u32 drain_idle_timeouts;	/* DONE never arrived; proceeded anyway */
+	u32 settle_count;		/* 3D-to-2D restores that had to wait */
+	u32 settle_max_us;		/* ... the longest such wait */
+	u64 settle_ns;			/* ... all of them */
 	u64 drain_idle_ns;
 	/* The ioctls as the client sees them, so the difference from the phase
 	 * totals above is the dma_mutex wait -- which is the only other thing in

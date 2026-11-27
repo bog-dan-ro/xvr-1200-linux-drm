@@ -7889,6 +7889,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m, "ring_drain        %u calls, %u spins, %u sleeps, %u missed-IRQ wakeups, %llu ns waiting\n",
 		   wc->drain_calls, wc->drain_spins, wc->drain_sleeps,
 		   wc->drain_poll_timeouts, wc->drain_wait_ns);
+	seq_printf(m, "restore_settle    %u 3D-to-2D transitions waited for the geometry engine, %llu us in all, longest %u us\n",
+		   wc->settle_count,
+		   (unsigned long long)div_u64(wc->settle_ns, 1000),
+		   wc->settle_max_us);
 	seq_printf(m, "ring_drain_idle   %u spins, %u sleeps, %u ran out, %llu ns waiting for rasterizer\n",
 		   wc->drain_idle_spins, wc->drain_idle_sleeps,
 		   wc->drain_idle_timeouts, wc->drain_idle_ns);

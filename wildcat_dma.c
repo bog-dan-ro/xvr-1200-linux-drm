@@ -193,6 +193,8 @@ static const char *const wc_dmatrace_names[WC_DT_KINDS] = {
 	[WC_DT_SWAP]		= "swap",
 	[WC_DT_MODESET]		= "modeset",
 	[WC_DT_WEDGE]		= "WEDGE",
+	[WC_DT_STUCK]		= "stuck",
+	[WC_DT_STUCK_TC]	= "stuck-tomcat",
 };
 
 /* Oldest first; times relative to the newest entry, in microseconds. */
@@ -332,6 +334,41 @@ void wc_engine_wedge(struct wildcat_device *wc, const char *where)
 	bool newly_wedged = atomic_cmpxchg(&wc->engine_wedged, 0, 1) == 0;
 
 	wc_engine_wedge_finish(wc, where, newly_wedged);
+}
+
+/*
+ * What the engine looked like when a wait gave up: the input FIFO, both
+ * Tomcats, the Cougar and PY_CSR.  Called only AFTER a timeout and BEFORE the
+ * wedge latches, and every read goes through the guarded accessor, so a unit
+ * that stopped answering returns an error instead of a deferred-error panic.
+ * This is the evidence docs/06-dma-and-memory.md section 6.7.6 asks for: it
+ * said which unit stopped and on what header.
+ */
+static void wc_stuck_snapshot(struct wildcat_device *wc, u8 site,
+			      const char *what)
+{
+	static const u32 off[7] = {
+		WC_PY_GRFSTAT, WC_TC_STAT, WC_STATUS, WC_PY_CSR,
+		WC_TC_LAST_VAL_HDR, WC_TC1_STAT, WC_TC1_LAST_VAL_HDR,
+	};
+	u32 v[7];
+	bool bad[7];
+	int i;
+
+	for (i = 0; i < 7; i++) {
+		v[i] = 0;
+		bad[i] = sparc64_readl_guarded(wc->regs + off[i], &v[i]) != 0;
+	}
+	wc_dmatrace(wc, WC_DT_STUCK, site, v[0], v[1], v[2], v[3]);
+	wc_dmatrace(wc, WC_DT_STUCK_TC, site, v[4], v[5], v[6], 0);
+	drm_err(&wc->drm,
+		"%s: GRFSTAT %08x%s TC_CSR %08x%s CG_CSR %08x%s PY_CSR %08x%s\n",
+		what, v[0], bad[0] ? "(fault)" : "", v[1], bad[1] ? "(fault)" : "",
+		v[2], bad[2] ? "(fault)" : "", v[3], bad[3] ? "(fault)" : "");
+	drm_err(&wc->drm,
+		"%s: LAST_VAL_HDR %08x%s, Tomcat 1 TC_CSR %08x%s LAST_VAL_HDR %08x%s\n",
+		what, v[4], bad[4] ? "(fault)" : "", v[5], bad[5] ? "(fault)" : "",
+		v[6], bad[6] ? "(fault)" : "");
 }
 
 /* ---- DMA ring reaper ------------------------------------------------------
@@ -1400,6 +1437,67 @@ void wc_swap_flush_work_cancel(struct wildcat_device *wc)
 	cancel_work_sync(&wc->swap_flush_work);
 }
 
+/*
+ * Before the 3D-to-2D transition, wait until the geometry engine has consumed
+ * and finished everything already sent: input FIFO empty, the ladder bit, and
+ * Tomcat idle -- the vendor's TCProcessRequestBuffer ladder after DMA has
+ * completed (docs/05-2d-engine.md section 5.3.2).  A drained ring says only
+ * that the DMA engine pushed its words into the FIFO, and WC_STATUS_DONE only
+ * that the Cougar is idle; the Cougar idles between primitives while Tomcat is
+ * still transforming a frame's last batch.
+ *
+ * Without this, the transition's PassThrough packet entered the FIFO behind
+ * up to 135 words of an unfinished frame and both Tomcats stopped in REQ error,
+ * each with the same word as LAST_VAL_HDR and none the driver emits as a
+ * header; nothing moved again (docs/05-2d-engine.md section 5.14.3).
+ *
+ * Spin briefly -- nearly every transition finds the engine already settled --
+ * then sleep.  No frame takes two seconds; a geometry engine that has not
+ * drained by then has stopped, and that is a wedge.
+ */
+#define WC_SETTLE_SPINS		64
+#define WC_SETTLE_MS		2000
+static int wc_3d_settle_locked(struct wildcat_device *wc)
+{
+	ktime_t start = 0, deadline = 0;
+	unsigned int spin;
+
+	for (spin = 0; ; spin++) {
+		u32 grf;
+
+		if (wc_engine_is_wedged(wc))
+			return -EIO;
+		grf = readl(wc->regs + WC_PY_GRFSTAT);
+		if ((grf & WC_GRFSTAT_IN_MASK) == WC_GRFSTAT_IN_EMPTY &&
+		    (grf & WC_GRFSTAT_LADDER) &&
+		    (readl(wc->regs + WC_TC_STAT) & WC_TC_STAT_IDLE))
+			break;
+		if (!spin) {
+			start = ktime_get();
+			deadline = ktime_add_ms(start, WC_SETTLE_MS);
+		}
+		if (spin < WC_SETTLE_SPINS) {
+			udelay(1);
+			continue;
+		}
+		if (ktime_compare(ktime_get(), deadline) >= 0) {
+			wc_stuck_snapshot(wc, 4, "3D-to-2D settle timeout");
+			wc_engine_wedge(wc, "3D-to-2D settle timeout");
+			return -ETIMEDOUT;
+		}
+		usleep_range(50, 100);
+	}
+	if (spin) {
+		s64 ns = ktime_to_ns(ktime_sub(ktime_get(), start));
+
+		wc->settle_count++;
+		wc->settle_ns += ns;
+		wc->settle_max_us = max_t(u32, wc->settle_max_us,
+					  div_s64(ns, 1000));
+	}
+	return 0;
+}
+
 /* Caller holds dma_mutex and has drained any ring jobs.  RHEL3 emits this
  * transition through the direct JFB FIFO, not inside an image-write DMA
  * payload.  Repeating it on every ordinary 2D command is unnecessary and can
@@ -1407,16 +1505,23 @@ void wc_swap_flush_work_cancel(struct wildcat_device *wc)
  * fragment operation having actually selected 3D state. */
 static int wc_restore_2d_machine_locked(struct wildcat_device *wc)
 {
+	int ret;
+
 	WC_ENGINE_ASSERT(wc);
 	if (!wc->context3d.machine_3d)
 		return 0;
+	ret = wc_3d_settle_locked(wc);
+	if (ret)
+		return ret;
 	if (!wc_rop_wait(wc->regs)) {
+		wc_stuck_snapshot(wc, 1, "3D-to-2D pre-restore idle timeout");
 		wc_engine_wedge(wc, "3D-to-2D pre-restore idle timeout");
 		return -ETIMEDOUT;
 	}
 	wc_write_gsr(wc, wc->gsr_main);
 	wc_2d_machine_state_jfb(wc->regs);
 	if (!wc_rop_wait(wc->regs)) {
+		wc_stuck_snapshot(wc, 2, "3D-to-2D machine-state timeout");
 		wc_engine_wedge(wc, "3D-to-2D machine-state timeout");
 		return -ETIMEDOUT;
 	}
@@ -2007,8 +2112,10 @@ void wc_ring_drain(struct wildcat_device *wc)
 			 wc->ring_restart_at ?
 				ktime_to_ms(ktime_sub(ktime_get(),
 						      wc->ring_restart_at)) : -1);
-		if (!READ_ONCE(wc->dma_stopping))
+		if (!READ_ONCE(wc->dma_stopping)) {
+			wc_stuck_snapshot(wc, 3, "ring drain timeout");
 			wc_engine_wedge(wc, "ring drain timeout");
+		}
 		return;
 	}
 	/*
