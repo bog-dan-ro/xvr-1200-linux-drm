@@ -1,3 +1,19 @@
+xvr-1200-linux-drm (1.117-1) unstable; urgency=medium
+
+  * Userspace ABI 1.117. The X master can suspend and resume a client's
+    display and hidden leases (ABI 1.116, DRM_WILDCAT_X11_SUSPEND/RESUME),
+    and a suspended client can bind a colour-only target of its own
+    (ABI 1.117).
+  * Let the geometry engine finish before the 3D-to-2D transition: wait for
+    the vendor's input-FIFO, ladder and Tomcat-idle conditions first. Fixes
+    the "3D-to-2D machine-state timeout" wedge under Xorg with a
+    compositor and a windowed 3D client. Every wait that gives up now
+    records the FIFO, both Tomcats, CG_CSR and PY_CSR in the log and the
+    DMA trace.
+  * Probes: add glwctwopass; native quads and strips become opt-in arms.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 28 Nov 2026 13:12:21 +0200
+
 xvr-1200-linux-drm (1.115.2-1) unstable; urgency=medium
 
   * Convert DirtyFB scanout rows with prefetched 64-bit loads, deciding the
