@@ -3,6 +3,8 @@
 Out-of-tree Linux DRM/KMS driver for the Sun XVR-1200 (3DLabs Wildcat 4,
 PCI `3d3d:07a2`) on sparc64. Builds the single module `wildcat_kms.ko`.
 
+Report all XVR-1200 DRM/KMS driver issues in the [Sun issue tracker](https://github.com/bog-dan-ro/sun/issues).
+
 Truecolor XRGB8888 KMS scanout, full hardware mode-set, DMA-ring scanout, a
 hardware cursor, LM75 thermal + DDC/EDID, and Tomcat microcode upload. Reverse-
 engineered from the Solaris/RHEL3 vendor drivers. This repo includes the
