@@ -6,7 +6,7 @@
  * The Mesa driver sends a filled quad list or quad strip natively: the
  * vendor's begin header (__TCBeginHeaders@00233a1c: QUADS 0x6201736f,
  * QUAD_STRIP 0x61818377) and the triangles' routine, four vertices a quad.
- * WILDCAT_NATIVE_QUADS=0 decomposes them into triangle lists again.  This
+ * WILDCAT_NATIVE_QUADS=1 sends them natively (off by default since 2026-11-28).  This
  * probe draws one scene in regions, reads every region back and prints a
  * hash per region; the two runs must agree region for region.
  *

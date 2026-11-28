@@ -29,6 +29,7 @@
 #                 draw-buffer switch, native then the software control)
 #   4g X up    -> glwcquads twice: native quads against triangle lists
 #   4g' X up   -> glwcstrips twice: native strips and fans against lists
+#   4g'- X up  -> glwctwopass: two passes in different primitive classes
 #   4g'' X up  -> glwclines twice: points and lines on the engine (and native
 #                 line strips/loops) against the draw module
 #   4g''' X up -> glwcedge twice: GL edge flags and long unfilled polygons on
@@ -842,7 +843,7 @@ if [ -x /root/wildcat/probe/glwcquads ]; then
 	qlog1=/tmp/gate_glwcquads_native_$TAG.log
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_QUADS=0 \
 		DISPLAY=:1 /root/wildcat/probe/glwcquads >"$qlog0" 2>&1 || true
-	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_QUADS=1 \
 		DISPLAY=:1 /root/wildcat/probe/glwcquads >"$qlog1" 2>&1 || true
 	if ! grep -aq "^== PASS" "$qlog0" || ! grep -aq "^== PASS" "$qlog1"; then
 		echo "### GATE FAILED: glwcquads -- see $qlog0 and $qlog1"
@@ -867,6 +868,35 @@ else
 	echo "### GATE SKIPPED: /root/wildcat/probe/glwcquads is absent (make probe-deploy)"
 fi
 
+# glwctwopass: Quake II's two-pass lightmap path (pass 1 indexed triangles,
+# pass 2 a triangle fan, depth LEQUAL) must darken every pixel pass 1 drew,
+# for polygons inside the frustum and for those crossing the near plane or a
+# screen edge.  Default settings, and the same-class control arms.
+if [ -x /root/wildcat/probe/glwctwopass ]; then
+	echo
+	echo "### glwctwopass (X up, two passes in different primitive classes)"
+	tlog0=/tmp/gate_glwctwopass_default_$TAG.log
+	tlog1=/tmp/gate_glwctwopass_fanfan_$TAG.log
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 P1ROUTE=elements P2ROUTE=fan \
+		DISPLAY=:1 /root/wildcat/probe/glwctwopass >"$tlog0" 2>&1 || true
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 P1ROUTE=fan P2ROUTE=fan \
+		DISPLAY=:1 /root/wildcat/probe/glwctwopass >"$tlog1" 2>&1 || true
+	if ! grep -aq "^== PASS" "$tlog0" || ! grep -aq "^== PASS" "$tlog1"; then
+		echo "### GATE FAILED: glwctwopass -- see $tlog0 and $tlog1"
+		exit 1
+	fi
+	if ! grep -aq 'GL_RENDERER:.*native draw submission' "$tlog0"; then
+		echo "### GATE FAILED: glwctwopass did not run on the engine"
+		exit 1
+	fi
+	echo "== PASS: a lightmap pass in another primitive class darkens every base-pass pixel =="
+else
+	echo "### GATE SKIPPED: /root/wildcat/probe/glwctwopass is absent (make probe-deploy)"
+fi
+
+# Native filled quads and strips/fans are opt-in (=1) since 2026-11-28: they
+# clip differently from triangle lists (glwctwopass below).  These two arms
+# still prove them pixel-exact on unclipped geometry.
 # ABI 1.108: GL_TRIANGLE_STRIP / GL_TRIANGLE_FAN under their own begin headers.
 # The reference is the same scene decomposed into triangle lists
 # (WILDCAT_NATIVE_STRIPS=0): every compared region must hash identically, and
@@ -879,7 +909,7 @@ if [ -x /root/wildcat/probe/glwcstrips ]; then
 	slog1=/tmp/gate_glwcstrips_native_$TAG.log
 	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_STRIPS=0 \
 		DISPLAY=:1 /root/wildcat/probe/glwcstrips >"$slog0" 2>&1 || true
-	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 \
+	/root/wildcat/bench/mesa-run.sh env WILDCAT_NATIVE=1 WILDCAT_NATIVE_STRIPS=1 \
 		DISPLAY=:1 /root/wildcat/probe/glwcstrips >"$slog1" 2>&1 || true
 	if ! grep -aq "^== PASS" "$slog0" || ! grep -aq "^== PASS" "$slog1"; then
 		echo "### GATE FAILED: glwcstrips -- see $slog0 and $slog1"

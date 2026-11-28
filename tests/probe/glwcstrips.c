@@ -6,8 +6,8 @@
  * The Mesa driver sends a smooth, unlit strip or fan with at most one 2D
  * unit natively: the vendor's begin header (__TCBeginHeaders@00233a1c:
  * 0x61815342, 0x61816252) and the triangles' routine, N vertices instead of
- * 3(N - 2).  WILDCAT_NATIVE_STRIPS=0 decomposes them into triangle lists
- * again.  This probe draws one scene in regions, reads every region back and
+ * 3(N - 2).  WILDCAT_NATIVE_STRIPS=1 sends them natively (off by default since 2026-11-28;
+ * the lists otherwise).  This probe draws one scene in regions, reads every region back and
  * prints a hash per region; the two runs must agree region for region.
  * Colours are affine in x and y, so the order in which the engine walks a
  * triangle's corners cannot move an interpolated value.

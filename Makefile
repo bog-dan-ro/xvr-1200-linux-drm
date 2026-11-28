@@ -369,6 +369,8 @@ GL_PROBES ?= glnativetriangle glnativetexdraw glnativepolyoffset \
 # glwcpacked is the ABI 1.72 packed-vertex gate: GL_UNSIGNED_BYTE colours with
 # 2D/3D positions, untextured, textured, BGRA and blended; WILDCAT_PACKED_VERTEX=0
 # is its float-layout control.
+# glwctwopass draws each polygon twice in different primitive classes (Quake II's
+# two-pass lightmap path) and reads whether the second pass darkened every pixel.
 # glwcquads draws filled quads and quad strips natively and, with
 # WILDCAT_NATIVE_QUADS=0, as triangle lists; gaterun.sh compares the two runs'
 # region hashes.  glwcstrips does the same for triangle strips and fans
@@ -397,7 +399,7 @@ GLX_PROBES ?= glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 	      glxnativepbuffer glwcmsaa glwcaccum glwcfcalpha glwcclip glwcpoly glwctexgen glwclight \
 	      glwccopy glwcla glwccube glwcwindow glwchidden glwcwindows glwcocclude glwcpresent glwcscene glwcoffdepth \
 	      glwcpushback glwcpacked glwcxyzw glwcclamp glwcquads glwcstrips glwclines glwcedge glwcflat glwcoffset \
-	      glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
+	      glwctwopass glwcarrays glwclstipple glwctexfmt glwccombine glwcmip glwccopytex glwcmipmapgen \
 	      glwcbitmap glwcfrontread glwczscopy glwcdrawtex glwcpolysmooth glwcmsaa8 glwcmsaa16 glwcmsaaalpha \
 	      glwcdbswitch glwcexclusive glwcpartial glwctfp
 probe-deploy:
