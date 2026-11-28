@@ -5,8 +5,10 @@ PCI `3d3d:07a2`) on sparc64. Builds the single module `wildcat_kms.ko`.
 
 Truecolor XRGB8888 KMS scanout, full hardware mode-set, DMA-ring scanout, a
 hardware cursor, LM75 thermal + DDC/EDID, and Tomcat microcode upload. Reverse-
-engineered from the Solaris/RHEL3 vendor drivers — see `../docs/` for the
-RE trail.
+engineered from the Solaris/RHEL3 vendor drivers. This repo includes the
+[register definitions](wildcat_regs.h) and the
+[Cougar command definitions](wildcat_cougar_regs.h). The parent Wildcat
+project's hardware chapters record the reverse-engineering evidence.
 
 Truecolor exposes a 256-entry `GAMMA_LUT` and legacy `drmModeCrtcSetGamma`.
 Each 16-bit channel is converted to the DAC's 10-bit lane; a NULL LUT bypasses
@@ -146,8 +148,8 @@ Live `rmmod wildcat_kms` followed by `insmod` is supported on the Blade's
 patched `6.12.98-blade` kernel, including the default fbdev/fbcon console. The
 reload crash was a sparc64 module-memory bug, not a wildcat fbdev teardown bug;
 the permanent kernel fix completed 107 clean validation cycles, including 17
-with this driver and default fbdev. See
-`../docs/13-linux-reference-drivers.md` section 13.2.
+with this driver and default fbdev. The parent project's *Probe, initialisation,
+reset and safety* chapter, section 3.13, records the allocator fix and validation.
 
 Older unpatched 6.12 kernels can still corrupt module memory during repeated
 load/unload cycles and retain the historical one-load-per-boot restriction.
