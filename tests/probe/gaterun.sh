@@ -276,7 +276,7 @@ if [ "${GATE:-1}" = "1" ]; then
 	echo "### glwcmsaa cold (first native client after X modeset)"
 	log=/tmp/gate_glwcmsaa_cold_$TAG.log
 	if ! /root/wildcat/bench/mesa-run.sh env DISPLAY=:1 WILDCAT_NATIVE=1 \
-		/root/wildcat/probe/glwcmsaa >"$log" 2>&1 ||
+		WILDCAT_NATIVE_QUADS=1 /root/wildcat/probe/glwcmsaa >"$log" 2>&1 ||
 	   ! grep -aq '^== PASS: 0 failure(s) ==' "$log"; then
 		echo "### GATE FAILED: cold MSAA -- see $log"
 		grep -a '\[FAIL\]' "$log" || true
@@ -459,8 +459,13 @@ for probe in glwcfog glwcstipple glwclogicop glwcstencil glwctexenv \
 		echo 1 > "$fcparam"
 		echo "### fastclear=1 for this probe (module default $fcsaved restored after)"
 	fi
+	# Native filled quads are opt-in (they clip differently from lists, see
+	# glwctwopass); these two probes exist to prove them beside the clip and
+	# multisample routines, and assert the native quad count below.
+	qenv=WILDCAT_NATIVE_QUADS=0
+	case "$probe" in glwcclip|glwcmsaa) qenv=WILDCAT_NATIVE_QUADS=1 ;; esac
 	/root/wildcat/bench/mesa-run.sh \
-		env WILDCAT_NATIVE=1 DISPLAY=:1 /root/wildcat/probe/$probe \
+		env WILDCAT_NATIVE=1 $qenv DISPLAY=:1 /root/wildcat/probe/$probe \
 		>"$log" 2>&1 || true
 	[ -n "$fcsaved" ] && echo "$fcsaved" > "$fcparam"
 	if [ "$probe" = glwcaccum ]; then
