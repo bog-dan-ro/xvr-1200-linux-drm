@@ -946,6 +946,9 @@ struct wildcat_device {
 	unsigned int dmatrace_wedge_pos;
 	bool dmatrace_wedge_valid;
 	struct work_struct dmatrace_dump_work;
+	/* Who built the chain __wc_dma_kick_wait_locked() is about to start. */
+	unsigned long dma_sync_caller;
+	u32 dma_sync_len, dma_sync_tbus;
 	u32 ring_full_waits, ring_timeouts;
 	u32 tex_ring_uploads;		/* uploads that went through the ring */
 	/* DRAW rejections by site, for debugfs: the per-entry validator, the

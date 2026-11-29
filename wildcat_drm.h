@@ -9,7 +9,11 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	118	/* ABI 1.118: separate render-node targets.
+#define DRM_WILDCAT_ABI_MINOR	119	/* ABI 1.119: registered X11 clients
+					 * may bind independent targets, and
+					 * a hidden-image request reports
+					 * contention.
+					 * 1.118: separate render-node targets.
 					 * 1.117: a suspended X client
 					 * can bind a colour-only target.
 					 * 1.116: X master may suspend a
@@ -1210,7 +1214,10 @@ struct drm_wildcat_gem_mmap_offset {
  * ENOENT.  DESTROY of the bound object returns EBUSY.  File close unbinds and
  * destroys all of that file's objects. On ABI 1.118 a render-node BIND with
  * DRM_WILDCAT_RENDER_TARGET_SHARED lets other render files using the same
- * flag bind concurrently. Its userspace must re-emit any persistent engine
+ * flag bind concurrently. On ABI 1.119 a primary-node file registered by the
+ * X master (DRM_WILDCAT_FEATURE_X11_CLIENT) may pass the flag too and takes
+ * part in the same allocator. Its depth and stencil are then its own, unless
+ * the X master has suspended it: a suspended file keeps the colour-only rule. Its userspace must re-emit any persistent engine
  * state a different context may have changed. An unflagged BIND keeps the
  * original exclusive render-node behavior. New backing starts cleared and
  * BIND returns ENOSPC when the extent cannot fit. UNBIND releases the backing
@@ -1232,7 +1239,7 @@ struct drm_wildcat_gem_mmap_offset {
 struct drm_wildcat_render_target {
 	__u32 size;		/* = sizeof(struct drm_wildcat_render_target) */
 	__u32 op;		/* DRM_WILDCAT_RENDER_TARGET_* */
-	__u32 flags;		/* RENDER_TARGET_SHARED on render-node BIND, else 0 */
+	__u32 flags;		/* RENDER_TARGET_SHARED on BIND from a render node or X11 client, else 0 */
 	__u32 cookie;		/* out for CREATE; in for other operations */
 	__u32 width;		/* CREATE only */
 	__u32 height;		/* CREATE only */
@@ -1681,6 +1688,16 @@ struct drm_wildcat_2d_upload {
  * when neither an owner nor a hidden file remains.
  */
 #define DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN (1u << 1)
+/*
+ * ABI 1.119, returned in `flags` by a successful ENABLE | HIDDEN request: some
+ * other file already held the hidden image when this one joined, so the band
+ * at the top-left of IMAGE1 is not this file's alone.  Two files drawing there
+ * overwrite each other's colour, depth and stencil between swaps.  A registered
+ * X11 client that sees it binds an independent target with RENDER_TARGET BIND
+ * (SHARED) and draws there instead.  Membership, and everything else about the
+ * request, is as before. The first holder never sees the bit.
+ */
+#define DRM_WILDCAT_DOUBLE_BUFFER_CONTENDED (1u << 2)
 
 /* Typed command-entry classes: the validation descriptor for each contiguous
  * word range of a DRAW command stream. The kernel checks the range's leading

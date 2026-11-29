@@ -4708,6 +4708,7 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 		bool claimed = false;
 		bool released = false;
 		bool revoked_during_enable = false;
+		bool contended = false;
 		bool was_hidden;
 
 		if (a->flags & ~(DRM_WILDCAT_DOUBLE_BUFFER_ENABLE |
@@ -4756,6 +4757,9 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 				wc_dma_unlock(wc);
 				return 0;
 			}
+			/* Decide before joining: another member already draws
+			 * into the band, so this file cannot share it. */
+			contended = wc->context3d.hidden_draw_count != 0;
 			ret = wc_3d_hidden_draw_add(wc, file);
 			if (!ret && wc->context3d.double_buffer_owner == file) {
 				wc->context3d.double_buffer_owner = NULL;
@@ -4772,6 +4776,8 @@ static int wildcat_submit_ioctl(struct drm_device *dev, void *data,
 			}
 			if (!ret && released)
 				wildcat_restore_scanout(wc);
+			if (!ret && contended)
+				a->flags |= DRM_WILDCAT_DOUBLE_BUFFER_CONTENDED;
 			break;
 		}
 		if (!enable && was_hidden) {
@@ -6206,8 +6212,11 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_render_target *a = data;
 	struct wc_render_target *target = NULL, *iter;
+	struct wildcat_file *priv = file->driver_priv;
 	bool render_node = file->minor->type == DRM_MINOR_RENDER;
-	u32 flags = render_node && a->op == DRM_WILDCAT_RENDER_TARGET_BIND ?
+	/* ABI 1.119: a registered X11 client may ask for an independent extent. */
+	bool may_share = render_node || priv->x11_client;
+	u32 flags = may_share && a->op == DRM_WILDCAT_RENDER_TARGET_BIND ?
 		    DRM_WILDCAT_RENDER_TARGET_SHARED : 0;
 	unsigned int count = 0;
 	int ret = 0;
@@ -6257,7 +6266,11 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EACCES;
 			break;
 		}
-		if (render_node) {
+		/* A render node always takes the extent allocator. A registered
+		 * X11 client does only when it asks, and then it is bound like
+		 * one: unflagged binds keep the legacy single-target meaning. */
+		if (render_node ||
+		    (a->flags & DRM_WILDCAT_RENDER_TARGET_SHARED)) {
 			ret = wc_render_node_bind(wc, iter, a->flags & DRM_WILDCAT_RENDER_TARGET_SHARED);
 			break;
 		}
@@ -6290,10 +6303,10 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		if (wc->scanout_lease.active &&
 		    wc->scanout_lease.target == iter)
 			wc_scanout_lease_drop_locked(wc);
-		if (render_node) {
+		if (priv->render_target == iter) {
 			ret = wc_3d_release_render_target_locked(wc, iter, false);
 			if (!ret)
-				wc_render_node_unbind_locked(wc, file->driver_priv);
+				wc_render_node_unbind_locked(wc, priv);
 			wc_dma_unlock(wc);
 			break;
 		}
@@ -6966,7 +6979,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * honours the fail-closed diagnostic parameter below.
 	 */
 	if ((file->minor->type == DRM_MINOR_RENDER && !priv->render_target) ||
-	    (priv->x11_suspended && wc->context3d.target_owner != file)) {
+	    (priv->x11_suspended && !priv->render_target &&
+	     wc->context3d.target_owner != file)) {
 		wc_dma_unlock(wc);
 		return -EACCES;
 	}

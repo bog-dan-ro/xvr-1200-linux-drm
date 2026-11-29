@@ -911,8 +911,8 @@ static void wc_dma_build_cb(__le32 *cb, dma_addr_t bus, u32 len, u32 tbus,
  * dma_mutex, has drained the asynchronous ring, and has put WC_CB_INT_EN only
  * on the chain's terminal descriptor.
  */
-static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
-				     dma_addr_t head_bus, const char *where)
+static noinline int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
+					      dma_addr_t head_bus, const char *where)
 {
 	unsigned long flags;
 	u32 v;
@@ -952,7 +952,15 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
 	readl(wc->regs + WC_DMA_CTRL);		/* posted-write flush */
 	writel(WC_DMA_GO, wc->regs + WC_DMA_CTRL);
 	readl(wc->regs + WC_DMA_CTRL);
-	wc_dmatrace(wc, WC_DT_KICK_SYNC, 0, (u32)head_bus, 0, 0, 0);
+	/* b: the immediate caller of this function (a return address inside the
+	 * module); c: when that caller is __wc_dma_run_locked(), ITS caller;
+	 * d: that transfer's length in bytes.  A wedge dump then names the code
+	 * that started the last synchronous chain. */
+	wc_dmatrace(wc, WC_DT_KICK_SYNC, 0, (u32)head_bus,
+		    (u32)(unsigned long)__builtin_return_address(0),
+		    (u32)wc->dma_sync_caller, wc->dma_sync_len);
+	wc->dma_sync_caller = 0;
+	wc->dma_sync_len = 0;
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 
 	/* Prefer IRQ-signalled completion: the interrupt is the hardware's ground
@@ -1018,11 +1026,14 @@ static int __wc_dma_kick_wait_locked(struct wildcat_device *wc,
  * engine, and wait for DMA consumption. The caller holds dma_mutex and has
  * drained the chained ring.
  */
-static int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
-			       u32 len, u32 tbus, u32 ctrl_extra)
+static noinline int __wc_dma_run_locked(struct wildcat_device *wc, dma_addr_t bus,
+					u32 len, u32 tbus, u32 ctrl_extra)
 {
 	wc_dma_build_cb(wc->cb, bus, len, tbus,
 			WC_CB_INT_EN | ctrl_extra, 0);
+	wc->dma_sync_caller = (unsigned long)__builtin_return_address(0);
+	wc->dma_sync_len = len;
+	wc->dma_sync_tbus = tbus;
 	return __wc_dma_kick_wait_locked(wc, wc->cb_bus,
 					 "synchronous DMA timeout");
 }
@@ -4643,12 +4654,19 @@ int wc_3d_fastclear_retire(struct wildcat_device *wc)
 bool wc_3d_target_color_only_locked(const struct wildcat_device *wc,
 				  const struct drm_file *file)
 {
-	return wc->context3d.target_owner == file &&
-	       wc->context3d.target_owner_color_only;
+	const struct wildcat_file *priv = file->driver_priv;
+
+	/* A suspended X client keeps the colour-only rule on either door: the
+	 * legacy binding records it, and an ABI 1.119 extent is policed by the
+	 * suspension itself. */
+	return (wc->context3d.target_owner == file &&
+		wc->context3d.target_owner_color_only) ||
+	       (priv && priv->render_target && priv->x11_suspended);
 }
 
 /* Both binding locks serialize updates. A render node can only name its
- * own object. The primary-node object still uses the legacy binding. */
+ * own object. A primary-node X11 client may hold an independent extent
+ * (ABI 1.119); every other primary-node object uses the legacy binding. */
 struct wc_render_target *wc_render_target_bound(struct wildcat_device *wc,
 					       const struct drm_file *file)
 {
@@ -4657,7 +4675,7 @@ struct wc_render_target *wc_render_target_bound(struct wildcat_device *wc,
 	if (!file)
 		return NULL;
 	priv = file->driver_priv;
-	if (file->minor->type == DRM_MINOR_RENDER)
+	if (priv->render_target || file->minor->type == DRM_MINOR_RENDER)
 		return priv->render_target;
 	if (wc->bound_render_target && wc->bound_render_target->owner == file)
 		return wc->bound_render_target;
@@ -4669,7 +4687,7 @@ u64 wc_3d_target_generation_locked(struct wildcat_device *wc,
 {
 	const struct wildcat_file *priv = file->driver_priv;
 
-	if (file->minor->type == DRM_MINOR_RENDER)
+	if (priv->render_target || file->minor->type == DRM_MINOR_RENDER)
 		return priv->render_target_generation;
 	return wc->context3d.target_generation;
 }
@@ -4689,6 +4707,10 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 	 */
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER)
 		return priv->render_target != NULL;
+	/* An X11 client holding its own extent writes only that. Depth and
+	 * stencil are policed by wc_3d_target_color_only_locked(). */
+	if (priv->render_target)
+		return true;
 	if (priv->x11_suspended)
 		return wc_3d_target_color_only_locked(wc, file);
 	if (wc->context3d.target_owner) {

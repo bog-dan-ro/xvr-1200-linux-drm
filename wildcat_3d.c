@@ -85,7 +85,16 @@ int wc_render_target_layout_locked(struct wildcat_device *wc,
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
 	struct wc_render_target *other;
 	u64 next, base = arena->global_byte_offset;
-	u64 end = base + arena->total_bytes;
+	/*
+	 * The arena the mode-set planned holds one display-sized target. A
+	 * compositor's full-screen extent would then leave nothing for the
+	 * windows beside it, so extents may use all framebuffer memory above the
+	 * arena. The native multisample store lives at the top of the same
+	 * memory, but it cannot be enabled while any extent is bound, and an
+	 * extent cannot bind while it is active.
+	 */
+	u64 end = max_t(u64, base + arena->total_bytes,
+			pci_resource_len(pdev, 0));
 
 	lockdep_assert_held(&wc->render_target_mutex);
 	lockdep_assert_held(&wc->dma_mutex);
