@@ -749,8 +749,6 @@ int wc_modeset_pipe(struct wildcat_device *wc,
 	wc->buf0 = ovl0 - img0;
 	wc->buf1 = ovl1 - img0;
 	wc->cpu_vram_bytes = invalid - img0;
-	if (!cfg->two_pipes)
-		wc_3d_target_update(wc);
 	if (wc->scratch)
 		memset(wc->scratch, 0, WC_SCRATCH_SIZE);
 
@@ -776,8 +774,32 @@ int wc_modeset(struct wildcat_device *wc,
 		.two_pipes = false,
 		.adopt = true,
 	};
+	int ret;
 
-	return wc_modeset_pipe(wc, mode, &cfg);
+	/* Pin the old allocation until the engine stops using it, then publish
+	 * the new layout under the same producer exclusion as a target bind. */
+	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	ret = wc_3d_prepare_modeset_locked(wc);
+	if (ret)
+		goto out;
+	ret = wc_modeset_pipe(wc, mode, &cfg);
+	if (ret)
+		goto out;
+	wc_3d_target_update_locked(wc);
+	/* The tail of wc_modeset_pipe() leaves broadcast routing. Restore
+	 * gsr_main before touching the FIFO and initialize the per-pixel tags. */
+	wc_write_gsr(wc, wc->gsr_main);
+	if (wc->truecolor) {
+		wc_rop_wait(wc->regs);
+		wc_fast_clear(wc->regs, wc->width, wc->height, wc->num_cougars);
+		if (!wc_rop_wait(wc->regs))
+			drm_warn(&wc->drm, "fast-clear did not retire\n");
+	}
+out:
+	wc_dma_unlock(wc);
+	mutex_unlock(&wc->render_target_mutex);
+	return ret;
 }
 /* (The RGB 3-3-2 CLUT ramp wc_load_332_clut lives in wildcat_regs.h; the
  * XRGB8888->RGB332 host-native converter wc_convert_rect lives, with its own

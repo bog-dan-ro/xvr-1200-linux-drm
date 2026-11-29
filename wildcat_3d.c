@@ -51,7 +51,7 @@ void wc_3d_trace_target_locked(struct wildcat_device *wc, struct drm_file *file,
 		 "target-trace %s pid=%d comm=%s file=%p owner=%p render=%u explicit=%u gen=%llu display=%ux%u target=%ux%u ret=%d\n",
 		 event, task_pid_nr(current), current->comm, file,
 		 wc->context3d.target_owner,
-		 wc->context3d.target_owner_render_node,
+		 !!wc->render_target_count,
 		 wc->context3d.explicit_programmed,
 		 (unsigned long long)wc->context3d.target_generation,
 		 wc->width, wc->height, wc->context3d.explicit_target.width,
@@ -73,13 +73,83 @@ void wc_3d_context_init(struct wildcat_device *wc)
 	init_waitqueue_head(&wc->scanout_lease_wq);
 }
 
+/* Select a tile-aligned extent inside the current modeset reservation. All
+ * allocations include the full per-Cougar pixel and accumulation layouts. */
+int wc_render_target_layout_locked(struct wildcat_device *wc,
+				   struct wc_render_target *target,
+				   const struct wc_render_target *replace,
+				   struct wc3d_target *layout)
+{
+	const struct wc3d_target *arena = &wc->context3d.private_target;
+	const struct wc3d_target *display = &wc->context3d.display_target;
+	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
+	struct wc_render_target *other;
+	u64 next, base = arena->global_byte_offset;
+	u64 end = base + arena->total_bytes;
+
+	lockdep_assert_held(&wc->render_target_mutex);
+	lockdep_assert_held(&wc->dma_mutex);
+	if (!arena->valid || !display->valid ||
+	    wc->context3d.shared_target.explicit_base)
+		return -EOPNOTSUPP;
+	if (target->width > display->width || target->height > display->height ||
+	    wc3d_plan_target(layout, target->width, target->height, target->width,
+			     wc->num_cougars, pci_resource_len(pdev, 0), 0))
+		return -EINVAL;
+
+	for (; base + layout->total_bytes <= end; base = next) {
+		next = base;
+		list_for_each_entry(other, &wc->render_targets, link) {
+			const struct wc3d_target *used = &other->layout;
+			u64 used_end = (u64)used->global_byte_offset + used->total_bytes;
+
+			if (other != replace && used->valid && base < used_end &&
+			    (u64)used->global_byte_offset < base + layout->total_bytes)
+				next = max(next, used_end);
+		}
+		if (next == base) {
+			layout->alpha_buffer = arena->alpha_buffer;
+			return wc3d_rebase_target(layout, base, end) ? -ENOSPC : 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+static void wc_render_targets_replan_locked(struct wildcat_device *wc)
+{
+	struct wc_render_target *target;
+
+	list_for_each_entry(target, &wc->render_targets, link)
+		target->layout.valid = false;
+	list_for_each_entry(target, &wc->render_targets, link) {
+		struct wildcat_file *priv = target->owner->driver_priv;
+		struct wc3d_target layout;
+
+		if (priv->render_target != target)
+			continue;
+		priv->render_target_generation++;
+		target->frame_ready = false;
+		target->snapshot_seq = 0;
+		target->frame_throttle_seq = 0;
+		if (wc_render_target_layout_locked(wc, target, NULL, &layout)) {
+			target->initialized = false;
+			priv->render_target = NULL;
+			wc->render_target_count--;
+		} else {
+			target->initialized &= layout.global_byte_offset ==
+					       target->layout.global_byte_offset;
+			target->layout = layout;
+		}
+	}
+	if (!wc->render_target_count)
+		wc->render_targets_exclusive = false;
+}
+
 /*
- * Re-plan the sole pbuffer after each modeset.  The display driver
- * owns the whole device and there is no client-visible VRAM allocator, so this
- * one range is a real kernel reservation: it starts after every programmed
- * display/depth/stencil/invalid span and is bounded by BAR0.
+ * Re-plan the private VRAM arena after each modeset. It starts after the
+ * programmed display/depth/stencil/invalid spans and is bounded by BAR0.
  */
-void wc_3d_target_update(struct wildcat_device *wc)
+void wc_3d_target_update_locked(struct wildcat_device *wc)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
 	struct wc3d_target display_target, private_target, target, rebound;
@@ -90,6 +160,8 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	bool keep_bound = false;
 	int display_ret, private_ret, ret;
 
+	lockdep_assert_held(&wc->render_target_mutex);
+	lockdep_assert_held(&wc->dma_mutex);
 	display_ret = wc3d_plan_target(&display_target, wc->width, wc->height,
 				  wc->stride_px, wc->num_cougars,
 				  bar0_bytes, 1);
@@ -127,8 +199,6 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	private_target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 	target.alpha_buffer = READ_ONCE(param_alpha_buffer) ? 1 : 0;
 
-	mutex_lock(&wc->render_target_mutex);
-	mutex_lock(&wc->dma_mutex);
 	bound = wc->bound_render_target;
 	if (bound) {
 		bound->frame_ready = false;
@@ -168,17 +238,15 @@ void wc_3d_target_update(struct wildcat_device *wc)
 	wc->context3d.shared_target = target;
 	wc->context3d.explicit_target = keep_bound ? rebound : target;
 	wc->context3d.explicit_programmed = false;
+	wc->programmed_render_target = NULL;
 	wc->context3d.front_programmed = false;
 	wc->context3d.target = target;
 	wc->context3d.target_owner = keep_bound ? bound->owner : NULL;
 	wc->context3d.target_owner_color_only =
 		keep_bound && wc->context3d.target_owner_color_only;
-	wc->context3d.target_owner_render_node =
-		keep_bound && bound->owner->minor &&
-		bound->owner->minor->type == DRM_MINOR_RENDER;
 	wc->context3d.target_owner_coexists =
-		wc->context3d.target_owner_render_node ||
 		wc->context3d.target_owner_color_only;
+	wc_render_targets_replan_locked(wc);
 	wc->context3d.bootstrap_emitted = false;
 	wc->context3d.execute_table_emitted = false;
 	wc->context3d.execute_table_function = 0;
@@ -212,8 +280,6 @@ void wc_3d_target_update(struct wildcat_device *wc)
 		wc->bound_render_target = NULL;
 	generation = ++wc->context3d.target_generation;
 	wc_3d_trace_target_locked(wc, NULL, "modeset-done", ret);
-	wc_dma_unlock(wc);
-	mutex_unlock(&wc->render_target_mutex);
 
 	if (ret) {
 		drm_info(&wc->drm,
@@ -232,6 +298,15 @@ void wc_3d_target_update(struct wildcat_device *wc)
 		target.per_cougar_byte_offset, target.pitch32, target.pitch64,
 		target.tile_rows, target.pixel_pitch_base,
 		target.accum_pitch_base);
+}
+
+void wc_3d_target_update(struct wildcat_device *wc)
+{
+	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	wc_3d_target_update_locked(wc);
+	wc_dma_unlock(wc);
+	mutex_unlock(&wc->render_target_mutex);
 }
 
 /*
@@ -931,7 +1006,9 @@ int wc_3d_build_readback_locked(struct wildcat_device *wc,
  * its RE citations.
  */
 int wc_3d_build_present_copy_locked(struct wildcat_device *wc, __le32 *dst,
-				    u32 capacity_words, u32 *out_words)
+				    u32 capacity_words,
+				    const struct wc3d_target *source,
+				    u32 *out_words)
 {
 	struct wc_3d_emit_state emit = { .dst = dst };
 	struct wc3d_writer writer = {
@@ -940,7 +1017,6 @@ int wc_3d_build_present_copy_locked(struct wildcat_device *wc, __le32 *dst,
 		.capacity = capacity_words,
 	};
 	const struct wc3d_target *target = &wc->context3d.shared_target;
-	const struct wc3d_target *source = &wc->context3d.explicit_target;
 
 	*out_words = 0;
 	/* GCR in the copy disables alpha/depth/blend/texture/scissor tests.

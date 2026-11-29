@@ -82,6 +82,7 @@ static void pixels(unsigned x, unsigned y, unsigned w, unsigned h, int partial)
 }
 int main(void)
 {
+	struct drm_wildcat_get_info info = {.size = sizeof(info)};
 	struct drm_wildcat_render_target rt = {
 	    .size = sizeof(rt), .op = DRM_WILDCAT_RENDER_TARGET_CREATE, .width = 65, .height = 47};
 	struct drm_wildcat_gem_create gc = {.size = 4096};
@@ -96,6 +97,8 @@ int main(void)
 	fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		return 2;
+	if (io(DRM_IOCTL_WILDCAT_GET_INFO, &info))
+		return 2;
 	sync();
 	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt))
 		return 2;
@@ -103,6 +106,7 @@ int main(void)
 	memset(&rt, 0, sizeof(rt));
 	rt.size = sizeof(rt);
 	rt.op = DRM_WILDCAT_RENDER_TARGET_BIND;
+	rt.flags = info.abi_minor >= 118 ? DRM_WILDCAT_RENDER_TARGET_SHARED : 0;
 	rt.cookie = cookie;
 	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt) || io(DRM_IOCTL_WILDCAT_GEM_CREATE, &gc) ||
 	    io(DRM_IOCTL_WILDCAT_TEXTURE, &tex))
@@ -173,11 +177,22 @@ int main(void)
 	uint32_t other_cookie = competing.cookie;
 	competing = (struct drm_wildcat_render_target){.size = sizeof(competing),
 						       .op = DRM_WILDCAT_RENDER_TARGET_BIND,
+						       .flags = rt.flags,
 						       .cookie = other_cookie};
-	check(io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &competing) == -EBUSY,
-	      "live backing refuses a competing target owner");
+	if (info.abi_minor >= 118) {
+		check(!io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &competing) && fill(0xff0000ff) == 0,
+		      "second producer writes its own target");
+		fd = original;
+		check(!copy(serial, 1, 1, 3, 3, 65, 47, 0),
+		      "second producer preserves the first target and its damage lineage");
+		pixels(0, 0, 65, 47, 0);
+	} else {
+		check(io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &competing) == -EBUSY,
+		      "live backing refuses a competing target owner");
+	}
 	fd = original;
 	rt.op = DRM_WILDCAT_RENDER_TARGET_UNBIND;
+	rt.flags = 0;
 	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt))
 		return 2;
 	fd = other;
@@ -186,6 +201,7 @@ int main(void)
 	close(other);
 	fd = original;
 	rt.op = DRM_WILDCAT_RENDER_TARGET_BIND;
+	rt.flags = competing.flags;
 	if (io(DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt) || fill(0xff00ff00))
 		return 2;
 	check(!copy(serial, 1, 1, 3, 3, 65, 47, 1),

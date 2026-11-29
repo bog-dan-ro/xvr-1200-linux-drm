@@ -9,7 +9,8 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	117	/* ABI 1.117: a suspended X client
+#define DRM_WILDCAT_ABI_MINOR	118	/* ABI 1.118: separate render-node targets.
+					 * 1.117: a suspended X client
 					 * can bind a colour-only target.
 					 * 1.116: X master may suspend a
 					 * client's display and hidden leases.
@@ -1201,15 +1202,19 @@ struct drm_wildcat_gem_mmap_offset {
 		 struct drm_wildcat_gem_mmap_offset)
 
 /*
- * ABI 1.57 serialized render-target object lifetime.
+ * ABI 1.57 render-target object lifetime.
  *
  * CREATE takes width/height and returns a non-zero opaque cookie.  BIND,
  * UNBIND and DESTROY take only that cookie.  The cookie is scoped to its
  * drm_file: another file receives EACCES, and a destroyed cookie receives
  * ENOENT.  DESTROY of the bound object returns EBUSY.  File close unbinds and
- * destroys all of that file's objects.  The first implementation is colour
- * only and maps every bound object onto one kernel-owned private reservation,
- * so a second file's BIND returns EBUSY.
+ * destroys all of that file's objects. On ABI 1.118 a render-node BIND with
+ * DRM_WILDCAT_RENDER_TARGET_SHARED lets other render files using the same
+ * flag bind concurrently. Its userspace must re-emit any persistent engine
+ * state a different context may have changed. An unflagged BIND keeps the
+ * original exclusive render-node behavior. New backing starts cleared and
+ * BIND returns ENOSPC when the extent cannot fit. UNBIND releases the backing
+ * and leaves the cookie valid.
  */
 #define DRM_WILDCAT_RENDER_TARGET_CREATE	1
 #define DRM_WILDCAT_RENDER_TARGET_BIND		2
@@ -1222,11 +1227,12 @@ struct drm_wildcat_gem_mmap_offset {
  * reference, not the pixels, because the pixels never leave VRAM.
  */
 #define DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM	5
+#define DRM_WILDCAT_RENDER_TARGET_SHARED	(1u << 0)
 
 struct drm_wildcat_render_target {
 	__u32 size;		/* = sizeof(struct drm_wildcat_render_target) */
 	__u32 op;		/* DRM_WILDCAT_RENDER_TARGET_* */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* RENDER_TARGET_SHARED on render-node BIND, else 0 */
 	__u32 cookie;		/* out for CREATE; in for other operations */
 	__u32 width;		/* CREATE only */
 	__u32 height;		/* CREATE only */

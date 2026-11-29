@@ -217,7 +217,7 @@ MODULE_PARM_DESC(present_copy, "Enable master-only direct presentation copy and 
 module_param_named(target_trace, param_target_trace, int, 0644);
 MODULE_PARM_DESC(target_trace, "log target ownership transitions and selection results (default 0)");
 module_param_named(zs_readback_explicit, param_zs_readback_explicit, int, 0644);
-MODULE_PARM_DESC(zs_readback_explicit, "Allow owner-bound explicit targets to read the device-global depth/stencil store (default 1; 0 is a diagnostic fail-closed fallback). Depth, stencil and target lifecycle are covered by the glwcoffdepth hardware gate");
+MODULE_PARM_DESC(zs_readback_explicit, "Allow owner-bound explicit targets to read depth and stencil (default 1; 0 disables explicit depth/stencil readback)");
 module_param_named(readback_engine, param_readback_engine, int, 0644);
 MODULE_PARM_DESC(readback_engine, "1=colour readback through the vendor engine chain, ordered behind the draws (default), 0=CPU aperture read");
 
@@ -4489,10 +4489,14 @@ static int wildcat_submit_draw(struct wildcat_device *wc, struct drm_file *file,
 	/* The caller's own destination, not whichever is programmed right now:
 	 * another file may hold the engine between here and wc_3d_submit(),
 	 * which re-selects under the same generation. */
+	if (file->minor->type == DRM_MINOR_RENDER && !wc_render_target_bound(wc, file)) {
+		wc_dma_unlock(wc);
+		return -EBUSY;
+	}
 	target = wc_3d_target_for_locked(wc, file);
 	if (a->flags & DRM_WILDCAT_SUBMIT_X11_FRONT)
 		target = wc->context3d.display_target;
-	target_generation = wc->context3d.target_generation;
+	target_generation = wc_3d_target_generation_locked(wc, file);
 	validation.color_only = wc_3d_target_color_only_locked(wc, file);
 	validation.msaa_visual =
 		wc->context3d.msaa_active && wc->context3d.msaa_owner == file;
@@ -6058,9 +6062,7 @@ static int wildcat_target_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 	mutex_lock(&wc->render_target_mutex);
-	ret = wc_3d_set_target(wc, file, offscreen, a->width, a->height, false);
-	if (!ret)
-		wc->bound_render_target = NULL;
+	ret = wc_3d_set_target(wc, file, offscreen, a->width, a->height, NULL);
 	mutex_unlock(&wc->render_target_mutex);
 	return ret;
 }
@@ -6128,16 +6130,89 @@ out:
 	return ret;
 }
 
+/* Both mutexes held. The caller has retired the target's queued work. */
+static void wc_render_node_unbind_locked(struct wildcat_device *wc,
+					struct wildcat_file *priv)
+{
+	struct wc_render_target *old = priv->render_target;
+
+	old->layout.valid = false;
+	old->initialized = false;
+	old->frame_ready = false;
+	old->snapshot_seq = 0;
+	old->frame_throttle_seq = 0;
+	priv->render_target = NULL;
+	priv->render_target_generation++;
+	wc->render_target_count--;
+	if (!wc->render_target_count)
+		wc->render_targets_exclusive = false;
+}
+
+static int wc_render_node_bind(struct wildcat_device *wc,
+			       struct wc_render_target *target, bool shared)
+{
+	struct drm_file *file = target->owner;
+	struct wildcat_file *priv = file->driver_priv;
+	struct wc_render_target *old;
+	struct wc3d_target layout;
+	int ret = 0;
+
+	mutex_lock(&wc->dma_mutex);
+	old = priv->render_target;
+	if (!wc->dma_ok || READ_ONCE(wc->dma_stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wc_engine_is_wedged(wc)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (wc->raw_dma_blocked || wc->ucode_mode != DRM_WILDCAT_UCODE_GEOMETRY) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (wc->context3d.target_owner || wc->context3d.msaa_active ||
+	    (wc->scanout_lease.active && wc->scanout_lease.producer == file && old != target) ||
+	    (wc->render_target_count > !!old && (!shared || wc->render_targets_exclusive))) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (old == target) {
+		wc->render_targets_exclusive = !shared;
+		goto out;
+	}
+	ret = wc_render_target_layout_locked(wc, target, old, &layout);
+	if (ret)
+		goto out;
+	/* Plan first so a failed replacement leaves the old binding usable. */
+	ret = wc_3d_release_render_target_locked(wc, old, false);
+	if (ret)
+		goto out;
+	if (old)
+		wc_render_node_unbind_locked(wc, priv);
+	target->layout = layout;
+	priv->render_target = target;
+	priv->render_target_generation++;
+	wc->render_target_count++;
+	wc->render_targets_exclusive = !shared;
+out:
+	wc_dma_unlock(wc);
+	return ret;
+}
+
 static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 				       struct drm_file *file)
 {
 	struct wildcat_device *wc = to_wildcat(dev);
 	struct drm_wildcat_render_target *a = data;
 	struct wc_render_target *target = NULL, *iter;
+	bool render_node = file->minor->type == DRM_MINOR_RENDER;
+	u32 flags = render_node && a->op == DRM_WILDCAT_RENDER_TARGET_BIND ?
+		    DRM_WILDCAT_RENDER_TARGET_SHARED : 0;
 	unsigned int count = 0;
 	int ret = 0;
 
-	if (a->size != sizeof(*a) || a->flags || a->copies ||
+	if (a->size != sizeof(*a) || (a->flags & ~flags) || a->copies ||
 	    a->reserved[0] || a->reserved[1])
 		return -EINVAL;
 	if ((a->op == DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM) != !!a->gem_handle)
@@ -6182,6 +6257,10 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EACCES;
 			break;
 		}
+		if (render_node) {
+			ret = wc_render_node_bind(wc, iter, a->flags & DRM_WILDCAT_RENDER_TARGET_SHARED);
+			break;
+		}
 		mutex_lock(&wc->dma_mutex);
 		if (wc->scanout_lease.active) {
 			wc_dma_unlock(wc);
@@ -6191,10 +6270,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		iter->frame_ready = false;
 		iter->snapshot_seq = 0;
 		wc_dma_unlock(wc);
-		ret = wc_3d_set_target(wc, file, true,
-				       iter->width, iter->height, true);
-		if (!ret)
-			wc->bound_render_target = iter;
+		ret = wc_3d_set_target(wc, file, true, iter->width, iter->height, iter);
 		break;
 	case DRM_WILDCAT_RENDER_TARGET_UNBIND:
 		iter = wc_render_target_find_locked(wc, a->cookie);
@@ -6206,7 +6282,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EACCES;
 			break;
 		}
-		if (wc->bound_render_target != iter) {
+		if (wc_render_target_bound(wc, file) != iter) {
 			ret = -EINVAL;
 			break;
 		}
@@ -6214,12 +6290,17 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 		if (wc->scanout_lease.active &&
 		    wc->scanout_lease.target == iter)
 			wc_scanout_lease_drop_locked(wc);
+		if (render_node) {
+			ret = wc_3d_release_render_target_locked(wc, iter, false);
+			if (!ret)
+				wc_render_node_unbind_locked(wc, file->driver_priv);
+			wc_dma_unlock(wc);
+			break;
+		}
 		iter->frame_ready = false;
 		iter->snapshot_seq = 0;
 		wc_dma_unlock(wc);
-		ret = wc_3d_set_target(wc, file, false, 0, 0, true);
-		if (!ret)
-			wc->bound_render_target = NULL;
+		ret = wc_3d_set_target(wc, file, false, 0, 0, NULL);
 		break;
 	case DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM: {
 		struct drm_gem_object *obj;
@@ -6278,7 +6359,7 @@ static int wildcat_render_target_ioctl(struct drm_device *dev, void *data,
 			ret = -EACCES;
 			break;
 		}
-		if (wc->bound_render_target == iter) {
+		if (wc_render_target_bound(wc, file) == iter) {
 			ret = -EBUSY;
 			break;
 		}
@@ -6338,7 +6419,7 @@ static int wildcat_texcopy_ioctl(struct drm_device *dev, void *data,
 	mutex_lock(&wc->render_target_mutex);
 	cookie = wc_gem_render_target_cookie(obj);
 	src = cookie ? wc_render_target_find_locked(wc, cookie) : NULL;
-	if (src && src == wc->bound_render_target)
+	if (src && src == wc_render_target_bound(wc, src->owner))
 		src_owner = src->owner;
 	if (!src_owner) {
 		mutex_unlock(&wc->render_target_mutex);
@@ -6558,7 +6639,7 @@ static int wildcat_present_copy_ioctl(struct drm_device *dev, void *data,
 	src = cookie ? wc_render_target_find_locked(wc, cookie) : NULL;
 	if (!src) {
 		ret = -ENOENT;
-	} else if (src != wc->bound_render_target) {
+	} else if (src != wc_render_target_bound(wc, src->owner)) {
 		ret = -ESTALE;
 	} else if (src->width != a->width || src->height != a->height) {
 		ret = -EINVAL;
@@ -6884,9 +6965,8 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 	 * then covers every file.  Explicit depth/stencil readback additionally
 	 * honours the fail-closed diagnostic parameter below.
 	 */
-	if (((file->minor && file->minor->type == DRM_MINOR_RENDER) ||
-	     priv->x11_suspended) &&
-	    wc->context3d.target_owner != file) {
+	if ((file->minor->type == DRM_MINOR_RENDER && !priv->render_target) ||
+	    (priv->x11_suspended && wc->context3d.target_owner != file)) {
 		wc_dma_unlock(wc);
 		return -EACCES;
 	}
@@ -6917,7 +6997,7 @@ static int wildcat_readback_ioctl(struct drm_device *dev, void *data,
 		return -EOPNOTSUPP;
 	}
 	if (wc->context3d.target.explicit_base &&
-	    (wc->context3d.target_owner != file ||
+	    ((!wc->programmed_render_target && wc->context3d.target_owner != file) ||
 	     ((depth || stencil) && !READ_ONCE(param_zs_readback_explicit)))) {
 		wc_dma_unlock(wc);
 		return -EOPNOTSUPP;
@@ -7234,6 +7314,7 @@ static int wildcat_zs_write_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	if (!wc->context3d.target.valid ||
 	    (wc->context3d.target.explicit_base &&
+	     !wc->programmed_render_target &&
 	     wc->context3d.target_owner != file)) {
 		ret = -EOPNOTSUPP;
 		goto out;
@@ -7552,13 +7633,20 @@ static void wc_render_targets_release_file(struct wildcat_device *wc,
 					   struct drm_file *file)
 {
 	struct wc_render_target *target, *tmp;
+	struct wildcat_file *priv = file->driver_priv;
 
 	mutex_lock(&wc->render_target_mutex);
+	mutex_lock(&wc->dma_mutex);
+	if (priv->render_target) {
+		wc_3d_release_render_target_locked(wc, priv->render_target, true);
+		wc_render_node_unbind_locked(wc, priv);
+	}
+	if (wc->bound_render_target && wc->bound_render_target->owner == file)
+		wc->bound_render_target = NULL;
+	wc_dma_unlock(wc);
 	list_for_each_entry_safe(target, tmp, &wc->render_targets, link) {
 		if (target->owner != file)
 			continue;
-		if (wc->bound_render_target == target)
-			wc->bound_render_target = NULL;
 		if (target->attached_obj)
 			drm_gem_object_put(target->attached_obj);
 		list_del(&target->link);
@@ -7647,9 +7735,7 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 		int target_ret;
 
 		mutex_lock(&wc->render_target_mutex);
-		target_ret = wc_3d_set_target(wc, file, false, 0, 0, false);
-		if (!target_ret)
-			wc->bound_render_target = NULL;
+		target_ret = wc_3d_set_target(wc, file, false, 0, 0, NULL);
 		mutex_unlock(&wc->render_target_mutex);
 		if (target_ret) {
 		/* A wedged/stopping device cannot execute the ordering boundary.
@@ -7660,7 +7746,6 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 			if (wc->context3d.target_owner == file) {
 				wc_3d_trace_target_locked(wc, file, "postclose-drop", target_ret);
 				wc->context3d.target_owner = NULL;
-				wc->context3d.target_owner_render_node = false;
 				wc->context3d.target_owner_coexists = false;
 				wc->context3d.target_owner_color_only = false;
 				/* The shared descriptor, which is the display
@@ -7672,7 +7757,8 @@ static void wildcat_postclose(struct drm_device *dev, struct drm_file *file)
 					wc->context3d.shared_target;
 				wc->context3d.target_generation++;
 			}
-			wc->bound_render_target = NULL;
+			if (wc->bound_render_target && wc->bound_render_target->owner == file)
+				wc->bound_render_target = NULL;
 			wc_dma_unlock(wc);
 			mutex_unlock(&wc->render_target_mutex);
 		}
@@ -7799,9 +7885,10 @@ static int wildcat_debugfs_state(struct seq_file *m, void *unused)
 	seq_printf(m,
 		   "target programmed %s owner=%s%s\n",
 		   wc->context3d.explicit_programmed ? "explicit" : "shared",
-		   wc->context3d.target_owner ? "held" : "none",
-		   wc->context3d.target_owner_render_node ? " (render node)" :
+		   wc->context3d.target_owner || wc->render_target_count ? "held" : "none",
+		   wc->render_target_count ? " (render node)" :
 		   wc->context3d.target_owner_color_only ? " (X11 colour only)" : "");
+	seq_printf(m, "render_targets_bound %u\n", wc->render_target_count);
 	seq_printf(m,
 		   "  shared   %ux%u base +%08x percougar +%08x colour %08x clear %08x expl=%u\n",
 		   wc->context3d.shared_target.width,

@@ -336,7 +336,8 @@ struct wc_tex_alloc {
 	u32 snapshot_serial, snapshot_previous;
 	u32 snapshot_width, snapshot_height, snapshot_box[4];
 	u64 snapshot_generation;
-	u32 snapshot_target_generation, snapshot_source;
+	u64 snapshot_target_generation;
+	u32 snapshot_source;
 };
 
 /* A free extent of the pool.  Sorted by address so coalescing is O(1) against
@@ -370,13 +371,15 @@ struct wc_tex_pool {
 	struct wc_tex_alloc **pby_block;
 };
 
-/* ABI 1.57 logical owner of the single serialized private VRAM target. */
+/* File-owned target. A bound render-node object owns a private VRAM extent. */
 struct wc_render_target {
 	struct list_head link;
 	struct drm_file *owner;
 	u32 cookie;
 	u32 width;
 	u32 height;
+	struct wc3d_target layout;
+	bool initialized;
 	/* ABI 1.60 diagnostic count of successful engine copies. */
 	u32 copies;
 	/*
@@ -475,6 +478,9 @@ struct wc_dmatrace_ev {
 #define WC_DMATRACE_LEN	128	/* a power of two */
 
 struct wildcat_file {
+	/* Render-node binding and its validation generation, under dma_mutex. */
+	struct wc_render_target *render_target;
+	u64 render_target_generation;
 	bool hidden_draw;	/* protected by dma_mutex */
 	/* ABI 1.112 TARGET_DISPLAY_IMAGE FRONT: while this file is the exclusive
 	 * double-buffer owner its display draws go to the displayed image
@@ -518,17 +524,12 @@ struct wc_3d_context {
 	 */
 	struct drm_file *accum_owner;
 	u32 accum_cookie;
-	/* The explicit offscreen target is one kernel reservation shared by the
-	 * device.  Its binding is therefore exclusive and restored on close. */
+	/* The legacy primary-node binding uses the private arena exclusively. */
 	struct drm_file *target_owner;
-	/* Whether that owner holds a render node.  Such a file can never select
-	 * the display target, so its binding does not bar the presenting file
-	 * from the display one; a primary-node owner still does. */
-	bool target_owner_render_node;
 	/*
 	 * The binding is a per-file selection that other files draw beside:
-	 * a render node's, or an ABI 1.111 bind that kept the display
-	 * buffering of the exclusive owner or a hidden-image holder.  Every
+	 * an ABI 1.111 bind that kept the display buffering of the exclusive
+	 * owner or a hidden-image holder. Every
 	 * other file keeps drawing into the shared target, which the bind
 	 * left as it was.  False only for the legacy primary-node bind, which
 	 * replaced the device's buffering and so holds the sole binding.
@@ -584,13 +585,9 @@ struct wc_3d_context {
 	struct wc3d_target display_target;
 	struct wc3d_target private_target;
 	/*
-	 * Two destinations can be live at once: `shared_target` is what a file
-	 * that has bound nothing draws into (the display target under a display
-	 * lease, the private pbuffer otherwise), and `explicit_target` is the one
-	 * render-target object `target_owner` bound.  `target` is whichever of
-	 * them is programmed at this instant: wc_3d_select_target_locked() puts
-	 * the submitting file's own descriptor there before its commands are
-	 * built.  With nothing bound the two are the same and no switch occurs.
+	 * shared_target serves display drawing, and explicit_target serves the
+	 * legacy primary-node binding. Render nodes use their object's layout.
+	 * target is the descriptor selected for the next command builder.
 	 * See docs/12-buffers-and-presentation.md section 12.2.6.
 	 */
 	struct wc3d_target shared_target;
@@ -1080,7 +1077,10 @@ struct wildcat_device {
 	wait_queue_head_t submit_wq;	/* WAIT sleeps for DMA consumption */
 	struct wc_3d_context context3d;	/* sole kernel-owned Phase-3 context */
 	struct list_head render_targets;
-	struct wc_render_target *bound_render_target;
+	struct wc_render_target *bound_render_target;	/* primary-node object */
+	struct wc_render_target *programmed_render_target;
+	unsigned int render_target_count;	/* bound render-node objects */
+	bool render_targets_exclusive;		/* unflagged render-node bind */
 	u32 render_target_cookie_next;
 	struct wc_scanout_lease scanout_lease;
 	wait_queue_head_t scanout_lease_wq;
@@ -1483,6 +1483,17 @@ bool wc_3d_hidden_draw_has(const struct wildcat_device *wc,
 			   const struct drm_file *file);
 struct wc3d_target wc_3d_target_for_locked(struct wildcat_device *wc,
 					   struct drm_file *file);
+struct wc_render_target *wc_render_target_bound(struct wildcat_device *wc,
+					       const struct drm_file *file);
+u64 wc_3d_target_generation_locked(struct wildcat_device *wc,
+				   const struct drm_file *file);
+int wc_render_target_layout_locked(struct wildcat_device *wc,
+				   struct wc_render_target *target,
+				   const struct wc_render_target *replace,
+				   struct wc3d_target *layout);
+int wc_3d_release_render_target_locked(struct wildcat_device *wc,
+				       struct wc_render_target *target,
+				       bool closing);
 u32 wc_gem_render_target_cookie(struct drm_gem_object *obj);
 void wc_gem_set_render_target_cookie(struct drm_gem_object *obj, u32 cookie);
 struct wc_tex_alloc *wc_gem_snapshot(struct drm_gem_object *obj);
@@ -1527,7 +1538,8 @@ bool wc_3d_hidden_draw_remove(struct wildcat_device *wc,
 			      const struct drm_file *file);
 int wc_3d_settle_buffering(struct wildcat_device *wc);
 int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
-		     bool offscreen, u32 width, u32 height, bool object);
+		     bool offscreen, u32 width, u32 height,
+		     struct wc_render_target *object);
 bool wc_3d_target_color_only_locked(const struct wildcat_device *wc,
 				  const struct drm_file *file);
 int wc_tex_transfer(struct wildcat_device *wc, bool upload, u32 target,
@@ -1552,6 +1564,8 @@ int wc_3d_swap(struct wildcat_device *wc, struct drm_file *file,
 /* ---- wildcat_3d.c ------------------------------------------------------- */
 void wc_3d_context_init(struct wildcat_device *wc);
 void wc_3d_target_update(struct wildcat_device *wc);
+void wc_3d_target_update_locked(struct wildcat_device *wc);
+int wc_3d_prepare_modeset_locked(struct wildcat_device *wc);
 void wc_3d_trace_target_locked(struct wildcat_device *wc, struct drm_file *file,
 			       const char *event, int ret);
 int wc_3d_build_stream_locked(struct wildcat_device *wc, __le32 *dst,
@@ -1680,7 +1694,9 @@ void wc_scanout_lease_drop_locked(struct wildcat_device *wc);
 void wc_scanout_lease_drop_file(struct wildcat_device *wc,
 				struct drm_file *file);
 int wc_3d_build_present_copy_locked(struct wildcat_device *wc, __le32 *dst,
-				    u32 capacity_words, u32 *out_words);
+				    u32 capacity_words,
+				    const struct wc3d_target *source,
+				    u32 *out_words);
 int wc_3d_build_copy_locked(struct wildcat_device *wc, __le32 *dst,
 			    u32 capacity_words, u32 src_x, u32 src_y,
 			    u32 dst_x, u32 dst_y, u32 width, u32 height,

@@ -3252,7 +3252,8 @@ static int wc_msaa_probe_phase1_run(struct seq_file *m,
 	    wc->height != 768 || wc->stride_px != WC_MSAA_PROBE_WIDTH ||
 	    wc->num_cougars != 2 || !wc->context3d.target.valid ||
 	    wc->context3d.target.explicit_base ||
-	    wc->context3d.target_owner || wc->context3d.double_buffered ||
+	    wc->context3d.target_owner || wc->render_target_count ||
+	    wc->context3d.double_buffered ||
 	    wc->context3d.display_image != 0 ||
 	    wc->context3d.draw_image != 0) {
 		ret = -EINVAL;
@@ -3506,7 +3507,7 @@ int wc_msaa_probe_run(struct seq_file *m, struct wildcat_device *wc)
 	    wc->height != 768 || wc->stride_px != WC_MSAA_PROBE_WIDTH ||
 	    wc->num_cougars != 2 || !wc->context3d.target.valid ||
 	    wc->context3d.target.explicit_base ||
-	    wc->context3d.target_owner ||
+	    wc->context3d.target_owner || wc->render_target_count ||
 	    wc->img0 > wc->cpu_vram_bytes || snapshot_bytes > wc->cpu_vram_bytes - wc->img0 ||
 	    wc->img1 > wc->cpu_vram_bytes || snapshot_bytes > wc->cpu_vram_bytes - wc->img1) {
 		ret = -EINVAL;
@@ -3912,6 +3913,7 @@ static int wc_msaa_plan_locked(struct wildcat_device *wc,
 	    !wc->indirect_exec_enabled || !wc->context3d.display_target.valid ||
 	    !wc->context3d.private_target.valid ||
 	    wc->context3d.target.explicit_base || wc->context3d.target_owner ||
+	    wc->render_target_count ||
 	    wc->context3d.target.width != wc->width ||
 	    wc->context3d.target.height != wc->height ||
 	    wc->context3d.target.stride != wc->stride_px ||
@@ -4437,8 +4439,11 @@ static void wc_scanout_lease_deactivate_locked(struct wildcat_device *wc,
 
 	lockdep_assert_held(&wc->dma_mutex);
 	if (lease->target) {
+		struct wildcat_file *priv = lease->producer->driver_priv;
+
 		lease->target->frame_ready = false;
 		lease->target->snapshot_seq = 0;
+		priv->render_target_generation++;
 	}
 	lease->active = false;
 	lease->master = NULL;
@@ -4517,11 +4522,11 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 			     struct drm_file *file)
 {
 	struct wc_scanout_lease *lease = &wc->scanout_lease;
-	struct wc_render_target *target = wc->bound_render_target;
+	struct wc_render_target *target = wc_render_target_bound(wc, file);
 
 	/* All render writes meet here. A different producer invalidates the
 	 * previous producer's partial-copy lineage, even on the shared IMAGE. */
-	{
+	if (!wc->programmed_render_target) {
 		unsigned int image = wc->context3d.target.explicit_base ? 2 :
 			wc_3d_programmed_image_locked(wc);
 		if (wc->snapshot_writer[image] != file) {
@@ -4536,7 +4541,7 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 	 * consumer wins the mutex it copies the complete frame first; if this write
 	 * wins, the later copy is refused and consumes the staged GEM backing.
 	 */
-	if (target && target->owner == file) {
+	if (target) {
 		target->frame_ready = false;
 		target->snapshot_seq = 0;
 	}
@@ -4554,8 +4559,7 @@ void wc_3d_note_drawn_locked(struct wildcat_device *wc,
 	/* Once a retired object is reused for an explicit frame, its old display
 	 * image no longer names that object's current contents. */
 	if (lease->retired_obj && lease->retired_producer == file &&
-	    wc->bound_render_target &&
-	    wc->bound_render_target->attached_obj == lease->retired_obj) {
+	    target && target->attached_obj == lease->retired_obj) {
 		lease->retired_producer = NULL;
 		wc_scanout_obj_replace(&lease->retired_obj, NULL);
 		lease->retired_target = (struct wc3d_target) { 0 };
@@ -4643,6 +4647,33 @@ bool wc_3d_target_color_only_locked(const struct wildcat_device *wc,
 	       wc->context3d.target_owner_color_only;
 }
 
+/* Both binding locks serialize updates. A render node can only name its
+ * own object. The primary-node object still uses the legacy binding. */
+struct wc_render_target *wc_render_target_bound(struct wildcat_device *wc,
+					       const struct drm_file *file)
+{
+	const struct wildcat_file *priv;
+
+	if (!file)
+		return NULL;
+	priv = file->driver_priv;
+	if (file->minor->type == DRM_MINOR_RENDER)
+		return priv->render_target;
+	if (wc->bound_render_target && wc->bound_render_target->owner == file)
+		return wc->bound_render_target;
+	return NULL;
+}
+
+u64 wc_3d_target_generation_locked(struct wildcat_device *wc,
+				   const struct drm_file *file)
+{
+	const struct wildcat_file *priv = file->driver_priv;
+
+	if (file->minor->type == DRM_MINOR_RENDER)
+		return priv->render_target_generation;
+	return wc->context3d.target_generation;
+}
+
 /* The display IMAGE selector and private target are device-global.  See
  * docs/12-buffers-and-presentation.md sections 12.2 and 12.10.5: a second
  * file can otherwise write another client's target or present its frame. */
@@ -4657,7 +4688,7 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 	 * drm_file bound through the ABI 1.57 object interface.
 	 */
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER)
-		return wc->context3d.target_owner == file;
+		return priv->render_target != NULL;
 	if (priv->x11_suspended)
 		return wc_3d_target_color_only_locked(wc, file);
 	if (wc->context3d.target_owner) {
@@ -4666,10 +4697,9 @@ bool wc_3d_display_write_allowed_locked(struct wildcat_device *wc,
 		/*
 		 * Another file's explicit target is private memory inside the
 		 * pbuffer reservation, disjoint from both display images.  A
-		 * render-node owner can never select the display target
-		 * (the arm above), so its binding does not bar the presenting
-		 * file from it.  Nor does an ABI 1.111 keep-bind, which left
-		 * the shared target and its buffering as they were; only a
+		 * render-node binding never bars the presenting file from the
+		 * display. Nor does an ABI 1.111 keep-bind, which leaves
+		 * the shared target and its buffering as they are; only a
 		 * legacy primary-node bind holds the sole binding.
 		 */
 		if (!wc->context3d.target_owner_coexists)
@@ -4717,7 +4747,9 @@ static struct wc3d_target wc_3d_front_target_locked(const struct wildcat_device 
 /* Refresh the programmed copy of whichever descriptor is selected. */
 static void wc_3d_reprogram_locked(struct wildcat_device *wc)
 {
-	if (wc->context3d.explicit_programmed)
+	if (wc->programmed_render_target)
+		wc->context3d.target = wc->programmed_render_target->layout;
+	else if (wc->context3d.explicit_programmed)
 		wc->context3d.target = wc->context3d.explicit_target;
 	else if (wc->context3d.front_programmed)
 		wc->context3d.target = wc_3d_front_target_locked(wc);
@@ -4759,16 +4791,19 @@ static void wc_3d_shared_image1_locked(struct wildcat_device *wc, bool image1)
 
 /*
  * The destination `file` draws into, whatever is programmed at this instant.
- * At most one file holds an explicit render target; every other file uses the
- * shared display target.
+ * A render node uses its own layout, except while it holds the scanout lease.
  *
  * Caller holds dma_mutex.
  */
 struct wc3d_target wc_3d_target_for_locked(struct wildcat_device *wc,
 					   struct drm_file *file)
 {
+	struct wc_render_target *target = wc_render_target_bound(wc, file);
+
 	if (wc->scanout_lease.active && wc->scanout_lease.producer == file)
 		return wc->context3d.shared_target;
+	if (target && target->layout.valid)
+		return target->layout;
 	if (wc->context3d.target_owner && wc->context3d.target_owner == file)
 		return wc->context3d.explicit_target;
 	if (wc_3d_draws_front_locked(wc, file))
@@ -4785,7 +4820,6 @@ static bool wc_3d_can_select_behind_swap_locked(struct wildcat_device *wc)
 	if (!READ_ONCE(param_target_switch_queued) ||
 	    READ_ONCE(param_swap_queue) || !wc->ring_ok ||
 	    READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc) ||
-	    !wc->context3d.target_owner_render_node ||
 	    !wc->context3d.double_buffer_owner ||
 	    wc->context3d.fastclear.armed || wc->context3d.msaa_active)
 		return false;
@@ -4822,7 +4856,7 @@ static bool wc_3d_can_select_behind_swap_locked(struct wildcat_device *wc)
  * Caller holds dma_mutex.
  */
 static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
-				 bool want_front)
+				 bool want_front, struct wc_render_target *render)
 {
 	unsigned long irq_flags;
 	ktime_t start, drained;
@@ -4831,11 +4865,14 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
 
 	if (want_explicit)
 		want_front = false;
-	if (want_explicit != wc->context3d.explicit_programmed) {
-		if (want_explicit && wc_3d_can_select_behind_swap_locked(wc)) {
+	if (want_explicit != wc->context3d.explicit_programmed ||
+	    render != wc->programmed_render_target) {
+		if (render && render->initialized && !wc->context3d.explicit_programmed &&
+		    wc_3d_can_select_behind_swap_locked(wc)) {
 			wc->context3d.explicit_programmed = true;
 			wc->context3d.front_programmed = false;
-			wc->context3d.target = wc->context3d.explicit_target;
+			wc->programmed_render_target = render;
+			wc_3d_reprogram_locked(wc);
 			wc->target_switch_queued++;
 			wc_dmatrace(wc, WC_DT_SELECT, 0, 1, 0,
 				    (u32)wc->context3d.target_generation, 2);
@@ -4876,6 +4913,7 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
 		wc->target_switch_finish_ns[want_explicit] +=
 			ktime_to_ns(ktime_sub(ktime_get(), drained));
 		wc->context3d.explicit_programmed = want_explicit;
+		wc->programmed_render_target = render;
 		wc_dmatrace(wc, WC_DT_SELECT, 0, want_explicit, want_front,
 			    (u32)wc->context3d.target_generation, 1);
 	} else if (want_front != wc->context3d.front_programmed) {
@@ -4902,17 +4940,78 @@ static int __wc_3d_select_locked(struct wildcat_device *wc, bool want_explicit,
 	return 0;
 }
 
+/* Recycled extents must never disclose colour, depth or stencil from the
+ * previous owner. Initializing on selection also covers direct READBACK and
+ * a first partial DRAW without an application clear. */
+static int wc_3d_init_render_target_locked(struct wildcat_device *wc,
+					   struct wc_render_target *target)
+{
+	u32 words;
+	bool first_use;
+	int ret;
+
+	wc_write_gsr(wc, wc->gsr_main);
+	ret = wc_3d_build_clear_locked(wc, wc->dmabuf,
+				       WC_DMABUF_SIZE / sizeof(__le32),
+				       WC3D_CLEAR_COLOR | WC3D_CLEAR_DEPTH | WC3D_CLEAR_STENCIL,
+				       0, WC_CG_DEPTH_MAX_VALUE, U32_MAX,
+				       target->layout.alpha_buffer, 0xff00,
+				       &words, &first_use);
+	if (ret)
+		return ret;
+	ret = __wc_dma_run_locked(wc, wc->dmabuf_bus, words * sizeof(__le32),
+				  WC_TBUS_FIFO, 0);
+	if (ret)
+		return ret;
+	wc->context3d.machine_3d = true;
+	wc_3d_state_queued_locked(wc, first_use, false, 0);
+	ret = wc_3d_render_finish_locked(wc);
+	if (!ret)
+		target->initialized = true;
+	return ret;
+}
+
 int wc_3d_select_target_locked(struct wildcat_device *wc,
 			       struct drm_file *file)
 {
-	bool want_explicit = wc->context3d.target_owner &&
-			     wc->context3d.target_owner == file &&
-			     (!wc->scanout_lease.active ||
-			      wc->scanout_lease.producer != file);
+	struct wc_render_target *render = wc_render_target_bound(wc, file);
+	bool want_explicit;
+	int ret;
 
-	return __wc_3d_select_locked(wc, want_explicit,
-				     !want_explicit &&
-				     wc_3d_draws_front_locked(wc, file));
+	if (render && (!render->layout.valid ||
+		       (wc->scanout_lease.active && wc->scanout_lease.producer == file)))
+		render = NULL;
+	want_explicit = render || (file && wc->context3d.target_owner == file);
+	ret = __wc_3d_select_locked(wc, want_explicit,
+				    !want_explicit && wc_3d_draws_front_locked(wc, file),
+				    render);
+	if (ret || !render || render->initialized)
+		return ret;
+	return wc_3d_init_render_target_locked(wc, render);
+}
+
+int wc_3d_release_render_target_locked(struct wildcat_device *wc,
+				       struct wc_render_target *target,
+				       bool closing)
+{
+	int ret = 0;
+
+	if (!target || wc->programmed_render_target != target)
+		return 0;
+	if (!wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping)) {
+		wc_engine_lock(wc);
+		ret = wc_3d_select_shared_locked(wc);
+		if (!ret || !closing)
+			return ret;
+		if (!wc_engine_is_wedged(wc) && !READ_ONCE(wc->dma_stopping))
+			wc_engine_wedge(wc, "render target close could not retire its work");
+	}
+	/* Work is unavailable on a wedged/stopping device. Drop the reference. */
+	wc->programmed_render_target = NULL;
+	wc->context3d.explicit_programmed = false;
+	wc->context3d.front_programmed = false;
+	wc_3d_reprogram_locked(wc);
+	return ret;
 }
 
 /*
@@ -4927,7 +5026,29 @@ int wc_3d_select_target_locked(struct wildcat_device *wc,
  */
 int wc_3d_select_shared_locked(struct wildcat_device *wc)
 {
-	return __wc_3d_select_locked(wc, false, false);
+	return __wc_3d_select_locked(wc, false, false, NULL);
+}
+
+int wc_3d_prepare_modeset_locked(struct wildcat_device *wc)
+{
+	int ret;
+
+	wc_engine_lock(wc);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	ret = wc_3d_fastclear_retire_locked(wc);
+	if (ret)
+		return ret;
+	wc_ring_drain(wc);
+	if (wc_engine_is_wedged(wc))
+		return -EIO;
+	if (wc->context3d.machine_3d && wc->dma_ok &&
+	    wc->ucode_mode == DRM_WILDCAT_UCODE_GEOMETRY) {
+		wc_write_gsr(wc, wc->gsr_main);
+		return wc_3d_render_finish_locked(wc);
+	}
+	wc_rop_wait(wc->regs);
+	return 0;
 }
 
 int wc_3d_clear(struct wildcat_device *wc, struct drm_file *file,
@@ -5661,9 +5782,7 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 	 * frame -- because every reader of the live target drains first.  A
 	 * scanout lease takes the full boundary: PRESENT reads its state.
 	 */
-	target = wc->bound_render_target;
-	if (target && target->owner != file)
-		target = NULL;
+	target = wc_render_target_bound(wc, file);
 	if (frame_boundary && target && target->snapshot_seq &&
 	    !(wc->scanout_lease.active && wc->scanout_lease.producer == file)) {
 		*out_seq = target->snapshot_seq;
@@ -5697,10 +5816,8 @@ static int wc_3d_render_finish_common(struct wildcat_device *wc,
 		WRITE_ONCE(wc->submit_seq_dma_done, seq);
 	spin_unlock_irqrestore(&wc->irq_lock, flags);
 	*out_seq = seq;
-	if (frame_boundary && wc->bound_render_target &&
-	    wc->bound_render_target->owner == file &&
-	    wc->bound_render_target->attached_obj)
-		wc->bound_render_target->frame_ready = true;
+	if (frame_boundary && target && target->initialized && target->attached_obj)
+		target->frame_ready = true;
 	if (frame_boundary && wc->scanout_lease.active &&
 	    wc->scanout_lease.producer == file &&
 	    wc->scanout_lease.state == WC_SCANOUT_FRAME_DRAWING) {
@@ -6211,8 +6328,8 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 	       lease->presented_obj == src_obj)) &&
 	    !(lease->retired_obj == src_obj &&
 	      lease->retired_producer == src_owner)) {
-		live_target = wc->bound_render_target;
-		if (!live_target || live_target->owner != src_owner ||
+		live_target = wc_render_target_bound(wc, src_owner);
+		if (!live_target ||
 		    !live_target->frame_ready ||
 		    live_target->attached_obj != src_obj) {
 			ret = -EBUSY;
@@ -6251,8 +6368,8 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 		 * without touching the engine; Mesa then maps the stable buffer which the
 		 * producer staged at FRAME.
 		 */
-		live_target = wc->bound_render_target;
-		if (!live_target || live_target->owner != src_owner ||
+		live_target = wc_render_target_bound(wc, src_owner);
+		if (!live_target ||
 		    !live_target->frame_ready || live_target->attached_obj != src_obj) {
 			ret = -EBUSY;
 			goto out;
@@ -6286,8 +6403,7 @@ int wc_3d_texcopy(struct wildcat_device *wc, struct drm_file *file,
 	wc_3d_fastclear_retire_locked(wc);
 	ret = wc_tex_copy_locked(wc, source, address, tex_w, tex_h, src_x, src_y,
 				 dst_x, dst_y, w, h);
-	if (!ret && live_frame && wc->bound_render_target == live_target &&
-	    live_target->attached_obj == src_obj)
+	if (!ret && live_frame)
 		live_target->frame_ready = true;
 out:
 	wc_dma_unlock(wc);
@@ -6339,7 +6455,7 @@ int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	if (file->minor && file->minor->type == DRM_MINOR_RENDER &&
-	    wc->context3d.target_owner != file) {
+	    !wc_render_target_bound(wc, file)) {
 		ret = -EACCES;
 		goto out;
 	}
@@ -6365,7 +6481,8 @@ int wc_3d_texcopy_target(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	source = &wc->context3d.target;
 	if (!source->valid ||
-	    (source->explicit_base && wc->context3d.target_owner != file)) {
+	    (source->explicit_base && !wc->programmed_render_target &&
+	     wc->context3d.target_owner != file)) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
@@ -6409,7 +6526,9 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			u32 *out_grants, struct drm_wildcat_snapshot *damage)
 {
 	const struct wc3d_target *source;
+	struct wc_render_target *bound;
 	struct wc_tex_alloc *al = NULL;
+	u64 target_generation, snapshot_generation;
 	unsigned int i;
 	u32 w, h, x = 0, y = 0, cw, ch, image;
 	bool partial = false;
@@ -6449,10 +6568,9 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = -E2BIG;
 		goto out;
 	}
+	bound = wc_render_target_bound(wc, file);
 	if (wc->context3d.msaa_active ||
-	    (!wc_3d_hidden_draw_has(wc, file) &&
-	     (!wc->bound_render_target || wc->bound_render_target->owner != file ||
-	      wc->context3d.target_owner != file))) {
+	    (!wc_3d_hidden_draw_has(wc, file) && !bound)) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -6463,9 +6581,7 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 	 * keep its lease across that excursion).  Only a render-target object's
 	 * owner snapshots its explicit target.
 	 */
-	if (wc_3d_hidden_draw_has(wc, file) &&
-	    (!wc->bound_render_target ||
-	     wc->bound_render_target->owner != file))
+	if (wc_3d_hidden_draw_has(wc, file) && !bound)
 		ret = wc_3d_select_shared_locked(wc);
 	else
 		ret = wc_3d_select_target_locked(wc, file);
@@ -6478,6 +6594,9 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	image = source->explicit_base ? 2 : wc_3d_programmed_image_locked(wc);
+	target_generation = wc_3d_target_generation_locked(wc, file);
+	snapshot_generation = wc->programmed_render_target ? bound->cookie :
+			      wc->snapshot_generation[image];
 	w = min(source->width, al->width);
 	h = min(source->height, al->height);
 	if (width || height) {
@@ -6505,8 +6624,8 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 			  al->snapshot_serial == damage->tex_address &&
 			  al->snapshot_width == w && al->snapshot_height == h &&
 			  al->snapshot_source == image &&
-			  al->snapshot_generation == wc->snapshot_generation[image] &&
-			  al->snapshot_target_generation == wc->context3d.target_generation;
+			  al->snapshot_generation == snapshot_generation &&
+			  al->snapshot_target_generation == target_generation;
 		if (!partial) {
 			x = y = 0;
 			cw = w;
@@ -6540,8 +6659,8 @@ int wc_3d_snapshot_copy(struct wildcat_device *wc, struct drm_file *file,
 		ret = wc_tex_copy_ring_locked(wc, source, al->address,
 					      al->width, al->height, x, y, x, h - y - ch,
 					      cw, ch, &seq);
-		if (!ret && source->explicit_base)
-			wc->bound_render_target->snapshot_seq = seq;
+		if (!ret && source->explicit_base && bound)
+			bound->snapshot_seq = seq;
 		goto copied;
 	}
 	wc_ring_drain(wc);
@@ -6576,8 +6695,8 @@ copied:
 			al->snapshot_width = w;
 			al->snapshot_height = h;
 			al->snapshot_source = image;
-			al->snapshot_generation = wc->snapshot_generation[image];
-			al->snapshot_target_generation = wc->context3d.target_generation;
+			al->snapshot_generation = snapshot_generation;
+			al->snapshot_target_generation = target_generation;
 			al->snapshot_box[0] = x;
 			al->snapshot_box[1] = y;
 			al->snapshot_box[2] = cw;
@@ -6641,7 +6760,7 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 	 * an arbitrary mid-frame point.  FRAME is the only proof that this object and
 	 * the scratch target still describe the same completed frame.
 	 */
-	if (!src_target || !src_owner || src_target != wc->bound_render_target ||
+	if (!src_owner || src_target != wc_render_target_bound(wc, src_owner) ||
 	    src_target->attached_obj != src_obj) {
 		ret = -ESTALE;
 		goto out;
@@ -6657,12 +6776,12 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	}
 	if (wc->context3d.msaa_active ||
-	    wc->context3d.target_owner != src_owner ||
 	    wc->context3d.double_buffer_owner != file) {
 		ret = -EBUSY;
 		goto out;
 	}
-	source = &wc->context3d.explicit_target;
+	source = src_target->layout.valid ? &src_target->layout :
+		 &wc->context3d.explicit_target;
 	target = &wc->context3d.shared_target;
 	if (!source->valid || !source->explicit_base ||
 	    !target->valid || target->explicit_base ||
@@ -6675,9 +6794,11 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 	    wc->width != width || wc->height != height ||
 	    /* plan_target places the private reservation after all display
 	     * planes. Require that proven, disjoint allocation here. */
-	    source->global_byte_offset !=
+	    source->global_byte_offset <
 			wc->context3d.private_target.global_byte_offset ||
-	    source->total_bytes > wc->context3d.private_target.total_bytes) {
+	    (u64)source->global_byte_offset + source->total_bytes >
+		(u64)wc->context3d.private_target.global_byte_offset +
+			wc->context3d.private_target.total_bytes) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -6698,7 +6819,7 @@ int wc_3d_present_copy(struct wildcat_device *wc, struct drm_file *file,
 		goto out;
 	ret = wc_3d_build_present_copy_locked(wc, wc->dmabuf,
 					    WC_DMABUF_SIZE / sizeof(__le32),
-					    &words);
+					    source, &words);
 	if (ret)
 		goto out;
 	wc->context3d.machine_3d = true;
@@ -6766,9 +6887,8 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	if (!target || target != wc->bound_render_target ||
-	    target->owner != wc->context3d.target_owner ||
-	    !wc->context3d.target_owner_render_node ||
+	if (!target || !target->layout.valid ||
+	    target != wc_render_target_bound(wc, target->owner) ||
 	    target->attached_obj != obj || !target->frame_ready) {
 		ret = -ESTALE;
 		goto out;
@@ -6834,6 +6954,7 @@ int wc_scanout_lease_acquire(struct wildcat_device *wc,
 	lease->presented_image = wc->context3d.display_image;
 	wc_scanout_obj_replace(&lease->presented_obj, obj);
 	wc->context3d.drawn_images &= ~BIT(wc->context3d.draw_image & 1);
+	((struct wildcat_file *)target->owner->driver_priv)->render_target_generation++;
 	wc->context3d.target_generation++;
 	lease->acquired++;
 	ret = 0;
@@ -8325,18 +8446,14 @@ int wc_3d_settle_buffering(struct wildcat_device *wc)
 
 /*
  * ABI 1.36 target selection.  The client chooses dimensions, never an address:
- * every explicit target is a layout-compatible view rebased onto the one
- * kernel reservation made at modeset.  Switching drains the old target before
- * publishing the new one, and file ownership prevents two clients from
- * changing the device-global target underneath each other.
+ * the legacy primary-node target uses the entire private arena while bound.
  */
 int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
-		     bool offscreen, u32 width, u32 height, bool object)
+		     bool offscreen, u32 width, u32 height,
+		     struct wc_render_target *object)
 {
 	struct pci_dev *pdev = to_pci_dev(wc->drm.dev);
 	const struct wildcat_file *priv = file->driver_priv;
-	bool render_node = file->minor &&
-			   file->minor->type == DRM_MINOR_RENDER;
 	struct wc3d_target target;
 	unsigned long irq_flags;
 	u64 generation, seq;
@@ -8356,7 +8473,11 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 				  offscreen ? "bind-enter" : "unbind-enter", 0);
 	color_only = offscreen ? object && priv->x11_suspended :
 				  wc_3d_target_color_only_locked(wc, file);
-	independent = render_node || color_only;
+	independent = color_only;
+	if (wc->render_target_count) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (offscreen && priv->x11_suspended && !color_only) {
 		ret = -EBUSY;
 		goto out;
@@ -8395,9 +8516,8 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	}
 	wc_engine_lock(wc);
 	/*
-	 * Render-node and suspended X clients can draw into their own explicit
-	 * target without touching either display image. The suspended X client
-	 * also leaves the shared depth/stencil store to the display client.
+	 * A suspended X client can use the explicit target alongside the
+	 * display client, with its existing colour-only policy.
 	 */
 	if (independent && !offscreen) {
 		/*
@@ -8413,7 +8533,6 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 			goto out;
 		}
 		wc->context3d.target_owner = NULL;
-		wc->context3d.target_owner_render_node = false;
 		wc->context3d.target_owner_coexists = false;
 		wc->context3d.target_owner_color_only = false;
 		ret = wc_3d_select_target_locked(wc, file);
@@ -8428,7 +8547,7 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 	if ((wc->context3d.target_owner &&
 	     wc->context3d.target_owner != file) ||
 	    wc->context3d.msaa_active ||
-	    (!render_node && wc->context3d.accum_owner &&
+	    (wc->context3d.accum_owner &&
 	     wc->context3d.accum_owner != file)) {
 		ret = -EBUSY;
 		goto out;
@@ -8501,14 +8620,13 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		 */
 		wc->context3d.explicit_target = target;
 		wc->context3d.target_owner = file;
-		wc->context3d.target_owner_render_node = render_node;
 		wc->context3d.target_owner_coexists = true;
 		wc->context3d.target_owner_color_only = color_only;
 		generation = ++wc->context3d.target_generation;
 		drm_dbg(&wc->drm,
-			"3D target gen %llu: %s bound offscreen %ux%u, BAR0 +%08x, per-Cougar +%08x, PB %08x\n",
+			"3D target gen %llu: suspended X client bound offscreen %ux%u, BAR0 +%08x, per-Cougar +%08x, PB %08x\n",
 			(unsigned long long)generation,
-			render_node ? "render node" : "suspended X client", target.width,
+			target.width,
 			target.height, target.global_byte_offset,
 			target.per_cougar_byte_offset, target.pixel_pitch_base);
 		ret = 0;
@@ -8553,7 +8671,6 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		} else if (wc->context3d.target_owner == file) {
 			wc->context3d.target_owner = NULL;
 		}
-		wc->context3d.target_owner_render_node = false;
 		wc->context3d.target_owner_coexists = offscreen;
 		wc->context3d.target_owner_color_only = false;
 		wc->context3d.explicit_programmed = offscreen;
@@ -8583,7 +8700,6 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		wc->context3d.explicit_programmed = false;
 	}
 	wc->context3d.target_owner = offscreen ? file : NULL;
-	wc->context3d.target_owner_render_node = false;
 	wc->context3d.target_owner_coexists = false;
 	wc->context3d.target_owner_color_only = false;
 	wc->context3d.double_buffered = false;
@@ -8598,6 +8714,8 @@ int wc_3d_set_target(struct wildcat_device *wc, struct drm_file *file,
 		 target.per_cougar_byte_offset, target.pixel_pitch_base);
 	ret = 0;
 out:
+	if (!ret)
+		wc->bound_render_target = offscreen ? object : NULL;
 	wc_3d_trace_target_locked(wc, file,
 				  offscreen ? "bind-exit" : "unbind-exit", ret);
 	wc_dma_unlock(wc);
@@ -8638,12 +8756,9 @@ static int wc_zs_readback_locked(struct wildcat_device *wc, u32 x, u32 y,
 	if (wc_engine_is_wedged(wc))
 		return -EIO;
 	/*
-	 * An explicit offscreen target moves COLOUR into the private reservation;
-	 * depth remains in the device-global store placed by the modeset.  The
-	 * four glwcoffdepth hardware arms validate depth, packed stencil and 200
-	 * leave/rebind transitions for both mixed and fully native rendering.
-	 * Keep a fail-closed parameter for diagnosis, but enable this owner-bound
-	 * path by default.
+	 * The explicit target's pixel base also selects its depth and stencil.
+	 * The caller selects the file's layout before this read. Keep the
+	 * explicit-readback parameter for diagnosis.
 	 */
 	if (!wc->context3d.target.valid ||
 	    (wc->context3d.target.explicit_base &&
@@ -10104,7 +10219,7 @@ retry_lease:
 	/* Validation runs on a stable snapshot without holding dma_mutex across
 	 * copy_from_user().  Refuse the finished stream if either its target or its
 	 * device-global MSAA lifetime changed in that interval. */
-	if (wc->context3d.target_generation != target_generation) {
+	if (wc_3d_target_generation_locked(wc, file) != target_generation) {
 		ret = -EAGAIN;
 		goto out;
 	}

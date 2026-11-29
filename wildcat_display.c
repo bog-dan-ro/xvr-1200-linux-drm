@@ -639,10 +639,6 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 			"cannot tear down native MSAA before modeset\n");
 		return -EIO;
 	}
-	wc_ring_drain_unlocked(wc);	/* finish any DMA to the old surface first */
-	if (wc_engine_is_wedged(wc))
-		return -EIO;
-	wc_rop_wait(wc->regs);	/* drain the 2D engine before the modeset */
 	wc_vrt_forget_period(wc);
 	if (wc_modeset(wc, &crtc_state->adjusted_mode)) {
 		drm_err(&wc->drm, "modeset %ux%u failed\n",
@@ -668,38 +664,6 @@ static int wc_pipe_enable_state(struct drm_simple_display_pipe *pipe,
 
 	if (wc->truecolor) {
 		size_t obytes = (size_t)wc->stride_px * wc->height;
-
-		/* The jfb modeset tail leaves GSR = 0x010f01ff. Restore the
-		 * main routing (== the fresh-boot value 0x010f0103 on this
-		 * board) before touching the FIFO: the fast-clear was proven
-		 * under it, and a FIFO write under a bad routing is a fatal
-		 * machine check (docs/01-hardware-overview.md section 1.10).
-		 * Scanout
-		 * composition is identical under 0x0103 and 0x01ff (MISR-
-		 * proven), so it stays at gsr_main from here on. */
-		wc_write_gsr(wc, wc->gsr_main);
-
-		/*
-		 * Retire any outstanding GL fast-clear TAG (the hardware fast
-		 * clear, docs/10-fragment-pipeline.md section 10.17) before this
-		 * modeset.  The modeset fast-clear below reinitialises the very
-		 * control planes a tag lives in, so a tag left armed across it
-		 * describes planes that no longer mean what it assumed.  This is
-		 * the boundary rank 4 crossed with state outstanding: its next
-		 * insmod took an unrecoverable bus error in this function.
-		 * Distinct mechanism from wc_fast_clear() below -- do not merge.
-		 */
-		if (wc->context3d.fastclear.armed)
-			wc_3d_fastclear_retire(wc);
-
-		/* Engine FAST-CLEAR: reinitialise the hidden per-pixel
-		 * sample/WID/buffer tags — REQUIRED after every modeset,
-		 * else the IMAGE plane scans out as tile garbage. */
-		wc_rop_wait(wc->regs);
-		wc_fast_clear(wc->regs, wc->width, wc->height,
-			      wc->num_cougars);
-		if (!wc_rop_wait(wc->regs))
-			drm_warn(&wc->drm, "fast-clear did not retire\n");
 
 		/* All four CMC slots -> 32bpp IMAGE descriptor (per-pixel
 		 * WID becomes irrelevant), then both overlay buffers -> the
