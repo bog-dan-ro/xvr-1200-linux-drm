@@ -288,6 +288,7 @@ void wc_3d_target_update_locked(struct wildcat_device *wc)
 	if (!keep_bound)
 		wc->bound_render_target = NULL;
 	generation = ++wc->context3d.target_generation;
+	wc->mode_serial++;
 	wc_3d_trace_target_locked(wc, NULL, "modeset-done", ret);
 
 	if (ret) {

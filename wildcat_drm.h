@@ -9,7 +9,12 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	119	/* ABI 1.119: registered X11 clients
+#define DRM_WILDCAT_ABI_MINOR	120	/* ABI 1.120: DRM_WILDCAT_X11_QUERY
+					 * reports a mode serial, bumped by
+					 * every modeset, so a windowed
+					 * client can drop a scanout size
+					 * it cached.
+					 * 1.119: registered X11 clients
 					 * may bind independent targets, and
 					 * a hidden-image request reports
 					 * contention.
@@ -1496,7 +1501,8 @@ struct drm_wildcat_x11 {
 	__u32 cookie;		/* REGISTER: out; master operations: in */
 	__u32 flags;		/* QUERY: out; zero on entry */
 	__u32 gem_handle;	/* master QUERY: owner of this snapshot */
-	__u32 reserved[2];
+	__u32 mode_serial;	/* QUERY: out; zero on entry (ABI 1.120) */
+	__u32 reserved;
 };
 
 #define DRM_WILDCAT_X11	0x17

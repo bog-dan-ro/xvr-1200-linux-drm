@@ -7394,8 +7394,8 @@ static int wildcat_x11_ioctl(struct drm_device *dev, void *data,
 	bool hidden_changed = false;
 	int ret = 0;
 
-	if (a->size != sizeof(*a) || a->flags ||
-	    memchr_inv(a->reserved, 0, sizeof(a->reserved)))
+	if (a->size != sizeof(*a) || a->flags || a->mode_serial ||
+	    a->reserved)
 		return -EINVAL;
 	if (a->op == DRM_WILDCAT_X11_QUERY) {
 		struct drm_gem_object *obj = NULL;
@@ -7448,6 +7448,7 @@ static int wildcat_x11_ioctl(struct drm_device *dev, void *data,
 			(priv->x11_suspended ? DRM_WILDCAT_X11_SUSPENDED : 0) |
 			(wc->context3d.double_buffer_owner == priv->file ?
 			 DRM_WILDCAT_X11_EXCLUSIVE : 0);
+		a->mode_serial = wc->mode_serial;
 query_out:
 		wc_dma_unlock(wc);
 		if (obj)

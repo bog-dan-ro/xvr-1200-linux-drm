@@ -627,6 +627,10 @@ struct wildcat_device {
 	u32 img1;
 	u32 buf0, buf1;			/* byte offsets of the 8bpp overlay pair */
 	u32 width, height;
+	/* Bumped by every modeset's 3D re-plan, under dma_mutex.  Reported by
+	 * DRM_WILDCAT_X11_QUERY so a windowed client can notice that the size
+	 * it cached for the scanout is gone (ABI 1.120). */
+	u32 mode_serial;
 	u32 stride_px;			/* hw scanout stride (== bytes/line at 8bpp) */
 	bool truecolor;			/* 32bpp IMAGE-plane scanout (else RGB332) */
 	bool heal;			/* 8bpp: engine broadcasts buf0->buf1 (else CPU mirror) */
