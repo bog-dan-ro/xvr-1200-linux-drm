@@ -5659,7 +5659,7 @@ static int wc_depthvis_probe_locked(struct wildcat_device *wc, u64 seq)
  * Caller holds dma_mutex and has drained the asynchronous ring.
  */
 #define WC_FINISH_DRAIN_OFFSET	0x100
-static int wc_3d_render_finish_locked(struct wildcat_device *wc)
+static int wc_3d_render_finish_chain_locked(struct wildcat_device *wc)
 {
 	__le32 *command = wc->dmabuf;
 	__le32 *drain = (__le32 *)((u8 *)wc->dmabuf + WC_FINISH_DRAIN_OFFSET);
@@ -5699,6 +5699,57 @@ static int wc_3d_render_finish_locked(struct wildcat_device *wc)
 	}
 	dma_rmb();
 	return 0;
+}
+
+static bool param_finish_quiet_irq = true;
+module_param_named(finish_quiet_irq, param_finish_quiet_irq, bool, 0644);
+MODULE_PARM_DESC(finish_quiet_irq,
+	"defer the routed Cougar IRQ through the render-finish flush/read chain (default on)");
+
+/*
+ * The finish chain ends in a device-to-host read of the Cougar's database,
+ * issued once the fragment pipeline has drained.  A routed Cougar status read
+ * from the vertical-retrace ISR that lands while that read executes can fail,
+ * exactly as it does during an engine copy (docs/11-textures.md section 11.14.6).
+ * The failure is transient -- the Cougar answers again a few tens of
+ * microseconds later -- but the ISR latches it as a wedge.  Under a compositor
+ * that keeps the vblank interrupt armed it struck one finish in a few thousand.
+ *
+ * So defer the routed IRQ for the chain, as a copy does, and lift it once the
+ * read has completed.  The VRT leaf is level-driven: an edge that arrived
+ * meanwhile asserts again when the source is re-armed.  When a copy already
+ * holds the deferral, leave it to the witness that is running this finish.  A
+ * held swap needs the VRT interrupt to be released and is never deferred.
+ */
+static int wc_3d_render_finish_locked(struct wildcat_device *wc)
+{
+	unsigned long flags;
+	bool newly_wedged, deferred = false;
+	int ret;
+
+	if (READ_ONCE(param_finish_quiet_irq) && READ_ONCE(wc->irq_requested)) {
+		spin_lock_irqsave(&wc->irq_lock, flags);
+		if (!wc_engine_is_wedged(wc) && !wc->texcopy_irq_masked &&
+		    !wc->ring_held) {
+			wc->texcopy_irq_masked = true;
+			wc->texcopy_masked_at = ktime_get();
+			wc_intr_rearm(wc);
+			deferred = true;
+		}
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+	}
+	ret = wc_3d_render_finish_chain_locked(wc);
+	if (!deferred)
+		return ret;
+	spin_lock_irqsave(&wc->irq_lock, flags);
+	if (wc_texcopy_irq_unmask_locked(wc, &newly_wedged)) {
+		spin_unlock_irqrestore(&wc->irq_lock, flags);
+		wc_engine_wedge_finish(wc, "deferred Cougar vblank update",
+				       newly_wedged);
+		return -EIO;
+	}
+	spin_unlock_irqrestore(&wc->irq_lock, flags);
+	return ret;
 }
 
 /* Restore first-use geometry state without drawing or publishing a fence.
