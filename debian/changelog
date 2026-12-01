@@ -1,3 +1,24 @@
+xvr-1200-linux-drm (1.120-1) unstable; urgency=medium
+
+  * Userspace ABI 1.120. DRM_WILDCAT_X11_QUERY returns a mode serial that
+    every modeset bumps, so a windowed client can drop a scanout size it
+    cached: after a mode change under a window that kept its size, the DRAW
+    validator refused every packet built for the old mode.
+  * Independent render targets (ABI 1.118 and 1.119). Render-node files and
+    primary-node files registered by the X master may bind private VRAM
+    extents (RENDER_TARGET_SHARED) with their own colour, depth and
+    stencil, so two windowed GLX clients stop overwriting each other's
+    image; a hidden-image request reports DRM_WILDCAT_DOUBLE_BUFFER_CONTENDED
+    when another file already held it. Extents may use all framebuffer
+    memory above the arena. dmatrace records the caller of each synchronous
+    kick.
+  * Defer the routed Cougar IRQ through the render-finish chain
+    (finish_quiet_irq, default on). The vertical-retrace ISR's status read
+    raced the finish's device-to-host read under a compositor that keeps
+    the vblank interrupt armed and was latched as an engine wedge.
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 01 Dec 2026 12:58:29 +0200
+
 xvr-1200-linux-drm (1.117-1) unstable; urgency=medium
 
   * Userspace ABI 1.117. The X master can suspend and resume a client's
