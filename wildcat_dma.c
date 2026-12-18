@@ -1509,6 +1509,33 @@ static int wc_3d_settle_locked(struct wildcat_device *wc)
 	return 0;
 }
 
+/* Load the vendor 2D machine state through the direct JFB FIFO.  Caller holds
+ * the engine and has drained any ring jobs; the 3D-to-2D caller has also
+ * settled the geometry engine.  at_probe only names the wedge reason. */
+static int wc_load_2d_machine_locked(struct wildcat_device *wc, bool at_probe)
+{
+	const char *idle = at_probe ? "probe 2D pre-load idle timeout" :
+				      "3D-to-2D pre-restore idle timeout";
+	const char *done = at_probe ? "probe 2D machine-state timeout" :
+				      "3D-to-2D machine-state timeout";
+
+	WC_ENGINE_ASSERT(wc);
+	if (!wc_rop_wait(wc->regs)) {
+		wc_stuck_snapshot(wc, 1, idle);
+		wc_engine_wedge(wc, idle);
+		return -ETIMEDOUT;
+	}
+	wc_write_gsr(wc, wc->gsr_main);
+	wc_2d_machine_state_jfb(wc->regs);
+	if (!wc_rop_wait(wc->regs)) {
+		wc_stuck_snapshot(wc, 2, done);
+		wc_engine_wedge(wc, done);
+		return -ETIMEDOUT;
+	}
+	wc->context3d.machine_3d = false;
+	return 0;
+}
+
 /* Caller holds dma_mutex and has drained any ring jobs.  RHEL3 emits this
  * transition through the direct JFB FIFO, not inside an image-write DMA
  * payload.  Repeating it on every ordinary 2D command is unnecessary and can
@@ -1524,20 +1551,38 @@ static int wc_restore_2d_machine_locked(struct wildcat_device *wc)
 	ret = wc_3d_settle_locked(wc);
 	if (ret)
 		return ret;
-	if (!wc_rop_wait(wc->regs)) {
-		wc_stuck_snapshot(wc, 1, "3D-to-2D pre-restore idle timeout");
-		wc_engine_wedge(wc, "3D-to-2D pre-restore idle timeout");
-		return -ETIMEDOUT;
-	}
-	wc_write_gsr(wc, wc->gsr_main);
-	wc_2d_machine_state_jfb(wc->regs);
-	if (!wc_rop_wait(wc->regs)) {
-		wc_stuck_snapshot(wc, 2, "3D-to-2D machine-state timeout");
-		wc_engine_wedge(wc, "3D-to-2D machine-state timeout");
-		return -ETIMEDOUT;
-	}
-	wc->context3d.machine_3d = false;
-	return 0;
+	return wc_load_2d_machine_locked(wc, false);
+}
+
+/*
+ * Load the vendor 2D machine state once at probe, after the forwarder is
+ * resident and wc_dma_warmup() has absorbed the post-load drop window.
+ *
+ * The image-write packet carries only its destination x/y.  Window origin,
+ * desktop clip, mask control and plane-set mode are whatever was loaded last,
+ * and the only other producer of that state, wc_restore_2d_machine_locked(),
+ * runs only on a 3D-to-2D transition.  A boot that never started a GL client
+ * therefore drew the console on the boot firmware's leftover state: on a cold
+ * boot through OpenBoot, every image-write landed 64 rows low in the odd
+ * pixel columns while the even ones were exact, and a module reload kept it
+ * so -- the state lives in the card.  This is the same 24-word packet
+ * (docs/05-2d-engine.md section 5.14.2).  No 3D work can precede it, so there
+ * is nothing for the 3D settle to wait for.
+ */
+int wc_dma_establish_2d(struct wildcat_device *wc)
+{
+	int ret = -EIO;
+
+	mutex_lock(&wc->dma_mutex);
+	if (READ_ONCE(wc->dma_stopping) || wc_engine_is_wedged(wc))
+		goto out;
+	wc_engine_lock(wc);
+	wc_ring_drain(wc);
+	if (!wc_engine_is_wedged(wc))
+		ret = wc_load_2d_machine_locked(wc, true);
+out:
+	wc_dma_unlock(wc);
+	return ret;
 }
 
 /* RING DMA scanout (dma_ring=1): split the damaged rect into row-strips that

@@ -9468,8 +9468,13 @@ static int wildcat_pci_probe(struct pci_dev *pdev,
 	 * mode set; the geometry program and its tests are single-head only. */
 	if (!wc->dual_head) {
 		wc_ucode_load(wc);
-		if (wc->dma_ok && !wc->raw_dma_blocked)
+		if (wc->dma_ok && !wc->raw_dma_blocked) {
 			wc_dma_warmup(wc);	/* absorb the first-image-write drop */
+			/* Replace the boot firmware's 2D state, then repaint
+			 * whatever the console flushed on top of it. */
+			if (!wc_dma_establish_2d(wc))
+				wildcat_restore_scanout(wc);
+		}
 	}
 	if (wc->dma_ok && !wc->raw_dma_blocked && param_dmatest == 2)
 		wc_dma_fifo_test(wc);

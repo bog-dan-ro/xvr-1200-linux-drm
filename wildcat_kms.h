@@ -1442,6 +1442,7 @@ void wc_display_hotplug(struct wildcat_device *wc);
 void wc_disable_vblank(struct drm_simple_display_pipe *pipe);
 void wc_dma_fence_test(struct wildcat_device *wc);
 void wc_dma_warmup(struct wildcat_device *wc);
+int wc_dma_establish_2d(struct wildcat_device *wc);
 void wc_dma_fifo_test(struct wildcat_device *wc);
 void wc_dma_image_test(struct wildcat_device *wc);
 void wc_dma_wide_test(struct wildcat_device *wc);
