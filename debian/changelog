@@ -1,3 +1,12 @@
+xvr-1200-linux-drm (1.120.1-1) unstable; urgency=medium
+
+  * Load the 2D machine state at probe. Until a GL client had run, console
+    image-writes used whatever window origin and plane mode the boot
+    firmware left in the card: after a cold boot, the odd pixel columns
+    were drawn 64 rows low. Userspace ABI remains 1.120.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 18 Dec 2026 18:15:26 +0200
+
 xvr-1200-linux-drm (1.120-1) unstable; urgency=medium
 
   * Userspace ABI 1.120. DRM_WILDCAT_X11_QUERY returns a mode serial that
